@@ -2109,7 +2109,11 @@ type handover struct {
 // A reference or a slice points at a value of its type, and no value is a fun
 // value's capture struct. So where the type of the pointer is known, only a
 // fun value, a raw pointer or a value of a type parameter counts as one that
-// points at a function.
+// points at a function. An argument whose type leads to none of these, however
+// deep, is not read at all. Its regions can still lead to a function, because
+// storage in one arena is not always told apart.
+//
+//	markdown.parse(source, @a)    -- a `Str` leads to bytes, never to a function
 //
 // A function that cannot end up calling a fun value does the same with any
 // function it is handed, so nothing is looked for and its one graph runs.
@@ -2130,6 +2134,9 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 			return
 		}
 		for j, p := range parts(t) {
+			if !reachesFun(p.t, map[*types.Type]bool{}) {
+				continue
+			}
 			for b, behind := range partsBehind(p.t) {
 				typed := []*types.Type{p.t, behind.t}
 				found := arg.part(j).selectPart(behind.path)
@@ -2284,6 +2291,29 @@ func holdsFun(t *types.Type) bool {
 			return true
 		}
 		return false
+	})
+}
+
+// Reports whether a fun value can be reached from a value of the type through
+// any number of references and slices. An allocator hands out storage of any
+// type, so it counts like a raw pointer. Types can be recursive, and seen
+// holds the ones already looked into.
+//
+//	struct Node { next ?&Node, run fun() void }    -- yes, also from `[]&Node`
+//	struct Doc { source Str, lines []Str }         -- no
+func reachesFun(t *types.Type, seen map[*types.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	return slices.ContainsFunc(pointerLeaves(t), func(leaf *types.Type) bool {
+		switch k := leaf.Kind.(type) {
+		case types.RefType:
+			return reachesFun(k.Elem, seen)
+		case types.SliceType:
+			return reachesFun(k.Elem, seen)
+		}
+		return true
 	})
 }
 
