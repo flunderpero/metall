@@ -161,7 +161,7 @@ func (lw *lowerer) lowerFunSignature(id parsetree.NodeID, d parsetree.FunDecl, b
 		TypeParams: nil, Params: nil, Variadic: d.Variadic,
 		Return: lw.lowerTypeExpr(d.ReturnType), Body: body,
 		Pub: d.Pub, Extern: d.Extern, Builtin: d.Builtin, Unsafe: d.Unsafe, Sync: SyncMode(d.Sync),
-		NoescapeReturn: d.NoescapeReturn, TailReturn: TailReturn{},
+		NoescapeReturn: d.NoescapeReturn, NostoreReturn: d.NostoreReturn, TailReturn: TailReturn{},
 	}
 	for _, tp := range d.TypeParams {
 		f.TypeParams = append(f.TypeParams, lw.lowerTypeParam(tp))
@@ -180,6 +180,7 @@ func (lw *lowerer) lowerParam(id parsetree.NodeID) *Param {
 		lw.lowerTypeExpr(k.Type),
 		nil,
 		k.Noescape,
+		k.Nostore,
 	}
 	if k.Default != nil {
 		p.Default = lw.lowerExpr(*k.Default)
@@ -334,7 +335,8 @@ func (lw *lowerer) lowerFunLit(id parsetree.NodeID, k parsetree.FunLit) *Closure
 		TypeParams: nil, Params: nil, Variadic: nil,
 		Return: lw.lowerTypeExpr(k.ReturnType), Body: lw.lowerFunBody(k.Block),
 		Pub: false, Extern: false, Builtin: false, Unsafe: false, Sync: SyncMode(k.Sync),
-		NoescapeReturn: k.NoescapeReturn, TailReturn: lw.lowerTailReturn(k.Block),
+		NoescapeReturn: k.NoescapeReturn, NostoreReturn: k.NostoreReturn,
+		TailReturn: lw.lowerTailReturn(k.Block),
 	}
 	for _, p := range k.Params {
 		f.Params = append(f.Params, lw.lowerParam(p))
@@ -574,11 +576,11 @@ func (lw *lowerer) lowerFString(id parsetree.NodeID, k parsetree.FString) Expr {
 		Params: []*Param{{
 			at,
 			Name{fstrWriter, at.at.Span, false},
-			&RefType{at, true, &NamedType{at, "StrWriter", nil, false}}, nil, true,
+			&RefType{at, true, &NamedType{at, "StrWriter", nil, false}}, nil, true, false,
 		}},
 		Variadic: nil, Return: &NamedType{at, "void", nil, false}, Body: body,
 		Pub: false, Extern: false, Builtin: false, Unsafe: false, Sync: SyncNone,
-		NoescapeReturn: false, TailReturn: TailReturn{Origin: at.at, Propagates: false},
+		NoescapeReturn: false, NostoreReturn: false, TailReturn: TailReturn{Origin: at.at, Propagates: false},
 	}
 	lw.funLits++
 	closure := &Closure{at, f, captures, true}
@@ -812,7 +814,8 @@ func (lw *lowerer) lowerTypeExpr(id parsetree.NodeID) TypeExpr {
 	case parsetree.FunType:
 		out := &FunType{
 			origin: origin{lw.buildOrigin(id)}, Params: nil, Return: lw.lowerTypeExpr(k.ReturnType),
-			Sync: SyncMode(k.Sync), NoescapeParams: k.NoescapeParams, NoescapeReturn: k.NoescapeReturn,
+			Sync: SyncMode(k.Sync), NoescapeParams: k.NoescapeParams, NostoreParams: k.NostoreParams,
+			NoescapeReturn: k.NoescapeReturn, NostoreReturn: k.NostoreReturn,
 		}
 		for _, p := range k.ParamTypes {
 			out.Params = append(out.Params, lw.lowerTypeExpr(p))

@@ -221,6 +221,9 @@ func (r *Registry) Fun(kind FunType, origin base.Origin) *Type {
 	if !slices.Contains(kind.NoescapeParams, true) {
 		kind.NoescapeParams = nil
 	}
+	if !slices.Contains(kind.NostoreParams, true) {
+		kind.NostoreParams = nil
+	}
 	key := buildFunKey(kind)
 	if t, ok := r.funs[key]; ok {
 		return t
@@ -237,6 +240,9 @@ func buildFunKey(k FunType) string {
 		if k.IsNoescape(i) {
 			key.WriteString("ne ")
 		}
+		if k.IsNostore(i) {
+			key.WriteString("ns ")
+		}
 	}
 	fmt.Fprintf(&key, "r%d", k.Return.ID)
 	if k.Sync {
@@ -247,6 +253,9 @@ func buildFunKey(k FunType) string {
 	}
 	if k.NoescapeReturn {
 		key.WriteString(" ner")
+	}
+	if k.NostoreReturn {
+		key.WriteString(" nsr")
 	}
 	return key.String()
 }

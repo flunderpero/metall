@@ -118,6 +118,9 @@ func (c *Checker) resolveEnumParams(d *hir.Enum, et *types.EnumType) bool {
 		if p.Noescape {
 			c.errorf(p, "noescape applies to function parameters, not to an enum's associated data")
 		}
+		if p.Nostore {
+			c.errorf(p, "nostore applies to function parameters, not to an enum's associated data")
+		}
 		// A field whose type is unknown is kept, so the enum still completes
 		// and its variants still bind as members. Every read of the field
 		// hands the error type on.

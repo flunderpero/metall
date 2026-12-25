@@ -13,6 +13,7 @@
   "export"
   "nocopy"
   "noescape"
+  "nostore"
   "sync"
   "unsync"
   "unsafe"

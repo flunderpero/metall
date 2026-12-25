@@ -1305,15 +1305,20 @@ func (c *Checker) completeShape(d *hir.Shape, baseType *types.Type) {
 		}
 		params := make([]*types.Type, 0, len(f.Params))
 		noescape := make([]bool, 0, len(f.Params))
+		nostore := make([]bool, 0, len(f.Params))
 		for _, p := range f.Params {
 			paramType, _ := c.resolveType(p.Type)
 			params = append(params, paramType)
 			noescape = append(noescape, p.Noescape)
+			nostore = append(nostore, p.Nostore)
 			if p.Default != nil {
 				c.unsupported(p, "shape fun parameter defaults")
 			}
 		}
 		ret, _ := c.resolveType(f.Return)
+		if f.NostoreReturn && !f.NoescapeReturn {
+			c.errorf(f.Return, "a result cannot be nostore without noescape")
+		}
 		// A parameter or return type that could not be read is kept, exactly
 		// as a declared function's is, so the rest of the contract stays
 		// readable: how many parameters the method takes, and that it returns
@@ -1330,7 +1335,8 @@ func (c *Checker) completeShape(d *hir.Shape, baseType *types.Type) {
 		sig := c.reg.Fun(types.FunType{
 			Params: params, Return: ret,
 			Sync: f.Sync == hir.SyncSync, Unsafe: f.Unsafe,
-			NoescapeParams: noescape, NoescapeReturn: f.NoescapeReturn,
+			NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: f.NoescapeReturn,
+			NostoreReturn: f.NostoreReturn,
 		}, f.Origin())
 		st.Funs = append(st.Funs, types.StructField{Name: f.Name.Name, Type: sig, Pub: f.Pub})
 	}
@@ -1498,6 +1504,8 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 	params := make([]*types.Type, 0, len(d.Params))
 	noescape := make([]bool, 0, len(d.Params))
 	anyNoescape := false
+	nostore := make([]bool, 0, len(d.Params))
+	anyNostore := false
 	for i, p := range d.Params {
 		paramType, ok := c.resolveType(p.Type)
 		// A parameter whose type could not be read is kept, so the body still
@@ -1507,6 +1515,8 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 		params = append(params, paramType)
 		noescape = append(noescape, p.Noescape)
 		anyNoescape = anyNoescape || p.Noescape
+		nostore = append(nostore, p.Nostore)
+		anyNostore = anyNostore || p.Nostore
 		if ok {
 			c.checkAllocatorNaming(p, p.Name.Name, p.Name.At, paramType)
 		}
@@ -1552,12 +1562,18 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 			default:
 			}
 		}
-		if p.Noescape && isNoescapeMeaningless(c.reg, paramType) {
+		if p.Noescape && carriesNoReference(c.reg, paramType) {
 			c.errorf(p, "noescape is meaningless on a parameter that cannot carry a reference")
+		}
+		if p.Nostore && carriesNoReference(c.reg, paramType) {
+			c.errorf(p, "nostore is meaningless on a parameter that cannot carry a reference")
 		}
 	}
 	if !anyNoescape {
 		noescape = nil
+	}
+	if !anyNostore {
+		nostore = nil
 	}
 	// A return type that could not be read is kept exactly as a parameter is,
 	// so a call still reads that the function returns something. An allocator
@@ -1568,8 +1584,11 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 		c.errorf(d.Return, "cannot return an allocator from a function")
 		ret, retOK = c.reg.Error, false
 	}
-	if retOK && d.NoescapeReturn && d.Return != nil && isNoescapeMeaningless(c.reg, ret) {
+	if retOK && d.NoescapeReturn && d.Return != nil && carriesNoReference(c.reg, ret) {
 		c.errorf(d.Return, "noescape is meaningless on a return type that cannot carry a reference")
+	}
+	if d.NostoreReturn && !d.NoescapeReturn {
+		c.errorf(d.Return, "a result cannot be nostore without noescape")
 	}
 	if d.Extern && d.Return != nil {
 		c.checkExternCABI(d.Return.Span(), ret, "return type")
@@ -1582,7 +1601,8 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 	header := c.reg.Fun(types.FunType{
 		Params: params, Return: ret,
 		Sync: c.isFunSync(d.Sync, nil, params, ret), Unsafe: d.Unsafe,
-		NoescapeParams: noescape, NoescapeReturn: d.NoescapeReturn,
+		NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
+		NostoreReturn: d.NostoreReturn,
 	}, d.Origin())
 	// One extern declaration is one C symbol, emitted once however many type
 	// arguments call sites supply, so nothing in its signature may change with
@@ -1909,17 +1929,20 @@ func resolveArenaBuiltinKind(d *hir.Fun) (BuiltinKind, bool) {
 	}
 }
 
-// Reports whether `noescape` on the type can never confine anything.
+// Reports whether `noescape` or `nostore` on the type can never say anything.
 //
-// The annotation binds a reference to the call it was passed to (or
-// returned from). A type that holds no reference has nothing to confine, so
-// the annotation is almost certainly a mistake. A type mentioning a type
-// param is exempt: it may hold a reference once bound.
+// `noescape` binds a reference to the call it was passed to (or returned
+// from), and `nostore` keeps references out of what the parameter reaches. A
+// type that holds no reference has nothing to confine and nothing to store
+// into, so the annotation is almost certainly a mistake. A type mentioning a
+// type param is exempt: it may hold a reference once bound.
 //
 //	fun a(n noescape Int) void      -- meaningless
 //	fun b(r noescape &Int) void     -- confines r
 //	fun c<T>(x noescape T) void     -- T may be bound to &Int
-func isNoescapeMeaningless(reg *types.Registry, t *types.Type) bool {
+//	fun d(n nostore Int) void       -- meaningless
+//	fun e(b nostore &mut Box) void  -- keeps references out of the Box
+func carriesNoReference(reg *types.Registry, t *types.Type) bool {
 	return !reg.ContainsTypeParam(t) && !carriesReference(t)
 }
 
@@ -2560,11 +2583,13 @@ func (c *Checker) isSameType(a *types.Type, b *types.Type) bool { //nolint:gocyc
 	case types.FunType:
 		y, isFun := b.Kind.(types.FunType)
 		if !isFun || len(x.Params) != len(y.Params) || x.Sync != y.Sync || x.Unsafe != y.Unsafe ||
-			x.NoescapeReturn != y.NoescapeReturn || !c.isSameType(x.Return, y.Return) {
+			x.NoescapeReturn != y.NoescapeReturn || x.NostoreReturn != y.NostoreReturn ||
+			!c.isSameType(x.Return, y.Return) {
 			return false
 		}
 		for i, p := range x.Params {
-			if x.IsNoescape(i) != y.IsNoescape(i) || !c.isSameType(p, y.Params[i]) {
+			if x.IsNoescape(i) != y.IsNoescape(i) || x.IsNostore(i) != y.IsNostore(i) ||
+				!c.isSameType(p, y.Params[i]) {
 				return false
 			}
 		}

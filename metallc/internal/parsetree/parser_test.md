@@ -5681,6 +5681,158 @@ Fun(name="apply")
   block=Block()
 ```
 
+**A parameter may be `nostore`**
+
+```metall
+fun fill(dst nostore &mut Box) void {}
+```
+
+```ast
+Fun(name="fill")
+  params=FunParam(name="dst",nostore=true)
+    type=RefType(mut=true)
+      type=SimpleType(name="Box")
+  returnType=SimpleType(name="void")
+  block=Block()
+```
+
+**A parameter of a fun type may be `nostore`**
+
+Each mark is kept per parameter, so the second parameter stays unmarked.
+
+```metall
+fun apply(f fun(nostore &mut Box, &Int) void) void {}
+```
+
+```ast
+Fun(name="apply")
+  params=FunParam(name="f")
+    type=FunType(nostore=[true false])
+      paramTypes[0]=RefType(mut=true)
+        type=SimpleType(name="Box")
+      paramTypes[1]=RefType()
+        type=SimpleType(name="Int")
+      returnType=SimpleType(name="void")
+  returnType=SimpleType(name="void")
+  block=Block()
+```
+
+**A parameter may be `noescape` and `nostore`**
+
+```metall
+fun fill(dst noescape nostore &mut Box) void {}
+```
+
+```ast
+Fun(name="fill")
+  params=FunParam(name="dst",noescape=true,nostore=true)
+    type=RefType(mut=true)
+      type=SimpleType(name="Box")
+  returnType=SimpleType(name="void")
+  block=Block()
+```
+
+**A parameter of a function literal may be `nostore`**
+
+```metall
+let f = fun(dst nostore &mut Box) void {}
+```
+
+```ast
+Var(name="f")
+  expr=FunLit()
+    params=FunParam(name="dst",nostore=true)
+      type=RefType(mut=true)
+        type=SimpleType(name="Box")
+    returnType=SimpleType(name="void")
+    block=Block()
+```
+
+**`nostore` cannot be written before `noescape`**
+
+The two marks have one order, `noescape nostore`.
+
+```metall
+fun fill(dst nostore noescape &mut Box) void {}
+```
+
+```error
+test.met:1:22: unexpected token: expected <type identifier> or &, got <noescape>
+    fun fill(dst nostore noescape &mut Box) void {}
+                         ^^^^^^^^
+test.met:1:10: expected type, got <identifier>
+    fun fill(dst nostore noescape &mut Box) void {}
+             ^^^
+```
+
+**A result may be `nostore`**
+
+```metall
+fun make(x &Int) nostore &Int { x }
+```
+
+```ast
+Fun(name="make",nostoreReturn=true)
+  params=FunParam(name="x")
+    type=RefType()
+      type=SimpleType(name="Int")
+  returnType=RefType()
+    type=SimpleType(name="Int")
+  block=Block()
+    exprs=Ident(name="x")
+```
+
+**A result of a fun type may be `nostore`**
+
+```metall
+fun build(f fun() nostore &Int) void {}
+```
+
+```ast
+Fun(name="build")
+  params=FunParam(name="f")
+    type=FunType(nostoreReturn=true)
+      returnType=RefType()
+        type=SimpleType(name="Int")
+  returnType=SimpleType(name="void")
+  block=Block()
+```
+
+**A result may be `noescape` and `nostore`**
+
+```metall
+fun make(x &Int) noescape nostore &Int { x }
+```
+
+```ast
+Fun(name="make",noescapeReturn=true,nostoreReturn=true)
+  params=FunParam(name="x")
+    type=RefType()
+      type=SimpleType(name="Int")
+  returnType=RefType()
+    type=SimpleType(name="Int")
+  block=Block()
+    exprs=Ident(name="x")
+```
+
+**A result of a function literal may be `nostore`**
+
+```metall
+let f = fun(x &Int) nostore &Int { x }
+```
+
+```ast
+Var(name="f")
+  expr=FunLit(nostoreReturn=true)
+    params=FunParam(name="x")
+      type=RefType()
+        type=SimpleType(name="Int")
+    returnType=RefType()
+      type=SimpleType(name="Int")
+    block=Block()
+      exprs=Ident(name="x")
+```
+
 ## Conditional Compilation
 
 **simple compile-if at module level**

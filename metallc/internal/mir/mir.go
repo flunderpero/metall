@@ -119,11 +119,15 @@ type Fun struct {
 	// entry of Params (nil when no parameter is annotated). A closure's env
 	// parameter leads the list and is never annotated.
 	Noescape []bool
-	// NoescapeReturn marks a `noescape` return type. Both flags exist only
+	// Nostore carries the declaration's `nostore` annotations the same way.
+	Nostore []bool
+	// NoescapeReturn marks a `noescape` return type. These flags exist only
 	// for lifetime analysis; the emitted code does not depend on them.
 	NoescapeReturn bool
-	TailReturn     TailReturn
-	Origin         base.Origin
+	// NostoreReturn marks a `nostore` return type in the same way.
+	NostoreReturn bool
+	TailReturn    TailReturn
+	Origin        base.Origin
 	// The uses of a local that a move of a value has to answer for. Like the
 	// noescape flags they exist only for lifetime analysis: the emitted code
 	// does not depend on them.
@@ -195,6 +199,11 @@ type TailReturn struct {
 // IsNoescape reports whether the parameter at index i is `noescape`.
 func (f *Fun) IsNoescape(i int) bool {
 	return i < len(f.Noescape) && f.Noescape[i]
+}
+
+// IsNostore reports whether the parameter at index i is `nostore`.
+func (f *Fun) IsNostore(i int) bool {
+	return i < len(f.Nostore) && f.Nostore[i]
 }
 
 // Local is one stack slot of a function: a parameter, a let binding, or a

@@ -141,6 +141,62 @@ fun each(cb fun(noescape &mut T) void) void {}
     body: (block)))
 
 ================================================================================
+Function type with nostore parameters
+================================================================================
+
+fun each(cb fun(noescape nostore &mut T, nostore &mut U) void) void {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name
+      (identifier))
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (function_type
+          (reference_type
+            (simple_type
+              (type_identifier)))
+          (reference_type
+            (simple_type
+              (type_identifier)))
+          return_type: (simple_type))))
+    return_type: (simple_type)
+    body: (block)))
+
+================================================================================
+Function type with nostore result
+================================================================================
+
+fun build(f fun(Arena) noescape nostore &T, g fun() nostore &U) void {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name
+      (identifier))
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (function_type
+          (simple_type
+            (type_identifier))
+          return_type: (reference_type
+            (simple_type
+              (type_identifier)))))
+      (parameter
+        name: (identifier)
+        type: (function_type
+          return_type: (reference_type
+            (simple_type
+              (type_identifier))))))
+    return_type: (simple_type)
+    body: (block)))
+
+================================================================================
 Associated type
 ================================================================================
 

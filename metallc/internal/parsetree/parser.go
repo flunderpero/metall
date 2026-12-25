@@ -184,6 +184,7 @@ func (p *Parser) ParseFunType() (NodeID, bool) {
 	}
 	params := []NodeID{}
 	noescapeParams := []bool{}
+	nostoreParams := []bool{}
 	for {
 		t, ok := p.mustPeek()
 		if !ok {
@@ -198,6 +199,7 @@ func (p *Parser) ParseFunType() (NodeID, bool) {
 			}
 		}
 		noescapeParams = append(noescapeParams, p.lookAheadConsume(token.Noescape))
+		nostoreParams = append(nostoreParams, p.lookAheadConsume(token.Nostore))
 		param, ok := p.ParseType()
 		if !ok {
 			return ParseFailed, false
@@ -208,11 +210,15 @@ func (p *Parser) ParseFunType() (NodeID, bool) {
 		return ParseFailed, false
 	}
 	noescapeReturn := p.lookAheadConsume(token.Noescape)
+	nostoreReturn := p.lookAheadConsume(token.Nostore)
 	returnTyp, ok := p.ParseType()
 	if !ok {
 		return ParseFailed, false
 	}
-	return p.NewFunType(params, returnTyp, sync, noescapeParams, noescapeReturn, span.Combine(p.span())), ok
+	return p.NewFunType(
+		params, returnTyp, sync, noescapeParams, nostoreParams, noescapeReturn, nostoreReturn,
+		span.Combine(p.span()),
+	), ok
 }
 
 func (p *Parser) ParseFunDecl() (NodeID, bool) {
@@ -222,7 +228,7 @@ func (p *Parser) ParseFunDecl() (NodeID, bool) {
 		return ParseFailed, false
 	}
 	return p.NewFunDecl(decl.Owner, decl.Name, decl.TypeParams, decl.Params, decl.ReturnType,
-		pub, false, false, decl.NoescapeReturn, startSpan.Combine(p.span())), true
+		pub, false, false, decl.NoescapeReturn, decl.NostoreReturn, startSpan.Combine(p.span())), true
 }
 
 func (p *Parser) ParseExternFun() (NodeID, bool) {
@@ -271,7 +277,7 @@ func (p *Parser) ParseExternFun() (NodeID, bool) {
 		externName = decl.Name.Name
 	}
 	return p.NewExternFunDecl(decl.Owner, decl.Name, externName, decl.TypeParams, decl.Params, decl.Variadic,
-		decl.ReturnType, pub, decl.NoescapeReturn, startSpan.Combine(p.span())), true
+		decl.ReturnType, pub, decl.NoescapeReturn, decl.NostoreReturn, startSpan.Combine(p.span())), true
 }
 
 func (p *Parser) ParseFun() (NodeID, bool) {
@@ -292,7 +298,7 @@ func (p *Parser) ParseFun() (NodeID, bool) {
 		return ParseFailed, false
 	}
 	return p.NewFun(decl.Owner, decl.Name, decl.TypeParams, decl.Params, decl.ReturnType, block,
-		pub, unsafe, decl.NoescapeReturn, sync, startSpan.Combine(p.span())), true
+		pub, unsafe, decl.NoescapeReturn, decl.NostoreReturn, sync, startSpan.Combine(p.span())), true
 }
 
 func (p *Parser) ParseReturn() (NodeID, bool) {
@@ -1230,6 +1236,7 @@ func (p *Parser) ParseFunParams() ([]NodeID, *int, bool) { //nolint:funlen // on
 			}
 			name := buildName(nameToken)
 			noescape := p.lookAheadConsume(token.Noescape)
+			nostore := p.lookAheadConsume(token.Nostore)
 			type_, ok := p.ParseType()
 			if !ok {
 				p.diagnostic(t.Span, "expected type, got %s", t.Kind)
@@ -1248,7 +1255,7 @@ func (p *Parser) ParseFunParams() ([]NodeID, *int, bool) { //nolint:funlen // on
 				p.diagnostic(name.Span, "parameters with default values must be last")
 				return funParams, nil, false
 			}
-			param := p.NewFunParam(name, type_, defaultVal, noescape, name.Span.Combine(p.span()))
+			param := p.NewFunParam(name, type_, defaultVal, noescape, nostore, name.Span.Combine(p.span()))
 			funParams = append(funParams, param)
 			// After a parameter, the next token must be a comma or closing paren.
 			t, ok := p.mayPeek()
@@ -2182,9 +2189,11 @@ func (p *Parser) parseFunLitParams() ([]NodeID, bool) { //nolint:funlen
 			// Check if a type follows. If the next token is ',', ')', or '=', the type is omitted.
 			type_ := p.NewInferredType(name.Span)
 			noescape := false
+			nostore := false
 			if next, ok := p.mayPeek(); ok &&
 				next.Kind != token.Comma && next.Kind != token.RParen && next.Kind != token.Eq {
 				noescape = p.lookAheadConsume(token.Noescape)
+				nostore = p.lookAheadConsume(token.Nostore)
 				parsed, ok := p.ParseType()
 				if !ok {
 					p.diagnostic(t.Span, "expected type, got %s", t.Kind)
@@ -2205,7 +2214,7 @@ func (p *Parser) parseFunLitParams() ([]NodeID, bool) { //nolint:funlen
 				p.diagnostic(name.Span, "parameters with default values must be last")
 				return funParams, false
 			}
-			param := p.NewFunParam(name, type_, defaultVal, noescape, name.Span.Combine(p.span()))
+			param := p.NewFunParam(name, type_, defaultVal, noescape, nostore, name.Span.Combine(p.span()))
 			funParams = append(funParams, param)
 			// After a parameter, the next token must be a comma or closing paren.
 			t, ok := p.mayPeek()
@@ -2812,6 +2821,7 @@ func (p *Parser) parseFunDecl(extern bool) (FunDecl, base.Span, bool) {
 		variadic = nil
 	}
 	noescapeReturn := p.lookAheadConsume(token.Noescape)
+	nostoreReturn := p.lookAheadConsume(token.Nostore)
 	returnType, ok := p.ParseType()
 	if !ok {
 		return FunDecl{}, base.Span{}, false
@@ -2819,7 +2829,7 @@ func (p *Parser) parseFunDecl(extern bool) (FunDecl, base.Span, bool) {
 	return FunDecl{
 		Owner: owner, Name: name, ExternName: "", TypeParams: typeParams, Params: params, Variadic: variadic,
 		ReturnType: returnType, Pub: false, Builtin: false, Extern: false, Unsafe: false, Sync: SyncNone,
-		NoescapeReturn: noescapeReturn,
+		NoescapeReturn: noescapeReturn, NostoreReturn: nostoreReturn,
 	}, t.Span, true
 }
 
@@ -2880,8 +2890,10 @@ func (p *Parser) parseFunLiteral(sync SyncMode) (NodeID, bool) { //nolint:funlen
 	// a block, the return type will be inferred from context.
 	returnType := p.NewInferredType(p.span())
 	noescapeReturn := false
+	nostoreReturn := false
 	if peek, peekOK := p.mayPeek(); peekOK && peek.Kind != token.LCurly {
 		noescapeReturn = p.lookAheadConsume(token.Noescape)
+		nostoreReturn = p.lookAheadConsume(token.Nostore)
 		parsed, ok := p.ParseType()
 		if !ok {
 			return ParseFailed, false
@@ -2893,7 +2905,7 @@ func (p *Parser) parseFunLiteral(sync SyncMode) (NodeID, bool) { //nolint:funlen
 		return ParseFailed, false
 	}
 	span := t.Span.Combine(p.span())
-	return p.NewFunLit(captures, params, returnType, body, sync, noescapeReturn, span), true
+	return p.NewFunLit(captures, params, returnType, body, sync, noescapeReturn, nostoreReturn, span), true
 }
 
 func (p *Parser) parseCompIf(parseBody func() ([]NodeID, bool)) (NodeID, bool) {

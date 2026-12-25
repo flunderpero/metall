@@ -157,6 +157,7 @@ type Fun struct {
 	Unsafe         bool
 	Sync           SyncMode
 	NoescapeReturn bool
+	NostoreReturn  bool
 	TailReturn     TailReturn
 }
 
@@ -183,6 +184,7 @@ type Param struct {
 	Type     TypeExpr
 	Default  Expr // nil if none
 	Noescape bool
+	Nostore  bool
 }
 
 // One parameter of a generic declaration.
@@ -854,7 +856,9 @@ type FunType struct {
 	Return         TypeExpr
 	Sync           SyncMode
 	NoescapeParams []bool
+	NostoreParams  []bool
 	NoescapeReturn bool
+	NostoreReturn  bool
 }
 
 func (*FunType) isTypeExpr() {}

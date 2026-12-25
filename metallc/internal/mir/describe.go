@@ -146,7 +146,9 @@ func (n *Fun) describe(v visitor) {
 	v.attr("variadic", n.Variadic)
 	v.attr("closure", n.Closure)
 	v.attr("noescape", n.Noescape)
+	v.attr("nostore", n.Nostore)
 	v.attr("noescapeReturn", n.NoescapeReturn)
+	v.attr("nostoreReturn", n.NostoreReturn)
 }
 
 func (n *TailReturn) describe(v visitor) {

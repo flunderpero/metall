@@ -71,6 +71,7 @@ const (
 	Neq
 	Newline
 	Noescape
+	Nostore
 	Nocopy
 	Not
 	Number
@@ -206,6 +207,7 @@ var tokenKindNames = map[TokenKind]string{ //nolint:gochecknoglobals
 	String:                "<string>",
 	Tilde:                 "~",
 	Noescape:              "<noescape>",
+	Nostore:               "<nostore>",
 	Struct:                "<struct>",
 	Sync:                  "<sync>",
 	True:                  "true",
@@ -262,6 +264,7 @@ var keywords = map[string]TokenKind{ //nolint:gochecknoglobals
 	"mut":      Mut,
 	"nocopy":   Nocopy,
 	"noescape": Noescape,
+	"nostore":  Nostore,
 	"pub":      Pub,
 	"not":      Not,
 	"or":       Or,

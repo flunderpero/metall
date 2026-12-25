@@ -317,6 +317,85 @@ let pick = unsync fun(r noescape &Int, n Int = 2) noescape &Int {
 }
 ```
 
+**A parameter keeps `nostore` in a fun, in a fun type and in a fun literal**
+
+```metall module
+fun fill(dst noescape nostore &mut Box, f fun(nostore &mut Box) void) void {
+    let g = fun(b nostore &mut Box) void {}
+}
+```
+
+```hir
+Module(fileName="test.met",name="test",main=true)
+  decls[0]=Fun(name="fill")
+    params[0]=Param(name="dst",noescape=true,nostore=true)
+      type=RefType(mut=true)
+        elem=NamedType(name="Box")
+    params[1]=Param(name="f")
+      type=FunType(nostoreParams=[true])
+        params[0]=RefType(mut=true)
+          elem=NamedType(name="Box")
+        return=NamedType(name="void")
+    return=NamedType(name="void")
+    body=Block()
+      exprs[0]=Let(name="g")
+        value=Closure()
+          fun=Fun(name="__fun_lit_0")
+            params[0]=Param(name="b",nostore=true)
+              type=RefType(mut=true)
+                elem=NamedType(name="Box")
+            return=NamedType(name="void")
+            body=Block()
+```
+
+```desugared
+fun fill(dst noescape nostore &mut Box, f fun(nostore &mut Box) void) void {
+    let g = fun(b nostore &mut Box) void {
+    }
+}
+```
+
+**A result keeps `nostore` in a fun, in a fun type and in a fun literal**
+
+```metall module
+fun make(x &Int, f fun() nostore &Int) nostore &Int {
+    let g = fun() nostore &Int { x }
+    x
+}
+```
+
+```hir
+Module(fileName="test.met",name="test",main=true)
+  decls[0]=Fun(name="make",nostoreReturn=true)
+    params[0]=Param(name="x")
+      type=RefType()
+        elem=NamedType(name="Int")
+    params[1]=Param(name="f")
+      type=FunType(nostoreReturn=true)
+        return=RefType()
+          elem=NamedType(name="Int")
+    return=RefType()
+      elem=NamedType(name="Int")
+    body=Block()
+      exprs[0]=Let(name="g")
+        value=Closure()
+          fun=Fun(name="__fun_lit_0",nostoreReturn=true)
+            return=RefType()
+              elem=NamedType(name="Int")
+            body=Block()
+              exprs[0]=Ident(name="x")
+      exprs[1]=Ident(name="x")
+```
+
+```desugared
+fun make(x &Int, f fun() nostore &Int) nostore &Int {
+    let g = fun() nostore &Int {
+        x
+    }
+    x
+}
+```
+
 ## Format strings
 
 **An f-string is an `FStr` around a closure that writes it**

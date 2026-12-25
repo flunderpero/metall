@@ -253,7 +253,8 @@ func LowerExpr( //nolint:funlen // Lower's phases, once each
 	f := &Fun{
 		Name: "test.__stmt", Params: nil, Return: nil, Locals: nil, Body: nil,
 		Main: false, Runtime: false, Extern: false, Variadic: nil, Closure: false,
-		Noescape: nil, NoescapeReturn: false, TailReturn: TailReturn{Origin: e.Origin(), Propagates: false}, Origin: e.Origin(),
+		Noescape: nil, Nostore: nil, NoescapeReturn: false, NostoreReturn: false,
+		TailReturn: TailReturn{Origin: e.Origin(), Propagates: false}, Origin: e.Origin(),
 		MoveUses: nil,
 	}
 	lw.emit(f)
@@ -587,8 +588,8 @@ func (lw *mirLowerer) declareRuntimeAs(d *hir.Fun, name string) {
 	f := &Fun{
 		Name: name, Params: nil, Return: sig.Return, Locals: nil, Body: nil,
 		Main: false, Runtime: true, Extern: false, Variadic: nil, Closure: false,
-		Noescape: sig.NoescapeParams, NoescapeReturn: sig.NoescapeReturn,
-		TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
+		Noescape: sig.NoescapeParams, Nostore: sig.NostoreParams, NoescapeReturn: sig.NoescapeReturn,
+		NostoreReturn: sig.NostoreReturn, TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
 	}
 	for i, p := range d.Params {
 		f.Params = append(
@@ -609,8 +610,8 @@ func (lw *mirLowerer) declareExtern(d *hir.Fun) {
 	f := &Fun{
 		Name: d.ExternName, Params: nil, Return: sig.Return, Locals: nil, Body: nil,
 		Main: false, Runtime: true, Extern: true, Variadic: d.Variadic, Closure: false,
-		Noescape: sig.NoescapeParams, NoescapeReturn: sig.NoescapeReturn,
-		TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
+		Noescape: sig.NoescapeParams, Nostore: sig.NostoreParams, NoescapeReturn: sig.NoescapeReturn,
+		NostoreReturn: sig.NostoreReturn, TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
 	}
 	for i, p := range d.Params {
 		f.Params = append(
@@ -636,8 +637,8 @@ func (lw *mirLowerer) declareFun(prefix string, main bool, d *hir.Fun) {
 	f := &Fun{
 		Name: lw.buildUniqueName(name), Params: nil, Return: sig.Return, Locals: nil, Body: nil,
 		Main: main, Runtime: false, Extern: false, Variadic: nil, Closure: false,
-		Noescape: sig.NoescapeParams, NoescapeReturn: sig.NoescapeReturn,
-		TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
+		Noescape: sig.NoescapeParams, Nostore: sig.NostoreParams, NoescapeReturn: sig.NoescapeReturn,
+		NostoreReturn: sig.NostoreReturn, TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
 	}
 	lw.emit(f)
 	lw.funOf[d] = f
@@ -710,7 +711,8 @@ func (lw *mirLowerer) buildConstInit(origin base.Origin) *Fun {
 		Name: "__const_init", Params: nil, Return: lw.reg.Void, Locals: nil,
 		Body: &Block{node: newNode(lw.reg.Void, origin), Exprs: nil, Scope: true},
 		Main: false, Runtime: false, Extern: false, Variadic: nil, Closure: false,
-		Noescape: nil, NoescapeReturn: false, TailReturn: TailReturn{Origin: origin, Propagates: false}, Origin: origin,
+		Noescape: nil, Nostore: nil, NoescapeReturn: false, NostoreReturn: false,
+		TailReturn: TailReturn{Origin: origin, Propagates: false}, Origin: origin,
 		MoveUses: nil,
 	}
 	lw.out.ConstInit = f
@@ -841,7 +843,8 @@ func (lw *mirLowerer) lowerClosure(e *hir.Closure) Expr {
 	f := &Fun{
 		Name: lw.buildUniqueName(lw.fun.Name + "." + e.Fun.Name.Name), Params: nil, Return: sig.Return,
 		Locals: nil, Body: nil, Main: false, Runtime: false, Extern: false, Variadic: nil, Closure: true,
-		Noescape: buildEnvParamNoescape(sig), NoescapeReturn: sig.NoescapeReturn,
+		Noescape: buildEnvParamFlags(sig.NoescapeParams), Nostore: buildEnvParamFlags(sig.NostoreParams),
+		NoescapeReturn: sig.NoescapeReturn, NostoreReturn: sig.NostoreReturn,
 		TailReturn: buildTailReturn(e.Fun), Origin: e.Fun.Origin(), MoveUses: nil,
 	}
 	lw.emit(f)
@@ -855,13 +858,13 @@ func buildTailReturn(d *hir.Fun) TailReturn {
 	return TailReturn{Origin: d.TailReturn.Origin, Propagates: d.TailReturn.Propagates}
 }
 
-// buildEnvParamNoescape shifts a closure signature's `noescape` flags by one, for
+// Shift the `noescape` or `nostore` flags of a closure signature by one, for
 // the env pointer that leads a lowered closure's parameters.
-func buildEnvParamNoescape(sig types.FunType) []bool {
-	if sig.NoescapeParams == nil {
+func buildEnvParamFlags(flags []bool) []bool {
+	if flags == nil {
 		return nil
 	}
-	return append([]bool{false}, sig.NoescapeParams...)
+	return append([]bool{false}, flags...)
 }
 
 // Build one env field's value at the construction site: the captured place's
@@ -2769,7 +2772,7 @@ func (lw *mirLowerer) lowerBuiltinCall(e *hir.Call, kind check.BuiltinKind) Expr
 		// an ordinary indirect call through the reinterpreted value.
 		funT := lw.reg.Fun(types.FunType{
 			Params: nil, Return: lw.reg.Void, Sync: false, Unsafe: false,
-			NoescapeParams: nil, NoescapeReturn: false,
+			NoescapeParams: nil, NostoreParams: nil, NoescapeReturn: false, NostoreReturn: false,
 		}, e.Origin())
 		callee := &PtrCast{node: newNode(funT, e.Origin()), Value: lw.lowerExpr(args[0])}
 		return &CallIndirect{node: n, Callee: callee, Args: nil}
@@ -2874,8 +2877,8 @@ func (lw *mirLowerer) lowerInstance(d *hir.Fun, typeArgs []*types.Type, origin b
 	inst.fun = &Fun{
 		Name: lw.buildUniqueName(name), Params: nil, Return: sig.Return, Locals: nil, Body: nil,
 		Main: false, Runtime: false, Extern: false, Variadic: nil, Closure: false,
-		Noescape: sig.NoescapeParams, NoescapeReturn: sig.NoescapeReturn,
-		TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
+		Noescape: sig.NoescapeParams, Nostore: sig.NostoreParams, NoescapeReturn: sig.NoescapeReturn,
+		NostoreReturn: sig.NostoreReturn, TailReturn: buildTailReturn(d), Origin: d.Origin(), MoveUses: nil,
 	}
 	lw.instances[key] = inst
 	if depth > genericDepthLimit {

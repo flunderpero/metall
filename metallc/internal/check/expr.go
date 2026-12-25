@@ -2450,9 +2450,9 @@ func (c *Checker) resolveTypeExpr(t hir.TypeExpr) (*types.Type, bool) {
 }
 
 // resolveFunType resolves a written fun type. It applies the
-// meaningless-noescape rule the same way a declaration does, so every place a
-// fun type can be written is covered: parameters, fields, lets, return types,
-// type arguments.
+// meaningless-noescape and meaningless-nostore rules the same way a
+// declaration does, so every place a fun type can be written is covered:
+// parameters, fields, lets, return types, type arguments.
 func (c *Checker) resolveFunType(t *hir.FunType) (*types.Type, bool) {
 	params := make([]*types.Type, 0, len(t.Params))
 	ok := true
@@ -2468,20 +2468,27 @@ func (c *Checker) resolveFunType(t *hir.FunType) (*types.Type, bool) {
 			ok = false
 			continue
 		}
-		if i < len(t.NoescapeParams) && t.NoescapeParams[i] && isNoescapeMeaningless(c.reg, paramType) {
+		if i < len(t.NoescapeParams) && t.NoescapeParams[i] && carriesNoReference(c.reg, paramType) {
 			c.errorf(p, "noescape is meaningless on a parameter that cannot carry a reference")
+		}
+		if i < len(t.NostoreParams) && t.NostoreParams[i] && carriesNoReference(c.reg, paramType) {
+			c.errorf(p, "nostore is meaningless on a parameter that cannot carry a reference")
 		}
 	}
 	// The return type is kept the same way, so the type still reads as a
 	// function of so many parameters returning something.
 	ret, retOK := c.resolveType(t.Return)
-	if retOK && t.NoescapeReturn && isNoescapeMeaningless(c.reg, ret) {
+	if retOK && t.NoescapeReturn && carriesNoReference(c.reg, ret) {
 		c.errorf(t.Return, "noescape is meaningless on a return type that cannot carry a reference")
+	}
+	if t.NostoreReturn && !t.NoescapeReturn {
+		c.errorf(t.Return, "a result cannot be nostore without noescape")
 	}
 	return c.reg.Fun(types.FunType{
 		Params: params, Return: ret,
 		Sync: t.Sync == hir.SyncSync, Unsafe: false,
-		NoescapeParams: t.NoescapeParams, NoescapeReturn: t.NoescapeReturn,
+		NoescapeParams: t.NoescapeParams, NostoreParams: t.NostoreParams, NoescapeReturn: t.NoescapeReturn,
+		NostoreReturn: t.NostoreReturn,
 	}, t.Origin()), ok && retOK
 }
 
@@ -2687,6 +2694,12 @@ func (c *Checker) isRefAssignable(dstMut, srcMut bool, dstElem, srcElem *types.T
 //	fun with_lock(f fun(noescape &mut Int) void) void { ... }
 //	with_lock(stash_it)   -- stash_it must promise it too
 //
+// A `nostore` PARAMETER is a promise BY the function in the same way: it
+// will store nothing into what the argument reaches.
+//
+//	fun with_lock(f fun(nostore &mut Box) void) void { ... }
+//	with_lock(fill_it)    -- fill_it must promise it too
+//
 // A `noescape` RETURN is a restriction ON THE CALLER: the result must not
 // outlive the call. Callers honor exactly what the destination type says, so
 // a function whose result needs confining may only go where the destination
@@ -2694,6 +2707,13 @@ func (c *Checker) isRefAssignable(dstMut, srcMut bool, dstElem, srcElem *types.T
 //
 //	fun apply(f fun() &Int) void { ... }   -- callers keep what f returns
 //	apply(borrow)   -- reported when borrow returns `noescape &Int`
+//
+// A `nostore` RETURN is a restriction ON THE CALLER as well: nothing from
+// outside the object is stored through the result. So it goes the way a
+// `noescape` return goes.
+//
+//	fun apply(f fun() noescape &mut Box) void { ... }   -- callers store through what f returns
+//	apply(view)   -- reported when view returns `noescape nostore &mut Box`
 //
 // `sync` is directional the same way a noescape parameter is: it is a
 // promise BY the function that it reaches nothing thread-local, and the
@@ -2712,8 +2732,12 @@ func (c *Checker) isFunAssignable(dst types.FunType, src types.FunType) bool {
 	if src.NoescapeReturn && !dst.NoescapeReturn {
 		return false
 	}
+	if src.NostoreReturn && !dst.NostoreReturn {
+		return false
+	}
 	for i, p := range dst.Params {
-		if !c.isSameType(p, src.Params[i]) || (dst.IsNoescape(i) && !src.IsNoescape(i)) {
+		if !c.isSameType(p, src.Params[i]) || (dst.IsNoescape(i) && !src.IsNoescape(i)) ||
+			(dst.IsNostore(i) && !src.IsNostore(i)) {
 			return false
 		}
 	}

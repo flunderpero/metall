@@ -217,6 +217,41 @@
 //
 //	fun(dst noescape &mut Box, src &Int) void { dst.r = src }    -- fine
 //
+// # `nostore`
+//
+// `nostore` on a parameter is the promise the other way round: nothing that
+// came in through another argument gets into what the argument reaches. It is
+// checked on the body of that function as well. What a closure captured came
+// in through its captures, and what the body allocates in an arena came in
+// through that arena.
+//
+//	fun set(dst nostore &mut Box, src &Int) void { dst.r = src }                    -- rejected
+//	fun fill(dst nostore &mut Buf, @a Arena) void { dst.bytes = @a.slice(4, 0) }    -- rejected
+//	fun[&mut mine](c nostore &mut Counter) void { c.hits = mine }                   -- rejected
+//
+// What the argument holds itself stays its own business. Its references may
+// trade places, and it may grow in an arena it holds itself. A value that
+// points at no storage of a caller is no flow at all.
+//
+//	fun swap(p nostore &mut Pair) void { p.a = p.b }                      -- fine
+//	fun grow(w nostore &mut Writer) void { w.bytes = w.@a.slice(4, 0) }   -- fine
+//	fun count(c nostore &mut Counter) void { c.n = 1 }                    -- fine
+//
+// `nostore` on a result binds the caller, like `noescape` on a result does.
+// The result is `noescape` as well, so it stays in the block of the call, and
+// there the caller stores nothing through it that the object it points at
+// does not hold already. The body of the function is not checked for it.
+//
+//	fun get(c Cell) noescape nostore &mut Holder
+//	get(c).value = &local            -- rejected
+//	get(c).value = get(c).other      -- fine
+//
+// The object may grow. Memory is its own when the allocation goes through the
+// result as well.
+//
+//	get(c).item = get(c).@a.new(Item(..))    -- fine
+//	get(c).item = @a.new(Item(..))           -- the caller's own handle: rejected
+//
 // # Raw pointers
 //
 // A reference says which field it points at. A raw pointer does not: it can
@@ -491,9 +526,18 @@ type Region struct {
 	// Whether the env (kindEnv) belongs to the closure an f-string was lowered
 	// to. A report then speaks of the f-string, which is what was written.
 	fstring bool
-	// What the `noescape` result points at whose content this region stands
-	// for (kindConfinedRead).
+	// What the `noescape` result points at (kindConfined, kindConfinedRead).
+	// The two regions of one result share the set.
 	object Regions
+	// Whether the `noescape` result is `nostore` as well (kindConfined,
+	// kindConfinedRead). A store through it takes nothing from outside its
+	// object.
+	nostore bool
+	// The `nostore` results that the arena handle was read through when this
+	// storage was allocated. Each of them travels with every reference to the
+	// storage that the allocation hands out. Nil for storage that no
+	// allocation made.
+	through Regions
 	// This flag is set once a report says that a pointer at the region
 	// outlives it. A check that finds the same pointer later stays silent.
 	escaped bool
@@ -526,7 +570,7 @@ func (a *analysis) newRegion(kind regionKind, scope *mir.Block) *Region {
 		id: a.regions, kind: kind, scope: scope,
 		at:   slot{index: -1, part: 0, behind: 0, depth: 0, alloc: nil, allocPart: 0, fun: nil},
 		path: nil, whole: nil, reach: Regions{}, anchor: nil, bounded: false, fstring: false,
-		object: nil, escaped: false, fun: nil,
+		object: nil, nostore: false, through: nil, escaped: false, fun: nil,
 	}
 }
 
@@ -717,6 +761,16 @@ func (r Regions) hasKind(kind regionKind) bool {
 		}
 	}
 	return false
+}
+
+// Reports whether every region of the set is in other.
+func (r Regions) within(other Regions) bool {
+	for x := range r {
+		if _, has := other[x]; !has {
+			return false
+		}
+	}
+	return true
 }
 
 func (r Regions) hasAny(other Regions) bool {
@@ -1078,6 +1132,12 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 	for j := range out {
 		out[j] = Regions{}
 	}
+	through := Regions{}
+	for r, hop := range in {
+		if r.nostore {
+			through[r] = hop
+		}
+	}
 	for _, r := range in.sorted() {
 		kind := kindAlloc
 		switch r.kind {
@@ -1101,7 +1161,7 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 			made = g.newParts(kind, parts(alloc.t), r.scope)
 			g.funs = g.funs || alloc.fun != nil
 			for i, p := range made {
-				p.fun = alloc.fun
+				p.fun, p.through = alloc.fun, Regions{}
 				if kind == kindCaller {
 					p.at = r.at
 					p.at.alloc, p.at.allocPart = alloc, i
@@ -1113,6 +1173,9 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 		}
 		for j, p := range made {
 			out[j][p] = in[r]
+			if p.through.add(through) {
+				g.changed = true
+			}
 		}
 	}
 	return out
@@ -1408,16 +1471,96 @@ func (g *graph) borrow(storage Regions, span base.Span, narrate bool) Regions {
 //	s[0] = s[1]                 -- an element goes back into the list: fine
 //	out.* = s[1]                -- an element leaves the list: rejected
 //
+// It may go back through another `noescape` result as well, whichever block
+// that one was made in, when one of the two objects holds the other.
+//
+//	{ s[0] = names.as_slice()[1] }    -- read in the inner block, back into the same list: fine
+//
+// A store through a `nostore` result takes nothing from outside the object
+// the result points at. The object's own is what it reaches already. A value
+// that points at no storage with a lifetime brings nothing in.
+//
+//	let h = c.get()             -- a `noescape nostore` reference to a Holder
+//	h.value = h.other           -- the object's own reference trades places: fine
+//	h.value = &local            -- the Holder does not reach `local`: rejected
+//
+// The object grows when the allocation goes through the result. Such storage
+// is new and its one reference carries the result's mark, so nobody keeps a
+// reference to it that is free of this rule. Which arena it lies in proves
+// nothing: a handle is a reference that others may hold as well. So storage
+// that the caller allocated with a handle of its own is from outside, also in
+// an arena that the object holds.
+//
+//	h.value = h.@a.new(1)       -- allocated through the result: fine
+//	h.value = @a.new(1)         -- the caller's handle to the same arena: rejected
+//
+// The rule looks at the object and not at the way a value took. What the
+// caller put into the object by another way is the object's own from then on.
+// Memory a foreign function handed out is outside this rule too, as an object
+// and as a value.
+//
 // A store that is rejected does not happen: only what passes the check joins
 // the destination's reach. That is what keeps one bad store from being
-// reported again through everything that later reads the destination.
+// reported again through everything that later reads the destination. It is
+// also what the `nostore` rule stands on: the object reaches only what a
+// store was allowed to put there.
 //
 // step names the store for a later read's trace. The report of this store
 // does not carry it: the escape site is the store itself, and a step saying
 // so would only restate it.
-func (g *graph) store(dst, val Regions, channel string, site base.Span, step string) {
+func (g *graph) store( //nolint:funlen // the two rules a store is held to, one after the other
+	dst, val Regions, channel string, site base.Span, step string,
+) {
+	into := dst.sorted()
+	for _, d := range into {
+		if !d.nostore {
+			continue
+		}
+		own := d.object.reachable()
+		found := Regions{}
+		found.add(val)
+		todo := val.sorted()
+		for len(todo) > 0 {
+			x := todo[len(todo)-1]
+			todo = todo[:len(todo)-1]
+			if _, has := own[x]; has {
+				continue
+			}
+			// Storage is the object's own when its arena handle was read
+			// through a `nostore` result of the object. The storage is new,
+			// and the one reference to it is held to this rule.
+			grown := false
+			for m := range x.through {
+				grown = grown || m.object.within(own)
+			}
+			var behind Regions
+			switch {
+			case x.kind == kindConfined || x.kind == kindConfinedRead:
+				// What another `noescape` result points at is judged in its place.
+				behind = x.object
+			case grown:
+				behind = x.reach
+			case x.kind == kindUnknown || x.kind == kindGlobal || x.kind == kindFun || x.kind == kindArm:
+			default:
+				if g.report {
+					g.reportAt(
+						site,
+						"a value from outside the object cannot be stored through a nostore result",
+						traceLines(found[x], site),
+					)
+				}
+				return
+			}
+			for _, y := range behind.sorted() {
+				if _, seen := found[y]; !seen {
+					found[y] = behind[y]
+					todo = append(todo, y)
+				}
+			}
+		}
+	}
 	reported := false
-	for _, d := range dst.sorted() {
+	for _, d := range into {
 		if d == g.unknown {
 			continue
 		}
@@ -1435,7 +1578,17 @@ func (g *graph) store(dst, val Regions, channel string, site base.Span, step str
 			// the destination keeps only where it really points, and there is
 			// nothing to report.
 			if x.kind == kindConfinedRead {
-				if _, own := x.object.reachable()[d]; own {
+				from := x.object.reachable()
+				_, back := from[d]
+				// A destination that is a `noescape` result itself is in the
+				// object when one of the two objects holds the other. Storage
+				// with a lifetime that it points at is a destination of its own
+				// and is judged there. A result that points at nothing known is
+				// held by no object.
+				if d.kind == kindConfined || d.kind == kindConfinedRead {
+					back = x.object.within(d.object.reachable()) || (len(d.object) > 0 && d.object.within(from))
+				}
+				if back {
 					continue
 				}
 			}
@@ -1811,13 +1964,20 @@ func mayRetag(written, borrowed Regions) bool {
 //	fun a(h &Holder) noescape &Holder { h }
 //	sink = a(&h).value         -- the field read is confined too: rejected
 //	a(&h).other = a(&h).value  -- it goes back into the same Holder: fine
-func (g *graph) confine(site mir.Expr, result Regions) Regions {
+//
+// Every copy of the reference and everything read through it carries one of
+// the two regions, so a store through the result finds one of them among its
+// destinations. That is where a result that is `nostore` as well is held to
+// it.
+func (g *graph) confine(site mir.Expr, result Regions, nostore bool) Regions {
 	r := g.regionAt(site, kindConfined, g.cur)
 	read := g.regionAt(confinedRead{site}, kindConfinedRead, g.cur)
 	if read.object == nil {
 		read.object = Regions{}
+		r.object = read.object
 	}
 	read.object.add(result)
+	r.nostore, read.nostore = r.nostore || nostore, read.nostore || nostore
 	r.reach[read] = nil
 	read.reach[read] = nil
 	return Regions{r: nil}
@@ -2024,11 +2184,16 @@ func (g *graph) call(site mir.Expr, f *mir.Fun, args []Reach, argExprs []mir.Exp
 	if h == nil {
 		// A foreign function is not assumed to store one argument into
 		// another, and what it hands back has no lifetime. The `unsafe` at
-		// the call answers for where that really points.
+		// the call answers for where that really points. The marks on its
+		// result bind the caller all the same.
 		if !carries(site.Type()) {
 			return Reach{Regions{}}
 		}
-		return Reach{Regions{g.unknown: nil}}
+		out := Regions{g.unknown: nil}
+		if f.NoescapeReturn {
+			out.add(g.confine(site, out, f.NostoreReturn))
+		}
+		return Reach{out}
 	}
 	eff := h.callee.effects
 	// A slot the body named, narrated by the argument that carried it in. No
@@ -2069,7 +2234,7 @@ func (g *graph) call(site mir.Expr, f *mir.Fun, args []Reach, argExprs []mir.Exp
 		g.lump(bound(target))
 	}
 	if f.NoescapeReturn && carries(site.Type()) {
-		confined := g.confine(site, out.all())
+		confined := g.confine(site, out.all(), f.NostoreReturn)
 		for j := range out {
 			out[j].add(confined)
 		}
@@ -2499,7 +2664,7 @@ func (g *graph) reachCallIndirect(e *mir.CallIndirect) Reach {
 		out = out.union(Reach{Regions{g.unknown: nil}})
 	}
 	if ft.NoescapeReturn && carries(e.Type()) {
-		confined := g.confine(e, out.all())
+		confined := g.confine(e, out.all(), ft.NostoreReturn)
 		for j := range out {
 			out[j].add(confined)
 		}
@@ -2549,11 +2714,20 @@ func arrives(f *mir.Fun, as types.FunType) bool {
 //
 // A store into what the parameter itself reaches is no escape: the caller
 // replays it like any other effect.
+//
+// A `nostore` parameter is held the other way round. Its storage must not
+// receive what came in through another parameter. That is reported at the
+// line of the body that stored, with the steps of a store that a called
+// function made.
+//
+//	fun set(dst nostore &mut Box, src &Int) void { dst.r = src }
+//	fun relay(dst nostore &mut Box, src &Int) void { set_plain(dst, src) }
 func (g *graph) checkFlows() {
 	f := g.fun
 	for _, slots := range g.effects.Returns {
 		for _, src := range sortedSlots(slots) {
-			if p := g.param(src); p >= 0 && f.IsNoescape(p) {
+			p := g.param(src)
+			if p >= 0 && f.IsNoescape(p) {
 				g.reportAt(
 					f.Params[p].Origin.Span,
 					fmt.Sprintf(
@@ -2567,16 +2741,42 @@ func (g *graph) checkFlows() {
 	}
 	for _, target := range sortedSlots(g.effects.Writes) {
 		for _, src := range sortedSlots(g.effects.Writes[target]) {
-			if p := g.param(src); p >= 0 && p != g.param(target) && f.IsNoescape(p) {
+			from, into := g.param(src), g.param(target)
+			if from < 0 || from == into {
+				continue
+			}
+			if f.IsNoescape(from) {
 				g.reportAt(
-					f.Params[p].Origin.Span,
+					f.Params[from].Origin.Span,
 					fmt.Sprintf(
 						"noescape parameter %q must not escape through other parameters",
-						f.Params[p].Name,
+						f.Params[from].Name,
 					),
 					nil,
 				)
 			}
+			if !f.IsNostore(into) {
+				continue
+			}
+			stored := fmt.Sprintf("what came in through parameter %q", f.Params[from].Name)
+			if f.Closure && from == 0 {
+				stored = "what the closure captured"
+			}
+			message := fmt.Sprintf("%s cannot be stored into nostore parameter %q", stored, f.Params[into].Name)
+			// The last step that has a text is the store. A store a called
+			// function made has no text of its own, and the step before it is
+			// the argument handed to that function. A store into a place
+			// without a name adds no step at all, so it can only be reported
+			// at the parameter.
+			steps := g.effects.Writes[target][src]
+			span := f.Params[into].Origin.Span
+			for last := steps; last != nil; last = last.prev {
+				if last.what != "" {
+					span = last.span
+					break
+				}
+			}
+			g.reportAt(span, message, traceLines(steps, span))
 		}
 	}
 }

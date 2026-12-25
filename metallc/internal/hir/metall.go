@@ -201,6 +201,9 @@ func (p *metallPrinter) formatFunSignature(f *Fun) string {
 		if param.Noescape {
 			ps += "noescape "
 		}
+		if param.Nostore {
+			ps += "nostore "
+		}
 		ps += p.formatTypeExpr(param.Type)
 		if param.Default != nil {
 			ps += " = " + p.formatExpr(param.Default, 0)
@@ -214,6 +217,9 @@ func (p *metallPrinter) formatFunSignature(f *Fun) string {
 		"(" + strings.Join(params, ", ") + ") "
 	if f.NoescapeReturn {
 		s += "noescape "
+	}
+	if f.NostoreReturn {
+		s += "nostore "
 	}
 	return s + p.formatTypeExpr(f.Return)
 }
@@ -638,7 +644,7 @@ func (p *metallPrinter) formatExpr(e Expr, minPrec int) string { //nolint:funlen
 	}
 }
 
-func (p *metallPrinter) formatClosure(e *Closure) string {
+func (p *metallPrinter) formatClosure(e *Closure) string { //nolint:funlen // one literal, printed in one linear pass
 	f := e.Fun
 	s := ""
 	switch f.Sync {
@@ -675,6 +681,9 @@ func (p *metallPrinter) formatClosure(e *Closure) string {
 			if param.Noescape {
 				ps += " noescape"
 			}
+			if param.Nostore {
+				ps += " nostore"
+			}
 			ps += " " + p.formatTypeExpr(param.Type)
 		}
 		if param.Default != nil {
@@ -686,6 +695,9 @@ func (p *metallPrinter) formatClosure(e *Closure) string {
 	if _, inferred := f.Return.(*InferredType); !inferred {
 		if f.NoescapeReturn {
 			s += " noescape"
+		}
+		if f.NostoreReturn {
+			s += " nostore"
 		}
 		s += " " + p.formatTypeExpr(f.Return)
 	}
@@ -734,7 +746,7 @@ func (p *metallPrinter) formatTypeList(types []TypeExpr, sep string) string {
 	return strings.Join(parts, sep)
 }
 
-func (p *metallPrinter) formatTypeExpr(t TypeExpr) string {
+func (p *metallPrinter) formatTypeExpr(t TypeExpr) string { //nolint:funlen // one case per type form
 	switch t := t.(type) {
 	case *NamedType:
 		// Lowering rewrites `?T` and `!T` to Option/Result; print the
@@ -785,11 +797,17 @@ func (p *metallPrinter) formatTypeExpr(t TypeExpr) string {
 			if i < len(t.NoescapeParams) && t.NoescapeParams[i] {
 				s += "noescape "
 			}
+			if i < len(t.NostoreParams) && t.NostoreParams[i] {
+				s += "nostore "
+			}
 			s += p.formatTypeExpr(param)
 		}
 		s += ") "
 		if t.NoescapeReturn {
 			s += "noescape "
+		}
+		if t.NostoreReturn {
+			s += "nostore "
 		}
 		return s + p.formatTypeExpr(t.Return)
 	case *InferredType:

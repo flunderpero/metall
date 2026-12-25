@@ -158,7 +158,9 @@ type FunType struct {
 	ReturnType     NodeID
 	Sync           SyncMode
 	NoescapeParams []bool
+	NostoreParams  []bool
 	NoescapeReturn bool
+	NostoreReturn  bool
 }
 
 func (FunType) isKind() {}
@@ -207,6 +209,7 @@ type FunParam struct {
 	Type     NodeID
 	Default  *NodeID
 	Noescape bool
+	Nostore  bool
 }
 
 func (FunParam) isKind() {}
@@ -227,6 +230,7 @@ type FunDecl struct {
 	Unsafe         bool
 	Sync           SyncMode
 	NoescapeReturn bool
+	NostoreReturn  bool
 }
 
 func (FunDecl) isKind() {}
@@ -281,6 +285,7 @@ type FunLit struct {
 	Block          NodeID
 	Sync           SyncMode
 	NoescapeReturn bool
+	NostoreReturn  bool
 }
 
 func (FunLit) isKind() {}
@@ -864,31 +869,31 @@ func (a *Tree) NewExport(name Name, target NodeID, span base.Span) NodeID {
 
 func (a *Tree) NewFunDecl(
 	owner *Name, name Name, typeParams []NodeID, params []NodeID, returnType NodeID,
-	pub bool, extern bool, unsafe bool, noescapeReturn bool, span base.Span,
+	pub bool, extern bool, unsafe bool, noescapeReturn bool, nostoreReturn bool, span base.Span,
 ) NodeID {
 	return a.node(
 		FunDecl{
 			Owner: owner, Name: name, ExternName: "", TypeParams: typeParams, Params: params, Variadic: nil,
 			ReturnType: returnType, Pub: pub, Builtin: false, Extern: extern, Unsafe: unsafe, Sync: SyncNone,
-			NoescapeReturn: noescapeReturn,
+			NoescapeReturn: noescapeReturn, NostoreReturn: nostoreReturn,
 		}, span)
 }
 
 func (a *Tree) NewExternFunDecl(
 	owner *Name, name Name, externName string, typeParams []NodeID, params []NodeID, variadic *int,
-	returnType NodeID, pub bool, noescapeReturn bool, span base.Span,
+	returnType NodeID, pub bool, noescapeReturn bool, nostoreReturn bool, span base.Span,
 ) NodeID {
 	return a.node(
 		FunDecl{
 			Owner: owner, Name: name, ExternName: externName, TypeParams: typeParams, Params: params,
 			Variadic: variadic, ReturnType: returnType, Pub: pub, Builtin: false, Extern: true, Unsafe: true,
-			Sync: SyncNone, NoescapeReturn: noescapeReturn,
+			Sync: SyncNone, NoescapeReturn: noescapeReturn, NostoreReturn: nostoreReturn,
 		}, span)
 }
 
 func (a *Tree) NewFun(
 	owner *Name, name Name, typeParams []NodeID, params []NodeID, returnType NodeID, block NodeID,
-	pub bool, unsafe bool, noescapeReturn bool, sync SyncMode, span base.Span,
+	pub bool, unsafe bool, noescapeReturn bool, nostoreReturn bool, sync SyncMode, span base.Span,
 ) NodeID {
 	return a.node(
 		Fun{
@@ -906,6 +911,7 @@ func (a *Tree) NewFun(
 				Unsafe:         unsafe,
 				Sync:           sync,
 				NoescapeReturn: noescapeReturn,
+				NostoreReturn:  nostoreReturn,
 			},
 			Block: block,
 		},
@@ -915,12 +921,12 @@ func (a *Tree) NewFun(
 
 func (a *Tree) NewFunLit(
 	captures []NodeID, params []NodeID, returnType NodeID, block NodeID,
-	sync SyncMode, noescapeReturn bool, span base.Span,
+	sync SyncMode, noescapeReturn bool, nostoreReturn bool, span base.Span,
 ) NodeID {
 	return a.node(
 		FunLit{
 			Captures: captures, Params: params, ReturnType: returnType, Block: block,
-			Sync: sync, NoescapeReturn: noescapeReturn,
+			Sync: sync, NoescapeReturn: noescapeReturn, NostoreReturn: nostoreReturn,
 		},
 		span,
 	)
@@ -934,8 +940,13 @@ func (a *Tree) NewCapture(name Name, mode CaptureMode, span base.Span) NodeID {
 	return a.node(Capture{Name: name, Mode: mode}, span)
 }
 
-func (a *Tree) NewFunParam(name Name, type_ NodeID, defaultVal *NodeID, noescape bool, span base.Span) NodeID {
-	return a.node(FunParam{Name: name, Type: type_, Default: defaultVal, Noescape: noescape}, span)
+func (a *Tree) NewFunParam(
+	name Name, type_ NodeID, defaultVal *NodeID, noescape bool, nostore bool, span base.Span,
+) NodeID {
+	return a.node(
+		FunParam{Name: name, Type: type_, Default: defaultVal, Noescape: noescape, Nostore: nostore},
+		span,
+	)
 }
 
 func (a *Tree) NewStruct(
@@ -1084,7 +1095,9 @@ func (a *Tree) NewFunType(
 	returnType NodeID,
 	sync SyncMode,
 	noescapeParams []bool,
+	nostoreParams []bool,
 	noescapeReturn bool,
+	nostoreReturn bool,
 	span base.Span,
 ) NodeID {
 	return a.node(
@@ -1093,7 +1106,9 @@ func (a *Tree) NewFunType(
 			ReturnType:     returnType,
 			Sync:           sync,
 			NoescapeParams: noescapeParams,
+			NostoreParams:  nostoreParams,
 			NoescapeReturn: noescapeReturn,
+			NostoreReturn:  nostoreReturn,
 		},
 		span,
 	)
@@ -1735,6 +1750,9 @@ func (a *Tree) Debug(id NodeID, children bool, indent int, skipIDs ...bool) stri
 		if kind.NoescapeReturn {
 			addAttr("noescapeReturn", "true")
 		}
+		if kind.NostoreReturn {
+			addAttr("nostoreReturn", "true")
+		}
 		if kind.Variadic != nil {
 			addAttr("variadic", strconv.Itoa(*kind.Variadic))
 		}
@@ -1765,6 +1783,9 @@ func (a *Tree) Debug(id NodeID, children bool, indent int, skipIDs ...bool) stri
 		if kind.NoescapeReturn {
 			addAttr("noescapeReturn", "true")
 		}
+		if kind.NostoreReturn {
+			addAttr("nostoreReturn", "true")
+		}
 		if !children {
 			if len(kind.TypeParams) > 0 {
 				addAttr("typeParams", nodeIDList(kind.TypeParams))
@@ -1786,6 +1807,9 @@ func (a *Tree) Debug(id NodeID, children bool, indent int, skipIDs ...bool) stri
 		}
 		if kind.NoescapeReturn {
 			addAttr("noescapeReturn", "true")
+		}
+		if kind.NostoreReturn {
+			addAttr("nostoreReturn", "true")
 		}
 		if !children {
 			if len(kind.Captures) > 0 {
@@ -1817,6 +1841,9 @@ func (a *Tree) Debug(id NodeID, children bool, indent int, skipIDs ...bool) stri
 		if kind.Noescape {
 			addAttr("noescape", "true")
 		}
+		if kind.Nostore {
+			addAttr("nostore", "true")
+		}
 		if !children {
 			addAttr("type", nodeIDKind(kind.Type))
 		} else {
@@ -1839,8 +1866,14 @@ func (a *Tree) Debug(id NodeID, children bool, indent int, skipIDs ...bool) stri
 		if slices.Contains(kind.NoescapeParams, true) {
 			addAttr("noescape", fmt.Sprintf("%v", kind.NoescapeParams))
 		}
+		if slices.Contains(kind.NostoreParams, true) {
+			addAttr("nostore", fmt.Sprintf("%v", kind.NostoreParams))
+		}
 		if kind.NoescapeReturn {
 			addAttr("noescapeReturn", "true")
+		}
+		if kind.NostoreReturn {
+			addAttr("nostoreReturn", "true")
 		}
 		if !children {
 			addAttr("paramTypes", nodeIDList(kind.ParamTypes))
@@ -2312,9 +2345,9 @@ func (a *Tree) unlinkChild(parent *Node, childID NodeID) { //nolint:funlen,gocyc
 		return s
 	}
 	// A list that runs parallel to another (`ArgNames` beside `Args`,
-	// `NoescapeParams` beside `ParamTypes`) loses the entry at the same index,
-	// or from there on each entry would describe its neighbour. ArgNames is
-	// nil when no argument is named.
+	// `NoescapeParams` and `NostoreParams` beside `ParamTypes`) loses the
+	// entry at the same index, or from there on each entry would describe its
+	// neighbour. ArgNames is nil when no argument is named.
 	switch k := parent.Kind.(type) {
 	case Discard:
 		required(k.Value)
@@ -2423,6 +2456,7 @@ func (a *Tree) unlinkChild(parent *Node, childID NodeID) { //nolint:funlen,gocyc
 		required(k.ReturnType)
 		if i := slices.Index(k.ParamTypes, childID); i >= 0 {
 			k.NoescapeParams = slices.Delete(k.NoescapeParams, i, i+1)
+			k.NostoreParams = slices.Delete(k.NostoreParams, i, i+1)
 		}
 		k.ParamTypes = removeFromSlice(k.ParamTypes)
 		parent.Kind = k

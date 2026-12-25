@@ -367,11 +367,12 @@ func (c *Checker) resolveConcreteMemberType(member *hir.Fun, memberType *types.T
 // `[]mut Int`. A method may also take a parameter by reference where the
 // shape spelled a plain value, which is how a method declared on `&Sut`
 // satisfies `fun Sut.yes(s Sut) void`. The return type must match exactly:
-// the caller reads the result at the type the shape declares. `sync` and a
-// `noescape` parameter are directional like everywhere else: a shape asking
-// for one needs a method promising it, a shape not asking takes either. A
-// `noescape` return restricts whoever calls through the shape, so a method
-// may confine its result only where the shape does.
+// the caller reads the result at the type the shape declares. `sync`, a
+// `noescape` parameter and a `nostore` parameter are directional like
+// everywhere else: a shape asking for one needs a method promising it, a
+// shape not asking takes either. A `noescape` return and a `nostore` return
+// restrict whoever calls through the shape, so a method may mark its result
+// only where the shape does.
 func (c *Checker) isShapeSignatureProviding(expected *types.Type, member *types.Type) bool {
 	if expected == member {
 		return true
@@ -384,11 +385,12 @@ func (c *Checker) isShapeSignatureProviding(expected *types.Type, member *types.
 	if len(want.Params) != len(got.Params) || !c.isSameType(want.Return, got.Return) {
 		return false
 	}
-	if (want.Sync && !got.Sync) || want.Unsafe != got.Unsafe || (got.NoescapeReturn && !want.NoescapeReturn) {
+	if (want.Sync && !got.Sync) || want.Unsafe != got.Unsafe || (got.NoescapeReturn && !want.NoescapeReturn) ||
+		(got.NostoreReturn && !want.NostoreReturn) {
 		return false
 	}
 	for i, promised := range want.Params {
-		if want.IsNoescape(i) && !got.IsNoescape(i) {
+		if (want.IsNoescape(i) && !got.IsNoescape(i)) || (want.IsNostore(i) && !got.IsNostore(i)) {
 			return false
 		}
 		accepts := got.Params[i]
@@ -696,15 +698,21 @@ func (c *Checker) areShapeFunsMatching(
 		if len(reqSig.Params) != len(haveSig.Params) {
 			return false, false
 		}
-		// `noescape` is directional exactly as it is for a method: whatever
-		// is called through `required` relies on its promises, so `have` has
-		// to make each of them, and may confine a result only where
-		// `required` does.
+		// `noescape` and `nostore` are directional exactly as they are for a
+		// method: whatever is called through `required` relies on its
+		// promises, so `have` has to make each of them, and may mark a
+		// result only where `required` does.
 		if haveSig.NoescapeReturn && !reqSig.NoescapeReturn {
+			return false, false
+		}
+		if haveSig.NostoreReturn && !reqSig.NostoreReturn {
 			return false, false
 		}
 		for i := range reqSig.Params {
 			if reqSig.IsNoescape(i) && !haveSig.IsNoescape(i) {
+				return false, false
+			}
+			if reqSig.IsNostore(i) && !haveSig.IsNostore(i) {
 				return false, false
 			}
 		}

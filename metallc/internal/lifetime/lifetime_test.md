@@ -5605,6 +5605,2175 @@ fun main() void {
 ```error
 ```
 
+**what a function allocated in a `noescape` arena cannot be returned**
+
+What an arena allocates is part of the arena. `noescape` on the arena says that
+nothing of it gets out, so the function can use the arena only for its own
+work.
+
+```metall
+{
+    fun make(@a noescape Arena) &mut Int {
+        @a.new(0)
+    }
+}
+```
+
+```error
+test.met:2:14: noescape parameter "@a" must not escape through the return value
+    {
+        fun make(@a noescape Arena) &mut Int {
+                 ^^^^^^^^^^^^^^^^^
+            @a.new(0)
+```
+
+**a value read from what a function allocated in a `noescape` arena may be returned**
+
+```metall
+{
+    fun count(@a noescape Arena) Int {
+        let n = @a.new(1)
+        n.*
+    }
+}
+```
+
+```error
+```
+
+**a `noescape` arena cannot be returned in a struct**
+
+```metall
+{
+    struct Holder { @a Arena }
+    fun keep(@a noescape Arena) Holder {
+        Holder(@a)
+    }
+}
+```
+
+```error
+test.met:3:14: noescape parameter "@a" must not escape through the return value
+        struct Holder { @a Arena }
+        fun keep(@a noescape Arena) Holder {
+                 ^^^^^^^^^^^^^^^^^
+            Holder(@a)
+```
+
+## `nostore` parameters
+
+A `nostore` parameter is a promise by the function. The function stores
+nothing into what that parameter reaches, unless the parameter brought it
+along itself. What came in through another parameter, what a closure captured
+and memory of an arena that came in another way all count as "from outside".
+
+**storing another parameter into a `nostore` parameter is an error**
+
+```metall
+{
+    struct Box { r &Int }
+    fun set(dst nostore &mut Box, src &Int) void {
+        dst.r = src
+    }
+}
+```
+
+```error
+test.met:4:9: what came in through parameter "src" cannot be stored into nostore parameter "dst"
+        fun set(dst nostore &mut Box, src &Int) void {
+            dst.r = src
+            ^^^^^^^^^^^
+        }
+```
+
+**storing the number behind another parameter into a `nostore` parameter is allowed**
+
+A number is no reference, so nothing of `src` is in `dst` after the call.
+
+```metall
+{
+    fun set(dst nostore &mut Int, src &Int) void {
+        dst.* = src.*
+    }
+}
+```
+
+```error
+```
+
+**storing a string literal into a `nostore` parameter is allowed**
+
+A string literal belongs to no caller.
+
+```metall
+{
+    struct Named { name Str }
+    fun reset(n nostore &mut Named) void {
+        n.name = "none"
+    }
+}
+```
+
+```error
+```
+
+**two references behind a `nostore` parameter may trade places**
+
+Both references came in with `p`.
+
+```metall
+{
+    struct Pair {
+        a &Int
+        b &Int
+    }
+    fun swap(p nostore &mut Pair) void {
+        let t = p.a
+        p.a = p.b
+        p.b = t
+    }
+}
+```
+
+```error
+```
+
+**a `nostore` parameter may be stored into another parameter**
+
+`nostore` says that nothing gets into `src`. It says nothing about what gets
+out of it.
+
+```metall
+{
+    struct Box { r &Int }
+    fun keep(dst &mut Box, src nostore &Int) void {
+        dst.r = src
+    }
+}
+```
+
+```error
+```
+
+**calling a function that stores another parameter into the `nostore` parameter is an error**
+
+`relay` stores nothing itself. `set` does it for `relay`, and the report shows
+both lines.
+
+```metall
+{
+    struct Box { r &Int }
+    fun set(dst &mut Box, src &Int) void {
+        dst.r = src
+    }
+    fun relay(dst nostore &mut Box, src &Int) void {
+        set(dst, src)
+    }
+}
+```
+
+```error
+test.met:7:18: what came in through parameter "src" cannot be stored into nostore parameter "dst"
+        fun relay(dst nostore &mut Box, src &Int) void {
+            set(dst, src)
+                     ^^^
+        }
+    trace:
+      test.met:7:18: passed to `test.__stmt.set` here
+                set(dst, src)
+                         ^^^
+      test.met:4:9: stored into `dst` here
+                dst.r = src
+                ^^^^^^^^^^^
+```
+
+**storing another parameter through a reference that a `nostore` struct value holds is an error**
+
+`h` is a copy, and `h.box` still points at the caller's `Box`.
+
+```metall
+{
+    struct Box { r &Int }
+    struct Holder { box &mut Box }
+    fun set(h nostore Holder, src &Int) void {
+        h.box.r = src
+    }
+}
+```
+
+```error
+test.met:5:9: what came in through parameter "src" cannot be stored into nostore parameter "h"
+        fun set(h nostore Holder, src &Int) void {
+            h.box.r = src
+            ^^^^^^^^^^^^^
+        }
+```
+
+**storing memory of an arena that is another parameter into a `nostore` parameter is an error**
+
+```metall
+{
+    struct Data { bytes []U8 }
+    fun fill(dst nostore &mut Data, @a Arena) void {
+        dst.bytes = @a.slice(4, U8(0))
+    }
+}
+```
+
+```error
+test.met:4:9: what came in through parameter "@a" cannot be stored into nostore parameter "dst"
+        fun fill(dst nostore &mut Data, @a Arena) void {
+            dst.bytes = @a.slice(4, U8(0))
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        }
+```
+
+**a `nostore` parameter may grow in an arena that it holds itself**
+
+The arena came in with `w`, and so did the memory it hands out.
+
+```metall
+{
+    struct Data { bytes []U8 }
+    struct Writer {
+        @a Arena
+        d &mut Data
+    }
+    fun grow(w nostore &mut Writer) void {
+        w.d.bytes = w.@a.slice(4, U8(0))
+    }
+}
+```
+
+```error
+```
+
+**storing another parameter into memory from the arena of a `nostore` parameter is an error**
+
+The slice is memory of `l.@a`, so the slice itself may be stored. It is filled
+with `r`, and `r` came in another way.
+
+```metall
+{
+    struct Log {
+        @a Arena
+        seen []&Int
+    }
+    fun add(l nostore &mut Log, r &Int) void {
+        l.seen = l.@a.slice(1, r)
+    }
+}
+```
+
+```error
+test.met:7:18: what came in through parameter "r" cannot be stored into nostore parameter "l"
+        fun add(l nostore &mut Log, r &Int) void {
+            l.seen = l.@a.slice(1, r)
+                     ^^^^^^^^^^^^^^^^
+        }
+```
+
+**a generic function that stores a `T` into its `nostore` parameter is an error when `T` holds a reference**
+
+`put` is checked with the types it is called with. `T` is `&Int` here.
+
+```metall
+{
+    struct Cell<T> { v T }
+    fun put<T>(dst nostore &mut Cell<T>, v T) void {
+        dst.v = v
+    }
+    fun main_() void {
+        let zero = 0
+        let one = 1
+        mut cell = Cell<&Int>(&zero)
+        put(&mut cell, &one)
+    }
+}
+```
+
+```error
+test.met:4:9: what came in through parameter "v" cannot be stored into nostore parameter "dst"
+        fun put<T>(dst nostore &mut Cell<T>, v T) void {
+            dst.v = v
+            ^^^^^^^^^
+        }
+```
+
+**the same function is allowed when `T` holds no reference**
+
+```metall
+{
+    struct Cell<T> { v T }
+    fun put<T>(dst nostore &mut Cell<T>, v T) void {
+        dst.v = v
+    }
+    fun main_() void {
+        mut cell = Cell<Int>(0)
+        put(&mut cell, 1)
+    }
+}
+```
+
+```error
+```
+
+**a closure that stores a reference capture into its `nostore` parameter is an error**
+
+```metall
+{
+    struct Box { r &Int }
+    fun main_() void {
+        let zero = 0
+        let one = 1
+        mut box = Box(&zero)
+        let set = fun[&one](b nostore &mut Box) void {
+            b.r = one
+        }
+        set(&mut box)
+    }
+}
+```
+
+```error
+test.met:8:13: what the closure captured cannot be stored into nostore parameter "b"
+            let set = fun[&one](b nostore &mut Box) void {
+                b.r = one
+                ^^^^^^^^^
+            }
+```
+
+**a closure that stores a value capture into its `nostore` parameter is an error**
+
+`r` is captured by value. The value is a reference, and the closure did not
+get it from `b`.
+
+```metall
+{
+    struct Box { r &Int }
+    fun main_() void {
+        let zero = 0
+        let one = 1
+        let r = &one
+        mut box = Box(&zero)
+        let set = fun[r](b nostore &mut Box) void {
+            b.r = r
+        }
+        set(&mut box)
+    }
+}
+```
+
+```error
+test.met:9:13: what the closure captured cannot be stored into nostore parameter "b"
+            let set = fun[r](b nostore &mut Box) void {
+                b.r = r
+                ^^^^^^^
+            }
+```
+
+**a closure that only reads its captures may change its `nostore` parameter**
+
+```metall
+{
+    struct Counter { n Int }
+    fun main_() void {
+        let step = 2
+        mut counter = Counter(0)
+        let add = fun[&step](c nostore &mut Counter) void {
+            c.n += step.*
+        }
+        add(&mut counter)
+    }
+}
+```
+
+```error
+```
+
+**a closure takes `nostore` from the fun type it is passed as**
+
+The closure does not say `nostore`. `with_box` asks for it, so the closure
+makes the promise and breaks it where it is written.
+
+```metall
+{
+    struct Box { r &Int }
+    fun with_box(b &mut Box, f fun(nostore &mut Box) void) void {
+        f(b)
+    }
+    fun main_() void {
+        let zero = 0
+        let one = 1
+        mut box = Box(&zero)
+        with_box(&mut box, fun[&one](b &mut Box) void {
+            b.r = one
+        })
+    }
+}
+```
+
+```error
+test.met:11:13: what the closure captured cannot be stored into nostore parameter "b"
+            with_box(&mut box, fun[&one](b &mut Box) void {
+                b.r = one
+                ^^^^^^^^^
+            })
+```
+
+**handing a `nostore` parameter to a fun value that stores its capture there is an error**
+
+`apply` stores nothing itself. The closure that `main_` passes does it for
+`apply`, so `apply` breaks its promise for that closure.
+
+```metall
+{
+    struct Box { r &Int }
+    fun apply(dst nostore &mut Box, f fun(&mut Box) void) void {
+        f(dst)
+    }
+    fun main_() void {
+        let zero = 0
+        let one = 1
+        mut box = Box(&zero)
+        apply(&mut box, fun[&one](b &mut Box) void {
+            b.r = one
+        })
+    }
+}
+```
+
+```error
+test.met:4:9: what came in through parameter "f" cannot be stored into nostore parameter "dst"
+        fun apply(dst nostore &mut Box, f fun(&mut Box) void) void {
+            f(dst)
+            ^
+        }
+    test.met:10:9: a fun value is handed to `test.__stmt.apply` here
+                apply(&mut box, fun[&one](b &mut Box) void {
+                ^
+                    b.r = one
+                })
+                 ^
+    trace:
+      test.met:4:9: passed to a called fun value here
+                f(dst)
+                ^
+      test.met:11:13: stored into `b` here
+                    b.r = one
+                    ^^^^^^^^^
+```
+
+**the same call is allowed with a fun value that stores nothing**
+
+```metall
+{
+    struct Box { r &Int }
+    fun apply(dst nostore &mut Box, f fun(&mut Box) void) void {
+        f(dst)
+    }
+    fun main_() void {
+        let zero = 0
+        mut box = Box(&zero)
+        mut seen = 0
+        apply(&mut box, fun[&mut seen](b &mut Box) void {
+            seen.* = b.r.*
+        })
+    }
+}
+```
+
+```error
+```
+
+**calling a `nostore` fun value that keeps its argument in a capture is an error**
+
+A fun value reaches what it captured. `nostore` on `f` promises that `call`
+stores nothing there, and the closure stores `x` into the captured `kept`.
+
+```metall
+{
+    fun call(f nostore fun(&Int) void, x &Int) void {
+        f(x)
+    }
+    fun main_() void {
+        let zero = 0
+        let one = 1
+        mut kept = &zero
+        call(fun[&mut kept](x &Int) void {
+            kept.* = x
+        }, &one)
+    }
+}
+```
+
+```error
+test.met:3:11: what came in through parameter "x" cannot be stored into nostore parameter "f"
+        fun call(f nostore fun(&Int) void, x &Int) void {
+            f(x)
+              ^
+        }
+    test.met:9:9: a fun value is handed to `test.__stmt.call` here
+                call(fun[&mut kept](x &Int) void {
+                ^
+                    kept.* = x
+                }, &one)
+                       ^
+    trace:
+      test.met:3:11: passed to a called fun value here
+                f(x)
+                  ^
+      test.met:10:13: stored into `kept` here
+                    kept.* = x
+                    ^^^^^^^^^^
+```
+
+**memory an extern returned may be stored into a `nostore` parameter**
+
+Nothing is known about memory that an extern returned, so the store is not
+checked. The `unsafe` at the call of `get_cell` answers for what `fill` puts
+into `dst`.
+
+```metall module
+struct Box { r &Int }
+
+extern fun get_cell() &Int
+
+fun fill(dst nostore &mut Box) void {
+    dst.r = unsafe get_cell()
+}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    fill(&mut box)
+}
+```
+
+```error
+```
+
+## `nostore` results
+
+`nostore` on a result binds the caller, as `noescape` on a result does. The
+result stays in the block of the call. There the caller stores nothing
+through it that the object does not hold already. The object is what the
+result points at. Its own is everything it reaches, and memory that is
+allocated through the result. The function that hands the result back
+promises nothing.
+
+**a reference to a local stored through a `nostore` result is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    view(&mut h).value = &two
+}
+```
+
+```error
+test.met:13:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&one)
+        view(&mut h).value = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**the same store is allowed when the result is only `noescape`**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    view(&mut h).value = &two
+}
+```
+
+```error
+```
+
+**a reference that the object holds may move to another field through a `nostore` result**
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one, &two)
+    view(&mut h).value = view(&mut h).other
+}
+```
+
+```error
+```
+
+**a reference that the object holds may move through a `nostore` result of an outer block**
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one, &two)
+    let outer = view(&mut h)
+    {
+        outer.value = view(&mut h).other
+    }
+}
+```
+
+```error
+```
+
+**a number may be stored through a `nostore` result**
+
+A number points at nothing, so it brings nothing into the object.
+
+```metall module
+struct Holder {
+    value &Int
+    n Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    mut h = Holder(&one, 0)
+    view(&mut h).n = 7
+}
+```
+
+```error
+```
+
+**a string literal may be stored through a `nostore` result**
+
+```metall module
+struct Holder {
+    name Str
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    mut h = Holder("one")
+    view(&mut h).name = "two"
+}
+```
+
+```error
+```
+
+**a reference that the object already holds may be stored through a `nostore` result**
+
+The rule looks at the object and not at the way a value took. `h` holds a
+reference to `two` already, so `&two` brings nothing new.
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one, &two)
+    view(&mut h).value = &two
+}
+```
+
+```error
+```
+
+**a store through a name for a `nostore` result is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    let v = view(&mut h)
+    v.value = &two
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        let v = view(&mut h)
+        v.value = &two
+        ^^^^^^^^^^^^^^
+    }
+```
+
+**a store into what the object points at is an error too**
+
+`item` is a reference that the object holds. What it points at is part of
+the object.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut item = Item(&one)
+    mut h = Holder(&mut item)
+    view(&mut h).item.r = &two
+}
+```
+
+```error
+test.met:18:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&mut item)
+        view(&mut h).item.r = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a store into an element of a slice that the object holds is an error**
+
+```metall module
+struct Holder {
+    items []mut &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    let two = 2
+    mut h = Holder(@a.slice.<&Int>(2, &one))
+    view(&mut h).items[0] = &two
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@a.slice.<&Int>(2, &one))
+        view(&mut h).items[0] = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**replacing the whole object through a `nostore` result with a value from outside is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    view(&mut h).* = Holder(&two)
+}
+```
+
+```error
+test.met:13:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&one)
+        view(&mut h).* = Holder(&two)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a function that stores its other argument through a `nostore` result is an error at the call**
+
+`set` knows nothing of the mark. The caller of `set` holds the result, so the
+call is where the store is refused.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun set(h &mut Holder, r &Int) void {
+    h.value = r
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    set(view(&mut h), &two)
+}
+```
+
+```error
+test.met:17:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&one)
+        set(view(&mut h), &two)
+        ^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:17:23: borrowed here
+            set(view(&mut h), &two)
+                              ^^^^
+      test.met:17:23: passed to `main.set` here
+            set(view(&mut h), &two)
+                              ^^^^
+      test.met:10:5: stored into `h` here
+            h.value = r
+            ^^^^^^^^^^^
+```
+
+**a function that stores through a reference to a field of a `nostore` result is an error at the call**
+
+`&mut view(&mut h).value` points into the object, so what `put` stores
+there is stored through the result.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun put(dst &mut &Int, r &Int) void {
+    dst.* = r
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    put(&mut view(&mut h).value, &two)
+}
+```
+
+```error
+test.met:17:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&one)
+        put(&mut view(&mut h).value, &two)
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:17:34: borrowed here
+            put(&mut view(&mut h).value, &two)
+                                         ^^^^
+      test.met:17:34: passed to `main.put` here
+            put(&mut view(&mut h).value, &two)
+                                         ^^^^
+      test.met:10:5: stored into `dst` here
+            dst.* = r
+            ^^^^^^^^^
+```
+
+**a closure that stores a capture through a `nostore` result is an error at the call**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    let put = fun[&two](dst &mut Holder) void {
+        dst.value = two
+    }
+    put(view(&mut h))
+}
+```
+
+```error
+test.met:16:5: a value from outside the object cannot be stored through a nostore result
+        }
+        put(view(&mut h))
+        ^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:13:19: borrowed here
+            let put = fun[&two](dst &mut Holder) void {
+                          ^^^^
+      test.met:13:15: captured by a closure here
+            let put = fun[&two](dst &mut Holder) void {
+                      ^
+                dst.value = two
+            }
+            ^
+      test.met:13:5: stored into `put` here
+            let put = fun[&two](dst &mut Holder) void {
+            ^
+                dst.value = two
+            }
+            ^
+      test.met:16:5: passed to a called fun value here
+            put(view(&mut h))
+            ^^^
+      test.met:14:9: stored into `dst` here
+                dst.value = two
+                ^^^^^^^^^^^^^^^
+```
+
+**a function that moves a reference within its argument may be handed a `nostore` result**
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun copy_over(h &mut Holder) void {
+    h.value = h.other
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one, &two)
+    copy_over(view(&mut h))
+}
+```
+
+```error
+```
+
+**a parameter stored through a `nostore` result of another parameter is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun fill(h &mut Holder, r &Int) void {
+    view(h).value = r
+}
+```
+
+```error
+test.met:10:5: a value from outside the object cannot be stored through a nostore result
+    fun fill(h &mut Holder, r &Int) void {
+        view(h).value = r
+        ^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a function may move a reference within its parameter through a `nostore` result**
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun copy_over(h &mut Holder) void {
+    view(h).value = view(h).other
+}
+```
+
+```error
+```
+
+**a closure that stores one capture through a `nostore` result of another capture is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun fill(h &mut Holder, r &Int) void {
+    let put = fun[h, r]() void {
+        view(h).value = r
+    }
+    put()
+}
+```
+
+```error
+test.met:11:9: a value from outside the object cannot be stored through a nostore result
+        let put = fun[h, r]() void {
+            view(h).value = r
+            ^^^^^^^^^^^^^^^^^
+        }
+```
+
+**a `nostore` result that points at a part of an object takes nothing from the rest of it**
+
+The object is what the result points at, which is the `Item` here. The
+`Item` does not hold `h.other`.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    other &Int
+    item &mut Item
+}
+
+fun item_of(h &mut Holder) noescape nostore &mut Item {
+    h.item
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut item = Item(&one)
+    mut h = Holder(&two, &mut item)
+    item_of(&mut h).r = h.other
+}
+```
+
+```error
+test.met:19:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&two, &mut item)
+        item_of(&mut h).r = h.other
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:18:20: borrowed here
+            mut h = Holder(&two, &mut item)
+                           ^^^^
+      test.met:18:5: stored into `h` here
+            mut h = Holder(&two, &mut item)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+**what was read through a `noescape` result of the same object may be stored through a `nostore` result**
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun open(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one, &two)
+    view(&mut h).value = open(&mut h).other
+}
+```
+
+```error
+```
+
+**what was read through a `noescape` result of another object is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun open(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut a = Holder(&one)
+    mut b = Holder(&two)
+    view(&mut a).value = open(&mut b).value
+}
+```
+
+```error
+test.met:18:5: a value from outside the object cannot be stored through a nostore result
+        mut b = Holder(&two)
+        view(&mut a).value = open(&mut b).value
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**what was read through a `nostore` result of another object is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut a = Holder(&one)
+    mut b = Holder(&two)
+    view(&mut a).value = view(&mut b).value
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        mut b = Holder(&two)
+        view(&mut a).value = view(&mut b).value
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**memory of an arena that the object holds may be stored through a `nostore` result**
+
+The new `Item` is in the object's own arena and holds only a reference that
+the object held before.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    value &Int
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(&one, @a.new(Item(&one)), @a)
+    let v = view(&mut h)
+    v.item = v.@a.new(Item(v.value))
+}
+```
+
+```error
+```
+
+**a function that allocates in the arena of its argument may be handed a `nostore` result**
+
+```metall module
+struct Holder {
+    items []mut Int
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun grow(h &mut Holder) void {
+    h.items = h.@a.slice.<Int>(8, 0)
+}
+
+fun main() void {
+    let @a = Arena()
+    mut h = Holder(@a.slice.<Int>(2, 0), @a)
+    grow(view(&mut h))
+}
+```
+
+```error
+```
+
+**memory that the caller allocated itself in another arena is an error**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let @other = Arena()
+    let one = 1
+    mut h = Holder(@a.new(Item(&one)), @a)
+    view(&mut h).item = @other.new(Item(&one))
+}
+```
+
+```error
+test.met:19:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@a.new(Item(&one)), @a)
+        view(&mut h).item = @other.new(Item(&one))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:16:18: arena created here
+            let @other = Arena()
+                         ^^^^^^^
+      test.met:16:5: stored into `@other` here
+            let @other = Arena()
+            ^^^^^^^^^^^^^^^^^^^^
+```
+
+**memory that the caller allocated itself in the object's arena is an error**
+
+`main` holds a handle to the arena that `h` holds too. Memory that it
+allocates with its own handle is from outside, because `main` could keep a
+reference to it and write there later.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(@a.new(Item(&one)), @a)
+    view(&mut h).item = @a.new(Item(&one))
+}
+```
+
+```error
+test.met:18:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@a.new(Item(&one)), @a)
+        view(&mut h).item = @a.new(Item(&one))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:15:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:15:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+```
+
+**a reference that the caller keeps to memory allocated through the result is held to the mark as well**
+
+`mine` points at memory that was allocated through `v`, so a store through
+`mine` is a store through `v`.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    let two = 2
+    mut h = Holder(@a.new(Item(&one)), @a)
+    let v = view(&mut h)
+    let mine = v.@a.new(Item(&one))
+    v.item = mine
+    mine.r = &two
+}
+```
+
+```error
+test.met:22:5: a value from outside the object cannot be stored through a nostore result
+        v.item = mine
+        mine.r = &two
+        ^^^^^^^^^^^^^
+    }
+```
+
+**a slice of the object that the caller grew with its own handle is held to the mark as well**
+
+Growing may extend the slice where it lies, so `mine` may be the memory that
+`h.items` points at.
+
+```metall module
+struct Holder {
+    items []mut &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    let two = 2
+    mut h = Holder(@a.slice.<&Int>(2, &one))
+    let mine = @a.grow(view(&mut h).items, 4, &one)
+    mine[0] = &two
+}
+```
+
+```error
+test.met:15:5: a value from outside the object cannot be stored through a nostore result
+        let mine = @a.grow(view(&mut h).items, 4, &one)
+        mine[0] = &two
+        ^^^^^^^^^^^^^^
+    }
+```
+
+**memory allocated through another `nostore` result of the same object may be stored**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(@a.new(Item(&one)), @a)
+    view(&mut h).item = view(&mut h).@a.new(Item(&one))
+}
+```
+
+```error
+```
+
+**memory allocated through a result that is only `noescape` cannot be stored through a `nostore` result**
+
+Nothing holds a store through `open(&mut h)` to the mark, so the memory that
+was allocated through it is from outside.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun open(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(@a.new(Item(&one)), @a)
+    view(&mut h).item = open(&mut h).@a.new(Item(&one))
+}
+```
+
+```error
+test.met:22:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@a.new(Item(&one)), @a)
+        view(&mut h).item = open(&mut h).@a.new(Item(&one))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:19:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:19:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:21:5: stored into `h` here
+            mut h = Holder(@a.new(Item(&one)), @a)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      test.met:22:30: passed to `main.open` here
+            view(&mut h).item = open(&mut h).@a.new(Item(&one))
+                                     ^^^^^^
+      test.met:22:25: returned from `main.open` here
+            view(&mut h).item = open(&mut h).@a.new(Item(&one))
+                                ^^^^^^^^^^^^
+```
+
+**memory that another object grew in an arena that both hold is an error**
+
+`a` and `b` hold the same arena and start with the same `Item`. The new
+`Item` was allocated through a result that points at `b`, so it is `b`'s own
+and not `a`'s. A later store through a result of `b` could put there what
+only `b` holds.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut first = Item(&one)
+    mut a = Holder(&mut first, @a)
+    mut b = Holder(&mut first, @a)
+    {
+        let v = view(&mut b)
+        v.item = v.@a.new(Item(&one))
+    }
+    view(&mut a).item = b.item
+}
+```
+
+```error
+test.met:24:5: a value from outside the object cannot be stored through a nostore result
+        }
+        view(&mut a).item = b.item
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:15:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:15:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:19:5: stored into `b` here
+            mut b = Holder(&mut first, @a)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      test.met:21:22: passed to `main.view` here
+                let v = view(&mut b)
+                             ^^^^^^
+      test.met:21:17: returned from `main.view` here
+                let v = view(&mut b)
+                        ^^^^^^^^^^^^
+      test.met:21:9: stored into `v` here
+                let v = view(&mut b)
+                ^^^^^^^^^^^^^^^^^^^^
+      test.met:22:9: stored into `v` here
+                v.item = v.@a.new(Item(&one))
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+**a function that hands back memory from the arena of its argument may be handed a `nostore` result**
+
+`make` reads the arena handle through its argument, which is `v` here.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    value &Int
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun make(h &mut Holder) &mut Item {
+    h.@a.new(Item(h.value))
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(&one, @a.new(Item(&one)), @a)
+    let v = view(&mut h)
+    v.item = make(v)
+}
+```
+
+```error
+```
+
+**a function may grow its parameter through a `nostore` result in the arena that the parameter holds**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    value &Int
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun grow(h &mut Holder) void {
+    let v = view(h)
+    v.item = v.@a.new(Item(v.value))
+}
+```
+
+```error
+```
+
+**memory allocated with a handle that is the result's or the function's own may be stored**
+
+`p.@a` is the arena of `h` or `@other`. The reference to the new `Item`
+carries the mark of `v` either way, so which arena it lies in does not
+matter.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+struct Pick {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun either(h &mut Holder, @other Arena, pick Bool) void {
+    let v = view(h)
+    let p = if pick { Pick(v.@a) } else { Pick(@other) }
+    v.item = p.@a.new(Item(v.item.r))
+}
+```
+
+```error
+```
+
+**a reference to such memory is held to the mark as well**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+struct Pick {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun either(h &mut Holder, @other Arena, pick Bool, far &Int) void {
+    let v = view(h)
+    let p = if pick { Pick(v.@a) } else { Pick(@other) }
+    let mine = p.@a.new(Item(v.item.r))
+    v.item = mine
+    mine.r = far
+}
+```
+
+```error
+test.met:23:5: a value from outside the object cannot be stored through a nostore result
+        v.item = mine
+        mine.r = far
+        ^^^^^^^^^^^^
+    }
+```
+
+**memory that a function allocated with an arena parameter of its own is an error**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    value &Int
+    item &mut Item
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun grow(h &mut Holder, @b Arena) void {
+    view(h).item = @b.new(Item(h.value))
+}
+```
+
+```error
+test.met:15:5: a value from outside the object cannot be stored through a nostore result
+    fun grow(h &mut Holder, @b Arena) void {
+        view(h).item = @b.new(Item(h.value))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**an allocation in the arena read through a `nostore` result cannot take a reference from outside**
+
+The arena handle was read through `v`, so the allocation stores through `v`
+as well. It is refused where `&two` goes into the new `Item`.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    let two = 2
+    mut h = Holder(@a.new(Item(&one)), @a)
+    let v = view(&mut h)
+    v.item = v.@a.new(Item(&two))
+}
+```
+
+```error
+test.met:20:14: a value from outside the object cannot be stored through a nostore result
+        let v = view(&mut h)
+        v.item = v.@a.new(Item(&two))
+                 ^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a store through a `nostore` result into memory of a foreign function is an error**
+
+Nothing is known about the memory that `cell` hands out, so a store into it
+is not checked by itself. The mark on `view` is what refuses this one.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun cell() &mut Holder
+
+fun view() noescape nostore &mut Holder {
+    unsafe cell()
+}
+
+fun main() void {
+    let one = 1
+    view().value = &one
+}
+```
+
+```error
+test.met:13:5: a value from outside the object cannot be stored through a nostore result
+        let one = 1
+        view().value = &one
+        ^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**the same store compiles when the result is only `noescape`**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun cell() &mut Holder
+
+fun view() noescape &mut Holder {
+    unsafe cell()
+}
+
+fun main() void {
+    let one = 1
+    view().value = &one
+}
+```
+
+```error
+```
+
+**a reference in memory of a foreign function may move to another field through a `nostore` result**
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+extern fun cell() &mut Holder
+
+fun view() noescape nostore &mut Holder {
+    unsafe cell()
+}
+
+fun main() void {
+    view().value = view().other
+}
+```
+
+```error
+```
+
+**a reference from other memory of a foreign function may be stored through a `nostore` result**
+
+`first` and `second` may hand out two different objects. Nothing is known
+about memory of a foreign function, so the two cannot be told apart, and the
+store compiles. The `unsafe` in `view` and in `other` answers for it.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun first() &mut Holder
+extern fun second() &mut Holder
+
+fun view() noescape nostore &mut Holder {
+    unsafe first()
+}
+
+fun other() noescape &mut Holder {
+    unsafe second()
+}
+
+fun main() void {
+    view().value = other().value
+}
+```
+
+```error
+```
+
+**a store through the `nostore` result of a foreign function is an error**
+
+The marks on a foreign function bind its caller like the marks on any other
+function.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun cell() noescape nostore &mut Holder
+
+fun main() void {
+    let one = 1
+    let c = unsafe cell()
+    c.value = &one
+}
+```
+
+```error
+test.met:10:5: a value from outside the object cannot be stored through a nostore result
+        let c = unsafe cell()
+        c.value = &one
+        ^^^^^^^^^^^^^^
+    }
+```
+
+**a call through a fun value whose type has a `nostore` result binds the caller**
+
+`open` has no mark. `f` is called at its own type, and that type says
+`nostore`.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun open(h &mut Holder) &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    let f fun(&mut Holder) noescape nostore &mut Holder = open
+    f(&mut h).value = &two
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        let f fun(&mut Holder) noescape nostore &mut Holder = open
+        f(&mut h).value = &two
+        ^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a function literal with a `nostore` result binds its caller**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    let view = fun(x &mut Holder) noescape nostore &mut Holder {
+        x
+    }
+    view(&mut h).value = &two
+}
+```
+
+```error
+test.met:12:5: a value from outside the object cannot be stored through a nostore result
+        }
+        view(&mut h).value = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a generic function with a `nostore` result binds its caller**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view<T>(t &mut T) noescape nostore &mut T {
+    t
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    view(&mut h).value = &two
+}
+```
+
+```error
+test.met:13:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(&one)
+        view(&mut h).value = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a store through a struct that is a `nostore` result is an error**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Cursor {
+    at &mut Item
+}
+
+fun cursor(item &mut Item) noescape nostore Cursor {
+    Cursor(item)
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut item = Item(&one)
+    cursor(&mut item).at.r = &two
+}
+```
+
+```error
+test.met:17:5: a value from outside the object cannot be stored through a nostore result
+        mut item = Item(&one)
+        cursor(&mut item).at.r = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a store into an element of a slice that is a `nostore` result is an error**
+
+```metall module
+struct Holder {
+    items []mut &Int
+}
+
+fun items(h &mut Holder) noescape nostore []mut &Int {
+    h.items
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    let two = 2
+    mut h = Holder(@a.slice.<&Int>(2, &one))
+    items(&mut h)[0] = &two
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@a.slice.<&Int>(2, &one))
+        items(&mut h)[0] = &two
+        ^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**a store through a by-reference match binding into a `nostore` result is an error**
+
+```metall module
+struct Slot {
+    r &Int
+}
+
+union Maybe = Slot | Int
+
+struct Holder {
+    slot Maybe
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(Maybe(Slot(&one)))
+    match &mut view(&mut h).slot {
+        case Slot &mut s: s.r = &two
+        case Int: {}
+    }
+}
+```
+
+```error
+test.met:20:27: a value from outside the object cannot be stored through a nostore result
+        match &mut view(&mut h).slot {
+            case Slot &mut s: s.r = &two
+                              ^^^^^^^^^^
+            case Int: {}
+```
+
+**a store through a `for &mut` reference into a `nostore` result is an error**
+
+```metall module
+struct Holder {
+    items []mut &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    let two = 2
+    mut h = Holder(@a.slice.<&Int>(2, &one))
+    for &mut r in view(&mut h).items {
+        r.* = &two
+    }
+}
+```
+
+```error
+test.met:15:9: a value from outside the object cannot be stored through a nostore result
+        for &mut r in view(&mut h).items {
+            r.* = &two
+            ^^^^^^^^^^
+        }
+```
+
+**a store through a `nostore` result in a `defer` is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    let v = view(&mut h)
+    defer {
+        v.value = &two
+    }
+}
+```
+
+```error
+test.met:15:9: a value from outside the object cannot be stored through a nostore result
+        defer {
+            v.value = &two
+            ^^^^^^^^^^^^^^
+        }
+```
+
+**a store through a `nostore` result that went into an optional is an error**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one)
+    let maybe ?&mut Holder = view(&mut h)
+    match maybe {
+        case None: {}
+        else v: v.value = &two
+    }
+}
+```
+
+```error
+test.met:16:17: a value from outside the object cannot be stored through a nostore result
+            case None: {}
+            else v: v.value = &two
+                    ^^^^^^^^^^^^^^
+        }
+```
+
 ## `noescape` results
 
 **a `noescape` result cannot leave the block of the call**
@@ -6146,6 +8315,31 @@ test.met:9:9: reference escaping its allocation scope (via block result)
         }
 ```
 
+**the `noescape` result of a foreign function cannot leave the block of the call**
+
+Nothing is known about the memory that `cell` hands out. The mark still
+binds the caller.
+
+```metall module
+extern fun cell() noescape &Int
+
+fun main() void {
+    let zero = 0
+    mut sink = &zero
+    {
+        sink = unsafe cell()
+    }
+}
+```
+
+```error
+test.met:7:9: reference escaping its allocation scope (via mutation of outer variable)
+        {
+            sink = unsafe cell()
+            ^^^^^^^^^^^^^^^^^^^^
+        }
+```
+
 ## What is read through a `noescape` result may go back into the object
 
 A `noescape` result is a borrowed view of an object. The reference dies with
@@ -6507,6 +8701,332 @@ test.met:8:31: reference escaping its allocation scope (via mutation of outer va
                 a(&mut h).value = &local
                                   ^^^^^^
             }
+```
+
+**a value read in an inner block may go back through a `noescape` result of the outer block**
+
+Both results point at `h`. The block that a result was made in does not
+decide whether a value is back in its object.
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&one, &two)
+    let outer = view(&mut h)
+    {
+        outer.value = view(&mut h).other
+    }
+}
+```
+
+```error
+```
+
+**a value read in a loop body may go back through a `for &mut` reference into the same object**
+
+```metall module
+struct Holder {
+    other &Int
+    items []mut &Int
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(&one, @a.slice.<&Int>(2, &one))
+    for &mut r in view(&mut h).items {
+        r.* = view(&mut h).other
+    }
+}
+```
+
+```error
+```
+
+**a value read in a match arm may go back through a by-reference binding into the same object**
+
+```metall module
+struct Slot {
+    r &Int
+}
+
+union Maybe = Slot | Int
+
+struct Holder {
+    other &Int
+    slot Maybe
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h = Holder(&two, Maybe(Slot(&one)))
+    match &mut view(&mut h).slot {
+        case Slot &mut s: s.r = view(&mut h).other
+        case Int: {}
+    }
+}
+```
+
+```error
+```
+
+**a value read from a part may go back into it through a result of the outer block that points at the whole**
+
+`outer` points at `h` and `item_of` at the `Item` that `h` holds, so the
+value stays inside `h`.
+
+```metall module
+struct Item {
+    r &Int
+    s &Int
+}
+
+struct Holder {
+    item &mut Item
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun item_of(h &mut Holder) noescape &mut Item {
+    h.item
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut item = Item(&one, &two)
+    mut h = Holder(&mut item)
+    let outer = view(&mut h)
+    {
+        outer.item.r = item_of(&mut h).s
+    }
+}
+```
+
+```error
+```
+
+**a value read from the whole may go into a part through a result of the outer block that points at the part**
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    value &Int
+    item &mut Item
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun item_of(h &mut Holder) noescape &mut Item {
+    h.item
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut item = Item(&one)
+    mut h = Holder(&two, &mut item)
+    let part = item_of(&mut h)
+    {
+        part.r = view(&mut h).value
+    }
+}
+```
+
+```error
+```
+
+**a value read in an inner block cannot go into another object through a `noescape` result of the outer block**
+
+`outer` points at `b`, and the value was read from `a`.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut a = Holder(&one)
+    mut b = Holder(&two)
+    let outer = view(&mut b)
+    {
+        outer.value = view(&mut a).value
+    }
+}
+```
+
+```error
+test.met:16:9: reference escaping its allocation scope (via mutation of outer variable)
+        {
+            outer.value = view(&mut a).value
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        }
+```
+
+**a value read in an inner block may go back into memory of a foreign function through a result of the outer block**
+
+Both results point at memory that `cell` hands out. Nothing is known about
+that memory, so the two are taken to be the same object.
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+extern fun cell() &mut Holder
+
+fun view() noescape &mut Holder {
+    unsafe cell()
+}
+
+fun main() void {
+    let outer = view()
+    {
+        outer.value = view().other
+    }
+}
+```
+
+```error
+```
+
+**a value read from a local object in an inner block cannot go into memory of a foreign function through a result of the outer block**
+
+`outer` points at memory that `cell` hands out, and `h` is not that memory.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun cell() &mut Holder
+
+fun far() noescape &mut Holder {
+    unsafe cell()
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    mut h = Holder(&one)
+    let outer = far()
+    {
+        outer.value = view(&mut h).value
+    }
+}
+```
+
+```error
+test.met:20:9: reference escaping its allocation scope (via mutation of outer variable)
+        {
+            outer.value = view(&mut h).value
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        }
+```
+
+**a value read from memory of a foreign function in an inner block cannot go into a local object through a result of the outer block**
+
+`outer` points at `h`, and the value was read from memory that `cell` hands
+out. It would stay in `h` after the inner block.
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun cell() &mut Holder
+
+fun far() noescape &mut Holder {
+    unsafe cell()
+}
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    mut h = Holder(&one)
+    let outer = view(&mut h)
+    {
+        outer.value = far().value
+    }
+}
+```
+
+```error
+test.met:20:9: reference escaping its allocation scope (via mutation of outer variable)
+        {
+            outer.value = far().value
+            ^^^^^^^^^^^^^^^^^^^^^^^^^
+        }
+```
+
+**the same store is an error when the foreign function itself has the `noescape` result**
+
+```metall module
+struct Holder {
+    value &Int
+}
+
+extern fun cell() noescape &mut Holder
+
+fun view(h &mut Holder) noescape &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    mut h = Holder(&one)
+    let outer = unsafe cell()
+    {
+        outer.value = view(&mut h).value
+    }
+}
+```
+
+```error
+test.met:16:9: reference escaping its allocation scope (via mutation of outer variable)
+        {
+            outer.value = view(&mut h).value
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+        }
 ```
 
 ## Generic instantiation

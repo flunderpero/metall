@@ -301,6 +301,93 @@ fun apply(x noescape &Int) Int { x }
       (identifier))))
 
 ================================================================================
+Nostore parameter
+================================================================================
+
+fun fill(dst noescape nostore &mut Box, src nostore &Int) void {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name
+      (identifier))
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (reference_type
+          (simple_type
+            (type_identifier))))
+      (parameter
+        name: (identifier)
+        type: (reference_type
+          (simple_type
+            (type_identifier)))))
+    return_type: (simple_type)
+    body: (block)))
+
+================================================================================
+Nostore function literal parameter
+================================================================================
+
+let f = fun(dst nostore &mut Box) void {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (function_literal
+      parameters: (function_literal_parameter_list
+        (function_literal_parameter
+          name: (identifier)
+          type: (reference_type
+            (simple_type
+              (type_identifier)))))
+      return_type: (simple_type)
+      body: (block))))
+
+================================================================================
+Nostore result
+================================================================================
+
+fun make(x &Int) noescape nostore &Int {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name
+      (identifier))
+    parameters: (parameter_list
+      (parameter
+        name: (identifier)
+        type: (reference_type
+          (simple_type
+            (type_identifier)))))
+    return_type: (reference_type
+      (simple_type
+        (type_identifier)))
+    body: (block)))
+
+================================================================================
+Nostore function literal result
+================================================================================
+
+let f = fun() nostore &Int {}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (function_literal
+      return_type: (reference_type
+        (simple_type
+          (type_identifier)))
+      body: (block))))
+
+================================================================================
 Closure with ref and mut ref captures
 ================================================================================
 

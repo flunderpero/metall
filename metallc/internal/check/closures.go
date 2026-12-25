@@ -54,6 +54,8 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 	params := make([]*types.Type, 0, len(d.Params))
 	noescape := make([]bool, 0, len(d.Params))
 	anyNoescape := false
+	nostore := make([]bool, 0, len(d.Params))
+	anyNostore := false
 	for i, p := range d.Params {
 		var paramType *types.Type
 		ok := true
@@ -84,22 +86,31 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 			c.errorf(p, "function literal parameters cannot have defaults: a fun value is called with every argument")
 			_, _ = c.check(p.Default, nil)
 		}
-		// A literal written where a `noescape` parameter is expected adopts
-		// the annotation, exactly as it adopts the expected parameter type.
-		// It is then checked against the promise like any declaration, so
-		// adopting it asserts nothing:
+		// A literal written where a `noescape` or a `nostore` parameter is
+		// expected adopts the annotation, exactly as it adopts the expected
+		// parameter type. It is then checked against the promise like any
+		// declaration, so adopting it asserts nothing:
 		//
-		//	fun with_lock(f fun(noescape &mut Int) void) void { ... }
+		//	fun with_lock(f fun(noescape nostore &mut Int) void) void { ... }
 		//	with_lock(fun[](v &mut Int) void { ... })
 		wanted := p.Noescape || (hintSig != nil && hintSig.IsNoescape(i))
 		noescape = append(noescape, wanted)
 		anyNoescape = anyNoescape || wanted
+		wantedNostore := p.Nostore || (hintSig != nil && hintSig.IsNostore(i))
+		nostore = append(nostore, wantedNostore)
+		anyNostore = anyNostore || wantedNostore
 		if ok {
 			c.checkAllocatorNaming(p, p.Name.Name, p.Name.At, paramType)
 		}
 	}
 	if !anyNoescape {
 		noescape = nil
+	}
+	if !anyNostore {
+		nostore = nil
+	}
+	if d.NostoreReturn && !d.NoescapeReturn {
+		c.errorf(d.Return, "a result cannot be nostore without noescape")
 	}
 	var ret *types.Type
 	inferRet := false
@@ -202,7 +213,8 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 		sig := c.reg.Fun(types.FunType{
 			Params: params, Return: ret,
 			Sync: c.isFunSync(d.Sync, cc.Captures, params, ret), Unsafe: d.Unsafe,
-			NoescapeParams: noescape, NoescapeReturn: d.NoescapeReturn,
+			NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
+			NostoreReturn: d.NostoreReturn,
 		}, e.Origin())
 		prevFun := c.fun
 		c.fun = sig
@@ -225,7 +237,8 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 	sig := c.reg.Fun(types.FunType{
 		Params: params, Return: ret,
 		Sync: c.isFunSync(d.Sync, cc.Captures, params, ret), Unsafe: d.Unsafe,
-		NoescapeParams: noescape, NoescapeReturn: d.NoescapeReturn,
+		NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
+		NostoreReturn: d.NostoreReturn,
 	}, e.Origin())
 	c.info.Closures[e] = cc
 	c.info.Funs[d] = sig

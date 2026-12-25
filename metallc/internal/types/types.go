@@ -92,11 +92,17 @@ type FunType struct {
 	Sync           bool
 	Unsafe         bool
 	NoescapeParams []bool // nil if no params are noescape
+	NostoreParams  []bool // nil if no params are nostore
 	NoescapeReturn bool
+	NostoreReturn  bool
 }
 
 func (f FunType) IsNoescape(paramIdx int) bool {
 	return paramIdx < len(f.NoescapeParams) && f.NoescapeParams[paramIdx]
+}
+
+func (f FunType) IsNostore(paramIdx int) bool {
+	return paramIdx < len(f.NostoreParams) && f.NostoreParams[paramIdx]
 }
 
 func (FunType) isTypeKind() {}
@@ -325,19 +331,25 @@ func DisplayWith(t *Type, prefix func(*Type) string) string { //nolint:gocyclo,f
 	case ValueType:
 		return k.Value.String()
 	case FunType:
-		// `noescape`, `sync` and `unsafe` are part of the type, not
-		// decoration: each decides where a fun value may be assigned, so a
-		// diagnostic that omits one would print two different types
+		// `noescape`, `nostore`, `sync` and `unsafe` are part of the type,
+		// not decoration: each decides where a fun value may be assigned, so
+		// a diagnostic that omits one would print two different types
 		// identically.
 		params := make([]string, 0, len(k.Params))
 		for i, p := range k.Params {
+			marks := ""
 			if k.IsNoescape(i) {
-				params = append(params, "noescape "+DisplayWith(p, prefix))
-				continue
+				marks += "noescape "
 			}
-			params = append(params, DisplayWith(p, prefix))
+			if k.IsNostore(i) {
+				marks += "nostore "
+			}
+			params = append(params, marks+DisplayWith(p, prefix))
 		}
 		ret := DisplayWith(k.Return, prefix)
+		if k.NostoreReturn {
+			ret = "nostore " + ret
+		}
 		if k.NoescapeReturn {
 			ret = "noescape " + ret
 		}

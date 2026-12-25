@@ -129,7 +129,7 @@ func TestTreeDelete(t *testing.T) {
 		a := NewTree(1)
 		typ := a.NewSimpleType(Name{"Int", makeSpan(), false}, nil, makeSpan())
 		def := a.NewInt(nil, makeSpan())
-		paramID := a.NewFunParam(Name{"x", makeSpan(), false}, typ, &def, false, makeSpan())
+		paramID := a.NewFunParam(Name{"x", makeSpan(), false}, typ, &def, false, false, makeSpan())
 		a.DeleteNode(def)
 		got := base.Cast[FunParam](a.Node(paramID).Kind)
 		assert.Equal((*NodeID)(nil), got.Default)
@@ -241,7 +241,7 @@ func TestTreeDelete(t *testing.T) {
 		assert.Equal(hi, *got.Hi)
 	})
 
-	t.Run("delete a fun type param with its noescape flag", func(t *testing.T) {
+	t.Run("delete a fun type param with its noescape and nostore flags", func(t *testing.T) {
 		t.Parallel()
 		assert := base.NewAssert(t)
 		a := NewTree(1)
@@ -249,11 +249,15 @@ func TestTreeDelete(t *testing.T) {
 		pointee := a.NewSimpleType(Name{"Int", makeSpan(), false}, nil, makeSpan())
 		ref := a.NewRefType(pointee, false, makeSpan())
 		ret := a.NewSimpleType(Name{"void", makeSpan(), false}, nil, makeSpan())
-		funType := a.NewFunType([]NodeID{plain, ref}, ret, SyncNone, []bool{false, true}, false, makeSpan())
+		funType := a.NewFunType(
+			[]NodeID{plain, ref}, ret, SyncNone, []bool{false, true}, []bool{false, true}, false, false,
+			makeSpan(),
+		)
 		a.DeleteNode(plain)
 		got := base.Cast[FunType](a.Node(funType).Kind)
 		assert.Equal([]NodeID{ref}, got.ParamTypes)
 		assert.Equal([]bool{true}, got.NoescapeParams)
+		assert.Equal([]bool{true}, got.NostoreParams)
 	})
 
 	t.Run("delete a call argument with its name", func(t *testing.T) {

@@ -13486,6 +13486,18 @@ test.met:1:11: noescape applies to function parameters, not to an enum's associa
               ^^^^^^^^^^^^^^
 ```
 
+**An associated-data field cannot be `nostore`**
+
+```metall module
+enum Code(n nostore Int) U8 = ok(1) | bad(2)
+```
+
+```error
+test.met:1:11: nostore applies to function parameters, not to an enum's associated data
+    enum Code(n nostore Int) U8 = ok(1) | bad(2)
+              ^^^^^^^^^^^^^
+```
+
 **An associated-data field of an unknown type keeps the rest of the enum**
 
 `Nope` does not exist, and that is the only thing wrong here. `Color.red` is
@@ -18903,6 +18915,362 @@ test.met:6:11: type mismatch: expected fun(&Int) &Int, got fun(&Int) noescape &I
     }
 ```
 
+## Nostore
+
+`nostore` on a parameter is a promise by the function: it stores nothing into
+what that parameter reaches, unless the parameter brought it along itself. Like
+`noescape`, the mark sits on a type that can hold a reference, and it is part
+of the fun type. Whether a body keeps the promise is lifetime analysis, not
+typing.
+
+**`nostore` on a reference parameter is allowed**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun read(b nostore &mut Box) Int {
+    b.r.*
+}
+```
+
+```error
+```
+
+**`nostore` on a parameter that cannot hold a reference is an error**
+
+```metall module
+fun count(n nostore Int) Int {
+    n
+}
+```
+
+```error
+test.met:1:11: nostore is meaningless on a parameter that cannot carry a reference
+    fun count(n nostore Int) Int {
+              ^^^^^^^^^^^^^
+        n
+```
+
+**`nostore` on a parameter of a type parameter's type is allowed**
+
+A type parameter may stand for a type that holds a reference.
+
+```metall module
+fun keep<T>(x nostore T) void {}
+
+fun main() void {
+    keep.<Int>(1)
+}
+```
+
+```error
+```
+
+**`nostore` in a fun type on a parameter that cannot hold a reference is an error**
+
+```metall module
+fun apply(f fun(nostore Int) Int) Int {
+    f(1)
+}
+```
+
+```error
+test.met:1:25: nostore is meaningless on a parameter that cannot carry a reference
+    fun apply(f fun(nostore Int) Int) Int {
+                            ^^^
+        f(1)
+```
+
+**Passing a function that promises nothing where a `nostore` parameter is expected is an error**
+
+`with_box` relies on the promise. A function that does not make it cannot be
+passed, whatever its body does.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun clear(b &mut Box) void {}
+
+fun with_box(b &mut Box, f fun(nostore &mut Box) void) void {
+    f(b)
+}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    with_box(&mut box, clear)
+}
+```
+
+```error
+test.met:14:24: type mismatch: expected fun(nostore &mut Box) void, got fun(&mut Box) void
+        mut box = Box(&zero)
+        with_box(&mut box, clear)
+                           ^^^^^
+    }
+```
+
+**Passing a `nostore` function where a plain fun type is expected is allowed**
+
+The function promises more than `with_box` asks for.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun clear(b nostore &mut Box) void {}
+
+fun with_box(b &mut Box, f fun(&mut Box) void) void {
+    f(b)
+}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    with_box(&mut box, clear)
+}
+```
+
+```error
+```
+
+**A function literal takes `nostore` from the fun type it is written for**
+
+The literal does not say `nostore`. It makes the promise because `with_box`
+asks for it, and so it can be passed.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun with_box(b &mut Box, f fun(nostore &mut Box) void) void {
+    f(b)
+}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    with_box(&mut box, fun(b &mut Box) void {})
+}
+```
+
+```error
+```
+
+**Passing a function that is only `nostore` where `noescape nostore` is expected is an error**
+
+The two marks are separate promises, and `with_box` asks for both.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun clear(b nostore &mut Box) void {}
+
+fun with_box(b &mut Box, f fun(noescape nostore &mut Box) void) void {
+    f(b)
+}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    with_box(&mut box, clear)
+}
+```
+
+```error
+test.met:14:24: type mismatch: expected fun(noescape nostore &mut Box) void, got fun(nostore &mut Box) void
+        mut box = Box(&zero)
+        with_box(&mut box, clear)
+                           ^^^^^
+    }
+```
+
+**`noescape nostore` on a result that holds a reference is allowed**
+
+`nostore` on a result binds the caller, as `noescape` on a result does. The
+caller stores nothing through the result that the object does not hold
+already. The body of `view` promises nothing.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun view(b &mut Box) noescape nostore &mut Box {
+    b
+}
+```
+
+```error
+```
+
+**`nostore` on a result without `noescape` is an error**
+
+A result that may leave the block of the call can be stored anywhere, and
+then nothing says any more that it is `nostore`.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun view(b &mut Box) nostore &mut Box {
+    b
+}
+```
+
+```error
+test.met:5:30: a result cannot be nostore without noescape
+    
+    fun view(b &mut Box) nostore &mut Box {
+                                 ^^^^^^^^
+        b
+```
+
+**`nostore` in a fun type on a result without `noescape` is an error**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun apply(b &mut Box, f fun(&mut Box) nostore &mut Box) void {
+    f(b).r = f(b).r
+}
+```
+
+```error
+test.met:5:47: a result cannot be nostore without noescape
+    
+    fun apply(b &mut Box, f fun(&mut Box) nostore &mut Box) void {
+                                                  ^^^^^^^^
+        f(b).r = f(b).r
+```
+
+**`nostore` on the result of a function literal without `noescape` is an error**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun main() void {
+    let view = fun(b &mut Box) nostore &mut Box {
+        b
+    }
+}
+```
+
+```error
+test.met:6:40: a result cannot be nostore without noescape
+    fun main() void {
+        let view = fun(b &mut Box) nostore &mut Box {
+                                           ^^^^^^^^
+            b
+```
+
+**`nostore` on the result of a shape fun without `noescape` is an error**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Viewer {
+    fun Viewer.view(v Viewer, b &mut Box) nostore &mut Box
+}
+```
+
+```error
+test.met:6:51: a result cannot be nostore without noescape
+    shape Viewer {
+        fun Viewer.view(v Viewer, b &mut Box) nostore &mut Box
+                                                      ^^^^^^^^
+    }
+```
+
+**`noescape nostore` on a result that cannot hold a reference is one error**
+
+`noescape` already says that the mark is a mistake on such a type, and
+`nostore` only ever stands beside it.
+
+```metall module
+fun count() noescape nostore Int {
+    1
+}
+```
+
+```error
+test.met:1:30: noescape is meaningless on a return type that cannot carry a reference
+    fun count() noescape nostore Int {
+                                 ^^^
+        1
+```
+
+**Passing a function with a `nostore` result where the fun type has none is an error**
+
+Whoever calls through `f` may store anything through the result. That is what
+`view` says its callers may not do.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun view(b &mut Box) noescape nostore &mut Box {
+    b
+}
+
+fun apply(b &mut Box, f fun(&mut Box) noescape &mut Box) void {}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    apply(&mut box, view)
+}
+```
+
+```error
+test.met:14:21: type mismatch: expected fun(&mut Box) noescape &mut Box, got fun(&mut Box) noescape nostore &mut Box
+        mut box = Box(&zero)
+        apply(&mut box, view)
+                        ^^^^
+    }
+```
+
+**Passing a function without the mark where a `nostore` result is expected is allowed**
+
+The callers of `f` hold back more than `open` asks of them.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun open(b &mut Box) noescape &mut Box {
+    b
+}
+
+fun apply(b &mut Box, f fun(&mut Box) noescape nostore &mut Box) void {}
+
+fun main() void {
+    let zero = 0
+    mut box = Box(&zero)
+    apply(&mut box, open)
+}
+```
+
+```error
+```
+
 ## Shadowed names
 
 The minimal prelude's declarations are reached by name from constructs that
@@ -21630,6 +21998,206 @@ test.met:15:5: type mismatch: expected Strict, got Loose
     }
 ```
 
+**A method that promises nothing does not satisfy a nostore shape parameter**
+
+A shape's `nostore` is the same promise a fun type's is. `fill_with` relies on
+it, and `Plain.fill` does not make it.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Filler {
+    fun Filler.fill(f Filler, dst nostore &mut Box) void
+}
+
+struct Plain {}
+
+fun Plain.fill(p Plain, dst &mut Box) void {}
+
+fun fill_with<F Filler>(f F, dst &mut Box) void {
+    f.fill(dst)
+}
+
+fun run(dst &mut Box) void {
+    fill_with(Plain(), dst)
+}
+```
+
+```error
+test.met:18:5: type test.Plain does not satisfy shape Filler: method fill has signature fun(test.Plain, &mut test.Box) void, expected fun(test.Plain, nostore &mut test.Box) void
+    fun run(dst &mut Box) void {
+        fill_with(Plain(), dst)
+        ^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**A method that promises nostore satisfies a shape parameter that asks for nothing**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Filler {
+    fun Filler.fill(f Filler, dst &mut Box) void
+}
+
+struct Careful {}
+
+fun Careful.fill(c Careful, dst nostore &mut Box) void {}
+
+fun fill_with<F Filler>(f F, dst &mut Box) void {
+    f.fill(dst)
+}
+
+fun run(dst &mut Box) void {
+    fill_with(Careful(), dst)
+}
+```
+
+```error
+```
+
+**A shape whose fun promises nothing does not cover one whose fun promises nostore**
+
+Whatever `forward` passes on has a `fill` that is only known to satisfy
+`Loose`, which makes no promise about `dst`, and `fill_strict` relies on
+`Strict`'s.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Loose {
+    fun Loose.fill(l Loose, dst &mut Box) void
+}
+
+shape Strict {
+    fun Strict.fill(s Strict, dst nostore &mut Box) void
+}
+
+fun fill_strict<S Strict>(s S, dst &mut Box) void {
+    s.fill(dst)
+}
+
+fun forward<L Loose>(l L, dst &mut Box) void {
+    fill_strict(l, dst)
+}
+```
+
+```error
+test.met:18:5: type mismatch: expected Strict, got Loose
+    fun forward<L Loose>(l L, dst &mut Box) void {
+        fill_strict(l, dst)
+        ^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**A method with a nostore result does not satisfy a shape fun whose result has no nostore**
+
+A `nostore` result binds whoever calls the method. `touch_with` calls through
+`Viewer`, which lets it store anything through the result.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Viewer {
+    fun Viewer.view(v Viewer, b &mut Box) noescape &mut Box
+}
+
+struct Sealed {}
+
+fun Sealed.view(s Sealed, b &mut Box) noescape nostore &mut Box {
+    b
+}
+
+fun touch_with<V Viewer>(v V, b &mut Box) void {
+    v.view(b).r = v.view(b).r
+}
+
+fun run(b &mut Box) void {
+    touch_with(Sealed(), b)
+}
+```
+
+```error
+test.met:20:5: type test.Sealed does not satisfy shape Viewer: method view has signature fun(test.Sealed, &mut test.Box) noescape nostore &mut test.Box, expected fun(test.Sealed, &mut test.Box) noescape &mut test.Box
+    fun run(b &mut Box) void {
+        touch_with(Sealed(), b)
+        ^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**A method without the mark satisfies a shape fun whose result is nostore**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Viewer {
+    fun Viewer.view(v Viewer, b &mut Box) noescape nostore &mut Box
+}
+
+struct Open {}
+
+fun Open.view(o Open, b &mut Box) noescape &mut Box {
+    b
+}
+
+fun touch_with<V Viewer>(v V, b &mut Box) void {
+    v.view(b).r = v.view(b).r
+}
+
+fun run(b &mut Box) void {
+    touch_with(Open(), b)
+}
+```
+
+```error
+```
+
+**A shape whose fun has a nostore result does not cover one whose result has none**
+
+Whatever `forward` passes on has a `view` that is only known to satisfy
+`Strict`. Its callers may store nothing from outside through the result, and
+`touch_loose` calls through `Loose`, which lets it.
+
+```metall module
+struct Box {
+    r &Int
+}
+
+shape Loose {
+    fun Loose.view(l Loose, b &mut Box) noescape &mut Box
+}
+
+shape Strict {
+    fun Strict.view(s Strict, b &mut Box) noescape nostore &mut Box
+}
+
+fun touch_loose<L Loose>(l L, b &mut Box) void {
+    l.view(b).r = l.view(b).r
+}
+
+fun forward<S Strict>(s S, b &mut Box) void {
+    touch_loose(s, b)
+}
+```
+
+```error
+test.met:18:5: type mismatch: expected Loose, got Strict
+    fun forward<S Strict>(s S, b &mut Box) void {
+        touch_loose(s, b)
+        ^^^^^^^^^^^^^^^^^
+    }
+```
+
 **A type parameter bound by one shape does not satisfy another**
 
 ```metall module
@@ -22298,6 +22866,30 @@ test.met:6:17: capture `o` keeps this function from being sync: a sync function 
         is_sync(fun[o]() void { _ = o })
                     ^
     }
+```
+
+**a function that captures an arena is not sync**
+
+An arena is not made for two threads, so a function that holds one cannot be
+handed to another thread.
+
+```metall module
+fun is_sync(f sync fun() void) void {}
+
+fun main() void {
+    let @a = Arena()
+    is_sync(fun[@a]() void {
+        let n = @a.new(1)
+    })
+}
+```
+
+```error
+test.met:5:17: capture `@a` keeps this function from being sync: a sync function captures only sync values, by value
+        let @a = Arena()
+        is_sync(fun[@a]() void {
+                    ^^
+            let n = @a.new(1)
 ```
 
 ## Modules

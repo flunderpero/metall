@@ -358,12 +358,13 @@ module.exports = grammar({
         "(",
         optional(
           seq(
-            seq(optional("noescape"), $._type),
-            repeat(seq(",", optional("noescape"), $._type)),
+            seq(optional("noescape"), optional("nostore"), $._type),
+            repeat(seq(",", optional("noescape"), optional("nostore"), $._type)),
           ),
         ),
         ")",
         optional("noescape"),
+        optional("nostore"),
         field("return_type", $._type),
       ),
 
@@ -411,6 +412,7 @@ module.exports = grammar({
           field("parameters", optional($.parameter_list)),
           ")",
           optional("noescape"),
+          optional("nostore"),
           field("return_type", $._type),
           field("body", $.block),
         ),
@@ -436,6 +438,7 @@ module.exports = grammar({
         ),
         ")",
         optional("noescape"),
+        optional("nostore"),
         field("return_type", $._type),
       ),
 
@@ -466,6 +469,7 @@ module.exports = grammar({
       seq(
         field("name", choice($.identifier, $.allocator_identifier)),
         optional("noescape"),
+        optional("nostore"),
         field("type", $._type),
         optional(seq("=", field("default", $._expression))),
       ),
@@ -517,6 +521,7 @@ module.exports = grammar({
         field("parameters", optional($.parameter_list)),
         ")",
         optional("noescape"),
+        optional("nostore"),
         field("return_type", $._type),
       ),
 
@@ -1045,7 +1050,9 @@ module.exports = grammar({
         "(",
         field("parameters", optional($.function_literal_parameter_list)),
         ")",
-        optional(seq(optional("noescape"), field("return_type", $._type))),
+        optional(
+          seq(optional("noescape"), optional("nostore"), field("return_type", $._type)),
+        ),
         field("body", $.block),
       ),
 
@@ -1058,7 +1065,9 @@ module.exports = grammar({
     function_literal_parameter: ($) =>
       seq(
         field("name", choice($.identifier, $.allocator_identifier)),
-        optional(seq(optional("noescape"), field("type", $._type))),
+        optional(
+          seq(optional("noescape"), optional("nostore"), field("type", $._type)),
+        ),
         optional(seq("=", field("default", $._expression))),
       ),
 

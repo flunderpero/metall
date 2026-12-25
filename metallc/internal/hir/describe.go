@@ -87,6 +87,7 @@ func (n *Fun) describe(v visitor) {
 	v.attr("unsafe", n.Unsafe)
 	v.attr("sync", n.Sync)
 	v.attr("noescapeReturn", n.NoescapeReturn)
+	v.attr("nostoreReturn", n.NostoreReturn)
 }
 
 func (n *Param) describe(v visitor) {
@@ -98,6 +99,7 @@ func (n *Param) describe(v visitor) {
 		v.child("default", n.Default)
 	}
 	v.attr("noescape", n.Noescape)
+	v.attr("nostore", n.Nostore)
 }
 
 func (n *TypeParam) describe(v visitor) {
@@ -599,7 +601,9 @@ func (n *FunType) describe(v visitor) {
 	}
 	v.attr("sync", n.Sync)
 	v.attr("noescapeParams", n.NoescapeParams)
+	v.attr("nostoreParams", n.NostoreParams)
 	v.attr("noescapeReturn", n.NoescapeReturn)
+	v.attr("nostoreReturn", n.NostoreReturn)
 }
 
 func (n *VariantType) describe(v visitor) {
