@@ -9,6 +9,18 @@ use std.fs
 
 let test_filename = "/tmp/thread_test.met.file"
 
+--- A value that keeps its arena and allocates in it under the lock. ---
+struct Cells {
+    @a Arena
+    refs []mut &mut Int
+    len Int
+}
+
+struct Rows {
+    @a Arena
+    rows &mut List<&mut List<Int>>
+}
+
 fun main() void {
     let @local = Arena()
 
@@ -107,5 +119,232 @@ fun main() void {
         _ = tg.join(@local)
         try test.lte_int(try sut.lock_and_copy_value(), 1000)
     })
+    mutex_suite.test("with_lock stores a captured Str", fun() !void {
+        let @local = Arena()
+        let sut = thread.Mutex<Str>.new("old", @local)
+        let n = 7
+        let text = f"new {n}".build(@local)
+        try sut.with_lock(fun[text](v) { v.* = text })
+        let t = try thread.spawn(@local, fun[sut]() {
+            sut.with_lock(fun(v) { v.* == "new 7" })
+        })
+        let is_new = try try t.join()
+        try test.ok(is_new)
+    })
     _ = mutex_suite.run()
+
+    let isolated_suite = test.Suite.new("Isolated", @local)
+    isolated_suite.test("with_try_lock", fun() !void {
+        let @local = Arena()
+        let sut = thread.Isolated<&mut Int>.build(fun(@a) { @a.new(0) }, @local)
+        -- While this thread holds the lock, a try_lock on another thread must
+        -- miss, leaving the value untouched.
+        try try sut.with_lock(fun[sut, @local](v) !void {
+            let t = try thread.spawn(@local, @local.closure(fun[sut]() !void {
+                _ = try sut.with_try_lock(fun(c) {
+                    c.*.* += 1
+                })
+            }))
+            try t.join()
+        })
+        let untouched = try sut.with_lock(fun(v) { v.*.* })
+        try test.eq(0, untouched)
+        -- Now it should succeed.
+        _ = try sut.with_try_lock(fun(v) { v.*.* = 99 })
+        let changed = try sut.with_lock(fun(v) { v.*.* })
+        try test.eq(99, changed)
+    })
+    isolated_suite.test("build", fun() !void {
+        let @local = Arena()
+        let sut = thread.Isolated<&mut List<Int>>.build(fun(@a) { List<Int>.new(8, @a) }, @local)
+        let tg = thread.ThreadGroup<!void>.new(@local)
+        let thread_fun = fun[sut]() !void {
+            for i in 0..1000 {
+                try sut.with_lock(fun[i](l) {
+                    l.*.push(i)
+                })
+            }
+        }
+        for i in 0..10 {
+            try tg.spawn(thread_fun)
+        }
+        _ = tg.join(@local)
+        let len = try sut.with_lock(fun(l) { l.*.len })
+        try test.eq(10000, len)
+        let sum = try sut.with_lock(fun(l) {
+            mut sum = 0
+            for v in l.*.iter() {
+                sum += v
+            }
+            sum
+        })
+        try test.eq(4995000, sum)
+    })
+    isolated_suite.test("build with an optional type holds None if the builder returns None", fun() !void {
+        let @local = Arena()
+        let sut = thread.Isolated<?&mut Int>.build(fun(@a) { None() }, @local)
+        try test.ok(try sut.with_lock(fun(v) { v.is_none() }))
+    })
+    isolated_suite.test("build with a builder that captures a Str by value", fun() !void {
+        let @local = Arena()
+        let first = "hello"
+        let sut = thread.Isolated<&mut List<Str>>.build(fun[first](@a) {
+            let l = List<Str>.new(1, @a)
+            l.push(first)
+            l
+        }, @local)
+        let t = try thread.spawn(@local, fun[sut]() {
+            sut.with_lock(fun(l) { l.*.get(0) == "hello" })
+        })
+        let is_same = try try t.join()
+        try test.ok(is_same)
+    })
+    isolated_suite.test("build a value that grows over many arena pages", fun() !void {
+        let @local = Arena()
+        let sut = thread.Isolated<Rows>.build(fun(@a) {
+            let rows = List<&mut List<Int>>.new(1, @a)
+            Rows(@a, rows)
+        }, @local)
+        let tg = thread.ThreadGroup<!void>.new(@local)
+        let thread_fun = fun[sut]() !void {
+            for i in 0..100 {
+                try sut.with_lock(fun[i](r) {
+                    let row = List<Int>.new(1, r.@a)
+                    for j in 0..100 {
+                        row.push(i)
+                    }
+                    r.rows.push(row)
+                })
+            }
+        }
+        for i in 0..4 {
+            try tg.spawn(thread_fun)
+        }
+        _ = tg.join(@local)
+        let len = try sut.with_lock(fun(r) { r.rows.len })
+        try test.eq(400, len)
+        let wrong = try sut.with_lock(fun(r) {
+            mut wrong = 0
+            for row in r.rows.iter() {
+                if row.len != 100 {
+                    wrong += 1
+                }
+                for v in row.iter() {
+                    if v != row.get(0) {
+                        wrong += 1
+                    }
+                }
+            }
+            wrong
+        })
+        try test.eq(0, wrong)
+        let sum = try sut.with_lock(fun(r) {
+            mut sum = 0
+            for row in r.rows.iter() {
+                for v in row.iter() {
+                    sum += v
+                }
+            }
+            sum
+        })
+        try test.eq(1980000, sum)
+    })
+    isolated_suite.test("build, then allocate in the same arena without the lock", fun() !void {
+        let @local = Arena()
+        let started = thread.Mutex<Bool>.new(false, @local)
+        let sut = thread.Isolated<Cells>.build(fun(@a) {
+            let zero = @a.new(0)
+            let refs = @a.slice(4000, zero)
+            Cells(@a, refs, 0)
+        }, @local)
+        let zero = @local.new(0)
+        let mine = @local.slice(4000, zero)
+        let t = try thread.spawn(@local, fun[sut, started]() !void {
+            try started.with_lock(fun(s) { s.* = true })
+            for i in 0..4000 {
+                try sut.with_lock(fun[i](c) {
+                    c.refs[c.len] = c.@a.new(-1 - i)
+                    c.len += 1
+                })
+            }
+        })
+        -- Both loops are short. Without this wait, one can end before the other starts.
+        -- `with_lock` could put this thread to sleep until the other loop is over.
+        for not (try started.with_try_lock(fun(s) { s.* })).or_default(false) {}
+        for i in 0..4000 {
+            mine[i] = @local.new(i)
+        }
+        try try t.join()
+        mut wrong = 0
+        for i in 0..4000 {
+            if mine[i].* != i {
+                wrong += 1
+            }
+        }
+        try test.eq(0, wrong, "cells of the creator")
+        let wrong_in_value = try sut.with_lock(fun(c) {
+            mut wrong = 0
+            for i in 0..4000 {
+                if c.refs[i].* != -1 - i {
+                    wrong += 1
+                }
+            }
+            wrong
+        })
+        try test.eq(0, wrong_in_value, "cells of the value")
+    })
+    isolated_suite.test("build two values in the same arena", fun() !void {
+        let @local = Arena()
+        let ones = thread.Isolated<Cells>.build(fun(@a) {
+            let zero = @a.new(0)
+            let refs = @a.slice(8000, zero)
+            Cells(@a, refs, 0)
+        }, @local)
+        let twos = thread.Isolated<Cells>.build(fun(@a) {
+            let zero = @a.new(0)
+            let refs = @a.slice(8000, zero)
+            Cells(@a, refs, 0)
+        }, @local)
+        -- `tg.spawn` allocates too. Only the two values share `@local`.
+        let @threads = Arena()
+        let tg = thread.ThreadGroup<!void>.new(@threads)
+        let push_ones = fun[ones]() !void {
+            for i in 0..4000 {
+                try ones.with_lock(fun(c) {
+                    c.refs[c.len] = c.@a.new(1)
+                    c.len += 1
+                })
+            }
+        }
+        let push_twos = fun[twos]() !void {
+            for i in 0..4000 {
+                try twos.with_lock(fun(c) {
+                    c.refs[c.len] = c.@a.new(2)
+                    c.len += 1
+                })
+            }
+        }
+        try tg.spawn(push_ones)
+        try tg.spawn(push_twos)
+        try tg.spawn(push_ones)
+        try tg.spawn(push_twos)
+        _ = tg.join(@threads)
+        let sum_of_ones = try ones.with_lock(fun(c) {
+            mut sum = 0
+            for r in c.refs {
+                sum += r.*
+            }
+            sum
+        })
+        try test.eq(8000, sum_of_ones)
+        let sum_of_twos = try twos.with_lock(fun(c) {
+            mut sum = 0
+            for r in c.refs {
+                sum += r.*
+            }
+            sum
+        })
+        try test.eq(16000, sum_of_twos)
+    })
+    _ = isolated_suite.run()
 }

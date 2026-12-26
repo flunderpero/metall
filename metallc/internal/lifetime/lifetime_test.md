@@ -5866,6 +5866,32 @@ test.met:3:7: reference escaping its allocation scope (via mutation of outer var
             ^^^^^^^^^^^
 ```
 
+**a closure that keeps the arena of its `noescape` argument in a capture is an error**
+
+An arena in a field is part of what must not get out. Whoever holds `kept`
+could allocate in the arena of `k` later.
+
+```metall
+{
+    struct Keeper { @a Arena }
+    fun run(f fun(noescape &mut Keeper) void, k &mut Keeper) void { f(k) }
+    fun main_() void {
+        let @a = Arena()
+        mut keeper = Keeper(@a)
+        mut kept = Keeper(@a)
+        run(fun[&mut kept](k &mut Keeper) void { kept.* = Keeper(k.@a) }, &mut keeper)
+    }
+}
+```
+
+```error
+test.met:8:28: noescape parameter "k" must not escape through other parameters
+            mut kept = Keeper(@a)
+            run(fun[&mut kept](k &mut Keeper) void { kept.* = Keeper(k.@a) }, &mut keeper)
+                               ^^^^^^^^^^^^^
+        }
+```
+
 **storing another parameter into a `noescape` parameter is allowed**
 
 `fill` compiles. `noescape` says that nothing of `dst` gets out. It says

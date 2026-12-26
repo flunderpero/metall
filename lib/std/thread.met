@@ -99,7 +99,9 @@ pub fun ThreadGroup.join(tg &mut ThreadGroup, @a Arena) []!T {
 --- A mutex holds a value that can only be referenced by calling
     `with_lock` or `with_try_lock`. 
 
-    `lock_and_copy_value()` will acquire the lock and return a copy. ---
+    `lock_and_copy_value()` will acquire the lock and return a copy.
+
+    Use `Isolated` for a value that is not `sync`. ---
 pub unsafe sync struct Mutex<sync T> {
     lock_ptr PtrMut<void>
     value &mut T
@@ -151,6 +153,70 @@ pub fun Mutex.with_try_lock<sync E>(m Mutex, f fun(noescape &mut T) E) !?E {
 --- Acquire a lock and return a *copy* of the value held by the mutex. ---
 pub fun Mutex.lock_and_copy_value(m Mutex) !T {
     m.with_lock(fun(v &mut T) T { v.* })
+}
+
+--- A mutex for a value that is not `sync`, like a `List`.
+
+    A function builds the value, and the value owns an arena.
+
+    A callback cannot store memory from outside in the value, for example a
+    captured `Str`. Copy the data into the arena of the value instead.
+
+    Use `Mutex` for a value that is `sync`. ---
+pub unsafe sync struct Isolated<T> {
+    lock_ptr PtrMut<void>
+    value &mut T
+}
+
+--- Create a mutex that holds the value `f` returns.
+
+    `f` gets an arena that belongs to the value. The value may keep this arena
+    and allocate in it under the lock.
+
+    `f` can capture only `sync` values, and only by value. ---
+pub fun Isolated.build(f sync fun(Arena) T, @a Arena) Isolated {
+    let @sub = @a.arena()
+    let value = f(@sub)
+    -- todo: The size of pthread_mutex_t is platform dependent.
+    let lock = unsafe @a.slice_uninit.<U8>(64)
+    let lock_ptr = unsafe ffi.slice_ptr_mut.<U8>(lock).cast_ptr.<void>()
+    let res = unsafe pthread_mutex_init(lock_ptr, Ptr<void>.null())
+    if res != 0 {
+        -- pthread_mutex_init always succeeds:
+        -- https://man7.org/linux/man-pages/man3/pthread_mutex_lock.3.html
+        panic(posix.Errno(res).to_str())
+    }
+    let value_ref = @a.new(value)
+    Isolated<T>(lock_ptr, value_ref)
+}
+
+pub fun Isolated.with_lock<sync E>(m Isolated, f fun(noescape nostore &mut T) E) !E {
+    let res = unsafe pthread_mutex_lock(m.lock_ptr)
+    if res != 0 {
+        return io.IOErr.from_errno(posix.Errno(res))
+    }
+    let result = f(m.value)
+    let res2 = unsafe pthread_mutex_unlock(m.lock_ptr)
+    if res2 != 0 {
+        return io.IOErr.from_errno(posix.Errno(res2))
+    }
+    result
+}
+
+pub fun Isolated.with_try_lock<sync E>(m Isolated, f fun(noescape nostore &mut T) E) !?E {
+    let res = unsafe pthread_mutex_trylock(m.lock_ptr)
+    if res == posix.ErrnoKind.ebusy.tag {
+        return Result<?E>(Option<E>(None()))
+    }
+    if res != 0 {
+        return io.IOErr.from_errno(posix.Errno(res))
+    }
+    let result = f(m.value)
+    let res2 = unsafe pthread_mutex_unlock(m.lock_ptr)
+    if res2 != 0 {
+        return io.IOErr.from_errno(posix.Errno(res2))
+    }
+    Option(result)
 }
 
 extern fun pthread_mutex_init(mutex PtrMut<void>, attr Ptr<void>) I32
