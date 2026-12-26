@@ -1600,7 +1600,7 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 
 	header := c.reg.Fun(types.FunType{
 		Params: params, Return: ret,
-		Sync: c.isFunSync(d.Sync, nil, params, ret), Unsafe: d.Unsafe,
+		Sync: c.isFunSync(d.Sync, nil), Unsafe: d.Unsafe,
 		NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
 		NostoreReturn: d.NostoreReturn,
 	}, d.Origin())
@@ -1748,30 +1748,23 @@ func (c *Checker) checkExternCABI(at base.Span, t *types.Type, role string) {
 
 // isFunSync reports whether one function is safe to hand to another thread.
 //
-// `sync` is inferred, not declared: a function qualifies when nothing it
-// touches can be reached from the thread it came from. That means every
-// capture is taken by value (a reference would point back into the other
-// thread's frame) and of a sync type, and every parameter and the return
-// type are sync too. An explicit `unsync` on the declaration overrides the
-// inference and makes it not sync.
+// `sync` is inferred, not declared. A function qualifies when it brings
+// nothing along from the thread it came from. That means every capture is
+// taken by value (a reference would point back into the other thread's frame)
+// and is of a sync type. The parameters and the result do not count. They
+// belong to the call and not to the function. Code that hands a result to
+// another thread has to require a sync result type itself. An explicit
+// `unsync` on the declaration overrides the inference and makes it not sync.
 //
 //	fun[greeting]() Str { greeting }   -- sync: Str is sync, taken by value
+//	fun(r &Int) &Int { r }             -- sync: it captures nothing
 //	fun[&counter]() Int { counter.* }  -- not sync: a reference capture
-func (c *Checker) isFunSync(
-	mode hir.SyncMode, captures []CheckedCapture, params []*types.Type, ret *types.Type,
-) bool {
+func (c *Checker) isFunSync(mode hir.SyncMode, captures []CheckedCapture) bool {
 	if mode == hir.SyncUnsync {
 		return false
 	}
-	if _, found := c.findUnsyncCapture(captures); found {
-		return false
-	}
-	for _, p := range params {
-		if !c.isSync(p) {
-			return false
-		}
-	}
-	return c.isSync(ret)
+	_, found := c.findUnsyncCapture(captures)
+	return !found
 }
 
 // Find a capture that keeps a function from being sync: one taken by

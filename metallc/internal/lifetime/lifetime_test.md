@@ -8269,7 +8269,7 @@ test.met:5:5: reference escaping its allocation scope (via block result)
 let g = 0
 fun ac() noescape fun() &Int { fun[]() &Int { &g } }
 fun main() void {
-    mut csink = fun[]() &Int { &g }
+    mut csink fun() &Int = fun[]() &Int { &g }
     {
         csink = ac()
     }

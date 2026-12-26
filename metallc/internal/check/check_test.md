@@ -18800,7 +18800,7 @@ fun main() void {
 ```
 
 ```error
-test.met:9:33: type mismatch: expected fun(noescape &Int) Int, got fun(&Int) Int
+test.met:9:33: type mismatch: expected fun(noescape &Int) Int, got sync fun(&Int) Int
     fun main() void {
         DebugIntern.print_int(apply(read))
                                     ^^^^
@@ -18908,7 +18908,7 @@ fun main() void {
 ```
 
 ```error
-test.met:6:11: type mismatch: expected fun(&Int) &Int, got fun(&Int) noescape &Int
+test.met:6:11: type mismatch: expected fun(&Int) &Int, got sync fun(&Int) noescape &Int
     fun main() void {
         apply(borrow)
               ^^^^^^
@@ -19007,7 +19007,7 @@ fun main() void {
 ```
 
 ```error
-test.met:14:24: type mismatch: expected fun(nostore &mut Box) void, got fun(&mut Box) void
+test.met:14:24: type mismatch: expected fun(nostore &mut Box) void, got sync fun(&mut Box) void
         mut box = Box(&zero)
         with_box(&mut box, clear)
                            ^^^^^
@@ -19086,7 +19086,7 @@ fun main() void {
 ```
 
 ```error
-test.met:14:24: type mismatch: expected fun(noescape nostore &mut Box) void, got fun(nostore &mut Box) void
+test.met:14:24: type mismatch: expected fun(noescape nostore &mut Box) void, got sync fun(nostore &mut Box) void
         mut box = Box(&zero)
         with_box(&mut box, clear)
                            ^^^^^
@@ -19239,7 +19239,7 @@ fun main() void {
 ```
 
 ```error
-test.met:14:21: type mismatch: expected fun(&mut Box) noescape &mut Box, got fun(&mut Box) noescape nostore &mut Box
+test.met:14:21: type mismatch: expected fun(&mut Box) noescape &mut Box, got sync fun(&mut Box) noescape nostore &mut Box
         mut box = Box(&zero)
         apply(&mut box, view)
                         ^^^^
@@ -22330,16 +22330,15 @@ test.met:14:5: type mismatch: expected PublicFoo, got PrivateFoo
 ## Sync
 
 `sync` marks a value safe to hand to another thread. A function never declares
-it: it follows from everything the function can reach, and a destination that
-demands `sync` accepts only a function that has it.
+it: it follows from what the function captures, and a destination that demands
+`sync` accepts only a function that has it.
 
-**a function is sync when everything it can reach is sync**
+**a function is sync when it captures only sync values, by value**
 
-Every capture must be taken by value and be of a sync type, and so must every
-parameter and the return type. `fun[&counter]` captures by reference, which
-points back into the frame it came from, and `fun[h]` captures a `Handle` that
-holds a reference of its own. Neither is sync, so neither may be passed to
-`run`.
+Every capture must be taken by value and be of a sync type. `fun[&counter]`
+captures by reference, which points back into the frame it came from, and
+`fun[h]` captures a `Handle` that holds a reference of its own. Neither is
+sync, so neither may be passed to `run`.
 
 ```metall module
 struct Job { id Int }
@@ -22509,6 +22508,29 @@ test.met:6:13: type argument T must be sync, got Refs
     }
 ```
 
+**A sync type parameter that is inferred from the result of a function is an error when the result type is not sync**
+
+The function literal captures nothing, so it is sync itself. `T` is its result
+type, and a reference is not sync.
+
+```metall module
+let zero = 0
+
+fun spawn<sync T>(f sync fun() T) void {}
+
+fun main() void {
+    spawn(fun() &Int { &zero })
+}
+```
+
+```error
+test.met:6:5: type argument T must be sync, got &Int
+    fun main() void {
+        spawn(fun() &Int { &zero })
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
 **A closure capturing nothing is sync**
 
 ```metall
@@ -22554,7 +22576,7 @@ test.met:6:16: type mismatch: expected sync fun() void, got fun() void
 ```error
 ```
 
-**named function with all-sync params and return is sync**
+**A named function is sync**
 
 ```metall
 {
@@ -22567,60 +22589,53 @@ test.met:6:16: type mismatch: expected sync fun() void, got fun() void
 ```error
 ```
 
-**named function with non-sync param is not sync**
+**A function that captures nothing is sync although the type of a parameter is not**
+
+A reference is not sync. The caller passes it, so the function does not bring
+it along from another thread.
 
 ```metall
 {
     fun takes_sync(f sync fun(&Int) void) void {}
-    fun use_ref(r &Int) void { _ = r }
+    fun use_ref(r &Int) void {}
     takes_sync(use_ref)
 }
 ```
 
 ```error
-test.met:4:16: type mismatch: expected sync fun(&Int) void, got fun(&Int) void
-        fun use_ref(r &Int) void { _ = r }
-        takes_sync(use_ref)
-                   ^^^^^^^
-    }
 ```
 
-**named function with non-sync return is not sync**
+**A function that captures nothing is sync although its result type is not**
+
+`make` allocates in the arena that the caller passes, so its result cannot
+lead back to the thread that `make` came from.
 
 ```metall module
-fun get_ref() &Int {
-    let v = 42
-    &v
-}
-fun takes_sync(f sync fun() &Int) void {}
+fun make(@a Arena) &mut Int { @a.new(42) }
+fun takes_sync(f sync fun(Arena) &mut Int) void {}
 fun main() void {
-    takes_sync(get_ref)
+    takes_sync(make)
 }
 ```
 
 ```error
-test.met:7:16: type mismatch: expected sync fun() &Int, got fun() &Int
-    fun main() void {
-        takes_sync(get_ref)
-                   ^^^^^^^
-    }
 ```
 
 **A plain fun cannot be assigned to a sync fun binding**
 
 ```metall
 {
-    fun takes_ref(r &Int) void { _ = r }
-    mut x sync fun(&Int) void = takes_ref
+    unsync fun plain() void {}
+    mut x sync fun() void = plain
     _ = x
 }
 ```
 
 ```error
-test.met:3:33: type mismatch: expected sync fun(&Int) void, got fun(&Int) void
-        fun takes_ref(r &Int) void { _ = r }
-        mut x sync fun(&Int) void = takes_ref
-                                    ^^^^^^^^^
+test.met:3:29: type mismatch: expected sync fun() void, got fun() void
+        unsync fun plain() void {}
+        mut x sync fun() void = plain
+                                ^^^^^
         _ = x
 ```
 
@@ -22642,8 +22657,8 @@ fun main() void {
 **A plain fun cannot be returned where a sync fun is declared**
 
 ```metall module
-fun make_sync() sync fun(&Int) void {
-    fun inner(r &Int) void { _ = r }
+fun make_sync() sync fun() void {
+    unsync fun inner() void {}
     inner
 }
 fun main() void {
@@ -22652,8 +22667,8 @@ fun main() void {
 ```
 
 ```error
-test.met:3:5: type mismatch: expected sync fun(&Int) void, got fun(&Int) void
-        fun inner(r &Int) void { _ = r }
+test.met:3:5: type mismatch: expected sync fun() void, got fun() void
+        unsync fun inner() void {}
         inner
         ^^^^^
     }
@@ -22799,7 +22814,7 @@ test.met:5:17: capture `u` keeps this function from being sync: a sync function 
     }
 ```
 
-**unsync fun with all-sync params is not sync**
+**An `unsync` function is not sync although it captures nothing**
 
 ```metall
 {

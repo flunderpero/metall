@@ -212,7 +212,7 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 	} else {
 		sig := c.reg.Fun(types.FunType{
 			Params: params, Return: ret,
-			Sync: c.isFunSync(d.Sync, cc.Captures, params, ret), Unsafe: d.Unsafe,
+			Sync: c.isFunSync(d.Sync, cc.Captures), Unsafe: d.Unsafe,
 			NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
 			NostoreReturn: d.NostoreReturn,
 		}, e.Origin())
@@ -236,7 +236,7 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 
 	sig := c.reg.Fun(types.FunType{
 		Params: params, Return: ret,
-		Sync: c.isFunSync(d.Sync, cc.Captures, params, ret), Unsafe: d.Unsafe,
+		Sync: c.isFunSync(d.Sync, cc.Captures), Unsafe: d.Unsafe,
 		NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
 		NostoreReturn: d.NostoreReturn,
 	}, e.Origin())

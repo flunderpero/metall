@@ -33,7 +33,7 @@ pub unsync struct Thread<T> {
     error_trace PtrMut<U8>
 }
 
-pub fun spawn<T>(@a Arena, f sync fun() T) !Thread<T> {
+pub fun spawn<sync T>(@a Arena, f sync fun() T) !Thread<T> {
     let res_bytes = unsafe @a.slice_uninit.<U8>(ffi.sizeof.<T>())
     let res_ptr = unsafe ffi.slice_ptr_mut.<U8>(res_bytes).cast_ptr.<T>()
     mut error_trace = PtrMut<U8>.null()
@@ -72,7 +72,7 @@ pub fun Thread.join(t Thread) !T {
     unsafe t.result.read()
 }
 
-pub unsync struct ThreadGroup<T> {
+pub unsync struct ThreadGroup<sync T> {
     @a Arena
     threads &mut List<Thread<T>>
 }
