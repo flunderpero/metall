@@ -109,6 +109,29 @@ fun main() void {
         try test.ok(sut.lfind_pattern(b"", anchored = true).is_none(), "empty haystack")
         try test.ok(sut.rfind_pattern(b"", anchored = true).is_none(), "empty haystack")
     })
+    suite.test("none_of", fun() !void {
+        let sut = pattern.none_of(b" \t")
+        try test.eq(Option(Range(1, 2)), sut.lfind_pattern(b"\ta b "))
+        try test.eq(Option(Range(3, 4)), sut.rfind_pattern(b"\ta b "))
+
+        try test.ok(sut.lfind_pattern(b" \t ").is_none())
+        try test.ok(sut.rfind_pattern(b" \t ").is_none())
+
+        let empty = pattern.none_of(b"")
+        try test.eq(Option(Range(0, 1)), empty.lfind_pattern(b"abc"), "nothing is excluded")
+        try test.eq(Option(Range(2, 3)), empty.rfind_pattern(b"abc"), "nothing is excluded")
+    })
+    suite.test("none_of anchored", fun() !void {
+        let sut = pattern.none_of(b" \t")
+        try test.eq(Option(Range(0, 1)), sut.lfind_pattern(b"a\tb", anchored = true))
+        try test.eq(Option(Range(2, 3)), sut.rfind_pattern(b"a\tb", anchored = true))
+
+        try test.ok(sut.lfind_pattern(b" a", anchored = true).is_none(), "match one too late")
+        try test.ok(sut.rfind_pattern(b"a ", anchored = true).is_none(), "match one too early")
+
+        try test.ok(sut.lfind_pattern(b"", anchored = true).is_none(), "empty haystack")
+        try test.ok(sut.rfind_pattern(b"", anchored = true).is_none(), "empty haystack")
+    })
     suite.test("matcher", fun() !void {
         let sut = pattern.matcher(fun(rest []U8) ?Int {
             when {

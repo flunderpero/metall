@@ -153,6 +153,54 @@ pub fun any_of<T HasEq>(elems []T) AnyOf<T> {
     AnyOf(elems)
 }
 
+pub struct NoneOf<T HasEq> {
+    elems []T
+}
+
+pub fun NoneOf.lfind_pattern(p NoneOf, haystack []T, anchored Bool = false) ?Range {
+    let end = if anchored and haystack.len > 0 { 1 } else { haystack.len }
+    for x, i in haystack[0..end] {
+        mut found = true
+        for elem in p.elems {
+            if x.eq(elem) {
+                found = false
+                break
+            }
+        }
+        if found {
+            return Range(i, i + 1)
+        }
+    }
+    None()
+}
+
+pub fun NoneOf.rfind_pattern(p NoneOf, haystack []T, anchored Bool = false) ?Range {
+    mut i = haystack.len - 1
+    let first = if anchored and haystack.len > 0 { i } else { 0 }
+    for i >= first {
+        mut found = true
+        for elem in p.elems {
+            if haystack[i].eq(elem) {
+                found = false
+                break
+            }
+        }
+        if found {
+            return Range(i, i + 1)
+        }
+        i -= 1
+    }
+    None()
+}
+
+--- Find one element that is equal to none of the given elements.
+
+    Every element of the haystack is compared with one given element after
+    the other. So `pred` is faster if there are many of them. ---
+pub fun none_of<T HasEq>(elems []T) NoneOf<T> {
+    NoneOf(elems)
+}
+
 pub struct Matcher<T> {
     match_len fun([]T) ?Int
 }
@@ -198,14 +246,8 @@ pub fun IntPattern.lfind_pattern(p IntPattern, haystack []U8, anchored Bool = fa
         let digits = if p.signed and b == '-' { i + 1 } else { i }
         mut end = digits
         for end < haystack.len {
-            let c = haystack[end]
-            let digit = when {
-                case c >= '0' and c <= '9': c - '0'
-                case c >= 'a' and c <= 'f': c - 'a' + 10
-                case c >= 'A' and c <= 'F': c - 'A' + 10
-                else: break
-            }
-            if digit.to_int() >= p.base {
+            let digit = try haystack[end].to_digit(base = 16) else { break }
+            if digit >= p.base {
                 break
             }
             end += 1

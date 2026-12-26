@@ -36,6 +36,13 @@ pub fun Scanner.since(s &Scanner, start Int) []U8 {
     s.data[start..s.pos()]
 }
 
+--- Move backward or forward to `pos`.
+
+    `pos` is an earlier result of `pos()`. ---
+pub fun Scanner.seek(s &mut Scanner, pos Int) void {
+    s.view = s.data[pos..]
+}
+
 --- Return the next byte without moving, or `None` at the end. ---
 pub fun Scanner.peek(s &Scanner) ?U8 {
     if s.view.len == 0 { None() } else { Option(s.view[0]) }
@@ -177,6 +184,14 @@ pub fun StrScanner.bytes_pos(s &StrScanner) Int {
 pub fun StrScanner.since_bytes_pos(s &StrScanner, start Int) Str {
     let bytes = s.scanner.since(start)
     s.to_str(bytes)
+}
+
+--- Move backward or forward to `pos`.
+
+    `pos` is an earlier result of `bytes_pos()`. Panic if it is inside a rune. ---
+pub fun StrScanner.seek_bytes_pos(s &mut StrScanner, pos Int) void {
+    s.scanner.seek(pos)
+    check_rune_start(s.scanner.view)
 }
 
 --- Return the next rune without moving, or `None` at the end. ---
