@@ -562,7 +562,7 @@ func CompileAndRun(
 // lib/runtime/arena.met is the allocator every program carries (gen's arena
 // nodes call its functions). Error tracing adds lib/std/errors.met, which
 // owns the trace buffer gen's frame records write. A wasm build adds
-// lib/runtime/wasmalloc.met, which provides the malloc/realloc/free that
+// lib/runtime/wasmalloc.met, which provides the malloc/free that
 // arena.met aliases via extern and that a -nostdlib wasm link has no libc to
 // resolve. Each one becomes a root of the tree, so module resolution loads
 // its imports and resolves its comptime blocks like any other root.

@@ -29,7 +29,7 @@ let benchmarks = [
     --- skip_while to a late threshold then fold the tail: a discarding scan. ---
     Benchmark("iter", "skip_while", 0.60, 1.00, 3.90),
     --- Collect the pipeline into a List: an allocating, growing sink. ---
-    Benchmark("iter", "collect", 0.95, 1.00, 1.40),
+    Benchmark("iter", "collect", 0.85, 0.85, 1.25),
 
     --- Split on a fixed byte delimiter: a literal byte match. ---
     Benchmark("split", "byte", 0.50, 1.00, 0.85),

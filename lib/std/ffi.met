@@ -284,4 +284,9 @@ pub unsafe fun memcopy<T>(dst PtrMut<T>, src Ptr<T>, n Int) void {
     unsafe memcpy(dst, src, n, false)
 }
 
+#if os.wasm
 extern("llvm.memcpy.inline.p0.p0.i64") fun memcpy(dst PtrMut<U8>, src Ptr<U8>, n Int, volatile Bool) void
+#end
+#if os.linux or os.darwin
+extern("llvm.memcpy.p0.p0.i64") fun memcpy(dst PtrMut<U8>, src Ptr<U8>, n Int, volatile Bool) void
+#end

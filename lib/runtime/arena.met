@@ -45,15 +45,15 @@ let alignment = 16
 #if os.wasm
 
 extern("runtime$wasmalloc.malloc") fun malloc(size Int) PtrMut<U8>
-extern("runtime$wasmalloc.realloc") fun realloc(p PtrMut<U8>, size Int) PtrMut<U8>
 extern("runtime$wasmalloc.free") fun free(p PtrMut<U8>) void
+extern("llvm.memcpy.inline.p0.p0.i64") fun memcpy(dst PtrMut<U8>, src Ptr<U8>, n Int, volatile Bool) void
 
 #end
 #if os.linux or os.darwin
 
 extern fun malloc(size Int) PtrMut<U8>
-extern fun realloc(p PtrMut<U8>, size Int) PtrMut<U8>
 extern fun free(p PtrMut<U8>) void
+extern("llvm.memcpy.p0.p0.i64") fun memcpy(dst PtrMut<U8>, src Ptr<U8>, n Int, volatile Bool) void
 
 #end
 
@@ -62,13 +62,11 @@ extern fun free(p PtrMut<U8>) void
 extern fun arena_debug_print(
     msg Ptr<U8>, msg_len Int, arena U64, arg1 Int, arg2 Int,
 ) I32
-extern("llvm.memcpy.inline.p0.p0.i64") fun memcpy(dst PtrMut<U8>, src Ptr<U8>, n Int, volatile Bool) void
 
 let debug_create = b"create\n"
 let debug_alloc = b"alloc size=$1\n"
 let debug_realloc = b"realloc old_size=$1, new_size=$2\n"
 let debug_alloc_page = b"alloc_page size=$1 prev_free=$2\n"
-let debug_realloc_page = b"realloc_page size=$1 in_place=$2\n"
 let debug_destroy = b"destroy pages=$1\n"
 
 fun arena_create(
@@ -154,37 +152,19 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
         debug(a, debug_realloc, old_size, new_size)
     }
     -- Is this the last allocation in the current page?
-    let result = if p.as_u64() + old_size.to_u64_wrapping() != a.bump.as_u64() {
-        -- No, it isn't. Allocate the regular way first.
-        arena_alloc(a, new_size)
-    } else {
-        -- It is the last allocation in the current page.
-        -- Is there enough room to just bump?
-        if a.bump.as_u64() + (new_size - old_size).to_u64_wrapping() <= a.page_end.as_u64() {
-            -- Yes, then just bump.
-            a.bump = a.bump.offset(new_size - old_size)
+    if p.as_u64() + old_size.to_u64_wrapping() == a.bump.as_u64() {
+        -- It is. Is there enough room to just bump?
+        let end = a.bump.offset(new_size - old_size)
+        if end.as_u64() <= a.page_end.as_u64() {
+            a.bump = end
             return p
-        } 
-        -- No, we need to allocate.
-        -- Is `p` the only thing that lives in this page and we are not on the 
-        -- first page (which usually lies on the stack)?
-        if p.as_u64() == a.page_start.as_u64() + alignment.to_u64_wrapping() and
-            a.page_start.as_u64() != a.first_page.as_u64() {
-            -- Yes, we can use realloc.
-            let page_size = new_size + alignment
-            let page_ptr = unsafe realloc(a.page_start, page_size)
-            if a.debug_enabled {
-                debug(a, debug_realloc_page, page_size, if page_ptr.as_u64() == a.page_start.as_u64() { 1 } else { 0 })
-            }
-            a.page_start = page_ptr
-            a.page_end = page_ptr.offset(page_size)
-            a.bump = page_ptr.offset(page_size)
-            return page_ptr.offset(alignment)
-        } 
-        -- No, allocate the regular way.
-        arena_alloc(a, new_size)
+        }
     }
-    -- Copy the data.
+    -- The old memory stays allocated until `arena_destroy()`.
+    --
+    -- The program can still hold references into it, so its page must not be
+    -- freed or handed to libc's `realloc()`.
+    let result = arena_alloc(a, new_size)
     unsafe memcpy(result, p.as_ptr(), old_size, false)
     result
 }

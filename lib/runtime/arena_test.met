@@ -161,7 +161,7 @@ fun main() void {
         try verify(p2, 8)
     })
 
-    suite.test("arena_realloc tries to realloc if ptr is the only alloc in the page and new_size is too large", fun() !void {
+    suite.test("arena_realloc keeps the old page if ptr is the only alloc in it and new_size is too large", fun() !void {
         -- We use the smallest first page possible so that we know that our first allocation will
         -- create a page on the heap (malloc) and we can build our test expectations on that.
         mut first_page_buf = [16 of U8(0)][..]
@@ -179,6 +179,13 @@ fun main() void {
         let expected_page_size = 48 + 16 -- `16` because currently everything is 16 aligned.
         try test.eq(a.page_end.as_u64(), a.page_start.as_u64() + expected_page_size.to_u64_wrapping())
         try test.eq(a.bump.as_u64(), a.page_end.as_u64(), "bump should equal page_end since object fills the page")
+
+        -- The program can still hold references into the old memory, so it must not share memory
+        -- with the new allocation, and only `arena_destroy` may free its page.
+        unsafe p2.write(U8(99))
+        try verify(p, 16)
+        let freed = arena.arena_destroy(&mut a)
+        try test.eq(2, freed)
     })
 
     suite.test("arena_realloc on the first page", fun() !void {

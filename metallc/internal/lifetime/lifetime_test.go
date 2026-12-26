@@ -135,8 +135,13 @@ func (r *lifetimeRunner) runLifetimeModuleTest(
 		}
 		return os.ReadFile("../../../" + path)
 	}
+	// Some imported modules use conditional compilation (`#if os.wasm`), so the
+	// environment must name an OS.
+	env := comptime.Env{
+		"os": {"linux": true, "darwin": false, "windows": false, "wasm": false},
+	}
 	resolution, moduleDiags := modules.ResolveModules(
-		parser.Tree, "local", []string{"lib"}, comptime.Env{}, readFile,
+		parser.Tree, "local", []string{"lib"}, env, readFile,
 	)
 	assert.Equal(0, len(moduleDiags), "module resolution failed:\n%s", moduleDiags)
 
