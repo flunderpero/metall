@@ -42,6 +42,9 @@ struct ArenaAllocator {
 
 let alignment = 16
 
+--- The largest size of an allocation. No supported platform has more memory. ---
+let max_size = 1 << 48
+
 #if os.wasm
 
 extern("runtime$wasmalloc.malloc") fun malloc(size Int) PtrMut<U8>
@@ -102,28 +105,35 @@ fun init_page(a &mut ArenaAllocator, start_ptr PtrMut<U8>, size Int) void {
 }
 
 fun arena_alloc(a &mut ArenaAllocator, requested_size Int) PtrMut<U8> {
-    if requested_size < 0 {
-        panic("requested_size must not be negative")
+    -- A negative size is a very large one here, so the common path has a single check.
+    if requested_size.to_u64_wrapping() > max_size.to_u64_wrapping() {
+        if requested_size < 0 {
+            panic("requested_size must not be negative")
+        }
+        panic("requested_size is too large")
     }
     -- Align the size to `alignment`.
     let size = (requested_size + (alignment - 1)) & (~ (alignment - 1))
     if a.debug_enabled {
         debug(a, debug_alloc, size, 0)
     }
-    let end = a.bump.offset(size)
-    if end.as_u64() <= a.page_end.as_u64() {
+    -- Compare sizes and not addresses. An address has only 32 bits on wasm32, so
+    -- the end of a large allocation can wrap around to a small address.
+    let room = a.page_end.as_u64() -% a.bump.as_u64()
+    if size.to_u64_wrapping() <= room {
         -- Fits into current page.
         let result = a.bump
-        a.bump = end
+        a.bump = result.offset(size)
         return result
     }
-    -- We need to create a new page.
+    -- We need to create a new page. The arithmetic wraps, because LLVM moves the
+    -- common path above behind two jumps if there are overflow checks down here.
     let page_size = 
-        if size <= a.next_page_size - alignment { 
+        if size <= a.next_page_size -% alignment { 
             -- The object would fit into a regular page, so allocate a regular page.
             let page_size = a.next_page_size
             -- Increase the page size up to `a.max_page_size` to minimize future allocations.
-            a.next_page_size *= 2
+            a.next_page_size *%= 2
             if a.next_page_size > a.max_page_size {
                 a.next_page_size = a.max_page_size
             }
@@ -132,8 +142,7 @@ fun arena_alloc(a &mut ArenaAllocator, requested_size Int) PtrMut<U8> {
             size + alignment
         }
     if a.debug_enabled { 
-        let prev_free = a.page_end.as_u64() - a.bump.as_u64()
-        debug(a, debug_alloc_page, page_size, prev_free.to_int_wrapping())
+        debug(a, debug_alloc_page, page_size, room.to_int_wrapping())
     }
     let page_ptr = unsafe malloc(page_size) 
     init_page(a, page_ptr, page_size)
@@ -154,9 +163,9 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
     -- Is this the last allocation in the current page?
     if p.as_u64() + old_size.to_u64_wrapping() == a.bump.as_u64() {
         -- It is. Is there enough room to just bump?
-        let end = a.bump.offset(new_size - old_size)
-        if end.as_u64() <= a.page_end.as_u64() {
-            a.bump = end
+        let grow_by = new_size - old_size
+        if grow_by.to_u64_wrapping() <= a.page_end.as_u64() - a.bump.as_u64() {
+            a.bump = a.bump.offset(grow_by)
             return p
         }
     }

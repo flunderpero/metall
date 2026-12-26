@@ -24,6 +24,20 @@ fun main() void {
 
         try test.eq(U64(16), p2.as_u64() - p1.as_u64())
     })
+
+    suite.test("malloc of more than the whole memory panics", fun() !void {
+        try test.panics(fun() !void {
+            _ = wasmalloc.malloc(1 << 48)
+        }, "out of memory")
+    })
+
+    suite.test("an arena allocation of more than the whole memory panics", fun() !void {
+        try test.panics(fun() !void {
+            -- The lower 32 bits of this size are 0.
+            let @a = Arena()
+            _ = unsafe @a.slice_uninit.<U8>(1 << 40)
+        }, "out of memory")
+    })
     _ = suite.run()
 }
 #end

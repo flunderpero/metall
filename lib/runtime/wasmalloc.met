@@ -23,16 +23,26 @@ fun init(start PtrMut<U8>) void {
 fun malloc(size Int) PtrMut<U8> {
     let aligned = (size + 15) & (~15)
     let result = unsafe __wasmalloc_bump_get()
-    let new_bump = result.offset(aligned)
-    -- Wasm pages are 64KiB; grow memory if bump crossed the end.
-    let mem_bytes = (unsafe __wasm_memory_size_pages()) * 0x10000
-    if new_bump.as_u64() > mem_bytes.to_u64_wrapping() {
-        let short = (new_bump.as_u64() - mem_bytes.to_u64_wrapping()).to_int_wrapping()
-        let delta_pages = (short + 0xFFFF) / 0x10000
-        _ = unsafe __wasm_memory_grow_pages(delta_pages)
+    -- Compare sizes and not addresses. An address has only 32 bits on wasm32, so
+    -- the end of a large allocation can wrap around to a small address. The
+    -- allocation must not fill the memory completely for the same reason. The
+    -- end of a memory of 4 GiB is address 0.
+    let room = room_after(result)
+    if aligned >= room {
+        -- Wasm pages are 64KiB.
+        _ = unsafe __wasm_memory_grow_pages((aligned - room) / 0x10000 + 1)
+        -- This also catches a number of pages that does not fit into 32 bits.
+        if aligned >= room_after(result) {
+            panic("out of memory")
+        }
     }
-    unsafe __wasmalloc_bump_set(new_bump)
+    unsafe __wasmalloc_bump_set(result.offset(aligned))
     result
+}
+
+--- Return the number of bytes from `p` to the end of the memory. ---
+fun room_after(p PtrMut<U8>) Int {
+    (unsafe __wasm_memory_size_pages()) * 0x10000 - p.as_u64().to_int_wrapping()
 }
 
 fun realloc(p PtrMut<U8>, size Int) PtrMut<U8> {
