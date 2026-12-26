@@ -91,12 +91,16 @@ pub fun Buffer.read(b &mut Buffer, buf []mut T) ![] mut T {
     buf[0..n]
 }
 
---- Return the remaining data without advancing the read position. ---
+--- Return the remaining data without advancing the read position.
+
+    The slice is valid until `compact()` or `close()`. ---
 pub fun Buffer.peek(b &Buffer) noescape []T {
     b.data[b.read_pos..b.write_pos]
 }
 
---- Same as read but take a view of `n` bytes into the buffer. ---
+--- Same as read but take a view of `n` bytes into the buffer.
+
+    The slice is valid until `compact()` or `close()`. ---
 pub fun Buffer.take(b &mut Buffer, n Int) ![] mut T {
     let end = cmp.min(b.read_pos + n, b.write_pos)
     let res = b.data[b.read_pos..end]
@@ -107,7 +111,7 @@ pub fun Buffer.take(b &mut Buffer, n Int) ![] mut T {
 --- Return a view into the backing slice of this buffer.
 
     Calls to `write` while the returned slice is life will
-    not be reflected. ---
+    not be reflected. The slice is valid until `compact()` or `close()`. ---
 pub fun Buffer.as_slice(b &Buffer) noescape []T {
     b.data[0..b.write_pos]
 }
@@ -128,9 +132,27 @@ pub fun Buffer.reserve(b &mut Buffer, n Int) ![]mut T {
     b.data[b.write_pos..b.write_pos + n]
 }
 
+--- Return the free space behind the data, which can be empty.
+
+    Use it like `reserve()`, but without growing the buffer. ---
+pub fun Buffer.spare(b &mut Buffer) []mut T {
+    b.data[b.write_pos..]
+}
+
+--- Move the unread data to the front, so that the space of what was read is free again.
+
+    A buffer that is written and read for a long time needs this, because it
+    grows otherwise. Every slice that came from the buffer before is invalid
+    afterwards. ---
+pub fun Buffer.compact(b &mut Buffer) void {
+    let n = b.data.set(b.data[b.read_pos..b.write_pos])
+    b.read_pos = 0
+    b.write_pos = n
+}
+
 --- Advance the length of the backing buffer by `n` number of bytes.
 
-    This is the counterpart to `reserve()`. 
+    This is the counterpart to `reserve()` and `spare()`. 
     Panics if `n` is larger than the underlying buffer. ---
 pub fun Buffer.advance(b &mut Buffer, n Int) void {
     if b.write_pos + n > b.data.len {

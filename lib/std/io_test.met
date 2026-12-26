@@ -168,6 +168,52 @@ fun main() !void {
         try test.eq([2, 3][..], try sut.take(5))
         try test.eq(0, sut.peek().len, "everything is taken")
     })
+    buffer_suite.test("spare returns the free space and never grows", fun() !void {
+        mut grower = mem.NoGrower<Int>()
+        mut initial = [4 of 0]
+        mut sut = io.Buffer.new(initial[..], &mut grower)
+        try sut.write([1][..])
+        let room = sut.spare()
+        try test.eq(3, room.len)
+        _ = room.set([2, 3][..])
+        try test.eq([1][..], sut.peek(), "nothing before advance")
+        sut.advance(2)
+        try test.eq([1, 2, 3][..], sut.peek())
+        sut.advance(1)
+        try test.eq(0, sut.spare().len, "the buffer is full")
+    })
+    buffer_suite.test("compact keeps the unread data and frees the rest", fun() !void {
+        mut grower = mem.NoGrower<Int>()
+        mut initial = [4 of 0]
+        mut sut = io.Buffer.new(initial[..], &mut grower)
+        try sut.write([1, 2, 3, 4][..])
+        _ = try sut.take(1)
+        sut.compact()
+        try test.eq([2, 3, 4][..], sut.peek(), "the old and the new place overlap")
+        try sut.write([5][..])
+        try test.eq([2, 3, 4, 5][..], sut.peek())
+    })
+    buffer_suite.test("compact without unread data empties the buffer", fun() !void {
+        mut grower = mem.NoGrower<Int>()
+        mut initial = [2 of 0]
+        mut sut = io.Buffer.new(initial[..], &mut grower)
+        sut.compact()
+        try test.eq(0, sut.peek().len, "a new buffer")
+        try sut.write([1, 2][..])
+        _ = try sut.take(2)
+        sut.compact()
+        try test.eq(0, sut.as_slice().len)
+        try test.eq(2, sut.spare().len)
+    })
+    buffer_suite.test("compact without read data changes nothing", fun() !void {
+        mut grower = mem.NoGrower<Int>()
+        mut initial = [4 of 0]
+        mut sut = io.Buffer.new(initial[..], &mut grower)
+        try sut.write([1, 2][..])
+        sut.compact()
+        try test.eq([1, 2][..], sut.peek())
+        try test.eq(2, sut.spare().len)
+    })
     buffer_suite.test("advance beyond the backing buffer panics", fun() !void {
         try test.panics(fun() !void {
             mut grower = mem.NoGrower<Int>()
