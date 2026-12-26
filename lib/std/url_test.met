@@ -1,0 +1,995 @@
+use std.io
+use std.test
+use std.url
+
+fun main() !void {
+    let @local = Arena()
+
+    let parse_suite = test.Suite.new("URL.parse", @local)
+    parse_suite.test("happy path", fun() !void {
+        let u = try url.URL.parse(b"https://user@example.com:8080/a/b?x=1#top")
+        try test.eq(Option(b"https"), u.scheme)
+        try test.eq(Option(b"user"), u.userinfo)
+        try test.eq(b"example.com", u.host)
+        try test.eq(Option(U16(8080)), u.port)
+        try test.eq(b"/a/b", u.path)
+        try test.eq(Option(b"x=1"), u.query)
+        try test.eq(Option(b"top"), u.fragment)
+    })
+    parse_suite.test("a relative reference has no scheme and no authority", fun() !void {
+        let u = try url.URL.parse(b"../a?b")
+        try test.ok(u.scheme.is_none())
+        try test.eq(b"", u.host)
+        try test.eq(b"../a", u.path)
+        try test.eq(Option(b"b"), u.query)
+    })
+    parse_suite.test("a missing part is None and an empty part is empty", fun() !void {
+        let without = try url.URL.parse(b"http://x/")
+        try test.ok(without.query.is_none())
+        try test.ok(without.fragment.is_none())
+        let empty = try url.URL.parse(b"http://x/?#")
+        try test.eq(Option(b""), empty.query)
+        try test.eq(Option(b""), empty.fragment)
+    })
+    parse_suite.test("a scheme with a path but no authority", fun() !void {
+        let u = try url.URL.parse(b"mailto:a@example.com")
+        try test.eq(Option(b"mailto"), u.scheme)
+        try test.eq(b"", u.host)
+        try test.eq(b"a@example.com", u.path)
+    })
+    parse_suite.test("a reference that starts with // has an authority", fun() !void {
+        let u = try url.URL.parse(b"//example.com/p")
+        try test.ok(u.scheme.is_none())
+        try test.eq(b"example.com", u.host)
+        try test.eq(b"/p", u.path)
+    })
+    parse_suite.test("the query and the fragment may hold / and ?", fun() !void {
+        let u = try url.URL.parse(b"/p?a/b?c#d/e?f")
+        try test.eq(Option(b"a/b?c"), u.query)
+        try test.eq(Option(b"d/e?f"), u.fragment)
+    })
+    parse_suite.test("a colon in front of the first slash needs a valid scheme", fun() !void {
+        try test.err(url.URL.parse(b"1http://x/"), url.ParseErr.invalid_scheme)
+        try test.err(url.URL.parse(b":x"), url.ParseErr.invalid_scheme)
+        try test.err(url.URL.parse(b"a b:x"), url.ParseErr.invalid_scheme)
+    })
+    parse_suite.test("a byte that its part does not allow is an error", fun() !void {
+        try test.err(url.URL.parse(b"/a b"), url.ParseErr.invalid_path, "space")
+        try test.err(url.URL.parse(b"/a\r\nX: y"), url.ParseErr.invalid_path, "CRLF injection")
+        try test.err(url.URL.parse(b"/a\x00"), url.ParseErr.invalid_path, "NUL")
+        try test.err(url.URL.parse(b"/\xc3\xa4"), url.ParseErr.invalid_path, "UTF-8")
+        try test.err(url.URL.parse(b"/a\\b"), url.ParseErr.invalid_path, "backslash")
+        try test.err(url.URL.parse(b"/?a b"), url.ParseErr.invalid_query)
+        try test.err(url.URL.parse(b"/#a#b"), url.ParseErr.invalid_fragment, "second #")
+    })
+    parse_suite.test("a path, a query and a fragment hold the bytes that browsers send without an escape", fun() !void {
+        -- RFC 3986 allows none of them, but a link that a browser follows has them.
+        let u = try url.URL.parse(b"http://x/a[1]|b?ids[]=1&q=a|b\\^`{}#c[1]|d\\^`{}")
+        try test.eq(b"/a[1]|b", u.path)
+        try test.eq(Option(b"ids[]=1&q=a|b\\^`{}"), u.query)
+        try test.eq(Option(b"c[1]|d\\^`{}"), u.fragment)
+    })
+    parse_suite.test("a path refuses the bytes that browsers escape there but not in a query", fun() !void {
+        try test.err(url.URL.parse(b"/a\\b?c\\d"), url.ParseErr.invalid_path, "backslash")
+        try test.err(url.URL.parse(b"/a^b?c^d"), url.ParseErr.invalid_path, "caret")
+        try test.err(url.URL.parse(b"/a`b?c`d"), url.ParseErr.invalid_path, "backtick")
+        try test.err(url.URL.parse(b"/a{b?c{d"), url.ParseErr.invalid_path, "opening brace")
+        try test.err(url.URL.parse(b"/a}b?c}d"), url.ParseErr.invalid_path, "closing brace")
+    })
+    parse_suite.test("bytes that browsers escape everywhere are an error", fun() !void {
+        try test.err(url.URL.parse(b"/a\"b"), url.ParseErr.invalid_path, "quote")
+        try test.err(url.URL.parse(b"/a<b"), url.ParseErr.invalid_path, "less than")
+        try test.err(url.URL.parse(b"/a>b"), url.ParseErr.invalid_path, "greater than")
+        try test.err(url.URL.parse(b"/?a\"b"), url.ParseErr.invalid_query, "quote")
+        try test.err(url.URL.parse(b"/?a<b"), url.ParseErr.invalid_query, "less than")
+        try test.err(url.URL.parse(b"/?a>b"), url.ParseErr.invalid_query, "greater than")
+        try test.err(url.URL.parse(b"/#a\"b"), url.ParseErr.invalid_fragment, "quote")
+        try test.err(url.URL.parse(b"/#a<b"), url.ParseErr.invalid_fragment, "less than")
+        try test.err(url.URL.parse(b"/#a>b"), url.ParseErr.invalid_fragment, "greater than")
+    })
+    parse_suite.test("the bytes that browsers send without an escape are still an error in the authority", fun() !void {
+        -- The host decides where a request goes, so it stays with RFC 3986.
+        try test.err(url.URL.parse(b"http://a|b/"), url.ParseErr.invalid_host, "vertical bar")
+        try test.err(url.URL.parse(b"http://a{b}/"), url.ParseErr.invalid_host, "braces")
+        try test.err(url.URL.parse(b"http://a[b]/"), url.ParseErr.invalid_host, "brackets around no address")
+        try test.err(url.URL.parse(b"http://a|b@x/"), url.ParseErr.invalid_userinfo, "vertical bar")
+        try test.err(url.URL.parse(b"http://a[b]@x/"), url.ParseErr.invalid_userinfo, "brackets")
+    })
+    parse_suite.test("a broken escape is an error", fun() !void {
+        try test.err(url.URL.parse(b"/a%4"), url.ParseErr.invalid_path, "one digit")
+        try test.err(url.URL.parse(b"/a%zz"), url.ParseErr.invalid_path, "no hex digits")
+        try test.err(url.URL.parse(b"/a%"), url.ParseErr.invalid_path, "no digits")
+    })
+    parse_suite.test("the examples of RFC 3986, 1.1.2", fun() !void {
+        let ftp = try url.URL.parse(b"ftp://ftp.is.co.za/rfc/rfc1808.txt")
+        try test.eq(Option(b"ftp"), ftp.scheme)
+        try test.eq(b"/rfc/rfc1808.txt", ftp.path)
+        let ldap = try url.URL.parse(b"ldap://[2001:db8::7]/c=GB?objectClass?one")
+        try test.eq(b"[2001:db8::7]", ldap.host)
+        try test.eq(b"/c=GB", ldap.path)
+        try test.eq(Option(b"objectClass?one"), ldap.query)
+        let news = try url.URL.parse(b"news:comp.infosystems.www.servers.unix")
+        try test.eq(b"comp.infosystems.www.servers.unix", news.path)
+        let tel = try url.URL.parse(b"tel:+1-816-555-1212")
+        try test.eq(b"+1-816-555-1212", tel.path)
+        let telnet = try url.URL.parse(b"telnet://192.0.2.16:80/")
+        try test.eq(b"192.0.2.16", telnet.host)
+        try test.eq(Option(U16(80)), telnet.port)
+        let urn = try url.URL.parse(b"urn:oasis:names:specification:docbook:dtd:xml:4.1.2")
+        try test.eq(Option(b"urn"), urn.scheme)
+        try test.eq(b"oasis:names:specification:docbook:dtd:xml:4.1.2", urn.path)
+    })
+    parse_suite.test("the relative references of RFC 3986, 5.4", fun() !void {
+        try test.eq(b"g", (try url.URL.parse(b"g")).path)
+        try test.eq(b"./g", (try url.URL.parse(b"./g")).path)
+        try test.eq(b"g/", (try url.URL.parse(b"g/")).path)
+        try test.eq(b"/g", (try url.URL.parse(b"/g")).path)
+        try test.eq(b";x", (try url.URL.parse(b";x")).path)
+        try test.eq(b"g;x=1/../y", (try url.URL.parse(b"g;x=1/../y")).path)
+        try test.eq(b"../../../g", (try url.URL.parse(b"../../../g")).path, "dot segments stay")
+        let query = try url.URL.parse(b"g?y/../x")
+        try test.eq(b"g", query.path)
+        try test.eq(Option(b"y/../x"), query.query)
+        let fragment = try url.URL.parse(b"g#s/../x")
+        try test.eq(b"g", fragment.path)
+        try test.eq(Option(b"s/../x"), fragment.fragment)
+    })
+    parse_suite.test("an empty reference and references that are only a query or a fragment", fun() !void {
+        let empty = try url.URL.parse(b"")
+        try test.eq(b"", empty.path)
+        try test.ok(empty.scheme.is_none())
+        try test.eq(b"", empty.host)
+        try test.ok(empty.query.is_none())
+        try test.ok(empty.fragment.is_none())
+        let query = try url.URL.parse(b"?a=b")
+        try test.eq(b"", query.path)
+        try test.eq(Option(b"a=b"), query.query)
+        let fragment = try url.URL.parse(b"#top")
+        try test.eq(b"", fragment.path)
+        try test.eq(Option(b"top"), fragment.fragment)
+    })
+    parse_suite.test("a URL without a path has an empty path", fun() !void {
+        let u = try url.URL.parse(b"http://example.com")
+        try test.eq(b"", u.path)
+        try test.eq(b"example.com", u.host)
+    })
+    parse_suite.test("a scheme with a query but no path", fun() !void {
+        let u = try url.URL.parse(b"magnet:?xt=urn:btih:c12f&dn")
+        try test.eq(Option(b"magnet"), u.scheme)
+        try test.eq(b"", u.path)
+        try test.eq(Option(b"xt=urn:btih:c12f&dn"), u.query)
+    })
+    parse_suite.test("an empty authority gives an empty host", fun() !void {
+        let file = try url.URL.parse(b"file:///C:/Baz.txt")
+        try test.eq(b"", file.host)
+        try test.eq(b"/C:/Baz.txt", file.path)
+        let slashes = try url.URL.parse(b"///path")
+        try test.eq(b"", slashes.host)
+        try test.eq(b"/path", slashes.path)
+    })
+    parse_suite.test("a URL without a host has an empty host, no userinfo and no port", fun() !void {
+        let one_slash = try url.URL.parse(b"http:/a")
+        try test.eq(b"", one_slash.host)
+        try test.ok(one_slash.userinfo.is_none())
+        try test.ok(one_slash.port.is_none())
+        let three_slashes = try url.URL.parse(b"http:///a")
+        try test.eq(b"", three_slashes.host)
+        try test.ok(three_slashes.userinfo.is_none())
+        try test.ok(three_slashes.port.is_none())
+        let path = try url.URL.parse(b"/a")
+        try test.eq(b"", path.host)
+        try test.ok(path.userinfo.is_none())
+        try test.ok(path.port.is_none())
+    })
+    parse_suite.test("one slash after the scheme starts a path, not an authority", fun() !void {
+        let u = try url.URL.parse(b"http:/example.com/a")
+        try test.eq(b"", u.host)
+        try test.eq(b"/example.com/a", u.path)
+    })
+    parse_suite.test("a path may hold // after the authority", fun() !void {
+        let u = try url.URL.parse(b"http://example.com//foo")
+        try test.eq(b"//foo", u.path)
+    })
+    parse_suite.test("? and # end the authority even without a path", fun() !void {
+        let query = try url.URL.parse(b"http://example.com?a=b")
+        try test.eq(b"example.com", query.host)
+        try test.eq(b"", query.path)
+        try test.eq(Option(b"a=b"), query.query)
+        let fragment = try url.URL.parse(b"http://example.com:80#top")
+        try test.eq(b"example.com", fragment.host)
+        try test.eq(Option(U16(80)), fragment.port)
+        try test.eq(Option(b"top"), fragment.fragment)
+    })
+    parse_suite.test("an @ after the authority does not move the host", fun() !void {
+        -- A check that sees one host and a client that connects to the other
+        -- is how a filter against internal addresses is bypassed.
+        let fragment = try url.URL.parse(b"http://good.com#@evil.com/")
+        try test.eq(b"good.com", fragment.host)
+        let query = try url.URL.parse(b"http://good.com?@evil.com/")
+        try test.eq(b"good.com", query.host)
+        let path = try url.URL.parse(b"http://good.com/@evil.com/")
+        try test.eq(b"good.com", path.host)
+    })
+    parse_suite.test("a backslash is never a slash", fun() !void {
+        -- Browsers read it as one, so the host would depend on the parser.
+        try test.err(url.URL.parse(b"http://good.com\\@evil.com/"), url.ParseErr.invalid_userinfo)
+        try test.err(url.URL.parse(b"http://evil.com\\.good.com/"), url.ParseErr.invalid_host)
+        try test.err(url.URL.parse(b"http:\\\\evil.com/"), url.ParseErr.invalid_path)
+        try test.err(url.URL.parse(b"/\\evil.com/"), url.ParseErr.invalid_path)
+    })
+    parse_suite.test("whitespace and control characters around the host are an error", fun() !void {
+        try test.err(url.URL.parse(b"http://1.1.1.1 &@2.2.2.2# @3.3.3.3/"), url.ParseErr.invalid_userinfo)
+        try test.err(url.URL.parse(b"http://1.1.1.1 &@2.2.2.2/"), url.ParseErr.invalid_userinfo)
+        try test.err(url.URL.parse(b"http:// example.com/"), url.ParseErr.invalid_host)
+        try test.err(url.URL.parse(b"http://127.0.0.1\r\nSLAVEOF evil.com 6379\r\n:6379/"), url.ParseErr.invalid_host, "CRLF injection")
+        try test.err(url.URL.parse(b"http://foo\x7f.com/"), url.ParseErr.invalid_host, "DEL")
+        try test.err(url.URL.parse(b"http://a\x00b/"), url.ParseErr.invalid_host, "NUL")
+        try test.err(url.URL.parse(b" http://example.com/"), url.ParseErr.invalid_scheme, "leading space")
+        try test.err(url.URL.parse(b"http://example.com/ "), url.ParseErr.invalid_path, "trailing space")
+        try test.err(url.URL.parse(b"http\r://example.com/"), url.ParseErr.invalid_scheme, "CR")
+        try test.err(url.URL.parse(b"\x7fhttp://example.com/"), url.ParseErr.invalid_scheme, "leading DEL")
+    })
+    parse_suite.test("a scheme is a letter, then letters, digits, +, - and .", fun() !void {
+        try test.eq(Option(b"MaIlTo"), (try url.URL.parse(b"MaIlTo:a")).scheme, "the case stays")
+        try test.eq(Option(b"a1+-."), (try url.URL.parse(b"a1+-.:x")).scheme)
+        try test.err(url.URL.parse(b"cache_object:foo"), url.ParseErr.invalid_scheme, "underscore")
+        try test.err(url.URL.parse(b"+a:x"), url.ParseErr.invalid_scheme, "leading +")
+        try test.err(url.URL.parse(b"h%74tp://x/"), url.ParseErr.invalid_scheme, "escape")
+        try test.err(url.URL.parse(b"ht\xc3\xa4p://x/"), url.ParseErr.invalid_scheme, "UTF-8")
+    })
+    parse_suite.test("a colon behind the first / ? or # does not make a scheme", fun() !void {
+        let path = try url.URL.parse(b"here/this:that")
+        try test.ok(path.scheme.is_none())
+        try test.eq(b"here/this:that", path.path)
+        let query = try url.URL.parse(b"/foo?query=http://bad")
+        try test.ok(query.scheme.is_none())
+        try test.eq(Option(b"query=http://bad"), query.query)
+        let fragment = try url.URL.parse(b"#a:b")
+        try test.ok(fragment.scheme.is_none())
+        try test.eq(Option(b"a:b"), fragment.fragment)
+    })
+    parse_suite.test("the parts stay as they were sent", fun() !void {
+        -- Decoding here would turn %2F into a separator.
+        let u = try url.URL.parse(b"HTTP://a%2f:b@EXAMPLE.com/a%2Fb/%2e%2e/c?q=a%26b#%23")
+        try test.eq(Option(b"a%2f:b"), u.userinfo)
+        try test.eq(b"EXAMPLE.com", u.host)
+        try test.eq(b"/a%2Fb/%2e%2e/c", u.path)
+        try test.eq(Option(b"q=a%26b"), u.query)
+        try test.eq(Option(b"%23"), u.fragment)
+    })
+    parse_suite.test("every byte that a path may hold, and no other", fun() !void {
+        let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/[]|"
+        for c in 0..256 {
+            let byte = c.to_u8_wrapping()
+            if byte == '?' or byte == '#' {
+                continue
+            }
+            let s = [U8('/'), byte]
+            try test.eq(allowed.contains([byte][..]), url.URL.parse(s[..]).is_ok())
+        }
+    })
+    parse_suite.test("every byte that a query and a fragment may hold, and no other", fun() !void {
+        let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/?[]|\\^`{}"
+        for c in 0..256 {
+            let byte = c.to_u8_wrapping()
+            let fragment = [U8('#'), byte]
+            try test.eq(allowed.contains([byte][..]), url.URL.parse(fragment[..]).is_ok(), "fragment")
+            if byte == '#' {
+                continue
+            }
+            let query = [U8('?'), byte]
+            try test.eq(allowed.contains([byte][..]), url.URL.parse(query[..]).is_ok(), "query")
+        }
+    })
+    parse_suite.test("a broken escape is an error in every part", fun() !void {
+        try test.err(url.URL.parse(b"http://a%4@x/"), url.ParseErr.invalid_userinfo)
+        try test.err(url.URL.parse(b"http://x%/"), url.ParseErr.invalid_host)
+        try test.err(url.URL.parse(b"/?a%g0"), url.ParseErr.invalid_query)
+        try test.err(url.URL.parse(b"/?100%"), url.ParseErr.invalid_query)
+        try test.err(url.URL.parse(b"/#%0"), url.ParseErr.invalid_fragment)
+        try test.err(url.URL.parse(b"/%4g"), url.ParseErr.invalid_path, "only the second digit")
+        try test.err(url.URL.parse(b"/%%20"), url.ParseErr.invalid_path, "% in front of an escape")
+    })
+    _ = parse_suite.run()
+
+    let authority_suite = test.Suite.new("Authority.parse", @local)
+    authority_suite.test("happy path", fun() !void {
+        let a = try url.Authority.parse(b"user:pw@example.com:8080")
+        try test.eq(Option(b"user:pw"), a.userinfo)
+        try test.eq(b"example.com", a.host)
+        try test.eq(Option(U16(8080)), a.port)
+    })
+    authority_suite.test("an empty port is None", fun() !void {
+        let a = try url.Authority.parse(b"example.com:")
+        try test.eq(b"example.com", a.host)
+        try test.ok(a.port.is_none())
+    })
+    authority_suite.test("a port must be digits up to 65535", fun() !void {
+        let a = try url.Authority.parse(b"x:65535")
+        try test.eq(Option(U16(65535)), a.port)
+        try test.err(url.Authority.parse(b"x:65536"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"x:-1"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"x:+80"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"x:99999999999999999999"), url.ParseErr.invalid_port, "overflow")
+    })
+    authority_suite.test("a second @ is an error", fun() !void {
+        -- Parsers that split at the last @ see the host "good.com".
+        try test.err(url.Authority.parse(b"evil.com@good.com@x"), url.ParseErr.invalid_host)
+    })
+    authority_suite.test("an IPv6 address keeps its brackets", fun() !void {
+        let a = try url.Authority.parse(b"[2001:db8::1]:80")
+        try test.eq(b"[2001:db8::1]", a.host)
+        try test.eq(Option(U16(80)), a.port)
+    })
+    authority_suite.test("valid IPv6 addresses", fun() !void {
+        _ = try url.Authority.parse(b"[::]")
+        _ = try url.Authority.parse(b"[::1]")
+        _ = try url.Authority.parse(b"[1::]")
+        _ = try url.Authority.parse(b"[1:2:3:4:5:6:7:8]")
+        _ = try url.Authority.parse(b"[1:2:3:4:5:6::8]")
+        _ = try url.Authority.parse(b"[::ffff:192.168.0.1]")
+        _ = try url.Authority.parse(b"[1:2:3:4:5:6:1.2.3.4]")
+        _ = try url.Authority.parse(b"[v1.x:y]")
+    })
+    authority_suite.test("invalid IPv6 addresses", fun() !void {
+        try test.err(url.Authority.parse(b"[::1"), url.ParseErr.invalid_host, "no ]")
+        try test.err(url.Authority.parse(b"[]"), url.ParseErr.invalid_host, "empty")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6:7:8:9]"), url.ParseErr.invalid_host, "9 groups")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6:7]"), url.ParseErr.invalid_host, "7 groups")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6:7::8]"), url.ParseErr.invalid_host, ":: for no group")
+        try test.err(url.Authority.parse(b"[1::2::3]"), url.ParseErr.invalid_host, "two ::")
+        try test.err(url.Authority.parse(b"[:::]"), url.ParseErr.invalid_host, ":::")
+        try test.err(url.Authority.parse(b"[1:]"), url.ParseErr.invalid_host, "trailing :")
+        try test.err(url.Authority.parse(b"[:1]"), url.ParseErr.invalid_host, "leading :")
+        try test.err(url.Authority.parse(b"[12345::]"), url.ParseErr.invalid_host, "5 digits")
+        try test.err(url.Authority.parse(b"[::1.2.3]"), url.ParseErr.invalid_host, "short IPv4")
+        try test.err(url.Authority.parse(b"[fe80::1%25eth0]"), url.ParseErr.invalid_host, "zone ID")
+        try test.err(url.Authority.parse(b"[::1]x"), url.ParseErr.invalid_host, "text after ]")
+    })
+    authority_suite.test("a host that ends in a number must be a whole IPv4 address", fun() !void {
+        let a = try url.Authority.parse(b"127.0.0.1")
+        try test.eq(b"127.0.0.1", a.host)
+        try test.err(url.Authority.parse(b"127.1"), url.ParseErr.invalid_host, "short form")
+        try test.err(url.Authority.parse(b"2130706433"), url.ParseErr.invalid_host, "one number")
+        try test.err(url.Authority.parse(b"0x7f.1"), url.ParseErr.invalid_host, "hex")
+        try test.err(url.Authority.parse(b"0177.0.0.1"), url.ParseErr.invalid_host, "octal")
+        try test.err(url.Authority.parse(b"256.0.0.1"), url.ParseErr.invalid_host, "above 255")
+        try test.err(url.Authority.parse(b"example.123"), url.ParseErr.invalid_host, "number as last label")
+        _ = try url.Authority.parse(b"123.example")
+    })
+    authority_suite.test("a host is at most 255 bytes with labels of at most 63", fun() !void {
+        let @local = Arena()
+        let label63 = @local.slice(63, U8('a'))
+        _ = try url.Authority.parse(label63)
+        let label64 = @local.slice(64, U8('a'))
+        try test.err(url.Authority.parse(label64), url.ParseErr.invalid_host)
+        mut host256 = @local.slice(256, U8('a'))
+        host256[50] = '.'
+        host256[100] = '.'
+        host256[150] = '.'
+        host256[200] = '.'
+        try test.err(url.Authority.parse(host256), url.ParseErr.invalid_host)
+        _ = try url.Authority.parse(host256[0..255])
+    })
+    authority_suite.test("an empty authority and its parts", fun() !void {
+        let empty = try url.Authority.parse(b"")
+        try test.eq(b"", empty.host)
+        try test.ok(empty.userinfo.is_none())
+        try test.ok(empty.port.is_none())
+        let userinfo = try url.Authority.parse(b"@example.com")
+        try test.eq(Option(b""), userinfo.userinfo, "an empty userinfo is there, not missing")
+        let port = try url.Authority.parse(b":80")
+        try test.eq(b"", port.host)
+        try test.eq(Option(U16(80)), port.port)
+    })
+    authority_suite.test("a userinfo may hold colons and escapes", fun() !void {
+        let a = try url.Authority.parse(b"a:b:c%40d@example.com")
+        try test.eq(Option(b"a:b:c%40d"), a.userinfo)
+        try test.eq(b"example.com", a.host)
+    })
+    authority_suite.test("a userinfo with other bytes outside RFC 3986 is an error", fun() !void {
+        try test.err(url.Authority.parse(b"user^:pw@x"), url.ParseErr.invalid_userinfo)
+        try test.err(url.Authority.parse(b"us er@x"), url.ParseErr.invalid_userinfo)
+        try test.err(url.Authority.parse(b"[::1]@x"), url.ParseErr.invalid_userinfo)
+        try test.err(url.Authority.parse(b"a\x00@x"), url.ParseErr.invalid_userinfo)
+        try test.err(url.Authority.parse(b"a/b@x"), url.ParseErr.invalid_userinfo)
+        try test.err(url.Authority.parse(b"a?b@x"), url.ParseErr.invalid_userinfo)
+    })
+    authority_suite.test("a port may have leading zeros", fun() !void {
+        try test.eq(Option(U16(80)), (try url.Authority.parse(b"x:00080")).port)
+        try test.eq(Option(U16(0)), (try url.Authority.parse(b"x:0")).port)
+    })
+    authority_suite.test("more malformed ports", fun() !void {
+        try test.err(url.Authority.parse(b"x:namedport"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"x:80a"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"x:80:"), url.ParseErr.invalid_port, "second colon")
+        try test.err(url.Authority.parse(b"127.0.0.1:11211:80"), url.ParseErr.invalid_port, "two ports")
+        try test.err(url.Authority.parse(b"x: 80"), url.ParseErr.invalid_port, "space")
+        try test.err(url.Authority.parse(b"x:80 "), url.ParseErr.invalid_port, "trailing space")
+        try test.err(url.Authority.parse(b"x:%38%30"), url.ParseErr.invalid_port, "escapes")
+        try test.err(url.Authority.parse(b"x:0x50"), url.ParseErr.invalid_port, "hex")
+        try test.err(url.Authority.parse(b"x:8_0"), url.ParseErr.invalid_port, "underscore")
+        try test.err(url.Authority.parse(b"x:\xd9\xa8\xd9\xa0"), url.ParseErr.invalid_port, "Arabic digits")
+        try test.err(url.Authority.parse(b"[::1]:namedport"), url.ParseErr.invalid_port, "after an IPv6 address")
+    })
+    authority_suite.test("more valid IPv6 addresses", fun() !void {
+        _ = try url.Authority.parse(b"[2001:0DB8:85a3:0000:0000:8a2e:0370:7334]:17000")
+        _ = try url.Authority.parse(b"[::2:3:4:5:6:7:8]")
+        _ = try url.Authority.parse(b"[1:2:3:4:5:6:7::]")
+        _ = try url.Authority.parse(b"[1::8]")
+        _ = try url.Authority.parse(b"[::1.2.3.4]")
+        _ = try url.Authority.parse(b"[1::1.2.3.4]")
+        _ = try url.Authority.parse(b"[::2:3:4:5:6:1.2.3.4]")
+        _ = try url.Authority.parse(b"[::ffff:c0a8:1]")
+        let empty_port = try url.Authority.parse(b"[::1]:")
+        try test.ok(empty_port.port.is_none())
+    })
+    authority_suite.test("more invalid IPv6 addresses", fun() !void {
+        try test.err(url.Authority.parse(b"["), url.ParseErr.invalid_host, "only [")
+        try test.err(url.Authority.parse(b"[:]"), url.ParseErr.invalid_host, "only :")
+        try test.err(url.Authority.parse(b"[1]"), url.ParseErr.invalid_host, "one group")
+        try test.err(url.Authority.parse(b"[[::1]]"), url.ParseErr.invalid_host, "two brackets")
+        try test.err(url.Authority.parse(b"[2001:db8:::1]"), url.ParseErr.invalid_host, ":::")
+        try test.err(url.Authority.parse(b"[:0:0::0:0:8]"), url.ParseErr.invalid_host, "leading : with ::")
+        try test.err(url.Authority.parse(b"[1::2:]"), url.ParseErr.invalid_host, "trailing : with ::")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6:7:8::]"), url.ParseErr.invalid_host, ":: after 8 groups")
+        try test.err(url.Authority.parse(b"[::1:2:3:4:5:6:7:8]"), url.ParseErr.invalid_host, ":: before 8 groups")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6:7:g]"), url.ParseErr.invalid_host, "no hex digit")
+        try test.err(url.Authority.parse(b"[-1:2:3:4:5:6:7:8]"), url.ParseErr.invalid_host, "minus")
+        try test.err(url.Authority.parse(b"[::1 ]"), url.ParseErr.invalid_host, "space")
+        try test.err(url.Authority.parse(b"[::1\x00]"), url.ParseErr.invalid_host, "NUL")
+        try test.err(url.Authority.parse(b"[%10::1]"), url.ParseErr.invalid_host, "escape")
+        try test.err(url.Authority.parse(b"[fe80::%31]"), url.ParseErr.invalid_host, "escape at the end")
+        try test.err(url.Authority.parse(b"[fe80::1%en0]"), url.ParseErr.invalid_host, "zone ID without an escape")
+        try test.err(url.Authority.parse(b"[example.com]"), url.ParseErr.invalid_host, "a name")
+        try test.err(url.Authority.parse(b"[2001:db8::example.com]"), url.ParseErr.invalid_host, "a name at the end")
+        try test.err(url.Authority.parse(b"[::1]%23"), url.ParseErr.invalid_host, "escape after ]")
+        try test.err(url.Authority.parse(b"example.com[::1]"), url.ParseErr.invalid_host, "text before [")
+    })
+    authority_suite.test("an IPv4 address inside an IPv6 address must be whole and at the end", fun() !void {
+        try test.err(url.Authority.parse(b"[192.168.0.1]"), url.ParseErr.invalid_host, "alone")
+        try test.err(url.Authority.parse(b"[192.0.2.1::]"), url.ParseErr.invalid_host, "at the start")
+        try test.err(url.Authority.parse(b"[::1.2.3.4:5]"), url.ParseErr.invalid_host, "in the middle")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6:7:1.2.3.4]"), url.ParseErr.invalid_host, "7 groups")
+        try test.err(url.Authority.parse(b"[1:2:3:4:5:6::1.2.3.4]"), url.ParseErr.invalid_host, ":: for no group")
+        try test.err(url.Authority.parse(b"[::1.2.3.4.5]"), url.ParseErr.invalid_host, "5 parts")
+        try test.err(url.Authority.parse(b"[::1.2.3.]"), url.ParseErr.invalid_host, "empty part")
+        try test.err(url.Authority.parse(b"[::.1.2.3]"), url.ParseErr.invalid_host, "leading dot")
+        try test.err(url.Authority.parse(b"[::ffff:127.0.0.4000]"), url.ParseErr.invalid_host, "above 255")
+        try test.err(url.Authority.parse(b"[::192.0.02.1]"), url.ParseErr.invalid_host, "leading zero")
+        try test.err(url.Authority.parse(b"[::ffff:0xC0.0xa8.0x0.0x1]"), url.ParseErr.invalid_host, "hex")
+    })
+    authority_suite.test("an IPv6 address needs its brackets", fun() !void {
+        try test.err(url.Authority.parse(b"::1"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"fe80::1]"), url.ParseErr.invalid_port)
+        try test.err(url.Authority.parse(b"a:2:3:4:5:6:7:8"), url.ParseErr.invalid_port)
+    })
+    authority_suite.test("an address of a future version is v, hex digits, a dot and text", fun() !void {
+        _ = try url.Authority.parse(b"[vF.a:b]")
+        _ = try url.Authority.parse(b"[V1a.!$&'()*+,;=]")
+        try test.err(url.Authority.parse(b"[v]"), url.ParseErr.invalid_host)
+        try test.err(url.Authority.parse(b"[v1]"), url.ParseErr.invalid_host, "no dot")
+        try test.err(url.Authority.parse(b"[v.x]"), url.ParseErr.invalid_host, "no version")
+        try test.err(url.Authority.parse(b"[v1.]"), url.ParseErr.invalid_host, "no text")
+        try test.err(url.Authority.parse(b"[vg.x]"), url.ParseErr.invalid_host, "no hex digit")
+        try test.err(url.Authority.parse(b"[v1.a%41]"), url.ParseErr.invalid_host, "escape")
+        try test.err(url.Authority.parse(b"[v1.a/b]"), url.ParseErr.invalid_host, "slash")
+    })
+    authority_suite.test("more ways to write an IPv4 address that some resolvers accept", fun() !void {
+        try test.err(url.Authority.parse(b"0"), url.ParseErr.invalid_host, "0 means this machine on Linux")
+        try test.err(url.Authority.parse(b"127.0.1"), url.ParseErr.invalid_host, "three parts")
+        try test.err(url.Authority.parse(b"0x7f000001"), url.ParseErr.invalid_host, "one hex number")
+        try test.err(url.Authority.parse(b"0X7F.0.0.1"), url.ParseErr.invalid_host, "hex in the first part")
+        try test.err(url.Authority.parse(b"127.0.0.0x1"), url.ParseErr.invalid_host, "hex in the last part")
+        try test.err(url.Authority.parse(b"foo.0x"), url.ParseErr.invalid_host, "0x without digits")
+        try test.err(url.Authority.parse(b"foo.0X1"), url.ParseErr.invalid_host, "0X in the last part")
+        try test.err(url.Authority.parse(b"017700000001"), url.ParseErr.invalid_host, "one octal number")
+        try test.err(url.Authority.parse(b"1.2.3.08"), url.ParseErr.invalid_host, "leading zero in the last part")
+        try test.err(url.Authority.parse(b"1.2.3.4.5"), url.ParseErr.invalid_host, "five parts")
+        try test.err(url.Authority.parse(b"1.2..4"), url.ParseErr.invalid_host, "empty part")
+        try test.err(url.Authority.parse(b".1.2.3.4"), url.ParseErr.invalid_host, "leading dot")
+        try test.err(url.Authority.parse(b"1.2.3.4."), url.ParseErr.invalid_host, "trailing dot")
+        try test.err(url.Authority.parse(b"19a.168.0.1"), url.ParseErr.invalid_host, "letter in the first part")
+        try test.err(url.Authority.parse(b"foo.1.2.3.4"), url.ParseErr.invalid_host, "name in front")
+        try test.err(url.Authority.parse(b"99999999999999999999.1"), url.ParseErr.invalid_host, "overflow")
+    })
+    authority_suite.test("names that only look a little like an address are fine", fun() !void {
+        _ = try url.Authority.parse(b"0x7f.example")
+        _ = try url.Authority.parse(b"1.2.3.4.example.com")
+        _ = try url.Authority.parse(b"1.2.3.4a")
+        _ = try url.Authority.parse(b"3com")
+        _ = try url.Authority.parse(b"0.0.0.0")
+        _ = try url.Authority.parse(b"255.255.255.255")
+    })
+    authority_suite.test("a host keeps its case, underscores and a trailing dot", fun() !void {
+        try test.eq(b"FOO.Com", (try url.Authority.parse(b"FOO.Com")).host)
+        try test.eq(b"home_0.example.com", (try url.Authority.parse(b"home_0.example.com:443")).host)
+        try test.eq(b"example.com.", (try url.Authority.parse(b"example.com.")).host)
+        try test.eq(b"xn--mnchen-3ya.de", (try url.Authority.parse(b"xn--mnchen-3ya.de")).host)
+    })
+    authority_suite.test("every byte that a host may hold, and no other", fun() !void {
+        let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;="
+        for c in 0..256 {
+            let byte = c.to_u8_wrapping()
+            if byte == ':' or byte == '@' {
+                continue
+            }
+            let s = [U8('a'), byte, U8('a')]
+            try test.eq(allowed.contains([byte][..]), url.Authority.parse(s[..]).is_ok())
+        }
+    })
+    authority_suite.test("a host allows escapes for UTF-8 but not for ASCII", fun() !void {
+        -- An escaped ASCII byte is never needed. It only hides something, like
+        -- an address from a filter, or a / from the next parser.
+        let a = try url.Authority.parse(b"m%C3%BCnchen.de")
+        try test.eq(b"m%C3%BCnchen.de", a.host)
+        try test.err(url.Authority.parse(b"192.168.0.%31"), url.ParseErr.invalid_host, "digit")
+        try test.err(url.Authority.parse(b"%31%32%37.0.0.1"), url.ParseErr.invalid_host, "address")
+        try test.err(url.Authority.parse(b"ex%41mple.com"), url.ParseErr.invalid_host, "letter")
+        try test.err(url.Authority.parse(b"evil.com%2F.good.com"), url.ParseErr.invalid_host, "slash")
+        try test.err(url.Authority.parse(b"evil.com%40good.com"), url.ParseErr.invalid_host, "@")
+        try test.err(url.Authority.parse(b"evil.com%00.good.com"), url.ParseErr.invalid_host, "NUL")
+        try test.err(url.Authority.parse(b"x%0d%0aHost: y"), url.ParseErr.invalid_host, "CRLF")
+        try test.err(url.Authority.parse(b"x%7f"), url.ParseErr.invalid_host, "DEL")
+    })
+    authority_suite.test("a host allows no other bytes outside RFC 3986", fun() !void {
+        try test.err(url.Authority.parse(b"exa mple.com"), url.ParseErr.invalid_host)
+        try test.err(url.Authority.parse(b"example.com\r\n"), url.ParseErr.invalid_host)
+        try test.err(url.Authority.parse(b"exa/mple.com"), url.ParseErr.invalid_host)
+    })
+    _ = authority_suite.run()
+
+    let request_uri_suite = test.Suite.new("URL.parse_request_uri", @local)
+    request_uri_suite.test("a path with a query", fun() !void {
+        let u = try url.URL.parse_request_uri(b"/a/b?x=1")
+        try test.ok(u.scheme.is_none())
+        try test.eq(b"/a/b", u.path)
+        try test.eq(Option(b"x=1"), u.query)
+    })
+    request_uri_suite.test("a path that starts with // stays a path", fun() !void {
+        let u = try url.URL.parse_request_uri(b"//evil.com/a")
+        try test.eq(b"", u.host)
+        try test.eq(b"//evil.com/a", u.path)
+    })
+    request_uri_suite.test("a whole URL", fun() !void {
+        let u = try url.URL.parse_request_uri(b"http://example.com/a")
+        try test.eq(Option(b"http"), u.scheme)
+        try test.eq(b"/a", u.path)
+    })
+    request_uri_suite.test("a fragment is an error", fun() !void {
+        try test.err(url.URL.parse_request_uri(b"/a#b"), url.ParseErr.invalid_fragment)
+        try test.err(url.URL.parse_request_uri(b"http://x/a#b"), url.ParseErr.invalid_fragment)
+    })
+    request_uri_suite.test("a relative reference is an error", fun() !void {
+        try test.err(url.URL.parse_request_uri(b"a/b"), url.ParseErr.invalid_scheme)
+        try test.err(url.URL.parse_request_uri(b""), url.ParseErr.invalid_scheme)
+    })
+    request_uri_suite.test("more paths that start with //", fun() !void {
+        let u = try url.URL.parse_request_uri(b"//user@host:99/is/actually/a/path?q=//x")
+        try test.eq(b"", u.host)
+        try test.eq(b"//user@host:99/is/actually/a/path", u.path)
+        try test.eq(Option(b"q=//x"), u.query)
+        let slashes = try url.URL.parse_request_uri(b"///")
+        try test.eq(b"///", slashes.path)
+    })
+    request_uri_suite.test("a path may hold colons and a URL in its query", fun() !void {
+        let u = try url.URL.parse_request_uri(b"/a:b?next=https://x/?y")
+        try test.ok(u.scheme.is_none())
+        try test.eq(b"/a:b", u.path)
+        try test.eq(Option(b"next=https://x/?y"), u.query)
+    })
+    request_uri_suite.test("an empty query is there, not missing", fun() !void {
+        try test.eq(Option(b""), (try url.URL.parse_request_uri(b"/?")).query)
+        try test.ok((try url.URL.parse_request_uri(b"/")).query.is_none())
+    })
+    request_uri_suite.test("dot segments and escapes reach the caller", fun() !void {
+        let u = try url.URL.parse_request_uri(b"/../a/./%2e%2e/%2F")
+        try test.eq(b"/../a/./%2e%2e/%2F", u.path)
+    })
+    request_uri_suite.test("other relative references are errors too", fun() !void {
+        try test.err(url.URL.parse_request_uri(b"../../../../etc/passwd"), url.ParseErr.invalid_scheme)
+        try test.err(url.URL.parse_request_uri(b"?a=b"), url.ParseErr.invalid_scheme)
+        try test.err(url.URL.parse_request_uri(b"#a"), url.ParseErr.invalid_scheme)
+        try test.err(url.URL.parse_request_uri(b" http://example.com"), url.ParseErr.invalid_scheme)
+    })
+    request_uri_suite.test("a byte that its part does not allow is an error", fun() !void {
+        try test.err(url.URL.parse_request_uri(b"/a b"), url.ParseErr.invalid_path, "space")
+        try test.err(url.URL.parse_request_uri(b"/a\tb"), url.ParseErr.invalid_path, "tab")
+        try test.err(url.URL.parse_request_uri(b"/a\x00b"), url.ParseErr.invalid_path, "NUL")
+        try test.err(url.URL.parse_request_uri(b"/a\r\nHost: evil.com"), url.ParseErr.invalid_path, "CRLF")
+        try test.err(url.URL.parse_request_uri(b"/\xff"), url.ParseErr.invalid_path, "above 127")
+        try test.err(url.URL.parse_request_uri(b"/a%zz"), url.ParseErr.invalid_path, "broken escape")
+        try test.err(url.URL.parse_request_uri(b"/a?b=\x01"), url.ParseErr.invalid_query, "control character")
+        try test.err(url.URL.parse_request_uri(b"/a?q=<"), url.ParseErr.invalid_query, "less than")
+        try test.err(url.URL.parse_request_uri(b"/a{b}"), url.ParseErr.invalid_path, "braces in a path")
+        try test.err(url.URL.parse_request_uri(b"/a\\b"), url.ParseErr.invalid_path, "backslash in a path")
+    })
+    request_uri_suite.test("a target holds the bytes that browsers send without an escape", fun() !void {
+        -- A form field named ids[] and a | in a search arrive like this.
+        let u = try url.URL.parse_request_uri(b"/a[1]|b?ids[]=1&q=a|b\\^`{}")
+        try test.eq(b"/a[1]|b", u.path)
+        try test.eq(Option(b"ids[]=1&q=a|b\\^`{}"), u.query)
+        let whole = try url.URL.parse_request_uri(b"http://x/a[1]|b?ids[]=1&q=a|b\\^`{}")
+        try test.eq(b"/a[1]|b", whole.path)
+        try test.eq(Option(b"ids[]=1&q=a|b\\^`{}"), whole.query)
+    })
+    _ = request_uri_suite.run()
+
+    let query_suite = test.Suite.new("Query", @local)
+    query_suite.test("happy path", fun() !void {
+        let s = b"a=1&b=x+y%21"
+        mut out = [12 of U8(0)]
+        mut params = [4 of url.Param(b"", b"")]
+        let q = try url.Query.parse(s, out[..], params[..])
+        try test.eq(2, q.params.len)
+        try test.eq(Option(b"1"), q.get(b"a"))
+        try test.eq(Option(b"x y!"), q.get(b"b"))
+        try test.ok(q.get(b"c").is_none())
+    })
+    query_suite.test("a repeated name keeps every value in order", fun() !void {
+        let s = b"a=1&b=2&a=3"
+        mut out = [11 of U8(0)]
+        mut params = [4 of url.Param(b"", b"")]
+        let q = try url.Query.parse(s, out[..], params[..])
+        try test.eq(Option(b"1"), q.get(b"a"))
+        mut all = q.get_all(b"a")
+        try test.eq(Option(b"1"), all.next())
+        try test.eq(Option(b"3"), all.next())
+        try test.ok(all.next().is_none())
+    })
+    query_suite.test("names are case-sensitive", fun() !void {
+        let s = b"id=1"
+        mut out = [4 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(s, out[..], params[..])
+        try test.ok(q.has(b"id"))
+        try test.not_ok(q.has(b"ID"))
+    })
+    query_suite.test("a pair without = has an empty value and empty pairs are skipped", fun() !void {
+        let s = b"&a&&b=&"
+        mut out = [7 of U8(0)]
+        mut params = [2 of url.Param(b"", b"")]
+        let q = try url.Query.parse(s, out[..], params[..])
+        try test.eq(2, q.params.len)
+        try test.eq(Option(b""), q.get(b"a"))
+        try test.eq(Option(b""), q.get(b"b"))
+    })
+    query_suite.test("only the first = splits a pair", fun() !void {
+        let s = b"a=b=c"
+        mut out = [5 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(s, out[..], params[..])
+        try test.eq(Option(b"b=c"), q.get(b"a"))
+    })
+    query_suite.test("escaped & and = do not split", fun() !void {
+        let s = b"a%26b=c%3Dd"
+        mut out = [11 of U8(0)]
+        mut params = [2 of url.Param(b"", b"")]
+        let q = try url.Query.parse(s, out[..], params[..])
+        try test.eq(1, q.params.len)
+        try test.eq(Option(b"c=d"), q.get(b"a&b"))
+    })
+    query_suite.test("more pairs than params has room for are an error", fun() !void {
+        let s = b"a=1&b=2&c=3"
+        mut out = [11 of U8(0)]
+        mut params = [2 of url.Param(b"", b"")]
+        try test.err(url.Query.parse(s, out[..], params[..]), url.ParseErr.too_many_params)
+    })
+    query_suite.test("a broken escape is an error", fun() !void {
+        let s = b"a=%4"
+        mut out = [4 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        try test.err(url.Query.parse(s, out[..], params[..]), url.DecodeErr.invalid_sequence)
+    })
+    query_suite.test("an empty query has no pairs", fun() !void {
+        mut out = [1 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        try test.eq(0, (try url.Query.parse(b"", out[..], params[..])).params.len)
+        try test.eq(0, (try url.Query.parse(b"&", out[..], params[..])).params.len)
+    })
+    query_suite.test("a query without a pair needs no room", fun() !void {
+        mut out = [2 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"&&", out[..], params[0..0])
+        try test.eq(0, q.params.len)
+        try test.err(url.Query.parse(b"&a", out[..], params[0..0]), url.ParseErr.too_many_params)
+    })
+    query_suite.test("exactly as many pairs as params has room for are fine", fun() !void {
+        mut out = [8 of U8(0)]
+        mut params = [2 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a=1&b=2&", out[..], params[..])
+        try test.eq(2, q.params.len, "the empty pair at the end needs no room")
+    })
+    query_suite.test("a name may be empty", fun() !void {
+        mut out = [4 of U8(0)]
+        mut params = [2 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"=b&=", out[..], params[..])
+        try test.eq(2, q.params.len)
+        try test.eq(Option(b"b"), q.get(b""))
+    })
+    query_suite.test("a = at the start of a value belongs to the value", fun() !void {
+        mut out = [4 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a==a", out[..], params[..])
+        try test.eq(Option(b"=a"), q.get(b"a"))
+    })
+    query_suite.test("names are decoded too", fun() !void {
+        mut out = [13 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"%61+%4d%4D=x", out[..], params[..])
+        try test.eq(Option(b"x"), q.get(b"a MM"))
+    })
+    query_suite.test("a semicolon does not split", fun() !void {
+        -- Proxies and servers disagreed about it, which let an attacker hide a
+        -- parameter from a cache.
+        mut out = [16 of U8(0)]
+        mut params = [3 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a=1;b=2&c;d=3", out[..], params[..])
+        try test.eq(2, q.params.len)
+        try test.eq(Option(b"1;b=2"), q.get(b"a"))
+        try test.eq(Option(b"3"), q.get(b"c;d"))
+        try test.not_ok(q.has(b"b"))
+    })
+    query_suite.test("any byte can come out of an escape", fun() !void {
+        mut out = [24 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a=%00%0d%0A%ff%C2x%EF%BB", out[..], params[..])
+        try test.eq(Option(b"\x00\r\n\xff\xc2x\xef\xbb"), q.get(b"a"))
+    })
+    query_suite.test("an escape is decoded once", fun() !void {
+        mut out = [8 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a=%2541", out[..], params[..])
+        try test.eq(Option(b"%41"), q.get(b"a"))
+    })
+    query_suite.test("+ is a space and %2B is a plus", fun() !void {
+        mut out = [9 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a=+%2B%20", out[..], params[..])
+        try test.eq(Option(b" + "), q.get(b"a"))
+    })
+    query_suite.test("bytes that need no escape may also come without one", fun() !void {
+        mut out = [16 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"\xc3\xa4=<\xc3\xb6>", out[..], params[..])
+        try test.eq(Option(b"<\xc3\xb6>"), q.get(b"\xc3\xa4"))
+    })
+    query_suite.test("an escape does not reach into the next pair", fun() !void {
+        mut out = [16 of U8(0)]
+        mut params = [2 of url.Param(b"", b"")]
+        try test.err(url.Query.parse(b"a=%4&1=b", out[..], params[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.Query.parse(b"a%4=1", out[..], params[..]), url.DecodeErr.invalid_sequence)
+    })
+    query_suite.test("more broken escapes", fun() !void {
+        mut out = [8 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        try test.err(url.Query.parse(b"%", out[..], params[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.Query.parse(b"%a=a", out[..], params[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.Query.parse(b"b=%2sf", out[..], params[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.Query.parse(b"b=%%2a", out[..], params[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.Query.parse(b"b=%+1", out[..], params[..]), url.DecodeErr.invalid_sequence, "plus as a digit")
+        try test.err(url.Query.parse(b"b=%-1", out[..], params[..]), url.DecodeErr.invalid_sequence, "minus as a digit")
+        try test.err(url.Query.parse(b"b=% 1", out[..], params[..]), url.DecodeErr.invalid_sequence, "space as a digit")
+        try test.err(url.Query.parse(b"b=%1_", out[..], params[..]), url.DecodeErr.invalid_sequence, "underscore as a digit")
+    })
+    query_suite.test("get returns the first value even if it is empty", fun() !void {
+        -- The answer to a repeated name must always be the same one, or a
+        -- check looks at one value and the code behind it uses the other.
+        mut out = [16 of U8(0)]
+        mut params = [3 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a&a=1&a=2", out[..], params[..])
+        try test.eq(Option(b""), q.get(b"a"))
+    })
+    query_suite.test("get_all of a missing name gives nothing", fun() !void {
+        mut out = [3 of U8(0)]
+        mut params = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"a=1", out[..], params[..])
+        mut all = q.get_all(b"b")
+        try test.ok(all.next().is_none())
+        try test.ok(all.next().is_none(), "and stays that way")
+    })
+    query_suite.test("encode_query of no pairs writes nothing", fun() !void {
+        let params = [url.Param(b"a", b"b")]
+        mut out = [4 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[0..0], &mut w)
+        try test.eq(0, w.result().len)
+    })
+    query_suite.test("encode_query writes the = of an empty value", fun() !void {
+        let params = [url.Param(b"a", b""), url.Param(b"", b"b")]
+        mut out = [8 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[..], &mut w)
+        try test.eq(b"a=&=b", w.result())
+    })
+    query_suite.test("encode_query leaves no byte that could break out of a query", fun() !void {
+        let params = [url.Param(b"a", b" ?&=#+%!<>\"{}|\\^[]`\xe2\x98\xba\t:/@$'()*,;\r\n")]
+        mut out = [128 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[..], &mut w)
+        try test.eq(b"a=+%3F%26%3D%23%2B%25%21%3C%3E%22%7B%7D%7C%5C%5E%5B%5D%60%E2%98%BA%09%3A%2F%40%24%27%28%29%2A%2C%3B%0D%0A", w.result())
+    })
+    query_suite.test("encode_query leaves letters, digits and -._~ alone", fun() !void {
+        let params = [url.Param(b"AZaz09", b"-._~")]
+        mut out = [16 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[..], &mut w)
+        try test.eq(b"AZaz09=-._~", w.result())
+    })
+    query_suite.test("the error of the writer comes through", fun() !void {
+        let params = [url.Param(b"a", b"b")]
+        mut out = [2 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try test.err(url.encode_query(params[..], &mut w), io.IOErr.no_space)
+    })
+    query_suite.test("every byte survives encode_query and Query.parse", fun() !void {
+        let @local = Arena()
+        mut value = @local.slice(256, U8(0))
+        for i in 0..256 {
+            value[i] = i.to_u8_wrapping()
+        }
+        let params = [url.Param(value, value)]
+        mut out = @local.slice(2000, U8(0))
+        mut w = io.SliceWriter.new(out)
+        try url.encode_query(params[..], &mut w)
+        mut decoded = @local.slice(2000, U8(0))
+        mut parsed = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(w.result(), decoded, parsed[..])
+        let got = try q.get(value).or_err(test.AssertErr.not_found)
+        let want []U8 = value
+        try test.eq(want, got)
+    })
+    query_suite.test("encode_query escapes everything that would change the meaning", fun() !void {
+        let params = [url.Param(b"a b", b"x&y=z"), url.Param(b"%", b"+")]
+        mut out = [64 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[..], &mut w)
+        try test.eq(b"a+b=x%26y%3Dz&%25=%2B", w.result())
+    })
+    query_suite.test("encode_query writes long values completely", fun() !void {
+        let @local = Arena()
+        let value = @local.slice(100, U8(' '))
+        let params = [url.Param(b"a", value)]
+        mut out = [200 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[..], &mut w)
+        try test.eq(102, w.result().len)
+        try test.eq(U8('+'), w.result()[101])
+    })
+    query_suite.test("what encode_query writes, Query.parse reads back", fun() !void {
+        let params = [url.Param(b"k\xff", b"\x00 &=%+")]
+        mut out = [64 of U8(0)]
+        mut w = io.SliceWriter.new(out[..])
+        try url.encode_query(params[..], &mut w)
+        mut decoded = [64 of U8(0)]
+        mut parsed = [1 of url.Param(b"", b"")]
+        let q = try url.Query.parse(w.result(), decoded[..], parsed[..])
+        try test.eq(Option(b"\x00 &=%+"), q.get(b"k\xff"))
+    })
+    query_suite.test("names and values that do not fit into out are an error", fun() !void {
+        -- The length of a query comes from the network, so a short `out` must
+        -- not panic.
+        mut out = [3 of U8(0)]
+        mut params = [4 of url.Param(b"", b"")]
+        try test.err(url.Query.parse(b"ab=cd", out[..], params[..]), url.DecodeErr.invalid_size, "the value")
+        try test.err(url.Query.parse(b"abcd", out[..], params[..]), url.DecodeErr.invalid_size, "the name")
+        try test.err(url.Query.parse(b"a=b&c=d", out[..], params[..]), url.DecodeErr.invalid_size, "the second pair")
+        try test.err(url.Query.parse(b"a", out[0..0], params[..]), url.DecodeErr.invalid_size, "no room at all")
+    })
+    query_suite.test("out only needs room for the decoded names and values", fun() !void {
+        mut out = [4 of U8(0)]
+        mut params = [4 of url.Param(b"", b"")]
+        let q = try url.Query.parse(b"%61=%62&c=d&&", out[..], params[..])
+        try test.eq(Option(b"b"), q.get(b"a"))
+        try test.eq(Option(b"d"), q.get(b"c"))
+        let empty = try url.Query.parse(b"&=&", out[0..0], params[..])
+        try test.eq(Option(b""), empty.get(b""), "an empty name and value need no room")
+    })
+    query_suite.test("Query.parse with an out that overlaps panics", fun() !void {
+        try test.panics(fun() !void {
+            mut data = [8 of U8('a')]
+            mut params = [4 of url.Param(b"", b"")]
+            _ = try url.Query.parse(data[0..4], data[2..], params[..])
+        }, "Query.parse: out overlaps s")
+    })
+    _ = query_suite.run()
+
+    let percent_suite = test.Suite.new("percent", @local)
+    percent_suite.test("percent_decode turns escapes into bytes and leaves + alone", fun() !void {
+        mut out = [8 of U8(0)]
+        try test.eq(b"A+/", try url.percent_decode(b"%41+%2f", out[..]))
+    })
+    percent_suite.test("percent_decode refuses broken escapes", fun() !void {
+        mut out = [8 of U8(0)]
+        try test.err(url.percent_decode(b"%4", out[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.percent_decode(b"%G1", out[..]), url.DecodeErr.invalid_sequence)
+    })
+    percent_suite.test("percent_encode escapes everything but unreserved bytes", fun() !void {
+        mut out = [24 of U8(0)]
+        try test.eq(b"a%20b%2F~%FF", url.percent_encode(b"a b/~\xff", out[..]))
+    })
+    percent_suite.test("percent_decode of input without escapes", fun() !void {
+        mut out = [8 of U8(0)]
+        try test.eq(b"", try url.percent_decode(b"", out[..]))
+        try test.eq(b"abc", try url.percent_decode(b"abc", out[..]))
+    })
+    percent_suite.test("percent_decode takes hex digits of any case", fun() !void {
+        mut out = [8 of U8(0)]
+        try test.eq(b"JoJo", try url.percent_decode(b"%4a%6F%4A%6f", out[..]))
+    })
+    percent_suite.test("percent_decode decodes once and gives every byte", fun() !void {
+        mut out = [16 of U8(0)]
+        try test.eq(b"%41", try url.percent_decode(b"%2541", out[..]))
+        try test.eq(b"\x00/\xff", try url.percent_decode(b"%00%2F%fF", out[..]))
+    })
+    percent_suite.test("percent_decode works in place", fun() !void {
+        mut buf = [9 of U8(0)]
+        _ = buf[..].set(b"a%20b%21c")
+        try test.eq(b"a b!c", try url.percent_decode(buf[..], buf[..]))
+    })
+    percent_suite.test("percent_decode refuses more broken escapes", fun() !void {
+        mut out = [16 of U8(0)]
+        try test.err(url.percent_decode(b"%", out[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.percent_decode(b"123%45%6", out[..]), url.DecodeErr.invalid_sequence, "the last one is cut")
+        try test.err(url.percent_decode(b"%zzzzz", out[..]), url.DecodeErr.invalid_sequence)
+        try test.err(url.percent_decode(b"%+1", out[..]), url.DecodeErr.invalid_sequence, "plus as a digit")
+        try test.err(url.percent_decode(b"%-1", out[..]), url.DecodeErr.invalid_sequence, "minus as a digit")
+        try test.err(url.percent_decode(b"%1 ", out[..]), url.DecodeErr.invalid_sequence, "space as a digit")
+        try test.err(url.percent_decode(b"%%41", out[..]), url.DecodeErr.invalid_sequence, "% as a digit")
+        try test.err(url.percent_decode(b"%u0041", out[..]), url.DecodeErr.invalid_sequence, "the escape of old IIS")
+    })
+    percent_suite.test("percent_encode escapes delimiters, controls and UTF-8", fun() !void {
+        mut out = [64 of U8(0)]
+        try test.eq(b"", url.percent_encode(b"", out[..]))
+        try test.eq(b"%25%2B%3F%23%26%3D", url.percent_encode(b"%+?#&=", out[..]))
+        try test.eq(b"%00%0D%0A%7F", url.percent_encode(b"\x00\r\n\x7f", out[..]))
+        try test.eq(b"%E2%98%BA", url.percent_encode(b"\xe2\x98\xba", out[..]))
+    })
+    percent_suite.test("percent_encode leaves every unreserved byte and no other alone", fun() !void {
+        let unreserved = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"
+        mut out = [3 of U8(0)]
+        for c in 0..256 {
+            let byte = [c.to_u8_wrapping()]
+            let encoded = url.percent_encode(byte[..], out[..])
+            try test.eq(unreserved.contains(byte[..]), encoded.len == 1)
+        }
+    })
+    percent_suite.test("every byte survives percent_encode and percent_decode", fun() !void {
+        let @local = Arena()
+        mut s = @local.slice(256, U8(0))
+        for i in 0..256 {
+            s[i] = i.to_u8_wrapping()
+        }
+        let encoded = url.percent_encode(s, @local.slice(768, U8(0)))
+        let decoded = try url.percent_decode(encoded, @local.slice(768, U8(0)))
+        let want []U8 = s
+        try test.eq(want, decoded)
+    })
+    percent_suite.test("percent_decode with a result that does not fit into out is an error", fun() !void {
+        -- The input often comes from the network, so a short `out` must not
+        -- panic.
+        mut out = [2 of U8(0)]
+        try test.err(url.percent_decode(b"abc", out[..]), url.DecodeErr.invalid_size)
+        try test.err(url.percent_decode(b"%41%42%43", out[..]), url.DecodeErr.invalid_size)
+        try test.err(url.percent_decode(b"a", out[0..0]), url.DecodeErr.invalid_size)
+        try test.eq(b"AB", try url.percent_decode(b"%41%42", out[..]), "the result fits, the input is longer")
+        try test.eq(b"", try url.percent_decode(b"", out[0..0]))
+    })
+    percent_suite.test("percent_decode with an out that overlaps panics", fun() !void {
+        try test.panics(fun() !void {
+            mut data = [8 of U8('a')]
+            _ = try url.percent_decode(data[0..4], data[2..])
+        }, "percent_decode: out overlaps s without starting at the same address")
+    })
+    percent_suite.test("percent_encode with an out that is too small or overlaps panics", fun() !void {
+        try test.panics(fun() !void {
+            mut out = [8 of U8(0)]
+            _ = url.percent_encode(b"abc", out[..])
+        }, "percent_encode: out needs to be 3 times the size of s")
+        try test.panics(fun() !void {
+            mut data = [16 of U8('a')]
+            _ = url.percent_encode(data[0..4], data[2..])
+        }, "percent_encode: out overlaps s")
+    })
+    _ = percent_suite.run()
+}

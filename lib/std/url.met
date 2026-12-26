@@ -1,0 +1,679 @@
+--- # URL
+
+    Parse URLs after RFC 3986, and encode and decode their parts.
+
+        let u = try url.URL.parse(b"https://example.com:8080/a/b?x=1#top")
+        -- u.scheme is "https", u.path is "/a/b" and u.query is "x=1".
+
+    All functions work on bytes and never allocate. A parsed URL holds slices
+    into its input, and they are still percent-encoded. Decode them with
+    `percent_decode()` or `Query.parse()` where needed.
+
+    A URL is `[]U8` and not `Str`, because RFC 3986 gives its parts no
+    encoding. An escape stands for one byte, so `%FF` is valid and the decoded
+    bytes need not be UTF-8. RFC 3986, 2.5 only asks new schemes to use UTF-8.
+    The URL standard and the Rust `percent-encoding` crate decode to bytes
+    too. CPython decodes to text and replaces every byte that is not UTF-8.
+    Use `Str.from_utf8_checked()` where a decoded part must be text.
+
+    The parser is strict. It refuses every byte that RFC 3986 does not allow,
+    also spaces, control characters and bytes above 127.
+
+    There is one exception. Browsers follow the URL standard of the WHATWG and
+    not RFC 3986. That standard leaves a few of these bytes without an escape,
+    so the parser accepts them in the same places:
+
+        path        [ ] |
+        query       [ ] | \ ^ ` { }
+
+    A fragment accepts the same bytes as a query. nginx, Apache httpd, HAProxy,
+    Node.js, Go and the Rust http crate accept these bytes too.
+
+    URL standard: https://url.spec.whatwg.org/#percent-encoded-bytes ---
+use std.cmp
+use std.ffi
+use std.io
+use std.pattern
+use std.scanner.Scanner
+
+--- The longest host name in bytes.
+
+    RFC 3986, 3.2.2     255, because DNS allows no more
+    RFC 1035, 2.3.4     255 ---
+pub let max_host_len = 255
+
+--- The longest part between two dots of a host name in bytes.
+
+    RFC 1035, 2.3.4     63 ---
+let max_host_label_len = 63
+
+pub enum DecodeErr Err =
+    | invalid_sequence
+    --- The decoded bytes do not fit into `out`. ---
+    | invalid_size
+
+pub enum ParseErr Err =
+    | invalid_scheme
+    | invalid_userinfo
+    | invalid_host
+    | invalid_port
+    | invalid_path
+    | invalid_query
+    | invalid_fragment
+    --- A query has more pairs than the call has room for. ---
+    | too_many_params
+
+--- The part of a URL between `//` and the path.
+
+    The host keeps its brackets if it is an IPv6 address, like `[::1]`. It is
+    not lower-cased, so compare it without regard to case. ---
+pub struct Authority {
+    pub userinfo ?[]U8
+    pub host []U8
+    --- RFC 3986 sets no limit on a port, but TCP has only 16 bits for it. ---
+    pub port ?U16
+}
+
+--- A URL split into its parts.
+
+    A part that the URL does not have is `None`. An empty part is an empty
+    slice, so `http://x/?` has an empty query and `http://x/` has none. ---
+pub struct URL {
+    pub scheme ?[]U8
+    pub userinfo ?[]U8
+    --- The host is empty if the URL has none.
+
+        Like `Authority.host`, it keeps the brackets of an IPv6 address and is
+        not lower-cased. ---
+    pub host []U8
+    pub port ?U16
+    pub path []U8
+    pub query ?[]U8
+    pub fragment ?[]U8
+}
+
+--- Parse a URL or a relative reference like `../a?b`. ---
+pub fun URL.parse(s []U8) !URL {
+    mut sc = Scanner.new(s)
+    mut scheme ?[]U8 = None()
+    let scheme_bytes = pattern.none_of(b":/?#")
+    let head = sc.take_while(scheme_bytes)
+    if sc.accept(b":") {
+        -- A relative reference cannot have a colon in its first
+        -- segment, so whatever stands before it must be a scheme.
+        if not is_scheme(head) {
+            return ParseErr.invalid_scheme
+        }
+        scheme = head
+    } else {
+        -- Without a scheme, `head` belongs to the path.
+        sc.seek(0)
+    }
+    mut authority = Authority(None(), b"", None())
+    if sc.accept(b"//") {
+        let authority_bytes = pattern.none_of(b"/?#")
+        let a = sc.take_while(authority_bytes)
+        authority = try Authority.parse(a)
+    }
+    let path_bytes = pattern.none_of(b"?#")
+    let path = sc.take_while(path_bytes)
+    if not is_valid_part(path, Part.path) {
+        return ParseErr.invalid_path
+    }
+    mut query ?[]U8 = None()
+    if sc.accept(b"?") {
+        let query_bytes = pattern.none_of(b"#")
+        let q = sc.take_while(query_bytes)
+        if not is_valid_part(q, Part.query) {
+            return ParseErr.invalid_query
+        }
+        query = q
+    }
+    mut fragment ?[]U8 = None()
+    if sc.accept(b"#") {
+        let f = sc.rest()
+        if not is_valid_part(f, Part.query) {
+            return ParseErr.invalid_fragment
+        }
+        fragment = f
+    }
+    URL(scheme, authority.userinfo, authority.host, authority.port, path, query, fragment)
+}
+
+--- Parse the target of an HTTP request: a path with an optional query, or a
+    whole URL.
+
+    Unlike `URL.parse()`, a path that starts with `//` stays a path, and a
+    fragment is an error. ---
+pub fun URL.parse_request_uri(s []U8) !URL {
+    if s.len == 0 or s[0] != '/' {
+        let u = try URL.parse(s)
+        if u.scheme.is_none() {
+            return ParseErr.invalid_scheme
+        }
+        if u.fragment.is_some() {
+            return ParseErr.invalid_fragment
+        }
+        return u
+    }
+    mut sc = Scanner.new(s)
+    let path_bytes = pattern.none_of(b"?#")
+    let path = sc.take_while(path_bytes)
+    if not is_valid_part(path, Part.path) {
+        return ParseErr.invalid_path
+    }
+    mut query ?[]U8 = None()
+    if sc.accept(b"?") {
+        let query_bytes = pattern.none_of(b"#")
+        let q = sc.take_while(query_bytes)
+        if not is_valid_part(q, Part.query) {
+            return ParseErr.invalid_query
+        }
+        query = q
+    }
+    if sc.accept(b"#") {
+        return ParseErr.invalid_fragment
+    }
+    URL(None(), None(), b"", None(), path, query, None())
+}
+
+--- Parse an authority like `user@example.com:8080`.
+
+    An empty port, as in `example.com:`, is `None`. A host whose last label is
+    a number must be a whole IPv4 address. So `1.2.3.4` is fine, but `0x7f.1`
+    and `127.1` are errors. Some resolvers read those as addresses too, which
+    would let them slip past a check for a host name. ---
+pub fun Authority.parse(s []U8) !Authority {
+    mut sc = Scanner.new(s)
+    mut userinfo ?[]U8 = None()
+    match sc.take_until(b"@") {
+        case None:
+        else u:
+            if not is_valid_part(u, Part.userinfo) {
+                return ParseErr.invalid_userinfo
+            }
+            userinfo = u
+    }
+    let host_start = sc.pos()
+    if sc.accept(b"[") {
+        let literal = try sc.take_until(b"]") else { return ParseErr.invalid_host }
+        if not is_ip_literal(literal) {
+            return ParseErr.invalid_host
+        }
+    } else {
+        let host_bytes = pattern.none_of(b":")
+        let name = sc.take_while(host_bytes)
+        if not is_reg_name(name) {
+            return ParseErr.invalid_host
+        }
+    }
+    let host = sc.since(host_start)
+    mut port ?U16 = None()
+    if sc.accept(b":") {
+        let digits = sc.rest()
+        if digits.len > 0 {
+            port = try U16.from_ascii_str(digits) else { return ParseErr.invalid_port }
+        }
+    }
+    if not sc.is_at_end() {
+        return ParseErr.invalid_host
+    }
+    Authority(userinfo, host, port)
+}
+
+--- A name and a value of a query or a form, both decoded. ---
+pub struct Param {
+    pub name []U8
+    pub value []U8
+}
+
+--- The pairs of a query or a form in the order they came in.
+
+    A name can come more than once, so `a=1&a=2` has two pairs. Names are
+    compared byte by byte, which makes them case-sensitive. ---
+pub struct Query {
+    pub params []Param
+}
+
+--- Return the value of the first pair named `name`. ---
+pub fun Query.get(q Query, name []U8) ?[]U8 {
+    for p in q.params {
+        if p.name == name {
+            return p.value
+        }
+    }
+    None()
+}
+
+--- Return the values of all pairs named `name`. ---
+pub fun Query.get_all(q Query, name []U8) ParamIter {
+    ParamIter(q.params, name, 0)
+}
+
+pub fun Query.has(q Query, name []U8) Bool {
+    q.get(name).is_some()
+}
+
+pub struct ParamIter {
+    params []Param
+    name []U8
+    pos Int
+}
+
+pub fun ParamIter.next(it &mut ParamIter) ?[]U8 {
+    for it.pos < it.params.len {
+        let p = it.params[it.pos]
+        it.pos += 1
+        if p.name == it.name {
+            return p.value
+        }
+    }
+    None()
+}
+
+--- Parse a query or a form body like `a=1&b=x+y`.
+
+    The decoded names and values go to `out`, and the pairs go to `params`.
+    An `out` as long as `s` is always enough. `out` must not overlap `s`,
+    otherwise this panics. A pair without `=` has an empty value, and empty
+    pairs, as in `a=1&&b=2`, are skipped.
+
+    Return `ParseErr.too_many_params` if there are more pairs than `params`
+    has room for, `DecodeErr.invalid_size` if the names and values do not fit
+    into `out`, and `DecodeErr.invalid_sequence` for a broken `%` escape. ---
+pub fun Query.parse(s []U8, out []mut U8, params []mut Param) !Query {
+    if ffi.are_overlapping(s, out) {
+        panic("Query.parse: out overlaps s")
+    }
+    mut n = 0
+    mut j = 0
+    for pair in s.lsplit(b"&") {
+        if pair.len == 0 {
+            continue
+        }
+        if n == params.len {
+            return ParseErr.too_many_params
+        }
+        let eq = pair.lfind(b"=")
+        let raw_name = match eq {
+            case None: pair
+            else r: pair[0..r.start]
+        }
+        let raw_value = match eq {
+            case None: pair[pair.len..]
+            else r: pair[r.end..]
+        }
+        let name = try form_decode(raw_name, out[j..])
+        j += name.len
+        let value = try form_decode(raw_value, out[j..])
+        j += value.len
+        params[n] = Param(name, value)
+        n += 1
+    }
+    Query(params[0..n])
+}
+
+--- Write the pairs as a query like `a=1&b=x+y`.
+
+    Spaces become `+`, and every byte other than `A-Z a-z 0-9 - . _ ~` becomes
+    a `%` escape. ---
+pub fun encode_query<W io.Writer<U8>>(params []Param, w &mut W) !void {
+    for p, i in params {
+        if i > 0 {
+            try w.write(b"&")
+        }
+        try write_form_encoded(p.name, w)
+        try w.write(b"=")
+        try write_form_encoded(p.value, w)
+    }
+}
+
+fun write_form_encoded<W io.Writer<U8>>(s []U8, w &mut W) !void {
+    mut buf = unsafe [192 uninit U8]
+    mut i = 0
+    for i < s.len {
+        let end = cmp.min(i + 64, s.len)
+        let encoded = form_encode(s[i..end], buf[..])
+        try w.write(encoded)
+        i = end
+    }
+}
+
+--- Decode a percent encoded byte string according to
+    RFC 3986, section 2.1: https://www.rfc-editor.org/rfc/rfc3986#section-2.1
+
+    `s` and `out` may alias, i.e. you can decode in place because the result
+    is always at most as long as the input.
+
+    Return `DecodeErr.invalid_sequence` if the input contains malformed sequences.
+
+    Return `DecodeErr.invalid_size` if the result does not fit into `out`. ---
+pub fun percent_decode(s []U8, out []mut U8) ![]U8 {
+    if ffi.are_overlapping(s, out) and ffi.slice_ptr(s).as_u64() != ffi.slice_ptr(out).as_u64() {
+        panic("percent_decode: out overlaps s without starting at the same address")
+    }
+    mut i = 0
+    mut j = 0
+    for i < s.len {
+        if j == out.len {
+            return DecodeErr.invalid_size
+        }
+        let c = s[i]
+        i += 1
+        if c == '%' {
+            if i > s.len - 2 {
+                return DecodeErr.invalid_sequence
+            }
+            let ord = try U8.from_ascii_str(s[i..i + 2], base = 16)
+                      else { return DecodeErr.invalid_sequence }
+            out[j] = ord
+            j += 1
+            i += 2
+        } else {
+            out[j] = c
+            j += 1
+        }
+    }
+    out[0..j]
+}
+
+--- Encode a byte string to a percent encoded byte string according to
+    RFC 3986, section 2.1: https://www.rfc-editor.org/rfc/rfc3986#section-2.1
+
+    `out` must be at least three times the size of `s` because worst case every
+    byte has to be encoded into three.
+
+    `s` and `out` must not overlap because the output might be longer than
+    the input. ---
+pub fun percent_encode(s []U8, out []mut U8) []U8 {
+    if out.len < s.len * 3 {
+        panic("percent_encode: out needs to be 3 times the size of s")
+    }
+    if ffi.are_overlapping(s, out) {
+        panic("percent_encode: out overlaps s")
+    }
+    mut j = 0
+    for c in s {
+        when c {
+            case 'a'..='z' or 'A'..='Z' or '0'..='9' or '-' or '.' or '_' or '~':
+                out[j] = c
+                j += 1
+            else:
+                out[j] = '%'
+                j += 1
+                _ = c.fmt_into(out[j..], base = 16, upper = true, width = 2, fill = '0')
+                j += 2
+        }
+    }
+    out[0..j]
+}
+
+--- Decode a single name or value of `application/x-www-form-urlencoded`, the
+    format of queries and forms:
+    https://url.spec.whatwg.org/#application/x-www-form-urlencoded
+
+    This is `percent_decode()`, except that a `+` becomes a space.
+
+    `s` and `out` may start at the same address, which decodes in place.
+
+    Return `DecodeErr.invalid_sequence` if the input contains malformed sequences.
+
+    Return `DecodeErr.invalid_size` if the result does not fit into `out`. ---
+fun form_decode(s []U8, out []mut U8) ![]U8 {
+    if ffi.are_overlapping(s, out) and ffi.slice_ptr(s).as_u64() != ffi.slice_ptr(out).as_u64() {
+        panic("form_decode: out overlaps s without starting at the same address")
+    }
+    mut i = 0
+    mut j = 0
+    for i < s.len {
+        if j == out.len {
+            return DecodeErr.invalid_size
+        }
+        let c = s[i]
+        i += 1
+        when c {
+            case '%':
+                if i > s.len - 2 {
+                    return DecodeErr.invalid_sequence
+                }
+                let ord = try U8.from_ascii_str(s[i..i + 2], base = 16)
+                          else { return DecodeErr.invalid_sequence }
+                out[j] = ord
+                i += 2
+            case '+':
+                out[j] = ' '
+            else:
+                out[j] = c
+        }
+        j += 1
+    }
+    out[0..j]
+}
+
+--- Encode a single name or value as `application/x-www-form-urlencoded`, the
+    format of queries and forms:
+    https://url.spec.whatwg.org/#application/x-www-form-urlencoded
+
+    This is `percent_encode()`, except that a space becomes a `+`.
+
+    `out` must be at least three times the size of `s` and must not overlap it. ---
+fun form_encode(s []U8, out []mut U8) []U8 {
+    if out.len < s.len * 3 {
+        panic("form_encode: out needs to be 3 times the size of s")
+    }
+    if ffi.are_overlapping(s, out) {
+        panic("form_encode: out overlaps s")
+    }
+    mut j = 0
+    for c in s {
+        when c {
+            case 'a'..='z' or 'A'..='Z' or '0'..='9' or '-' or '.' or '_' or '~':
+                out[j] = c
+                j += 1
+            case ' ':
+                out[j] = '+'
+                j += 1
+            else:
+                out[j] = '%'
+                j += 1
+                _ = c.fmt_into(out[j..], base = 16, upper = true, width = 2, fill = '0')
+                j += 2
+        }
+    }
+    out[0..j]
+}
+
+--- The parts of a URL that allow different characters.
+
+    A fragment allows the same as a query. ---
+enum Part U8 = userinfo = 1 | host = 2 | path = 3 | query = 4
+
+--- Return whether `s` holds only the characters that `part` allows, and
+    whether every `%` starts a whole escape. ---
+fun is_valid_part(s []U8, part Part) Bool {
+    mut i = 0
+    for i < s.len {
+        let c = s[i]
+        if c == '%' {
+            if s.len - i < 3 or not s[i + 1].is_xdigit() or not s[i + 2].is_xdigit() {
+                return false
+            }
+            i += 3
+            continue
+        }
+        let allowed = when c {
+            case 'a'..='z' or 'A'..='Z' or '0'..='9' or '-' or '.' or '_' or '~': true
+            case '!' or '$' or '&' or 0x27 or '(' or ')' or '*' or '+' or ',' or ';' or '=': true
+            case ':': part != Part.host
+            case '@' or '/': part == Part.path or part == Part.query
+            case '?': part == Part.query
+            -- RFC 3986 allows none of the bytes below. Browsers send them
+            -- without an escape in these parts.
+            case '[' or ']' or '|': part == Part.path or part == Part.query
+            case '\\' or '^' or '`' or '{' or '}': part == Part.query
+            else: false
+        }
+        if not allowed {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fun is_scheme(s []U8) Bool {
+    if s.len == 0 or not s[0].is_alpha() {
+        return false
+    }
+    for c in s {
+        if not c.is_alnum() and c != '+' and c != '-' and c != '.' {
+            return false
+        }
+    }
+    true
+}
+
+--- Return whether `s` is a valid host that is not in brackets.
+
+    A host that ends in a number must be an IPv4 address. A trailing dot does
+    not count as the end.
+
+    An escape must stand for a byte above 127. An escaped ASCII byte is never
+    needed, and it could hide an address like `127.0.0.%31` from a filter. ---
+fun is_reg_name(s []U8) Bool {
+    if s.len > max_host_len or not is_valid_part(s, Part.host) {
+        return false
+    }
+    for c, i in s {
+        if c == '%' and s[i + 1] < '8' {
+            return false
+        }
+    }
+    for label in s.lsplit(b".") {
+        if label.len > max_host_label_len {
+            return false
+        }
+    }
+    let name = if s.ends_with(b".") { s[0..s.len - 1] } else { s }
+    let last = match name.rfind(b".") {
+        case None: name
+        else r: name[r.end..]
+    }
+    if last.len == 0 {
+        return true
+    }
+    mut is_number = true
+    for c in last {
+        if not c.is_digit() {
+            is_number = false
+        }
+    }
+    let is_hex = last.len >= 2 and last[0] == '0' and (last[1] == 'x' or last[1] == 'X')
+    if is_number or is_hex {
+        return is_ipv4(s)
+    }
+    true
+}
+
+--- Return whether `s` is a dotted IPv4 address like `192.168.0.1`.
+
+    RFC 3986 allows no leading zeros, because some resolvers read `010` as
+    octal. ---
+fun is_ipv4(s []U8) Bool {
+    mut parts = 0
+    for octet in s.lsplit(b".") {
+        parts += 1
+        if parts > 4 or octet.len == 0 or octet.len > 3 {
+            return false
+        }
+        if octet.len > 1 and octet[0] == '0' {
+            return false
+        }
+        for c in octet {
+            if not c.is_digit() {
+                return false
+            }
+        }
+        let n = try Int.from_ascii_str(octet) else { return false }
+        if n > 255 {
+            return false
+        }
+    }
+    parts == 4
+}
+
+--- Return whether `s` is what stands between the brackets of a host: an IPv6
+    address, or an `IPvFuture` like `v1.x`.
+
+    Zone IDs like `fe80::1%25eth0` are refused. ---
+fun is_ip_literal(s []U8) Bool {
+    if s.len > 0 and (s[0] == 'v' or s[0] == 'V') {
+        let dot = try s.lfind(b".") else { return false }
+        let version = s[1..dot.start]
+        let rest = s[dot.end..]
+        if version.len == 0 or rest.len == 0 {
+            return false
+        }
+        for c in version {
+            if not c.is_xdigit() {
+                return false
+            }
+        }
+        for c in rest {
+            if c == '%' or c == '/' or c == '?' or c == '@' or not is_valid_part([c][..], Part.userinfo) {
+                return false
+            }
+        }
+        return true
+    }
+    is_ipv6(s)
+}
+
+--- Return whether `s` is an IPv6 address like `2001:db8::1` or `::ffff:1.2.3.4`. ---
+fun is_ipv6(s []U8) Bool {
+    mut sc = Scanner.new(s)
+    let xdigit = pattern.pred(U8.is_xdigit)
+    mut groups = 0
+    mut compressed = sc.accept(b"::")
+    if compressed and sc.is_at_end() {
+        return true
+    }
+    for {
+        let start = sc.pos()
+        let group = sc.take_while(xdigit)
+        if sc.accept(b".") {
+            -- The group was the first number of an IPv4 address.
+            sc.seek(start)
+            let tail = sc.rest()
+            if not is_ipv4(tail) {
+                return false
+            }
+            groups += 2
+            break
+        }
+        if group.len == 0 or group.len > 4 {
+            return false
+        }
+        groups += 1
+        if groups > 8 {
+            return false
+        }
+        if sc.is_at_end() {
+            break
+        }
+        if sc.accept(b"::") {
+            if compressed {
+                return false
+            }
+            compressed = true
+            if sc.is_at_end() {
+                break
+            }
+        } else {
+            if not sc.accept(b":") or sc.is_at_end() {
+                return false
+            }
+        }
+    }
+    if compressed { groups <= 7 } else { groups == 8 }
+}
