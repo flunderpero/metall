@@ -5787,6 +5787,102 @@ test.met:7:18: what came in through parameter "src" cannot be stored into nostor
                 ^^^^^^^^^^^
 ```
 
+**one value that a call stores twice into a `nostore` parameter is reported once**
+
+`push` stores `r` into the list. The next `push` grows the list and copies `r`
+into the new memory. The report shows the store that let `r` in.
+
+```metall
+{
+    struct Refs {
+        data []mut &Int
+        @a Arena
+    }
+    fun push(l &mut Refs, r &Int) void {
+        l.data = unsafe l.@a.grow_uninit.<&Int>(l.data, 2)
+        l.data[1] = r
+    }
+    fun add(l nostore &mut Refs, r &Int) void {
+        push(l, r)
+    }
+}
+```
+
+```error
+test.met:11:17: what came in through parameter "r" cannot be stored into nostore parameter "l"
+        fun add(l nostore &mut Refs, r &Int) void {
+            push(l, r)
+                    ^
+        }
+    trace:
+      test.met:11:17: passed to `test.__stmt.push` here
+                push(l, r)
+                        ^
+      test.met:8:9: stored into `l` here
+                l.data[1] = r
+                ^^^^^^^^^^^^^
+```
+
+**two values that are stored into a `nostore` parameter are two errors**
+
+```metall
+{
+    struct Pair {
+        a &Int
+        b &Int
+    }
+    fun set(dst nostore &mut Pair, one &Int, two &Int) void {
+        dst.a = one
+        dst.b = two
+    }
+}
+```
+
+```error
+test.met:7:9: what came in through parameter "one" cannot be stored into nostore parameter "dst"
+        fun set(dst nostore &mut Pair, one &Int, two &Int) void {
+            dst.a = one
+            ^^^^^^^^^^^
+            dst.b = two
+
+test.met:8:9: what came in through parameter "two" cannot be stored into nostore parameter "dst"
+            dst.a = one
+            dst.b = two
+            ^^^^^^^^^^^
+        }
+```
+
+**one value that two statements store into a `nostore` parameter is two errors**
+
+The second store does not follow from the first. Each of them lets `r` in.
+
+```metall
+{
+    struct Pair {
+        a &Int
+        b &Int
+    }
+    fun set(dst nostore &mut Pair, r &Int) void {
+        dst.a = r
+        dst.b = r
+    }
+}
+```
+
+```error
+test.met:7:9: what came in through parameter "r" cannot be stored into nostore parameter "dst"
+        fun set(dst nostore &mut Pair, r &Int) void {
+            dst.a = r
+            ^^^^^^^^^
+            dst.b = r
+
+test.met:8:9: what came in through parameter "r" cannot be stored into nostore parameter "dst"
+            dst.a = r
+            dst.b = r
+            ^^^^^^^^^
+        }
+```
+
 **storing another parameter through a reference that a `nostore` struct value holds is an error**
 
 `h` is a copy, and `h.box` still points at the caller's `Box`.

@@ -2758,6 +2758,18 @@ func (g *graph) checkFlows() {
 			if !f.IsNostore(into) {
 				continue
 			}
+			// What got into the argument can be read there and stored at
+			// another place of it. Only the store that let it in is reported.
+			//
+			//	l.push(r)      -- a later push copies `r` into the grown list
+			way := unfold(g.effects.Writes[target][src])
+			if slices.ContainsFunc(sortedSlots(g.effects.Writes), func(other slot) bool {
+				before := unfold(g.effects.Writes[other][src])
+				return g.param(other) == into && 0 < len(before) && len(before) < len(way) &&
+					slices.Equal(before, way[:len(before)])
+			}) {
+				continue
+			}
 			stored := fmt.Sprintf("what came in through parameter %q", f.Params[from].Name)
 			if f.Closure && from == 0 {
 				stored = "what the closure captured"
