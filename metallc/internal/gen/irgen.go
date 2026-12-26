@@ -699,6 +699,12 @@ func (f *funGen) text() string {
 		retIR = "noalias " + retIR
 		attrs = " noinline"
 	}
+	// destroy_subs has a single call site, so LLVM would always inline it into
+	// arena_destroy. That makes arena_destroy too big to be inlined itself, and
+	// every arena without sub-arenas would pay for a call.
+	if f.fun.Name == "runtime$arena.destroy_subs" {
+		attrs = " noinline"
+	}
 	linkage := "internal "
 	if f.fun.Main {
 		linkage = ""
@@ -887,6 +893,16 @@ func (f *funGen) genExpr(e mir.Expr) string { //nolint:funlen // one case per no
 		arena := f.genExpr(e.Arena)
 		f.writeLinef("call i64 @runtime$arena.arena_destroy(ptr %s)", arena)
 		return ""
+	case *mir.ArenaSub:
+		parent := f.genExpr(e.Arena)
+		// The first page is taken out of the parent's page, so it is a quarter
+		// of a stack page. It is a multiple of 16 bytes, like every allocation,
+		// and the first 16 hold the pointer to the previous page.
+		firstPageSize := max((f.g.opts.ArenaStackBufSize+63)/64*16, 32)
+		reg := f.allocReg()
+		f.writeLinef("%s = call ptr @runtime$arena.arena_sub(ptr %s, i64 %d, i64 %d)",
+			reg, parent, firstPageSize, f.g.opts.ArenaPageMinSize)
+		return reg
 	case *mir.ArenaAlloc:
 		return f.genArenaAlloc(e)
 	case *mir.ArenaSliceNew:
@@ -1236,7 +1252,7 @@ func (f *funGen) genStructMakeInto(e *mir.StructMake, ptr string) {
 // iteration's overflow pages.
 func (f *funGen) genArenaCreate() string {
 	// The ArenaAllocator struct layout, hard coded; see lib/runtime/arena.met.
-	header := f.allocSlot(f.newLabel("arena"), "{ptr, ptr, ptr, ptr, i64, i64, i1}") //nolint:dupword
+	header := f.allocSlot(f.newLabel("arena"), "{ptr, ptr, ptr, ptr, i64, i64, i1, ptr, ptr}") //nolint:dupword
 	// Declared as i128 words rather than bytes so the buffer gets the 16-byte
 	// alignment the arena gives every allocation, the first page's included.
 	words := (f.g.opts.ArenaStackBufSize + 15) / 16

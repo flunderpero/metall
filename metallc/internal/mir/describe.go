@@ -371,6 +371,12 @@ func (n *ArenaDestroy) describe(v visitor) {
 	}
 }
 
+func (n *ArenaSub) describe(v visitor) {
+	if n.Arena != nil {
+		v.child("arena", n.Arena)
+	}
+}
+
 func (n *ArenaAlloc) describe(v visitor) {
 	if n.Arena != nil {
 		v.child("arena", n.Arena)

@@ -18090,6 +18090,214 @@ test.met:2:5: allocators must be bound to an @-identifier (e.g. `let @x = ...`)
     }
 ```
 
+**`let @sub = @a.arena()` creates an arena inside `@a`**
+
+`@sub` is an `Arena` like `@a`. It is passed to an `@`-parameter here, and it
+has a sub-arena of its own.
+
+```metall module
+fun fill(@a Arena) void {}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    let @nested = @sub.arena()
+    fill(@nested)
+}
+```
+
+```error
+```
+
+**An arena reached through a field may have a sub-arena**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun split(h &Holder) void {
+    let @sub = h.@a.arena()
+}
+
+fun main() void {}
+```
+
+```error
+```
+
+**Passing `@a.arena()` as an argument is an error**
+
+```metall module
+fun fill(@a Arena) void {}
+
+fun main() void {
+    let @a = Arena()
+    fill(@a.arena())
+}
+```
+
+```error
+test.met:5:10: a sub-arena cannot be created without a name: write `let @name = @a.arena()`
+        let @a = Arena()
+        fill(@a.arena())
+             ^^^^^^^^^^
+    }
+```
+
+**Building a struct from `@a.arena()` is an error**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun main() void {
+    let @a = Arena()
+    let h = Holder(@a.arena())
+}
+```
+
+```error
+test.met:7:20: a sub-arena cannot be created without a name: write `let @name = @a.arena()`
+        let @a = Arena()
+        let h = Holder(@a.arena())
+                       ^^^^^^^^^^
+    }
+```
+
+**`@a.arena()` as the result of a block is an error**
+
+Only an `@a.arena()` that is the whole initializer of a `let` gets a name. The
+initializer of `@sub` is the block.
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let @sub = {
+        @a.arena()
+    }
+}
+```
+
+```error
+test.met:4:9: a sub-arena cannot be created without a name: write `let @name = @a.arena()`
+        let @sub = {
+            @a.arena()
+            ^^^^^^^^^^
+        }
+```
+
+**Allocating from `@a.arena()` without a name for it is an error**
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let x = @a.arena().new(1)
+}
+```
+
+```error
+test.met:3:13: a sub-arena cannot be created without a name: write `let @name = @a.arena()`
+        let @a = Arena()
+        let x = @a.arena().new(1)
+                ^^^^^^^^^^
+    }
+```
+
+**`let x = @a.arena()` is an error about the name alone**
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let x = @a.arena()
+}
+```
+
+```error
+test.met:3:5: allocators must be bound to an @-identifier (e.g. `let @x = ...`)
+        let @a = Arena()
+        let x = @a.arena()
+        ^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**Giving `@a.arena()` an argument is an error**
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena(1024)
+}
+```
+
+```error
+test.met:3:16: expected 0 arguments, got 1
+        let @a = Arena()
+        let @sub = @a.arena(1024)
+                   ^^^^^^^^^^^^^^
+    }
+```
+
+**`@a.arena` without a call is an error**
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let make = @a.arena
+}
+```
+
+```error
+test.met:3:16: `arena` cannot be used as a value: write `let @name = @a.arena()`
+        let @a = Arena()
+        let make = @a.arena
+                   ^^^^^^^^
+    }
+```
+
+**A reference to an arena cannot have a sub-arena**
+
+```metall module
+fun split(r &Arena) void {
+    let @sub = r.arena()
+}
+
+fun main() void {}
+```
+
+```error
+test.met:2:16: type mismatch: expected Allocator, got &Allocator
+    fun split(r &Arena) void {
+        let @sub = r.arena()
+                   ^
+    }
+```
+
+**A struct may have a method `arena` of its own**
+
+The result of `p.arena()` is an `Int`, so it needs no `@`-name, and it may stand
+anywhere.
+
+```metall module
+struct Plot {
+    n Int
+}
+
+fun Plot.arena(p Plot) Int {
+    p.n
+}
+
+fun main() void {
+    let p = Plot(1)
+    let n = p.arena()
+    let m = p.arena() + 1
+}
+```
+
+```error
+```
+
 **Allocator must be bound to an @-identifier**
 
 ```metall

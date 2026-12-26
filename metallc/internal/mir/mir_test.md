@@ -3419,6 +3419,48 @@ Fun(name="test.f",return=void)
           local=Local(index=1,name="__f0",type=Allocator)
 ```
 
+**A sub-arena is created in its parent and has no destroy of its own**
+
+`@a.arena()` is an `ArenaSub` naming the parent. The only `ArenaDestroy` reads
+`__f0`, the arena that `Arena()` created.
+
+```metall module
+fun f() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+}
+```
+
+```mir
+Fun(name="test.f",return=void)
+  locals[0]=Local(name="@a",type=Allocator)
+  locals[1]=Local(index=1,name="__f0",type=Allocator)
+  locals[2]=Local(index=2,name="@sub",type=Allocator)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Allocator
+        local=Local(name="@a",type=Allocator)
+      value=Block(): Allocator
+        exprs[0]=Store()
+          place=LocalPlace(): Allocator
+            local=Local(index=1,name="__f0",type=Allocator)
+          value=ArenaCreate(): Allocator
+        exprs[1]=Load(): Allocator
+          place=LocalPlace(): Allocator
+            local=Local(index=1,name="__f0",type=Allocator)
+    exprs[1]=Store()
+      place=LocalPlace(): Allocator
+        local=Local(index=2,name="@sub",type=Allocator)
+      value=ArenaSub(): Allocator
+        arena=Load(): Allocator
+          place=LocalPlace(): Allocator
+            local=Local(name="@a",type=Allocator)
+    exprs[2]=ArenaDestroy()
+      arena=Load(): Allocator
+        place=LocalPlace(): Allocator
+          local=Local(index=1,name="__f0",type=Allocator)
+```
+
 **`@a.new` is an allocation node whose value is the reference it yields**
 
 `@a.new(42)` is an `ArenaAlloc` naming the arena it allocates from and the

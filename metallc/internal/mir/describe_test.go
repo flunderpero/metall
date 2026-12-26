@@ -109,6 +109,7 @@ func TestDescribe(t *testing.T) {
 			{reflect.TypeFor[Panic](), []string{"node mir.node", "Message mir.Expr"}},
 			{reflect.TypeFor[ArenaCreate](), []string{"node mir.node"}},
 			{reflect.TypeFor[ArenaDestroy](), []string{"node mir.node", "Arena mir.Expr"}},
+			{reflect.TypeFor[ArenaSub](), []string{"node mir.node", "Arena mir.Expr"}},
 			{reflect.TypeFor[ArenaAlloc](), []string{"node mir.node", "Arena mir.Expr", "Value mir.Expr"}},
 			{
 				reflect.TypeFor[ArenaSliceNew](),
@@ -147,6 +148,6 @@ func TestDescribe(t *testing.T) {
 		for _, s := range shapes {
 			assert.Fields(s.fields, s.typ, s.typ.Name())
 		}
-		assert.Equal(59, len(shapes), "every node type is pinned")
+		assert.Equal(60, len(shapes), "every node type is pinned")
 	})
 }

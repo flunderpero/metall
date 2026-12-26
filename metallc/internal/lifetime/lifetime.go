@@ -56,6 +56,7 @@
 //	Foo(a, b)              reach(a) and reach(b)      (a struct value keeps one set per part)
 //	U(v), [a, b]           reach(v), reach(a) | reach(b)
 //	@a.new(v)              {what it allocated}        and its reach grows by reach(v)
+//	@a.arena()             {the sub-arena}            (allocated in @a, and an arena of its own)
 //	fun[c]() { .. }        {env}                      and reach(env) grows by reach(c)
 //	42, x.len, an Int      {}                         (a value whose type cannot hold a pointer reaches nothing)
 //
@@ -456,6 +457,18 @@ type allocation struct {
 	// The closure whose captures it allocates. Nil for every other
 	// allocation.
 	fun *mir.Fun
+}
+
+// Reports whether the allocation made a sub-arena, which can be allocated in.
+//
+// Storage that holds a handle has the same type. No handle points at it, so
+// nothing is ever allocated there.
+//
+//	let @sub = @a.arena()      -- a sub-arena
+//	let h = @a.new(@b)         -- storage that holds a handle
+func (a *allocation) isArena() bool {
+	_, is := a.t.Kind.(types.AllocatorType)
+	return is
 }
 
 type reportKey struct {
@@ -1119,10 +1132,25 @@ func (g *graph) regionAt(key any, kind regionKind, scope *mir.Block) *Region {
 //
 // A handle read behind a raw pointer may point at anything behind that
 // pointer. Nothing is allocated in storage that is known to be no arena: a
-// variable, an array value, an allocation, the captures of a closure, a
-// module-level let.
+// variable, an array value, an allocation that is no sub-arena, the captures
+// of a closure, a module-level let.
 //
 //	let room = ffi.ref_ptr_mut(&mut view)    -- a body handed `room` allocates nothing in `view`
+//
+// A sub-arena is an arena apart from its parent, and it dies with the parent.
+// So the caller of a function may be told that storage in a sub-arena lies in
+// the arena it passed.
+//
+//	let @sub = @a.arena()    -- a body handed `@a` made it in {0,0}
+//	@sub.new(1)              -- the caller hears that this is allocated in {0,0}
+//
+// A sub-arena of a sub-arena is made in the outermost arena here. Otherwise a
+// loop would nest them without end.
+//
+//	loop {
+//	    let @sub = h.@a.arena()
+//	    h.@a = @sub
+//	}
 //
 // Memory a foreign function handed out, a `noescape` result and the arm of a
 // match stand for storage nobody can look into here. What is allocated there
@@ -1139,11 +1167,19 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 		}
 	}
 	for _, r := range in.sorted() {
-		kind := kindAlloc
+		kind, arena := kindAlloc, r
+		if alloc.isArena() {
+			kind = kindArena
+			for key, made := range g.allocs {
+				if made[0] == r {
+					arena = key.arena
+				}
+			}
+		}
 		switch r.kind {
 		case kindArena:
 		case kindCaller:
-			if r.at.alloc != nil {
+			if r.at.alloc != nil && !r.at.alloc.isArena() {
 				continue
 			}
 			kind = kindCaller
@@ -1155,7 +1191,7 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 			}
 			continue
 		}
-		key := allocKey{site: site, alloc: alloc, arena: r}
+		key := allocKey{site: site, alloc: alloc, arena: arena}
 		made, has := g.allocs[key]
 		if !has {
 			made = g.newParts(kind, parts(alloc.t), r.scope)
@@ -1256,6 +1292,10 @@ func (g *graph) reach(e mir.Expr) Regions { //nolint:gocyclo,funlen // one case 
 	case *mir.ArenaCreate:
 		r := g.regionAt(e, kindArena, g.cur)
 		return Regions{r: &Hop{prev: nil, span: e.Span(), what: "arena created here", inside: nil}}
+	case *mir.ArenaSub:
+		// A sub-arena is storage that its parent handed out, and it is an
+		// arena of its own.
+		return g.allocate(e, e.Arena, e.Type(), nil)
 	case *mir.ArenaAlloc:
 		t := base.Cast[types.RefType](e.Type().Kind).Elem
 		return g.allocate(e, e.Arena, t, g.reachByPart(e.Value))
@@ -1768,6 +1808,7 @@ func (g *graph) reachSliceMake(e *mir.SliceMake) Regions {
 // `@a.new(v)`, `@a.slice(n, v)`, `@a.grow(s, n, v)` for a v of type t: each
 // part of the value goes into that part of the storage the expression
 // allocates, under the STORE rule, and the result points at that storage.
+// `@a.arena()` allocates a sub-arena the same way and has no value to store.
 //
 //	let @a = Arena()
 //	{

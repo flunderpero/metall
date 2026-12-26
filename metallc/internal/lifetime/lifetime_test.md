@@ -1624,6 +1624,371 @@ test.met:9:19: reference escaping its allocation scope (via mutation of outer va
                     ^^^^^^^^^^^^^
 ```
 
+## What a sub-arena allocates lives as long as the parent
+
+`let @sub = @a.arena()` creates an arena inside `@a`. The parent `@a` frees it,
+so memory allocated through `@sub` lives exactly as long as memory allocated
+through `@a`. The block of the `let @sub` frees nothing.
+
+**a reference into a sub-arena may be stored in memory of the parent**
+
+```metall module
+struct Node {
+    r &Int
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = @a.new(1)
+    let node = @a.new(Node(one))
+    let @sub = @a.arena()
+    node.r = @sub.new(2)
+}
+```
+
+```error
+```
+
+**a reference into the parent may be stored in memory of a sub-arena**
+
+```metall module
+struct Node {
+    r &Int
+}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    let node = @sub.new(Node(@a.new(1)))
+}
+```
+
+```error
+```
+
+**memory of a sub-arena may leave the block that names the sub-arena**
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let x = {
+        let @sub = @a.arena()
+        @sub.new(1)
+    }
+}
+```
+
+```error
+```
+
+**memory of a sub-arena cannot leave the block that created the parent**
+
+```metall module
+fun main() void {
+    let x = {
+        let @a = Arena()
+        let @sub = @a.arena()
+        @sub.new(1)
+    }
+}
+```
+
+```error
+test.met:5:9: reference escaping its allocation scope (via block result)
+            let @sub = @a.arena()
+            @sub.new(1)
+            ^^^^^^^^^^^
+        }
+    trace:
+      test.met:3:18: arena created here
+                let @a = Arena()
+                         ^^^^^^^
+      test.met:3:9: stored into `@a` here
+                let @a = Arena()
+                ^^^^^^^^^^^^^^^^
+      test.met:4:9: stored into `@sub` here
+                let @sub = @a.arena()
+                ^^^^^^^^^^^^^^^^^^^^^
+      test.met:5:9: escapes here
+                @sub.new(1)
+                ^^^^^^^^^^^
+```
+
+**a reference to a local of an inner block cannot be stored in a sub-arena of an outer arena**
+
+`@sub` is named in the inner block, but its memory lives as long as `@a`.
+
+```metall module
+struct Node {
+    r &Int
+}
+
+fun main() void {
+    let @a = Arena()
+    {
+        let one = 1
+        let @sub = @a.arena()
+        let node = @sub.new(Node(&one))
+    }
+}
+```
+
+```error
+test.met:10:34: reference escaping its allocation scope (via arena allocation)
+            let @sub = @a.arena()
+            let node = @sub.new(Node(&one))
+                                     ^^^^
+        }
+```
+
+**memory of a sub-arena of a parameter may be returned**
+
+```metall module
+fun make(@a Arena) &mut Int {
+    let @sub = @a.arena()
+    @sub.new(1)
+}
+
+fun main() void {
+    let @a = Arena()
+    let x = make(@a)
+}
+```
+
+```error
+```
+
+**what a function allocated in a sub-arena of its parameter cannot leave the block of the arena it was handed**
+
+```metall module
+fun make(@a Arena) &mut Int {
+    let @sub = @a.arena()
+    @sub.new(1)
+}
+
+fun main() void {
+    let x = {
+        let @a = Arena()
+        make(@a)
+    }
+}
+```
+
+```error
+test.met:9:9: reference escaping its allocation scope (via block result)
+            let @a = Arena()
+            make(@a)
+            ^^^^^^^^
+        }
+    trace:
+      test.met:8:18: arena created here
+                let @a = Arena()
+                         ^^^^^^^
+      test.met:8:9: stored into `@a` here
+                let @a = Arena()
+                ^^^^^^^^^^^^^^^^
+      test.met:9:14: passed to `main.make` here
+                make(@a)
+                     ^^
+      test.met:9:9: returned from `main.make` here
+                make(@a)
+                ^^^^^^^^
+      test.met:9:9: escapes here
+                make(@a)
+                ^^^^^^^^
+```
+
+**memory of a sub-arena that is created in a loop may leave the loop**
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    mut last = @a.new(0)
+    for i in 0..3 {
+        let @sub = @a.arena()
+        last = @sub.new(i)
+    }
+}
+```
+
+```error
+```
+
+**memory of a sub-arena cannot leave the loop that creates the parent**
+
+```metall module
+fun main() void {
+    let zero = 0
+    mut last = &zero
+    for i in 0..3 {
+        let @a = Arena()
+        let @sub = @a.arena()
+        last = @sub.new(i)
+    }
+}
+```
+
+```error
+test.met:7:9: reference escaping its allocation scope (via mutation of outer variable)
+            let @sub = @a.arena()
+            last = @sub.new(i)
+            ^^^^^^^^^^^^^^^^^^
+        }
+    trace:
+      test.met:5:18: arena created here
+                let @a = Arena()
+                         ^^^^^^^
+      test.met:5:9: stored into `@a` here
+                let @a = Arena()
+                ^^^^^^^^^^^^^^^^
+      test.met:6:9: stored into `@sub` here
+                let @sub = @a.arena()
+                ^^^^^^^^^^^^^^^^^^^^^
+      test.met:7:9: escapes here
+                last = @sub.new(i)
+                ^^^^^^^^^^^^^^^^^^
+```
+
+**memory of a nested sub-arena may be returned when the outermost arena is a parameter**
+
+```metall module
+fun make(@a Arena) &mut Int {
+    let @sub = @a.arena()
+    let @nested = @sub.arena()
+    @nested.new(1)
+}
+
+fun main() void {}
+```
+
+```error
+```
+
+**memory of a nested sub-arena cannot leave the block that created the outermost arena**
+
+```metall module
+fun make() &mut Int {
+    let @a = Arena()
+    let @sub = @a.arena()
+    let @nested = @sub.arena()
+    @nested.new(1)
+}
+
+fun main() void {}
+```
+
+```error
+test.met:5:5: reference escaping its allocation scope (via block result)
+        let @nested = @sub.arena()
+        @nested.new(1)
+        ^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:2:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:2:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:3:5: stored into `@sub` here
+            let @sub = @a.arena()
+            ^^^^^^^^^^^^^^^^^^^^^
+      test.met:4:5: stored into `@nested` here
+            let @nested = @sub.arena()
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+      test.met:5:5: escapes here
+            @nested.new(1)
+            ^^^^^^^^^^^^^^
+```
+
+**a loop may replace an arena handle by a sub-arena of itself**
+
+Every iteration nests one level deeper. All of the memory lives as long as `@a`.
+
+```metall module
+struct Holder {
+    n &Int
+    @a Arena
+}
+
+fun main() void {
+    let @a = Arena()
+    mut h = Holder(@a.new(0), @a)
+    for i in 0..3 {
+        let @sub = h.@a.arena()
+        h.@a = @sub
+        h.n = h.@a.new(i)
+    }
+}
+```
+
+```error
+```
+
+**a struct in the parent may keep a sub-arena and allocate through it later**
+
+```metall module
+struct Counter {
+    n &mut Int
+    @a Arena
+}
+
+fun Counter.new(@a Arena) &mut Counter {
+    let @sub = @a.arena()
+    @a.new(Counter(@sub.new(0), @sub))
+}
+
+fun Counter.replace(c &mut Counter, n Int) void {
+    c.n = c.@a.new(n)
+}
+
+fun main() void {
+    let @a = Arena()
+    let c = Counter.new(@a)
+    c.replace(1)
+}
+```
+
+```error
+```
+
+**a struct that keeps a sub-arena cannot leave the block that created the parent**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun main() void {
+    let h = {
+        let @a = Arena()
+        let @sub = @a.arena()
+        Holder(@sub)
+    }
+}
+```
+
+```error
+test.met:9:9: reference escaping its allocation scope (via block result)
+            let @sub = @a.arena()
+            Holder(@sub)
+            ^^^^^^^^^^^^
+        }
+    trace:
+      test.met:7:18: arena created here
+                let @a = Arena()
+                         ^^^^^^^
+      test.met:7:9: stored into `@a` here
+                let @a = Arena()
+                ^^^^^^^^^^^^^^^^
+      test.met:8:9: stored into `@sub` here
+                let @sub = @a.arena()
+                ^^^^^^^^^^^^^^^^^^^^^
+      test.met:9:9: escapes here
+                Holder(@sub)
+                ^^^^^^^^^^^^
+```
+
 ## Slices of array literals
 
 **constant array literal subslice can be returned**
@@ -7051,6 +7416,424 @@ test.met:18:5: a value from outside the object cannot be stored through a nostor
       test.met:15:5: stored into `@a` here
             let @a = Arena()
             ^^^^^^^^^^^^^^^^
+```
+
+**memory of a sub-arena of the object's arena may be stored through a `nostore` result**
+
+`@sub` was created through `v`, so memory allocated through `@sub` counts like
+memory allocated through `v.@a`.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(@a.new(Item(&one)), @a)
+    let v = view(&mut h)
+    let @sub = v.@a.arena()
+    v.item = @sub.new(Item(v.item.r))
+}
+```
+
+```error
+```
+
+**memory of a sub-arena that the caller created with its own handle is an error**
+
+`main` created `@sub` with its own handle, so memory allocated through `@sub` is
+from outside, like memory allocated through `@a`.
+
+```metall module
+struct Item {
+    r &Int
+}
+
+struct Holder {
+    item &mut Item
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(@a.new(Item(&one)), @a)
+    let @sub = @a.arena()
+    view(&mut h).item = @sub.new(Item(&one))
+}
+```
+
+```error
+test.met:19:5: a value from outside the object cannot be stored through a nostore result
+        let @sub = @a.arena()
+        view(&mut h).item = @sub.new(Item(&one))
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:15:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:15:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:18:5: stored into `@sub` here
+            let @sub = @a.arena()
+            ^^^^^^^^^^^^^^^^^^^^^
+```
+
+**the parent of the sub-arena that an object holds cannot be stored through a `nostore` result**
+
+The object holds `@sub` and not `@a`. A sub-arena is an arena of its own, so
+the handle of its parent is from outside.
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    mut h = Holder(@sub)
+    view(&mut h).@a = @a
+}
+```
+
+```error
+test.met:13:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@sub)
+        view(&mut h).@a = @a
+        ^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:10:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:10:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+```
+
+**another sub-arena of the same parent cannot be stored through a `nostore` result**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let @one = @a.arena()
+    let @two = @a.arena()
+    mut h = Holder(@one)
+    view(&mut h).@a = @two
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@one)
+        view(&mut h).@a = @two
+        ^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:10:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:10:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:12:5: stored into `@two` here
+            let @two = @a.arena()
+            ^^^^^^^^^^^^^^^^^^^^^
+```
+
+**the sub-arena that another object holds cannot be stored through a `nostore` result**
+
+Both objects hold a sub-arena of `@a`, and each holds one of its own.
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun Holder.new(@a Arena) Holder {
+    let @sub = @a.arena()
+    Holder(@sub)
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    mut one = Holder.new(@a)
+    let two = Holder.new(@a)
+    view(&mut one).@a = two.@a
+}
+```
+
+```error
+test.met:18:5: a value from outside the object cannot be stored through a nostore result
+        let two = Holder.new(@a)
+        view(&mut one).@a = two.@a
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:15:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:15:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:17:26: passed to `main.Holder.new` here
+            let two = Holder.new(@a)
+                                 ^^
+      test.met:17:15: returned from `main.Holder.new` here
+            let two = Holder.new(@a)
+                      ^^^^^^^^^^^^^^
+      test.met:17:5: stored into `two` here
+            let two = Holder.new(@a)
+            ^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+**a sub-arena of a sub-arena cannot be replaced by its parent through a `nostore` result**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    let @nested = @sub.arena()
+    mut h = Holder(@nested)
+    view(&mut h).@a = @sub
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@nested)
+        view(&mut h).@a = @sub
+        ^^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:10:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:10:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:11:5: stored into `@sub` here
+            let @sub = @a.arena()
+            ^^^^^^^^^^^^^^^^^^^^^
+```
+
+**a function that is handed a `nostore` result cannot store the parent of the object's sub-arena into it**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun set(h &mut Holder, @a Arena) void {
+    h.@a = @a
+}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    mut h = Holder(@sub)
+    set(view(&mut h), @a)
+}
+```
+
+```error
+test.met:17:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder(@sub)
+        set(view(&mut h), @a)
+        ^^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:14:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:14:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:17:23: passed to `main.set` here
+            set(view(&mut h), @a)
+                              ^^
+      test.met:10:5: stored into `h` here
+            h.@a = @a
+            ^^^^^^^^^
+```
+
+**a closure that captured the parent of the object's sub-arena cannot store it through a `nostore` result**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    mut h = Holder(@sub)
+    let set = fun[@a](v &mut Holder) void { v.@a = @a }
+    set(view(&mut h))
+}
+```
+
+```error
+test.met:14:5: a value from outside the object cannot be stored through a nostore result
+        let set = fun[@a](v &mut Holder) void { v.@a = @a }
+        set(view(&mut h))
+        ^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:10:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:10:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+      test.met:13:15: captured by a closure here
+            let set = fun[@a](v &mut Holder) void { v.@a = @a }
+                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      test.met:13:5: stored into `set` here
+            let set = fun[@a](v &mut Holder) void { v.@a = @a }
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+      test.met:14:5: passed to a called fun value here
+            set(view(&mut h))
+            ^^^
+      test.met:13:45: stored into `v` here
+            let set = fun[@a](v &mut Holder) void { v.@a = @a }
+                                                    ^^^^^^^^^
+```
+
+**the caller's own arena cannot be stored into an object whose sub-arena a called function made in it**
+
+`Holder.new` made a sub-arena in the arena it was handed. The object holds that
+sub-arena and not `@a`.
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun Holder.new(@a Arena) Holder {
+    let @sub = @a.arena()
+    Holder(@sub)
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    mut h = Holder.new(@a)
+    view(&mut h).@a = @a
+}
+```
+
+```error
+test.met:17:5: a value from outside the object cannot be stored through a nostore result
+        mut h = Holder.new(@a)
+        view(&mut h).@a = @a
+        ^^^^^^^^^^^^^^^^^^^^
+    }
+    trace:
+      test.met:15:14: arena created here
+            let @a = Arena()
+                     ^^^^^^^
+      test.met:15:5: stored into `@a` here
+            let @a = Arena()
+            ^^^^^^^^^^^^^^^^
+```
+
+**the sub-arena that an object holds may be stored back through a `nostore` result**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    let @sub = @a.arena()
+    mut h = Holder(@sub)
+    view(&mut h).@a = view(&mut h).@a
+}
+```
+
+```error
+```
+
+**a sub-arena that is created through a `nostore` result may be stored through it**
+
+```metall module
+struct Holder {
+    @a Arena
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let @a = Arena()
+    mut h = Holder(@a)
+    let v = view(&mut h)
+    let @sub = v.@a.arena()
+    v.@a = @sub
+}
+```
+
+```error
 ```
 
 **a reference that the caller keeps to memory allocated through the result is held to the mark as well**

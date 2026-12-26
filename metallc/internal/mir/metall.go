@@ -330,6 +330,8 @@ func (p *mirPrinter) formatExpr(e Expr, minPrec int) string { //nolint:funlen //
 	case *ArenaDestroy:
 		// Not expressible in surface Metall: destruction is implicit there.
 		return "__arena_destroy(" + p.formatExpr(e.Arena, 0) + ")"
+	case *ArenaSub:
+		return p.formatExpr(e.Arena, unaryPrec) + ".arena()"
 	case *ArenaAlloc:
 		return p.formatExpr(e.Arena, unaryPrec) + ".new(" + p.formatExpr(e.Value, 0) + ")"
 	case *ArenaSliceNew:

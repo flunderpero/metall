@@ -14,6 +14,13 @@
     If a requested allocation (`arena_alloc()`) does not fit into a page, a page
     with the exact size is created just for that allocation.
 
+    An arena can have sub-arenas (`arena_sub()`). The header and the first page of
+    a sub-arena are allocated in its parent. Subsequent pages are created with
+    `malloc()` and never come from the parent, so a sub-arena that is in use never
+    changes its parent. Each arena keeps a linked list of its direct sub-arenas.
+    `arena_destroy()` frees the pages of all sub-arenas, at any depth, before it
+    frees its own pages.
+
     ## Implementation notes
 
     For simplicity's sake, we always align all allocations to 16 bytes on all
@@ -38,6 +45,9 @@ struct ArenaAllocator {
     max_page_size Int
     next_page_size Int
     debug_enabled Bool
+
+    first_sub PtrMut<ArenaAllocator>
+    next_sibling PtrMut<ArenaAllocator>
 }
 
 let alignment = 16
@@ -89,10 +99,26 @@ fun arena_create(
     a.debug_enabled = debug_enabled
     a.first_page = first_page
     a.page_start = PtrMut<U8>.null()
+    a.first_sub = PtrMut<ArenaAllocator>.null()
+    a.next_sibling = PtrMut<ArenaAllocator>.null()
     init_page(a, first_page, first_page_size)
     if a.debug_enabled {
         debug(a, debug_create, 0, 0)
     }
+}
+
+--- Create an arena inside `parent`.
+
+    `arena_destroy()` of `parent` frees its pages. ---
+fun arena_sub(parent &mut ArenaAllocator, first_page_size Int, min_page_size Int) PtrMut<ArenaAllocator> {
+    let header = arena_alloc(parent, ffi.sizeof.<ArenaAllocator>())
+    let first_page = arena_alloc(parent, first_page_size)
+    let sub_ptr = unsafe header.cast_ptr.<ArenaAllocator>()
+    let sub = unsafe sub_ptr.cast()
+    arena_create(sub, first_page, first_page_size, min_page_size, parent.max_page_size, parent.debug_enabled)
+    sub.next_sibling = parent.first_sub
+    parent.first_sub = sub_ptr
+    sub_ptr
 }
 
 fun init_page(a &mut ArenaAllocator, start_ptr PtrMut<U8>, size Int) void {
@@ -178,10 +204,45 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
     result
 }
 
---- Destroy the arena and free all pages.
+--- Destroy the arena and all its sub-arenas and free all pages.
+
+    Return the number of pages freed, including the pages of all sub-arenas. ---
+fun arena_destroy(a &mut ArenaAllocator) Int {
+    let freed = if a.first_sub.is_null() { 0 } else { destroy_subs(a) }
+    freed + free_pages(a)
+}
+
+--- Free the pages of all sub-arenas of `a`, at any depth.
+
+    This is a separate function so that `arena_destroy()` stays small enough to be inlined.
 
     Return the number of pages freed. ---
-fun arena_destroy(a &mut ArenaAllocator) Int {
+fun destroy_subs(a &mut ArenaAllocator) Int {
+    mut freed = 0
+    -- This list is linked by `next_sibling`. Its first arena is the next one to free.
+    mut todo = a.first_sub
+    for not todo.is_null() {
+        let sub = unsafe todo.cast()
+        let child_ptr = sub.first_sub
+        if child_ptr.is_null() {
+            todo = sub.next_sibling
+            freed += free_pages(sub)
+        } else {
+            -- The header of the child lives in a page of `sub`. So the child moves
+            -- in front of `sub`, and `sub` is freed after its last child.
+            let child = unsafe child_ptr.cast()
+            sub.first_sub = child.next_sibling
+            child.next_sibling = todo
+            todo = child_ptr
+        }
+    }
+    freed
+}
+
+--- Free all pages of this one arena except the first page.
+
+    Return the number of pages freed. ---
+fun free_pages(a &mut ArenaAllocator) Int {
     mut freed = 0
     mut page = a.page_start
     for page.as_u64() != a.first_page.as_u64() {

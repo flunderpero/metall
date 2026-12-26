@@ -599,6 +599,14 @@ type ArenaDestroy struct {
 	Arena Expr
 }
 
+// ArenaSub is `@a.arena()`: create an arena inside the arena Arena evaluates
+// to and yield its header pointer. The header and the first page live in the
+// parent. No ArenaDestroy is armed for it, because the parent's frees its pages.
+type ArenaSub struct {
+	node
+	Arena Expr
+}
+
 // ArenaAlloc is `@a.new(v)`: allocate sizeof(v) bytes from the arena, store
 // Value into them, and yield the allocation, typed `&mut T`. gen stores a
 // StructMake Value field by field straight into the allocation instead of

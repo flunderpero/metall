@@ -111,7 +111,14 @@ func (c *Checker) checkExpr(e hir.Expr, hint *types.Type) (*types.Type, bool) { 
 	case *hir.FieldAccess:
 		return c.checkFieldAccess(e)
 	case *hir.Call:
-		return c.checkCall(e)
+		t, ok := c.checkCall(e)
+		if ok && c.info.Calls[e].Form == CallSubArena {
+			// The `let` that names a sub-arena types the call itself
+			// (checkArenaCreation). One that arrives here stands somewhere else.
+			c.errorf(e, "a sub-arena cannot be created without a name: write `let @name = @a.arena()`")
+			return t, false
+		}
+		return t, ok
 	case *hir.Construct:
 		t, ok := c.checkConstruct(e, hint)
 		// Every argument is an expression written out on its own, so any one
@@ -250,12 +257,20 @@ func (c *Checker) checkExpr(e hir.Expr, hint *types.Type) (*types.Type, bool) { 
 	}
 }
 
-// Report whether an expression is `Arena()`, the creation of an arena.
+// Report whether an expression is written like the creation of an arena, which
+// is `Arena()` or `@a.arena()`.
 //
 // A `let` asks this about its initializer before it checks it. Nothing is
 // reported and nothing is recorded: the type name is only looked up, so a name
 // that does not exist is reported once, by the check that follows.
+//
+// Another type may have a method `arena` of its own. Its call is written the
+// same way, and checkArenaCreation types it like any other call.
 func (c *Checker) isArenaCreation(e hir.Expr) bool {
+	if call, isCall := e.(*hir.Call); isCall {
+		access, isAccess := call.Callee.(*hir.FieldAccess)
+		return isAccess && access.Name.Name == "arena"
+	}
 	construct, isConstruct := e.(*hir.Construct)
 	if !isConstruct {
 		return false
@@ -272,33 +287,41 @@ func (c *Checker) isArenaCreation(e hir.Expr) bool {
 	return isArena
 }
 
-// Type an `Arena()` that is the whole initializer of a `let`.
+// Type an `Arena()` or an `@a.arena()` that is the whole initializer of a `let`.
 //
 // This is the one place where an arena may be created, so every arena has a
-// name and lives as long as the block of its `let`:
+// name. An `Arena()` lives as long as the block of its `let`, and a sub-arena
+// as long as its parent:
 //
-//	let @a = Arena()     -- typed here
-//	fill(Arena())        -- an error, reported by checkConstruct
+//	let @a = Arena()        -- typed here
+//	let @sub = @a.arena()   -- typed here
+//	fill(Arena())           -- an error, reported by checkConstruct
+//	fill(@a.arena())        -- an error, reported by checkExpr
 //
-// The general check reports every `Arena()` it meets, so this one does not go
-// through it. What the general check does for a construction is done here by
-// hand: the type and the construction are recorded, every argument is checked,
-// and the arena is wrapped into the union that the `let` declares, if any.
+// The general check reports every arena creation it meets, so this one does not
+// go through it. What the general check does is done here by hand: the type and
+// the creation are recorded, every argument is checked, and the arena is
+// wrapped into the union that the `let` declares, if any.
 //
 // Whether the name may hold an arena is for each kind of `let` to say.
 func (c *Checker) checkArenaCreation(value hir.Expr, hint *types.Type) (*types.Type, bool) {
-	construct, isConstruct := value.(*hir.Construct)
-	if !isConstruct {
-		panic(base.Errorf("an arena creation is a construction, got %T", value))
+	var t *types.Type
+	var ok bool
+	switch e := value.(type) {
+	case *hir.Call:
+		t, ok = c.checkCall(e)
+	case *hir.Construct:
+		t, ok = c.resolveType(e.Type)
+		if len(e.Args) != 0 {
+			c.errorf(e, "expected 0 arguments, got %d", len(e.Args))
+		}
+		for _, a := range e.Args {
+			_, _ = c.check(a.Value, nil)
+		}
+		c.info.Constructs[e] = &CheckedConstruct{Form: ConstructArena, Args: nil, Eval: nil}
+	default:
+		panic(base.Errorf("an arena creation is a call or a construction, got %T", value))
 	}
-	t, ok := c.resolveType(construct.Type)
-	if len(construct.Args) != 0 {
-		c.errorf(construct, "expected 0 arguments, got %d", len(construct.Args))
-	}
-	for _, a := range construct.Args {
-		_, _ = c.check(a.Value, nil)
-	}
-	c.info.Constructs[construct] = &CheckedConstruct{Form: ConstructArena, Args: nil, Eval: nil}
 	c.info.Types[value] = t
 	if !ok {
 		return t, false
@@ -853,6 +876,8 @@ const (
 	// FieldAccessVariant names an enum variant through its type
 	// (`mod.Color.red`). Info.EnumVariantRefs holds which one.
 	FieldAccessVariant
+	// FieldAccessSubArena is the callee of `@a.arena()`.
+	FieldAccessSubArena
 )
 
 // CheckedFieldAccess is the checker's verdict on one field access: the form it
@@ -947,6 +972,25 @@ func (c *Checker) checkFieldAccess(e *hir.FieldAccess) (*types.Type, bool) { //n
 				return f.Type, !isError(f.Type)
 			}
 		}
+	}
+	// A sub-arena has no declaration to find, because no function may return an
+	// allocator.
+	if _, isArena := t.Kind.(types.AllocatorType); isArena && e.Name.Name == "arena" {
+		if !e.Callee {
+			c.errorf(e, "`arena` cannot be used as a value: write `let @name = @a.arena()`")
+			return c.reg.Error, false
+		}
+		if got := c.info.Types[e.Subject]; got != t {
+			// Like every arena method, this one takes the arena and no reference
+			// to it.
+			c.reportTypeMismatch(e.Subject, "type mismatch", t, got)
+			return c.reg.Error, false
+		}
+		c.info.FieldAccesses[e] = CheckedFieldAccess{Kind: FieldAccessSubArena, Index: -1}
+		return c.reg.Fun(types.FunType{
+			Params: nil, Return: t, Sync: false, Unsafe: false,
+			NoescapeParams: nil, NostoreParams: nil, NoescapeReturn: false, NostoreReturn: false,
+		}, e.Origin()), true
 	}
 	// A member function or constant of the receiver's type (`s.len()` on
 	// Str finds `fun Str.len`).
@@ -1289,6 +1333,9 @@ func (c *Checker) resolveCallee(callee hir.Expr) (fun *hir.Fun, receiver hir.Exp
 	case *hir.Ident:
 		b = c.info.Bindings[callee]
 	case *hir.FieldAccess:
+		if c.info.FieldAccesses[callee].Kind == FieldAccessSubArena {
+			return nil, nil, CallSubArena
+		}
 		if member, ok := c.info.FieldMembers[callee]; ok {
 			b = member
 			receiver = callee.Subject

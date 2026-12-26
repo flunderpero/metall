@@ -34,6 +34,30 @@ fun f(@a Arena) void {
           (type_construction type: (type_identifier)))))))
 
 ================================================================================
+Sub-arena
+================================================================================
+
+fun f(@a Arena) void {
+    let @sub = @a.arena()
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name (identifier))
+    parameters: (parameter_list
+      (parameter name: (allocator_identifier) type: (simple_type (type_identifier))))
+    return_type: (simple_type)
+    body: (block
+      (allocator_binding
+        name: (allocator_identifier)
+        value: (call_expression
+          callee: (field_access
+            object: (allocator_identifier)
+            field: (identifier)))))))
+
+================================================================================
 Arena slice with default
 ================================================================================
 

@@ -2463,6 +2463,40 @@ false
 4
 ```
 
+**memory of a sub-arena stays readable after the block that named it**
+
+`@sub` outgrows its first page in the loop. `first` and `last` are read after
+the block that named `@sub` has ended. `deep` lies in a sub-arena of a
+sub-arena.
+
+```metall
+fun main() void {
+    let @a = Arena()
+    mut last = @a.new(0)
+    let first = {
+        let @sub = @a.arena()
+        let first = @sub.new(7)
+        for i in 0..1000 {
+            last = @sub.new(i)
+        }
+        first
+    }
+    DebugIntern.print_int(first.*)
+    DebugIntern.print_int(last.*)
+
+    let @one = @a.arena()
+    let @two = @one.arena()
+    let deep = @two.new(42)
+    DebugIntern.print_int(deep.*)
+}
+```
+
+```output
+7
+999
+42
+```
+
 **a range yields nothing once its start reaches its end**
 
 `start` is inclusive and `end` exclusive, so a range whose start is at or past

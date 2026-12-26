@@ -1192,7 +1192,8 @@ func (lw *mirLowerer) lowerExprInner(e hir.Expr) Expr { //nolint:funlen // one c
 		// `let @a = ...` binds like a let. A fresh `Arena()` on the right was
 		// already materialized (and its destroy armed) by construct; the slot
 		// here only names the header pointer, so aliases (`let @b = @a`)
-		// share the arena and destroy nothing.
+		// share the arena and destroy nothing. A sub-arena (`@a.arena()`)
+		// destroys nothing either, its parent does.
 		binding := lw.info.AllocatorLets[e]
 		local := lw.declareLocal(e.Name.Name, lw.substType(binding.Type), e.Origin())
 		lw.localOf[e] = local
@@ -1287,6 +1288,8 @@ func (lw *mirLowerer) lowerExprInner(e hir.Expr) Expr { //nolint:funlen // one c
 			var stores []Expr
 			place := lw.lowerPlace(e, &stores)
 			return wrapStores(stores, &Load{newNode(place.Type(), e.Origin()), place})
+		case check.FieldAccessSubArena:
+			panic(base.Errorf("`arena` is no value, lowerCall lowers its call (checker/lowering out of sync)"))
 		default:
 			panic(base.Errorf("field access kind %d has no mir lowering (checker/lowering out of sync)", access.Kind))
 		}
@@ -2514,6 +2517,10 @@ func (lw *mirLowerer) lowerCall(e *hir.Call) Expr { //nolint:funlen // linear re
 	if cc.Form == check.CallDiverges {
 		// No call happens, so only the callee is emitted, for its effect.
 		return lw.lowerExpr(e.Callee)
+	}
+	if cc.Form == check.CallSubArena {
+		parent := base.Cast[*hir.FieldAccess](e.Callee).Subject
+		return &ArenaSub{node: newNode(lw.lookupType(e), e.Origin()), Arena: lw.lowerExpr(parent)}
 	}
 	if cc.Form == check.CallIndirect {
 		// The callee is a fun-typed value. The checker ordered the (purely

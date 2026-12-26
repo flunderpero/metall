@@ -12,7 +12,7 @@ fun main() void {
     suite.test("arena_create sets up first page correctly", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         mut first_page = ffi.slice_ptr_mut.<U8>(first_page_buf)
@@ -33,7 +33,7 @@ fun main() void {
     suite.test("arena_alloc bumps pointer only if size fits in page", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
@@ -45,7 +45,7 @@ fun main() void {
     suite.test("arena_alloc allocates zero-size", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
@@ -56,7 +56,7 @@ fun main() void {
     suite.test("arena_alloc alignment", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
@@ -68,7 +68,7 @@ fun main() void {
     suite.test("arena_alloc allocates new pages", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 16384, debug)
 
         -- Allocate more than fits into the first (stack) page. A new page should be allocated.
@@ -111,7 +111,7 @@ fun main() void {
     suite.test("arena_destroy frees overflow pages but not first page", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         let first_page = a.page_start.as_u64()
@@ -127,7 +127,7 @@ fun main() void {
     suite.test("arena_realloc bumps if ptr is last and page has room", fun() !void {
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
@@ -145,7 +145,7 @@ fun main() void {
         -- create a page on the heap (malloc) and we can build our test expectations on that.
         mut first_page_buf = [16 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
 
         let p = arena.arena_alloc(&mut a, 8)
@@ -166,7 +166,7 @@ fun main() void {
         -- create a page on the heap (malloc) and we can build our test expectations on that.
         mut first_page_buf = [16 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 32, 32, debug)
 
         let p = arena.arena_alloc(&mut a, 16)
@@ -195,7 +195,7 @@ fun main() void {
         -- because we would be trying to realloc a stack pointer.
         mut first_page_buf = [32 of U8(0)][..]
         let null = PtrMut<U8>.null()
-        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 32, 32, debug)
 
         -- Allocate and verify it landed in the first page (that lives on the stack).
@@ -218,7 +218,7 @@ fun main() void {
         try test.panics(fun() !void {
             mut first_page_buf = [15 of U8(0)][..]
             let null = PtrMut<U8>.null()
-            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
             arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
         }, "first_page is too small")
     })
@@ -227,7 +227,7 @@ fun main() void {
         try test.panics(fun() !void {
             mut first_page_buf = [32 of U8(0)][..]
             let null = PtrMut<U8>.null()
-            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
             arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
             _ = arena.arena_alloc(&mut a, -1)
         }, "requested_size must not be negative")
@@ -237,7 +237,7 @@ fun main() void {
         try test.panics(fun() !void {
             mut first_page_buf = [32 of U8(0)][..]
             let null = PtrMut<U8>.null()
-            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
             arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
             _ = arena.arena_alloc(&mut a, Int.max_value)
         }, "requested_size is too large")
@@ -247,14 +247,257 @@ fun main() void {
         try test.panics(fun() !void {
             mut first_page_buf = [32 of U8(0)][..]
             let null = PtrMut<U8>.null()
-            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false)
+            mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
             arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
             let p = arena.arena_alloc(&mut a, 8)
             _ = arena.arena_realloc(&mut a, p, 8, 8)
         }, "realloc can only grow")
     })
 
+    suite.test("arena_sub puts the header and the first page into the parent", fun() !void {
+        -- The buffer is made of U128, because the header of a sub-arena must be aligned.
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 4096, 8192, debug)
+
+        let bump_before = a.bump.as_u64()
+        let sub_ptr = arena.arena_sub(&mut a, 64, 2048)
+        let sub = unsafe sub_ptr.cast()
+
+        try test.eq(bump_before, sub_ptr.as_u64(), "header should be allocated in the parent")
+        try test.ok(sub_ptr.as_u64() < sub.page_start.as_u64(), "first page should come after the header")
+        try test.eq(U64(64), sub.page_end.as_u64() - sub.page_start.as_u64(), "first page size")
+        try test.eq(a.bump.as_u64(), sub.page_end.as_u64(), "first page should be allocated in the parent")
+        try test.eq(first_page.as_u64(), a.page_start.as_u64(), "parent should not have a new page")
+        try test.eq(2048, sub.next_page_size)
+        try test.eq(8192, sub.max_page_size, "max_page_size should be the one of the parent")
+
+        let p = arena.arena_alloc(sub, 16)
+        try test.eq(sub.page_start.as_u64() + 16, p.as_u64(), "should be allocated in the first page")
+    })
+
+    suite.test("a sub-arena that outgrows its first page does not change the parent", fun() !void {
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 4096, 8192, debug)
+        let sub = unsafe arena.arena_sub(&mut a, 64, 2048).cast()
+
+        let sub_first_page = sub.page_start.as_u64()
+        let bump_before = a.bump.as_u64()
+        -- This would fit into the page of the parent.
+        let p = arena.arena_alloc(sub, 128)
+        write(p, 128)
+
+        try test.neq(sub_first_page, sub.page_start.as_u64(), "new page should have been allocated")
+        try test.eq(U64(2048), sub.page_end.as_u64() - sub.page_start.as_u64(), "page size")
+        try test.eq(sub.page_start.as_u64() + 16, p.as_u64(), "should be allocated in the new page")
+        try test.eq(bump_before, a.bump.as_u64(), "nothing should be allocated in the parent")
+        try test.eq(first_page.as_u64(), a.page_start.as_u64(), "parent should not have a new page")
+        try verify(p, 128)
+
+        try test.eq(1, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_destroy frees the pages of a sub-arena and its own", fun() !void {
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 4096, 8192, debug)
+        let sub = unsafe arena.arena_sub(&mut a, 64, 4096).cast()
+
+        _ = arena.arena_alloc(sub, 8192)
+        _ = arena.arena_alloc(sub, 8192)
+        _ = arena.arena_alloc(&mut a, 8192)
+
+        try test.eq(3, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_destroy counts no page for a sub-arena that never outgrew its first page", fun() !void {
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 4096, 8192, debug)
+        let sub = unsafe arena.arena_sub(&mut a, 64, 4096).cast()
+
+        _ = arena.arena_alloc(sub, 16)
+
+        try test.eq(0, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_destroy frees the pages of sub-arenas nested three deep", fun() !void {
+        -- The smallest first page possible forces every header into a page that was created
+        -- with malloc. So this also tests that no header is read after its page was freed.
+        mut first_page_buf = [1 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 16, 4096, 8192, debug)
+
+        -- Page 1 holds the header and the first page of `sub1`.
+        let sub1 = unsafe arena.arena_sub(&mut a, 32, 4096).cast()
+        -- Page 2 belongs to `sub1` and holds `sub2`, page 3 belongs to `sub2` and holds `sub3`.
+        let sub2 = unsafe arena.arena_sub(sub1, 32, 4096).cast()
+        let sub3 = unsafe arena.arena_sub(sub2, 32, 4096).cast()
+        -- Page 4 belongs to `sub3`.
+        let p = arena.arena_alloc(sub3, 128)
+        write(p, 128)
+        try verify(p, 128)
+
+        try test.eq(4, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_destroy frees the pages of several sub-arenas and their sub-arenas", fun() !void {
+        mut first_page_buf = [1 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 16, 4096, 8192, debug)
+
+        -- All three sub-arenas live in page 1.
+        let sub1 = unsafe arena.arena_sub(&mut a, 32, 4096).cast()
+        let sub2 = unsafe arena.arena_sub(&mut a, 32, 4096).cast()
+        let sub3 = unsafe arena.arena_sub(&mut a, 32, 4096).cast()
+
+        -- One page for each of them.
+        let p1 = arena.arena_alloc(sub1, 128)
+        let p2 = arena.arena_alloc(sub2, 128)
+        let p3 = arena.arena_alloc(sub3, 128)
+        write(p1, 128)
+        write(p2, 128)
+        write(p3, 128)
+
+        -- Both live in the page that `sub2` already has. Each gets a page of its own.
+        let sub2_1 = unsafe arena.arena_sub(sub2, 32, 4096).cast()
+        let sub2_2 = unsafe arena.arena_sub(sub2, 32, 4096).cast()
+        write(arena.arena_alloc(sub2_1, 128), 128)
+        write(arena.arena_alloc(sub2_2, 128), 128)
+
+        try verify(p1, 128)
+        try verify(p2, 128)
+        try verify(p3, 128)
+        try test.eq(6, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_destroy frees the pages of sub-arenas nested 5000 deep", fun() !void {
+        mut first_page_buf = [1 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 16, 256, 256, debug)
+
+        -- Each arena has one page, and that page holds the next sub-arena.
+        mut parent = &mut a
+        for _ in 0..5000 {
+            parent = unsafe arena.arena_sub(parent, 32, 256).cast()
+        }
+        -- The innermost sub-arena gets its page here.
+        _ = arena.arena_alloc(parent, 128)
+
+        try test.eq(5001, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_destroy frees the pages of sub-arenas that are nested and have many siblings", fun() !void {
+        mut first_page_buf = [1 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 16, 4096, 8192, debug)
+
+        -- Each level has one page for its parent and one for each of the two siblings. The
+        -- siblings are created before and after the next parent, so they surround it in the list.
+        mut parent = &mut a
+        for _ in 0..100 {
+            let before = unsafe arena.arena_sub(parent, 32, 4096).cast()
+            let next = unsafe arena.arena_sub(parent, 32, 4096).cast()
+            let after = unsafe arena.arena_sub(parent, 32, 4096).cast()
+            _ = arena.arena_alloc(before, 128)
+            _ = arena.arena_alloc(after, 128)
+            parent = next
+        }
+
+        -- The parent has one page that holds `bottom`. The page of `bottom` is large enough
+        -- for all 1000 sub-arenas, and each of them has one page.
+        let bottom = unsafe arena.arena_sub(parent, 32, 131072).cast()
+        for _ in 0..1000 {
+            let sub = unsafe arena.arena_sub(bottom, 32, 4096).cast()
+            _ = arena.arena_alloc(sub, 128)
+        }
+
+        try test.eq(100 * 3 + 2 + 1000, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_realloc in a sub-arena bumps if ptr is last and page has room", fun() !void {
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 4096, 8192, debug)
+        let sub = unsafe arena.arena_sub(&mut a, 64, 4096).cast()
+
+        let p = arena.arena_alloc(sub, 16)
+        write(p, 16)
+
+        let p2 = arena.arena_realloc(sub, p, 16, 48)
+        try test.eq(p.as_u64(), p2.as_u64(), "should have been just bumped")
+        try test.eq(sub.page_end.as_u64(), sub.bump.as_u64())
+        try verify(p2, 16)
+    })
+
+    suite.test("arena_realloc on the first page of a sub-arena", fun() !void {
+        -- The first page of a sub-arena lies in a page of the parent. It must not be handed to
+        -- `realloc()`, so a new page must be created.
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 32, 32, debug)
+        let sub = unsafe arena.arena_sub(&mut a, 32, 32).cast()
+
+        let sub_first_page = sub.page_start.as_u64()
+        let p = arena.arena_alloc(sub, 16)
+        write(p, 16)
+        try test.eq(sub_first_page + 16, p.as_u64())
+
+        let p2 = arena.arena_realloc(sub, p, 16, 48)
+        try verify(p2, 16)
+        try test.neq(sub_first_page, sub.page_start.as_u64(), "new page should have been allocated")
+
+        try test.eq(1, arena.arena_destroy(&mut a))
+    })
+
+    suite.test("arena_realloc in a sub-arena keeps the old page if ptr is the only alloc in it and new_size is too large", fun() !void {
+        mut first_page_buf = [32 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 512, 32, 32, debug)
+        let sub = unsafe arena.arena_sub(&mut a, 32, 32).cast()
+
+        -- Fill the first page, so `p` is alone in a page that was created with malloc.
+        _ = arena.arena_alloc(sub, 16)
+        let p = arena.arena_alloc(sub, 16)
+        write(p, 16)
+
+        let p2 = arena.arena_realloc(sub, p, 16, 4096)
+        try verify(p2, 16)
+        try test.eq(U64(4096 + 16), sub.page_end.as_u64() - sub.page_start.as_u64(), "page size")
+        try test.eq(sub.bump.as_u64(), sub.page_end.as_u64(), "bump should equal page_end since object fills the page")
+
+        -- The old page stays allocated, and only `arena_destroy` frees it.
+        try test.eq(2, arena.arena_destroy(&mut a))
+    })
+
     _ = suite.run()
+}
+
+fun no_arena() PtrMut<arena.ArenaAllocator> {
+    PtrMut<arena.ArenaAllocator>.null()
 }
 
 fun write(p PtrMut<U8>, n Int) void {

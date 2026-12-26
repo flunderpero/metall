@@ -154,8 +154,8 @@ type Info struct {
 // concrete member, substituted types).
 type CheckedCall struct {
 	Form CallForm
-	// Target is the resolved declaration, nil for CallIndirect and
-	// CallDiverges. For CallShape it is the shape's own fun; the concrete
+	// Target is the resolved declaration, nil for CallIndirect, CallDiverges
+	// and CallSubArena. For CallShape it is the shape's own fun; the concrete
 	// member resolves per instance during lowering.
 	Target *hir.Fun
 	// Args are the arguments in parameter order: the method receiver first
@@ -191,6 +191,9 @@ const (
 	// CallShape calls through a type parameter's shape constraint; the
 	// concrete member is a per-instance fact.
 	CallShape
+	// CallSubArena is `@a.arena()`, which creates an arena inside `@a`. There
+	// is no declaration behind it. The parent is the subject of the callee.
+	CallSubArena
 )
 
 // CheckedConstruct is the checker's verdict on one construction: what is
