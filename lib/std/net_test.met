@@ -211,6 +211,38 @@ fun main() void {
         try test.eq(posix.ErrnoKind.eopnotsupp.tag.to_int(), net.NetErr.operation_not_supported.code.or_default(0))
         try test.ok(net.NetErr.invalid_address.code.is_none(), "no POSIX error stands behind invalid_address")
     })
+    err_suite.test("the errors of lookup have no code", fun() !void {
+        -- getaddrinfo numbers its errors on its own, and some of its numbers are also the number
+        -- of a POSIX error. With a code, a failed call of another kind would return these.
+        try test.ok(net.NetErr.invalid_host_name.code.is_none(), "invalid_host_name")
+        try test.ok(net.NetErr.host_not_found.code.is_none(), "host_not_found")
+        try test.ok(net.NetErr.host_has_no_address.code.is_none(), "host_has_no_address")
+        try test.ok(net.NetErr.lookup_temporarily_failed.code.is_none(), "lookup_temporarily_failed")
+        try test.ok(net.NetErr.lookup_failed.code.is_none(), "lookup_failed")
+    })
+    err_suite.test("the description of each NetErr starts with the name of what the OS reported", fun() !void {
+        -- The descriptions are written once per OS, like the codes.
+        try test.eq(Option("EADDRINUSE: address already in use"), net.NetErr.address_in_use.description)
+        try test.eq(Option("EADDRNOTAVAIL: cannot assign requested address"), net.NetErr.address_not_available.description)
+        try test.eq(Option("ECONNREFUSED: connection refused"), net.NetErr.connection_refused.description)
+        try test.eq(Option("ECONNRESET: connection reset by peer"), net.NetErr.connection_reset.description)
+        try test.eq(Option("EPIPE: broken pipe"), net.NetErr.broken_pipe.description)
+        try test.eq(Option("ENOTCONN: socket is not connected"), net.NetErr.not_connected.description)
+        try test.eq(Option("ETIMEDOUT: connection timed out"), net.NetErr.timed_out.description)
+        try test.eq(Option("EAGAIN: resource temporarily unavailable"), net.NetErr.would_block.description)
+        try test.eq(Option("EINPROGRESS: operation now in progress"), net.NetErr.in_progress.description)
+        try test.eq(Option("ENETUNREACH: network is unreachable"), net.NetErr.network_unreachable.description)
+        try test.eq(Option("EHOSTUNREACH: no route to host"), net.NetErr.host_unreachable.description)
+        try test.eq(Option("EINVAL: invalid argument"), net.NetErr.invalid_argument.description)
+        try test.eq(Option("ENOPROTOOPT: protocol not available"), net.NetErr.option_not_supported.description)
+        try test.eq(Option("EOPNOTSUPP: operation not supported"), net.NetErr.operation_not_supported.description)
+        try test.eq(Option("text is not an IP address or a socket address"), net.NetErr.invalid_address.description)
+        try test.eq(Option("host name holds a NUL byte"), net.NetErr.invalid_host_name.description)
+        try test.eq(Option("EAI_NONAME: name or service not known"), net.NetErr.host_not_found.description)
+        try test.eq(Option("EAI_NODATA: no address associated with hostname"), net.NetErr.host_has_no_address.description)
+        try test.eq(Option("EAI_AGAIN: temporary failure in name resolution"), net.NetErr.lookup_temporarily_failed.description)
+        try test.eq(Option("EAI_FAIL: non-recoverable failure in name resolution"), net.NetErr.lookup_failed.description)
+    })
     _ = err_suite.run()
 
     #if not os.wasm
@@ -305,6 +337,68 @@ fun main() void {
         mut buf = [16 of U8(0)]
         try test.err(server.read(buf[..]), net.NetErr.would_block)
         try server.set_read_timeout(None())
+    })
+    stream_suite.test("is_readable says whether data waits, and reads none of it", fun() !void {
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let addr = try listener.local_address()
+        mut client = try net.Stream.connect(addr)
+        defer { _ = client.close() }
+        mut server = try listener.accept()
+        defer { _ = server.close() }
+        mut buf = [1 of U8(0)]
+
+        try test.ok(not (try client.is_readable()), "a new connection")
+        try server.write(b"ab")
+        -- The read waits until the data has arrived. The second byte stays in the socket.
+        let first = try client.read(buf[..])
+        try test.eq(1, first.len)
+        try test.eq(U8('a'), buf[0])
+        try test.ok(try client.is_readable(), "one byte waits")
+        try test.ok(try client.is_readable(), "asking again changes nothing")
+        let second = try client.read(buf[..])
+        try test.eq(1, second.len)
+        try test.eq(U8('b'), buf[0])
+        try test.ok(not (try client.is_readable()), "all data is read")
+    })
+    stream_suite.test("is_readable is true once the end of the stream has arrived", fun() !void {
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let addr = try listener.local_address()
+        mut client = try net.Stream.connect(addr)
+        defer { _ = client.close() }
+        mut server = try listener.accept()
+        mut buf = [1 of U8(0)]
+
+        try server.close()
+        -- The read waits until the end has arrived. The end can be read again and again.
+        let end = try client.read(buf[..])
+        try test.eq(0, end.len)
+        try test.ok(try client.is_readable())
+    })
+    stream_suite.test("is_readable is true once the connection has failed, and leaves the error to the read", fun() !void {
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let addr = try listener.local_address()
+        mut client = try net.Stream.connect(addr)
+        defer { _ = client.close() }
+        mut server = try listener.accept()
+        mut buf = [1 of U8(0)]
+
+        let zero = time.Duration.new(0, time.second)
+        try server.set_linger(zero)
+        try server.close()
+        -- No call waits for the reset without taking the error, so the test asks until it is there.
+        mut readable = false
+        for _ in 0..1000 {
+            readable = try client.is_readable()
+            if readable {
+                break
+            }
+            time.sleep(time.millisecond)
+        }
+        try test.ok(readable)
+        try test.err(client.read(buf[..]), net.NetErr.connection_reset)
     })
     stream_suite.test("writing to a closed connection fails instead of ending the process", fun() !void {
         mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
@@ -719,6 +813,7 @@ fun main() void {
             mut buf = [1 of U8(0)]
             _ = try c.read(buf[..])
         }, "net: stream is closed", "read")
+        try test.panics(fun[c]() !void { _ = try c.is_readable() }, "net: stream is closed", "is_readable")
         try test.panics(fun[c]() !void { try c.write(b"ping") }, "net: stream is closed", "write")
         try test.panics(fun[c]() !void { _ = try c.write_some(b"ping") }, "net: stream is closed", "write_some")
         try test.panics(fun[c]() !void { try c.shutdown(net.ShutdownMode.write) }, "net: stream is closed", "shutdown")
@@ -1469,5 +1564,93 @@ fun main() void {
         }, "net: a timeout must be positive", "set_write_timeout")
     })
     _ = socket_suite.run()
+
+    let lookup_suite = test.Suite.new("lookup", @local)
+    lookup_suite.test("happy path", fun() !void {
+        let @local = Arena()
+        let addrs = try net.lookup(b"localhost", @local)
+        let loopback4 = net.IP(net.IP4([127, 0, 0, 1]))
+        let loopback6 = net.IP(net.IP6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0))
+        try test.ok(addrs[0].eq(loopback4) or addrs[0].eq(loopback6))
+    })
+    lookup_suite.test("an IP address comes back as the only address", fun() !void {
+        let @local = Arena()
+        let v4 = try net.lookup(b"192.0.2.1", @local)
+        try test.eq(1, v4.len)
+        try test.eq(net.IP(net.IP4([192, 0, 2, 1])), v4[0])
+        let v6 = try net.lookup(b"2001:db8::1", @local)
+        try test.eq(1, v6.len)
+        try test.eq(net.IP(net.IP6([0x20, 0x01, 0x0D, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 0)), v6[0])
+    })
+    lookup_suite.test("the scope id of an IPv6 address comes through", fun() !void {
+        let @local = Arena()
+        let addrs = try net.lookup(b"fe80::1%1", @local)
+        try test.eq(1, addrs.len)
+        try test.eq(net.IP(net.IP6([0xFE, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 1)), addrs[0])
+    })
+    lookup_suite.test("a name that only DNS knows gives the addresses of its host", fun() !void {
+        -- The hosts file knows localhost, so only names like these show that the lookup asks a
+        -- name server. They are the public name servers of Cloudflare and Google.
+        let @local = Arena()
+        let cloudflare = try net.lookup(b"one.one.one.one", @local)
+        mut has_cloudflare = false
+        for ip in cloudflare {
+            if ip.eq(net.IP(net.IP4([1, 1, 1, 1]))) {
+                has_cloudflare = true
+            }
+        }
+        try test.ok(has_cloudflare, "1.1.1.1")
+        let google = try net.lookup(b"dns.google", @local)
+        mut has_google = false
+        for ip in google {
+            if ip.eq(net.IP(net.IP4([8, 8, 8, 8]))) {
+                has_google = true
+            }
+        }
+        try test.ok(has_google, "8.8.8.8")
+    })
+    lookup_suite.test("a name that the OS does not know is host_not_found", fun() !void {
+        let @local = Arena()
+        try test.err(net.lookup(b"name.invalid", @local), net.NetErr.host_not_found, "RFC 6761 reserves .invalid")
+        try test.err(net.lookup(b"", @local), net.NetErr.host_not_found, "empty")
+        try test.err(net.lookup(b"[::1]", @local), net.NetErr.host_not_found, "brackets belong to a URL")
+    })
+    lookup_suite.test("a name with a NUL byte is invalid_host_name", fun() !void {
+        -- The OS reads a name only up to a NUL byte, so it would find "localhost" here.
+        let @local = Arena()
+        try test.err(net.lookup(b"localhost\x00.invalid", @local), net.NetErr.invalid_host_name)
+    })
+    lookup_suite.test("a name that DNS cannot hold is host_not_found", fun() !void {
+        -- lookup() panics on an answer of the OS that it does not expect. A name comes from
+        -- outside, so no name may lead to such an answer.
+        let @local = Arena()
+        let label = @local.slice(64, U8('a'))
+        try test.err(net.lookup(label, @local), net.NetErr.host_not_found, "a label of 64 bytes")
+        let long = @local.slice(300, U8('a'))
+        try test.err(net.lookup(long, @local), net.NetErr.host_not_found, "300 bytes")
+        let huge = @local.slice(1024 * 1024, U8('a'))
+        try test.err(net.lookup(huge, @local), net.NetErr.host_not_found, "1 MiB")
+        try test.err(net.lookup(b"a..b", @local), net.NetErr.host_not_found, "an empty label")
+        try test.err(net.lookup(b"local\x01host", @local), net.NetErr.host_not_found, "a control character")
+        try test.err(net.lookup(b"\xff\xff", @local), net.NetErr.host_not_found, "bytes that are not UTF-8")
+        try test.err(net.lookup(b"localhost ", @local), net.NetErr.host_not_found, "a space behind the name")
+        try test.err(net.lookup(b"localhost:80", @local), net.NetErr.host_not_found, "a port")
+        try test.err(net.lookup(b"%6c%6f%63%61%6c%68%6f%73%74", @local), net.NetErr.host_not_found, "escapes")
+    })
+    lookup_suite.test("an IPv4 address in a short, a hex or an octal form is still an address", fun() !void {
+        -- The OS reads these forms. A caller that must keep away from an address has to check
+        -- what lookup() returns, because the text does not show where it leads.
+        let @local = Arena()
+        let loopback = net.IP(net.IP4([127, 0, 0, 1]))
+        let short = try net.lookup(b"127.1", @local)
+        try test.eq(loopback, short[0], "short")
+        let hex = try net.lookup(b"0x7f.1", @local)
+        try test.eq(loopback, hex[0], "hex")
+        let number = try net.lookup(b"2130706433", @local)
+        try test.eq(loopback, number[0], "one number")
+        let octal = try net.lookup(b"017700000001", @local)
+        try test.eq(loopback, octal[0], "octal")
+    })
+    _ = lookup_suite.run()
     #end
 }

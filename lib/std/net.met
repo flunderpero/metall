@@ -19,80 +19,80 @@
         defer { _ = socket.close() }
         try socket.set_v6_only(true)
         try socket.bind(addr)
-        mut listener = try socket.listen() ---
+        mut listener = try socket.listen()
+
+    An `Address` holds an IP and never a host name. `lookup()` returns the IPs of a name. ---
 use std.enums
 use std.ffi
 use std.ffi.Ptr
 use std.ffi.PtrMut
 use std.io
+use std.list.List
 use std.posix
 use std.time
 
 --- These are the errors of network operations, in addition to the `io.IOErr` ones.
 
-    Every variant but `invalid_address` stands for one POSIX error, and its `code` is the number
-    of that error. The code of a variant has to be a literal, and macOS and Linux number the
-    errors differently. So the enum is written once for each of them, and only the codes differ.
-    A call that fails returns the variant whose code the OS reported, or an `io.IOErr` if no
-    variant has that code.
+    The description of a variant starts with the name of the error that the OS reported. A name
+    like EADDRINUSE is a POSIX error, and the `code` of the variant is the number of that error.
+    A name like EAI_NONAME is an error of `getaddrinfo`. Only `lookup()` returns these variants,
+    and they have no code. `invalid_address` and `invalid_host_name` stand for text that never
+    reaches the OS.
 
-    - `address_in_use` is EADDRINUSE. Another socket already listens on the address.
-    - `address_not_available` is EADDRNOTAVAIL. The address belongs to no network interface of
-      this machine.
-    - `connection_refused` is ECONNREFUSED. Nothing listens on the address.
-    - `connection_reset` is ECONNRESET. The peer dropped the connection without closing it.
-    - `broken_pipe` is EPIPE. The peer closed the connection, so nothing more can be written to
-      it.
-    - `not_connected` is ENOTCONN. The stream lost its connection, or never had one.
-    - `timed_out` is ETIMEDOUT. The peer did not answer in time. A read or write timeout that
-      ran out is `would_block` instead.
-    - `would_block` is EAGAIN. The read or write timeout of the socket ran out.
-    - `in_progress` is EINPROGRESS. The write timeout of the socket ran out before
-      `Socket.connect()` made the connection.
-    - `network_unreachable` is ENETUNREACH.
-    - `host_unreachable` is EHOSTUNREACH.
-    - `invalid_argument` is EINVAL. The OS refuses a value, like a `ttl_v4` of 256.
-    - `option_not_supported` is ENOPROTOOPT. The socket does not have the option.
-    - `operation_not_supported` is EOPNOTSUPP. The socket cannot do what the call asks for.
-    - `invalid_address` is text that `IP.parse()` or `Address.parse()` cannot read.
+    The code of a variant has to be a literal, and macOS and Linux number the errors
+    differently. So the enum is written once for each of them, and only the codes differ. A call
+    that fails returns the variant whose code the OS reported, or an `io.IOErr` if no variant
+    has that code.
+
+    A read or write timeout that ran out is `would_block` and never `timed_out`.
 
     One failure can be a different error on the other OS. `set_v6_only()` on an IPv4 socket
     fails with `invalid_argument` on macOS and with `option_not_supported` on Linux. ---
 #if os.darwin
 pub enum NetErr Err =
-    | address_in_use(48)
-    | address_not_available(49)
-    | connection_refused(61)
-    | connection_reset(54)
-    | broken_pipe(32)
-    | not_connected(57)
-    | timed_out(60)
-    | would_block(35)
-    | in_progress(36)
-    | network_unreachable(51)
-    | host_unreachable(65)
-    | invalid_argument(22)
-    | option_not_supported(42)
-    | operation_not_supported(102)
-    | invalid_address
+    | address_in_use(48, "EADDRINUSE: address already in use")
+    | address_not_available(49, "EADDRNOTAVAIL: cannot assign requested address")
+    | connection_refused(61, "ECONNREFUSED: connection refused")
+    | connection_reset(54, "ECONNRESET: connection reset by peer")
+    | broken_pipe(32, "EPIPE: broken pipe")
+    | not_connected(57, "ENOTCONN: socket is not connected")
+    | timed_out(60, "ETIMEDOUT: connection timed out")
+    | would_block(35, "EAGAIN: resource temporarily unavailable")
+    | in_progress(36, "EINPROGRESS: operation now in progress")
+    | network_unreachable(51, "ENETUNREACH: network is unreachable")
+    | host_unreachable(65, "EHOSTUNREACH: no route to host")
+    | invalid_argument(22, "EINVAL: invalid argument")
+    | option_not_supported(42, "ENOPROTOOPT: protocol not available")
+    | operation_not_supported(102, "EOPNOTSUPP: operation not supported")
+    | invalid_address(description = "text is not an IP address or a socket address")
+    | invalid_host_name(description = "host name holds a NUL byte")
+    | host_not_found(description = "EAI_NONAME: name or service not known")
+    | host_has_no_address(description = "EAI_NODATA: no address associated with hostname")
+    | lookup_temporarily_failed(description = "EAI_AGAIN: temporary failure in name resolution")
+    | lookup_failed(description = "EAI_FAIL: non-recoverable failure in name resolution")
 #end
 #if os.linux or os.wasm
 pub enum NetErr Err =
-    | address_in_use(98)
-    | address_not_available(99)
-    | connection_refused(111)
-    | connection_reset(104)
-    | broken_pipe(32)
-    | not_connected(107)
-    | timed_out(110)
-    | would_block(11)
-    | in_progress(115)
-    | network_unreachable(101)
-    | host_unreachable(113)
-    | invalid_argument(22)
-    | option_not_supported(92)
-    | operation_not_supported(95)
-    | invalid_address
+    | address_in_use(98, "EADDRINUSE: address already in use")
+    | address_not_available(99, "EADDRNOTAVAIL: cannot assign requested address")
+    | connection_refused(111, "ECONNREFUSED: connection refused")
+    | connection_reset(104, "ECONNRESET: connection reset by peer")
+    | broken_pipe(32, "EPIPE: broken pipe")
+    | not_connected(107, "ENOTCONN: socket is not connected")
+    | timed_out(110, "ETIMEDOUT: connection timed out")
+    | would_block(11, "EAGAIN: resource temporarily unavailable")
+    | in_progress(115, "EINPROGRESS: operation now in progress")
+    | network_unreachable(101, "ENETUNREACH: network is unreachable")
+    | host_unreachable(113, "EHOSTUNREACH: no route to host")
+    | invalid_argument(22, "EINVAL: invalid argument")
+    | option_not_supported(92, "ENOPROTOOPT: protocol not available")
+    | operation_not_supported(95, "EOPNOTSUPP: operation not supported")
+    | invalid_address(description = "text is not an IP address or a socket address")
+    | invalid_host_name(description = "host name holds a NUL byte")
+    | host_not_found(description = "EAI_NONAME: name or service not known")
+    | host_has_no_address(description = "EAI_NODATA: no address associated with hostname")
+    | lookup_temporarily_failed(description = "EAI_AGAIN: temporary failure in name resolution")
+    | lookup_failed(description = "EAI_FAIL: non-recoverable failure in name resolution")
 #end
 
 --- This is an IPv4 address. ---
@@ -313,14 +313,8 @@ fun parse_ip6(b []U8) ?[16]U8 {
         let start = i
         mut group = 0
         for i < b.len and i - start < 4 {
-            let c = b[i]
-            let digit = when {
-                case c >= '0' and c <= '9': c - '0'
-                case c >= 'a' and c <= 'f': c - 'a' + 10
-                case c >= 'A' and c <= 'F': c - 'A' + 10
-                else: break
-            }
-            group = group * 16 + digit.to_int()
+            let digit = try b[i].to_digit(base = 16) else { break }
+            group = group * 16 + digit
             i += 1
         }
         if i < b.len and b[i] == '.' {
@@ -862,6 +856,27 @@ pub fun Stream.read(s &mut Stream, buf []mut U8) ![]mut U8 {
     panic("unreachable")
 }
 
+--- Return whether a read would return right away, with data, with the end of the stream or with
+    an error.
+
+    The call does not wait and reads nothing. Its answer holds only for the moment of the call,
+    because data can arrive right after it. ---
+pub fun Stream.is_readable(s &Stream) !Bool {
+    let fd = s.raw_fd()
+    mut waiting = PollFd(fd, pollin, 0)
+    for {
+        let ready = unsafe poll(ffi.ref_ptr_mut(&mut waiting), 1, 0)
+        if ready >= 0 {
+            return ready > 0
+        }
+        let errno = posix.errno()
+        if errno.value != posix.ErrnoKind.eintr.tag {
+            return err_from_errno(errno)
+        }
+    }
+    panic("unreachable")
+}
+
 --- Write all of `data` to the stream, or return an error.
 
     An error does not say how much of `data` was sent before it. Call `write_some()` in a loop
@@ -1091,6 +1106,73 @@ pub fun Stream.close(s &mut Stream) !void {
     let fd = s.fd
     s.fd = -1
     close_fd(fd)
+}
+
+--- Return the IP addresses of the host `name`, in the order in which the OS wants them tried.
+
+    The name can also be an IP address in its text form, like "::1", which comes back alone.
+    The OS decides where it looks a name up and how long that may take, so the call has no
+    timeout. The result holds at least one address.
+
+    - `NetErr.host_not_found` means that the OS does not know the name.
+    - `NetErr.host_has_no_address` means that the OS knows the name, but no IPv4 or IPv6
+      address of it.
+    - `NetErr.lookup_temporarily_failed` means that the lookup did not get an answer, like from
+      a name server that is down. A later call may succeed.
+    - `NetErr.lookup_failed` means that the lookup failed for good.
+    - `NetErr.invalid_host_name` means that the name holds a NUL byte. The OS would read the
+      name only up to that byte. ---
+pub fun lookup(name []U8, @a Arena) ![]IP {
+    let @local = Arena()
+    -- Refuse a name with a NUL byte. Rust std, Go and CPython agree. Each of them returns an error
+    -- before it calls `getaddrinfo`.
+    if name.contains(b"\x00") {
+        return NetErr.invalid_host_name
+    }
+    let c_name = ffi.cstr(name, @local)
+    -- Pass only one hint: the address is for a stream socket. Rust std and the `create_connection`
+    -- of CPython agree. Go and curl also set flags, like `AI_ALL` in Go and `AI_NUMERICSERV` in
+    -- curl.
+    let hints = AddrInfo(0, 0, sock_stream, 0, 0, PtrMut<U8>.null(), PtrMut<U8>.null(), PtrMut<AddrInfo>.null())
+    mut first = PtrMut<AddrInfo>.null()
+    let res = unsafe getaddrinfo(c_name, Ptr<U8>.null(), ffi.ref_ptr(&hints), ffi.ref_ptr_mut(&mut first))
+    if res != 0 {
+        return when {
+            case res == eai_noname: NetErr.host_not_found
+            case res == eai_nodata: NetErr.host_has_no_address
+            case res == eai_again: NetErr.lookup_temporarily_failed
+            case res == eai_fail: NetErr.lookup_failed
+            case res == eai_system: err_from_errno(posix.errno())
+            case res == eai_memory: io.IOErr.out_of_memory
+            -- Every other code complains about the hints or the service, which are fixed above.
+            else: panic(f"net: getaddrinfo failed with {res}, which lookup() cannot cause".build(@local))
+        }
+    }
+    defer { unsafe freeaddrinfo(first) }
+    mut ips = List<IP>.new(8, @local)
+    mut p = first
+    for not p.is_null() {
+        let info = unsafe p.read()
+        let addr = info.addr()
+        when {
+            case info.family == af_inet:
+                let in4_ptr = unsafe addr.cast_ptr.<SockAddrIn>()
+                let in4 = unsafe in4_ptr.read()
+                ips.push(IP(IP4(in4.ip)))
+            case info.family == af_inet6:
+                let in6_ptr = unsafe addr.cast_ptr.<SockAddrIn6>()
+                let in6 = unsafe in6_ptr.read()
+                ips.push(IP(IP6(in6.ip, in6.scope_id)))
+            else:
+        }
+        p = info.next
+    }
+    let found = ips.as_slice()
+    -- The name may have only addresses that are neither IPv4 nor IPv6.
+    if found.len == 0 {
+        return NetErr.host_has_no_address
+    }
+    found.copy(@a)
 }
 
 #if os.darwin
@@ -1465,6 +1547,12 @@ fun TimeVal.to_usec(tv TimeVal) Int {
 }
 
 let af_inet6 = I32(10)
+let eai_noname = I32(-2)
+let eai_again = I32(-3)
+let eai_fail = I32(-4)
+let eai_nodata = I32(-5)
+let eai_memory = I32(-10)
+let eai_system = I32(-11)
 let sock_cloexec = I32(0x80000)
 let sol_socket = I32(1)
 let so_error = I32(4)
@@ -1512,6 +1600,12 @@ fun TimeVal.to_usec(tv TimeVal) Int {
 }
 
 let af_inet6 = I32(30)
+let eai_again = I32(2)
+let eai_fail = I32(4)
+let eai_memory = I32(6)
+let eai_nodata = I32(7)
+let eai_noname = I32(8)
+let eai_system = I32(11)
 let sol_socket = I32(0xFFFF)
 let so_error = I32(0x1007)
 -- This is SO_LINGER_SEC. The SO_LINGER of macOS counts in clock ticks instead of seconds.
@@ -1537,8 +1631,32 @@ struct PollFd {
     revents I16
 }
 
+--- The memory layout of `addrinfo`, which is one entry in the result of `getaddrinfo`.
+
+    macOS and Linux swap `ptr1` and `ptr2`, which are the address and the canonical name. ---
+struct AddrInfo {
+    flags I32
+    family I32
+    socktype I32
+    protocol I32
+    addr_len U32
+    ptr1 PtrMut<U8>
+    ptr2 PtrMut<U8>
+    next PtrMut<AddrInfo>
+}
+
+fun AddrInfo.addr(a AddrInfo) PtrMut<U8> {
+    #if os.darwin
+    a.ptr2
+    #end
+    #if os.linux
+    a.ptr1
+    #end
+}
+
 let af_inet = I32(2)
 let sock_stream = I32(1)
+let pollin = I16(1)
 let pollout = I16(4)
 
 extern fun socket(domain I32, type I32, protocol I32) I32
@@ -1553,6 +1671,8 @@ extern fun setsockopt(fd I32, level I32, name I32, value Ptr<void>, len U32) I32
 extern fun getsockopt(fd I32, level I32, name I32, value PtrMut<void>, len PtrMut<U32>) I32
 extern fun getsockname(fd I32, addr PtrMut<SockAddrBuf>, len PtrMut<U32>) I32
 extern fun getpeername(fd I32, addr PtrMut<SockAddrBuf>, len PtrMut<U32>) I32
+extern fun getaddrinfo(name Ptr<U8>, service Ptr<U8>, hints Ptr<AddrInfo>, result PtrMut<PtrMut<AddrInfo>>) I32
+extern fun freeaddrinfo(info PtrMut<AddrInfo>) void
 #if os.linux
 extern fun accept4(fd I32, addr PtrMut<SockAddrBuf>, len PtrMut<U32>, flags I32) I32
 extern fun poll(fds PtrMut<PollFd>, count U64, timeout_ms I32) I32
