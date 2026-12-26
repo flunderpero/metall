@@ -243,7 +243,7 @@ smoke *args:
     just -f smoke.justfile all {{args}}
 
 
-# Run an LLVM toolchain recipe (build, genflags) from llvm.justfile.
+# Run an LLVM toolchain recipe (like build) from llvm.justfile.
 llvm *args:
     just -f llvm.justfile {{args}}
 
