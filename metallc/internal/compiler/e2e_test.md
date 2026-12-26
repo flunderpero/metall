@@ -2405,6 +2405,29 @@ false
 4
 ```
 
+**arena grow and grow_uninit with an empty struct**
+
+`Empty` has no size, so the slice has 0 bytes before and after it grows. Only its
+length changes.
+
+```metall
+struct Empty {}
+
+fun main() void {
+    let @a = Arena()
+    let s = @a.slice.<Empty>(1, Empty())
+    let grown = @a.grow.<Empty>(s, 3, Empty())
+    DebugIntern.print_int(grown.len)
+    let uninit = unsafe @a.grow_uninit.<Empty>(grown, 5)
+    DebugIntern.print_int(uninit.len)
+}
+```
+
+```output
+3
+5
+```
+
 **arena grow_uninit with padded struct**
 
 ```metall

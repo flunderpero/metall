@@ -1301,14 +1301,19 @@ func (f *funGen) genArenaGrow(e *mir.ArenaGrow) string {
 	oldLen := f.allocReg()
 	f.writeLinef("%s = getelementptr {ptr, i64}, ptr %s, i32 0, i32 1", oldLen+"_field", slice)
 	f.writeLinef("%s = load i64, ptr %s", oldLen, oldLen+"_field")
-	oldSize := f.allocReg()
-	f.writeLinef("%s = mul i64 %d, %s", oldSize, elemSize, oldLen)
 	newLen := f.genExpr(e.NewLen)
-	newSize := f.allocReg()
-	f.writeLinef("%s = mul i64 %d, %s", newSize, elemSize, newLen)
-	data := f.allocReg()
-	f.writeLinef("%s = call ptr @runtime$arena.arena_realloc(ptr %s, ptr %s, i64 %s, i64 %s)",
-		data, arena, oldPtr, oldSize, newSize)
+	data := oldPtr
+	// Elements without a size need no memory, however many there are.
+	// arena_realloc panics if the size in bytes does not grow.
+	if elemSize > 0 {
+		oldSize := f.allocReg()
+		f.writeLinef("%s = mul i64 %d, %s", oldSize, elemSize, oldLen)
+		newSize := f.allocReg()
+		f.writeLinef("%s = mul i64 %d, %s", newSize, elemSize, newLen)
+		data = f.allocReg()
+		f.writeLinef("%s = call ptr @runtime$arena.arena_realloc(ptr %s, ptr %s, i64 %s, i64 %s)",
+			data, arena, oldPtr, oldSize, newSize)
+	}
 	if e.Default != nil {
 		value := f.genExpr(e.Default)
 		fillStart := f.allocReg()
