@@ -1510,6 +1510,27 @@ pub fun U8.is_upper(u U8) Bool { u >= 'A' and u <= 'Z' }
 --- Check for a hexadecimal digit in upper or lower case. ---
 pub fun U8.is_xdigit(u U8) Bool { u.is_digit() or (u >= 'a' and u <= 'f') or (u >= 'A' and u <= 'F') }
 
+--- Return the value of an ASCII digit in `base`, or `None` if the byte is not
+    a digit of that base.
+
+    The letters of base 16 count in upper and lower case. Panic if `base` is
+    not 2, 8, 10 or 16. ---
+pub fun U8.to_digit(u U8, base Int = 10) ?Int {
+    if base != 2 and base != 8 and base != 10 and base != 16 {
+        panic("invalid base")
+    }
+    let digit = when {
+        case u >= '0' and u <= '9': (u - '0').to_int()
+        case u >= 'a' and u <= 'f': (u - 'a').to_int() + 10
+        case u >= 'A' and u <= 'F': (u - 'A').to_int() + 10
+        else: return None()
+    }
+    if digit >= base {
+        return None()
+    }
+    digit
+}
+
 pub fun Str.fmt(s Str, sw &mut StrWriter) void { unsafe sw.write_utf8_unchecked(s.data) }
 pub fun Int.fmt_ext(i Int, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
     -- An Int can be at most 64 bytes stringified.

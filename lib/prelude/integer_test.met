@@ -1358,6 +1358,42 @@ fun main() void {
         try run_class(U8.is_xdigit, [digit, b"abcdefABCDEF"][..])
     })
     _ = character_suite.run()
+
+    let to_digit_suite = test.Suite.new("U8.to_digit", @local)
+    to_digit_suite.test("a digit of base 16 gives its value in upper and lower case", fun() !void {
+        try test.eq(Option(0), U8('0').to_digit(base = 16))
+        try test.eq(Option(9), U8('9').to_digit(base = 16))
+        try test.eq(Option(10), U8('a').to_digit(base = 16))
+        try test.eq(Option(15), U8('f').to_digit(base = 16))
+        try test.eq(Option(10), U8('A').to_digit(base = 16))
+        try test.eq(Option(15), U8('F').to_digit(base = 16))
+    })
+    to_digit_suite.test("a byte right next to the digits of base 16 gives None", fun() !void {
+        try test.ok(U8('/').to_digit(base = 16).is_none(), "in front of 0")
+        try test.ok(U8(':').to_digit(base = 16).is_none(), "behind 9")
+        try test.ok(U8('`').to_digit(base = 16).is_none(), "in front of a")
+        try test.ok(U8('g').to_digit(base = 16).is_none(), "behind f")
+        try test.ok(U8('@').to_digit(base = 16).is_none(), "in front of A")
+        try test.ok(U8('G').to_digit(base = 16).is_none(), "behind F")
+    })
+    to_digit_suite.test("without a base only the digits of base 10 give a value", fun() !void {
+        try test.eq(Option(7), U8('7').to_digit())
+        try test.ok(U8('a').to_digit().is_none())
+    })
+    to_digit_suite.test("a digit that is too large for base 8 or 2 gives None", fun() !void {
+        try test.eq(Option(7), U8('7').to_digit(base = 8))
+        try test.ok(U8('8').to_digit(base = 8).is_none())
+        try test.eq(Option(1), U8('1').to_digit(base = 2))
+        try test.ok(U8('2').to_digit(base = 2).is_none())
+    })
+    to_digit_suite.test("a byte above 127 gives None", fun() !void {
+        try test.ok(U8(0x80).to_digit(base = 16).is_none())
+        try test.ok(U8(0xFF).to_digit(base = 16).is_none())
+    })
+    to_digit_suite.test("to_digit with a base other than 2, 8, 10 and 16 panics", fun() !void {
+        try test.panics(fun() !void { _ = U8('1').to_digit(base = 3) }, "invalid base")
+    })
+    _ = to_digit_suite.run()
 }
 
 fun fmt_ext_int(v Int, base Int, upper Bool, width Int, @a Arena) Str {
