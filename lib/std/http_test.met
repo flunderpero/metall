@@ -1,0 +1,2765 @@
+use std.cmp
+use std.http
+use std.io
+use std.mem
+use std.net
+use std.test
+use std.time
+use std.url
+#if not os.wasm
+use std.thread
+#end
+
+--- A reader that hands out one byte per call, so every line ending gets
+    split across reads. ---
+struct OneByteReader {
+    data []U8
+    pos Int
+}
+
+pub fun OneByteReader.read(r &mut OneByteReader, buf []mut U8) ![]mut U8 {
+    if r.pos == r.data.len or buf.len == 0 {
+        return buf[0..0]
+    }
+    buf[0] = r.data[r.pos]
+    r.pos += 1
+    buf[0..1]
+}
+
+--- A reader whose first read stops after `split` bytes. ---
+struct SplitReader {
+    data []U8
+    split Int
+    pos Int
+}
+
+pub fun SplitReader.read(r &mut SplitReader, buf []mut U8) ![]mut U8 {
+    let end = if r.pos < r.split { r.split } else { r.data.len }
+    let n = cmp.min(buf.len, end - r.pos)
+    _ = buf[0..n].set(r.data[r.pos..r.pos + n])
+    r.pos += n
+    buf[0..n]
+}
+
+struct FailingReader {}
+
+pub fun FailingReader.read(r &mut FailingReader, buf []mut U8) ![]mut U8 {
+    io.IOErr.other
+}
+
+#if not os.wasm
+--- What the thread of a `TestServer` works with. The test only looks at `log`
+    after the thread has ended. ---
+unsafe sync struct ServerState {
+    listener &mut net.Listener
+    replies [][]U8
+    log &mut io.Buffer<U8, mem.ArenaGrower<U8>>
+}
+
+--- The listener of a server that a test writes itself. ---
+unsafe sync struct ClosingServer {
+    listener &mut net.Listener
+}
+
+--- A server that answers each request with the next of its replies, whatever
+    was asked. An empty reply closes the connection and waits for a new one. ---
+struct TestServer {
+    port U16
+    state ServerState
+    thread thread.Thread<!void>
+}
+
+fun TestServer.start(replies [][]U8, @a Arena, ip Str = "127.0.0.1") !TestServer {
+    let listener = @a.new(try net.Listener.listen(net.Address(try net.IP.parse(ip), 0)))
+    TestServer.start_on(listener, replies, @a)
+}
+
+--- Start a server on a listener that the test has made, so that the replies
+    can name its port. ---
+fun TestServer.start_on(listener &mut net.Listener, replies [][]U8, @a Arena) !TestServer {
+    let grower = @a.new(mem.ArenaGrower<U8>.new(16 * 1024 * 1024, 2.0, @a, None()))
+    let log = @a.new(io.Buffer.new(@a.slice(1024, U8(0)), grower))
+    let state = ServerState(listener, replies, log)
+    let t = try thread.spawn(@a, @a.closure(fun[state]() !void { serve(state) }))
+    TestServer((try listener.local_address()).port, state, t)
+}
+
+fun serve(state ServerState) !void {
+    mut i = 0
+    for i < state.replies.len {
+        let @local = Arena()
+        mut stream = try state.listener.accept()
+        defer { _ = stream.close() }
+        try state.log.write(b"[connect]")
+        mut grower = mem.ArenaGrower<U8>.new(1024 * 1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+        mut fields = [16 of http.Header(b"", b"")]
+        for i < state.replies.len and state.replies[i].len > 0 {
+            let head = try http.read_head(&mut stream, &mut buf, 64 * 1024) else { break }
+            let req = try http.RequestHead.parse(head, fields[..])
+            mut body = http.BodyReader.new(&mut stream, &mut buf, req.body_len)
+            try state.log.write(head)
+            try state.log.write(try io.read_all(&mut body, -1, @local))
+            -- The client may close the connection before it has read all.
+            _ = stream.write(state.replies[i])
+            i += 1
+            buf.compact()
+        }
+        if i < state.replies.len and state.replies[i].len == 0 {
+            i += 1
+        }
+    }
+}
+
+fun TestServer.url(s TestServer, path Str, @a Arena) []U8 {
+    f"http://127.0.0.1:{s.port}{path}".build(@a).as_bytes()
+}
+
+--- Wait until all replies are sent and return what the server has received,
+    with `[connect]` in front of the requests of each connection. ---
+fun TestServer.received(s TestServer, @a Arena) ![]U8 {
+    try try s.thread.join()
+    try s.state.listener.close()
+    s.state.log.as_slice().copy(@a)
+}
+#end
+
+fun main() !void {
+    let @local = Arena()
+
+    let request_suite = test.Suite.new("RequestHead.parse", @local)
+    request_suite.test("happy path", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET /a?b=1 HTTP/1.1\r\nHost: example.com:8080\r\nAccept: */*\r\n\r\n", fields[..])
+        try test.eq(b"GET", req.method)
+        try test.eq(b"/a?b=1", req.target)
+        try test.eq(b"/a", req.url.path)
+        try test.eq(Option(b"b=1"), req.url.query)
+        let a = try req.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"example.com", a.host)
+        try test.eq(Option(U16(8080)), a.port)
+        try test.ok(req.version == http.Version.http_1_1)
+        try test.eq(2, req.headers.fields.len)
+        try test.eq(Option(b"*/*"), req.headers.get(b"accept"))
+        let len = match req.body_len { case Int n: n else: -1 }
+        try test.eq(0, len)
+        try test.ok(req.keep_alive)
+    })
+    request_suite.test("header names match without case and values lose their outer spaces", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nX-Name:\t a b \t\r\nx-name: c\r\n\r\n", fields[..])
+        try test.eq(Option(b"a b"), req.headers.get(b"X-NAME"))
+        try test.eq(2, req.headers.count(b"x-name"))
+        mut all = req.headers.get_all(b"x-name")
+        try test.eq(Option(b"a b"), all.next())
+        try test.eq(Option(b"c"), all.next())
+        try test.ok(all.next().is_none())
+    })
+    request_suite.test("elements split lists across lines but not inside quotes", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1, , \"2,3\"\r\nA: 4\r\n\r\n", fields[..])
+        mut e = req.headers.elements(b"a")
+        try test.eq(Option(b"1"), e.next())
+        try test.eq(Option(b"\"2,3\""), e.next())
+        try test.eq(Option(b"4"), e.next())
+        try test.ok(e.next().is_none())
+    })
+    request_suite.test("bytes above 127 are allowed in a header value", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: \xc3\xa4\r\n\r\n", fields[..])
+        try test.eq(Option(b"\xc3\xa4"), req.headers.get(b"a"))
+    })
+    request_suite.test("HTTP/1.1 keeps the connection unless Connection says close", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade, Close\r\n\r\n", fields[..])
+        try test.not_ok(req.keep_alive)
+    })
+    request_suite.test("HTTP/1.0 needs no Host and keeps the connection only if asked", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let plain = try http.RequestHead.parse(b"GET / HTTP/1.0\r\n\r\n", fields[..])
+        try test.ok(plain.version == http.Version.http_1_0)
+        try test.not_ok(plain.keep_alive)
+        try test.ok(plain.authority.is_none())
+        let kept = try http.RequestHead.parse(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", fields[..])
+        try test.ok(kept.keep_alive)
+    })
+    request_suite.test("a higher minor version counts as HTTP/1.1", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.9\r\nHost: x\r\n\r\n", fields[..])
+        try test.ok(req.version == http.Version.http_1_1)
+    })
+    request_suite.test("the Host header must be there once and be valid", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.missing_host)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", fields[..]), http.ParseErr.duplicate_host)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a b\r\n\r\n", fields[..]), http.ParseErr.invalid_host)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: user@a\r\n\r\n", fields[..]), http.ParseErr.invalid_host)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: :80\r\n\r\n", fields[..]), http.ParseErr.invalid_host)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", fields[..]), http.ParseErr.invalid_host)
+    })
+    request_suite.test("an empty Host header gives no authority", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost:\r\n\r\n", fields[..])
+        try test.ok(req.authority.is_none())
+    })
+    request_suite.test("the authority of a whole URL wins over the Host header", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET http://example.com/a HTTP/1.1\r\nHost: other.com\r\n\r\n", fields[..])
+        let a = try req.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"example.com", a.host)
+        try test.eq(b"/a", req.url.path)
+    })
+    request_suite.test("an http URL needs a host and refuses a userinfo", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET http:///a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET HTTPS://good.com@evil.com/ HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("a path that starts with // is a path, not a host", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET //evil.com/a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])
+        try test.eq(b"//evil.com/a", req.url.path)
+        let a = try req.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"x", a.host)
+    })
+    request_suite.test("* is a target only for OPTIONS", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])
+        try test.eq(b"*", req.url.path)
+        try test.err(http.RequestHead.parse(b"GET * HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("CONNECT takes a host with a port and nothing else", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n", fields[..])
+        let a = try req.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"example.com", a.host)
+        try test.eq(Option(U16(443)), a.port)
+        try test.err(http.RequestHead.parse(b"CONNECT example.com HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"CONNECT /a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("the request line has exactly one space between its parts", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET  / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "two spaces")
+        try test.err(http.RequestHead.parse(b" GET / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_method, "leading space")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1 \r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "trailing space")
+        try test.err(http.RequestHead.parse(b"GET\t/ HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_method, "tab")
+        try test.err(http.RequestHead.parse(b"GET /\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.malformed, "no version")
+    })
+    request_suite.test("a target with bytes that a URL cannot hold is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET /a\x00 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET /a#b HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("a target may hold the bytes that browsers send without an escape", fun() !void {
+        -- RFC 3986 allows none of them, but a server that refuses them
+        -- cannot be reached from a form with a field like ids[].
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET /a[1]|b?ids[]=1&q=a|b\\^`{} HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])
+        try test.eq(b"/a[1]|b", req.url.path)
+        try test.eq(Option(b"ids[]=1&q=a|b\\^`{}"), req.url.query)
+    })
+    request_suite.test("the version must be HTTP/ and two digits with a dot", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / http/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.10\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/2.0\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.unsupported_version)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/0.9\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.unsupported_version)
+    })
+    request_suite.test("a method must be a token", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"G(T / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_method)
+        try test.err(http.RequestHead.parse(b"G\x00T / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_method)
+    })
+    request_suite.test("a header name must be a token right in front of the colon", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost : x\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "space before colon")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA\tB: 1\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "tab")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n: 1\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "empty")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "no colon")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n\xc3\xa4: 1\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "UTF-8")
+    })
+    request_suite.test("a header value must not hold control characters", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\x002\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "NUL")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\x7f2\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "DEL")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\r2\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "bare CR")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\nB: 2\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "bare LF")
+    })
+    request_suite.test("a line that starts with a space is refused", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\n 2\r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "folded value")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\n Host: x\r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "after the request line")
+    })
+    request_suite.test("a head without the empty line is malformed", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n", fields[..]), http.ParseErr.malformed)
+    })
+    request_suite.test("more headers than fields has room for are an error", fun() !void {
+        mut fields = [2 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nB: 2\r\n\r\n", fields[..]), http.ParseErr.too_many_headers)
+    })
+    request_suite.test("a request as a browser sends it", fun() !void {
+        mut fields = [16 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET /search?q=a+b HTTP/1.1\r\nHost: www.example.com\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64)\r\nAccept: text/html,application/xml;q=0.9,*/*;q=0.8\r\nAccept-Language: en-us,en;q=0.5\r\nAccept-Encoding: gzip, deflate, br\r\nCookie: a=1; b=\"2\"\r\nSec-Fetch-Mode: navigate\r\nConnection: keep-alive\r\n\r\n", fields[..])
+        try test.eq(8, req.headers.fields.len)
+        try test.eq(Option(b"a=1; b=\"2\""), req.headers.get(b"cookie"))
+        try test.eq(b"Host", req.headers.fields[0].name, "the order and the case stay")
+        try test.eq(b"Connection", req.headers.fields[7].name)
+        try test.ok(req.keep_alive)
+    })
+    request_suite.test("a method is any token and is case-sensitive", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.eq(b"QUERY", (try http.RequestHead.parse(b"QUERY / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])).method)
+        try test.eq(b"M-SEARCH", (try http.RequestHead.parse(b"M-SEARCH / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])).method)
+        try test.eq(b"#smol", (try http.RequestHead.parse(b"#smol / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])).method)
+        try test.eq(b"get", (try http.RequestHead.parse(b"get / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])).method)
+        try test.err(http.RequestHead.parse(b"options * HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"connect x:443 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("every byte that a method may hold, and no other", fun() !void {
+        let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
+        mut fields = [4 of http.Header(b"", b"")]
+        mut head = [32 of U8(0)]
+        let text = b"GxT / HTTP/1.1\r\nHost: x\r\n\r\n"
+        _ = head[0..text.len].set(text)
+        for c in 0..256 {
+            head[1] = c.to_u8_wrapping()
+            if head[1] == ' ' {
+                continue
+            }
+            let result = http.RequestHead.parse(head[0..text.len], fields[..])
+            try test.eq(allowed.contains(head[1..2]), result.is_ok())
+        }
+    })
+    request_suite.test("every byte that a header name may hold, and no other", fun() !void {
+        let allowed = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
+        mut fields = [4 of http.Header(b"", b"")]
+        mut head = [32 of U8(0)]
+        let text = b"GET / HTTP/1.0\r\nAxB: 1\r\n\r\n"
+        _ = head[0..text.len].set(text)
+        for c in 0..256 {
+            head[17] = c.to_u8_wrapping()
+            if head[17] == ':' {
+                continue
+            }
+            let result = http.RequestHead.parse(head[0..text.len], fields[..])
+            try test.eq(allowed.contains(head[17..18]), result.is_ok())
+        }
+    })
+    request_suite.test("a header value holds every byte but control characters, and a tab", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        mut head = [32 of U8(0)]
+        let text = b"GET / HTTP/1.0\r\nA: 1x2\r\n\r\n"
+        _ = head[0..text.len].set(text)
+        for c in 0..256 {
+            head[20] = c.to_u8_wrapping()
+            let allowed = c == 9 or (c >= 32 and c != 127)
+            let result = http.RequestHead.parse(head[0..text.len], fields[..])
+            try test.eq(allowed, result.is_ok())
+        }
+    })
+    request_suite.test("a header value may be empty or only spaces", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA:\r\nB: \t \r\n\r\n", fields[..])
+        try test.eq(Option(b""), req.headers.get(b"a"))
+        try test.eq(Option(b""), req.headers.get(b"b"))
+    })
+    request_suite.test("a header value needs no space after the colon and may hold colons", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost:x\r\nA:b:c: d\r\nB::\r\n\r\n", fields[..])
+        try test.eq(Option(b"b:c: d"), req.headers.get(b"a"))
+        try test.eq(Option(b":"), req.headers.get(b"b"))
+    })
+    request_suite.test("a missing header", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: a\r\n\r\n", fields[..])
+        try test.ok(req.headers.get(b"accept").is_none(), "a prefix of a name is another name")
+        try test.not_ok(req.headers.has(b"accept"))
+        try test.eq(0, req.headers.count(b"accept"))
+        mut all = req.headers.get_all(b"accept")
+        try test.ok(all.next().is_none())
+        mut elements = req.headers.elements(b"accept")
+        try test.ok(elements.next().is_none())
+        try test.not_ok(req.headers.has_token(b"accept", b"a"))
+    })
+    request_suite.test("elements of odd lists", fun() !void {
+        mut fields = [8 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA:\r\nA: ,, ,\r\nB: \"a\\\"b,c\",d\r\nC: x\"y,z\"w , v\r\nD: \"open, end\r\n\r\n", fields[..])
+        mut a = req.headers.elements(b"a")
+        try test.ok(a.next().is_none(), "only empty elements")
+        mut b = req.headers.elements(b"b")
+        try test.eq(Option(b"\"a\\\"b,c\""), b.next(), "an escaped quote does not end the string")
+        try test.eq(Option(b"d"), b.next())
+        mut c = req.headers.elements(b"c")
+        try test.eq(Option(b"x\"y,z\"w"), c.next())
+        try test.eq(Option(b"v"), c.next())
+        mut d = req.headers.elements(b"d")
+        try test.eq(Option(b"\"open, end"), d.next(), "a quote that never ends")
+        try test.ok(d.next().is_none())
+    })
+    request_suite.test("has_token compares whole elements", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: fOo,, , BAR\r\nA: b c, \"baz\"\r\n\r\n", fields[..])
+        try test.ok(req.headers.has_token(b"a", b"foo"))
+        try test.ok(req.headers.has_token(b"a", b"bar"))
+        try test.not_ok(req.headers.has_token(b"a", b"fo"))
+        try test.not_ok(req.headers.has_token(b"a", b"b"))
+        try test.not_ok(req.headers.has_token(b"a", b"baz"), "a quoted string is not a token")
+    })
+    request_suite.test("an underscore does not make the same name as a dash", fun() !void {
+        -- CGI maps both to one variable, so a proxy that knows only the dash
+        -- lets the other one through.
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent_Length: 5\r\nTransfer_Encoding: chunked\r\n\r\n", fields[..])
+        let len = match req.body_len { case Int n: n else: -1 }
+        try test.eq(0, len)
+        try test.not_ok(req.headers.has(b"content-length"))
+    })
+    request_suite.test("Connection tokens decide about the connection", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.not_ok((try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close, keep-alive\r\n\r\n", fields[..])).keep_alive, "close wins")
+        try test.not_ok((try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", fields[..])).keep_alive, "close on a second line")
+        try test.ok((try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close foo\r\n\r\n", fields[..])).keep_alive, "not the token close")
+        try test.ok((try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\n\r\n", fields[..])).keep_alive, "another token")
+    })
+    request_suite.test("close also wins over keep-alive in HTTP/1.0", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.not_ok((try http.RequestHead.parse(b"GET / HTTP/1.0\r\nConnection: keep-alive, close\r\n\r\n", fields[..])).keep_alive)
+        try test.not_ok((try http.RequestHead.parse(b"GET / HTTP/1.0\r\nConnection: test\r\n\r\n", fields[..])).keep_alive)
+    })
+    request_suite.test("a Host with a port and an IPv6 address", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET http://[::1]:8080/foo HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", fields[..])
+        let a = try req.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"[::1]", a.host)
+        try test.eq(Option(U16(8080)), a.port)
+        let plain = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n", fields[..])
+        let b = try plain.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"[::1]", b.host)
+    })
+    request_suite.test("more invalid Host headers", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: http://a\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "a whole URL")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a:80:90\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "two ports")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a:99999\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "port too large")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a?b\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "?")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a#b\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "#")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a\\b\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "backslash")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a, b\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "a list")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: \"a\"\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "quotes")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: <script>\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "HTML")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: 127.1\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "short address")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: ::1\r\n\r\n", fields[..]), http.ParseErr.invalid_host, "no brackets")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: good.com\x01@evil.com\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "control character")
+    })
+    request_suite.test("a second Host is refused however it is written", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nhost: a\r\nHOST: b\r\n\r\n", fields[..]), http.ParseErr.duplicate_host, "another case")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n", fields[..]), http.ParseErr.duplicate_host, "the same value")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost:\r\nHost: a\r\n\r\n", fields[..]), http.ParseErr.duplicate_host, "an empty one")
+        try test.err(http.RequestHead.parse(b"GET http://a/ HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", fields[..]), http.ParseErr.duplicate_host, "with a whole URL")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.0\r\nHost: a\r\nHost: b\r\n\r\n", fields[..]), http.ParseErr.duplicate_host, "in HTTP/1.0")
+    })
+    request_suite.test("the Host is needed and checked next to a whole URL too", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET http://a/ HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.missing_host)
+        try test.err(http.RequestHead.parse(b"GET http://a/ HTTP/1.1\r\nHost: b c\r\n\r\n", fields[..]), http.ParseErr.invalid_host)
+        try test.err(http.RequestHead.parse(b"CONNECT a:443 HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.missing_host)
+    })
+    request_suite.test("an http URL without a host in the right place is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET https:// HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET https://?q HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET https:////a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET https://:80/a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET https://user@/a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET http:a/b HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET http:/a/b HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET http:\\\\a/b HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET http://a:65536/ HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("a host with a port is a target only for CONNECT", fun() !void {
+        -- By the grammar this is a URL with the scheme "example.com".
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET localhost:80/a HTTP/1.1\r\nHost: localhost\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("a URL of another scheme needs a host too", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET ftp://example.com/a HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])
+        try test.eq(Option(b"ftp"), req.url.scheme)
+        try test.err(http.RequestHead.parse(b"GET file:///etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET javascript:alert(1) HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("a whole URL may have no path", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET http://example.com?a=b HTTP/1.1\r\nHost: example.com\r\n\r\n", fields[..])
+        try test.eq(b"", req.url.path)
+        try test.eq(Option(b"a=b"), req.url.query)
+    })
+    request_suite.test("more targets of CONNECT", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let ip = try http.RequestHead.parse(b"CONNECT 127.0.0.1:6060 HTTP/1.0\r\n\r\n", fields[..])
+        let a = try ip.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"127.0.0.1", a.host)
+        let ipv6 = try http.RequestHead.parse(b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", fields[..])
+        let b = try ipv6.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"[::1]", b.host)
+        let other = try http.RequestHead.parse(b"CONNECT a:443 HTTP/1.1\r\nHost: b\r\n\r\n", fields[..])
+        let c = try other.authority.or_err(test.AssertErr.not_found)
+        try test.eq(b"a", c.host, "the target wins over the Host header")
+    })
+    request_suite.test("invalid targets of CONNECT", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"CONNECT :80 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "no host")
+        try test.err(http.RequestHead.parse(b"CONNECT a: HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "empty port")
+        try test.err(http.RequestHead.parse(b"CONNECT a:65536 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "port too large")
+        try test.err(http.RequestHead.parse(b"CONNECT user@a:443 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "userinfo")
+        try test.err(http.RequestHead.parse(b"CONNECT a:443/b HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "path")
+        try test.err(http.RequestHead.parse(b"CONNECT http://a:443 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "whole URL")
+        try test.err(http.RequestHead.parse(b"CONNECT * HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "asterisk")
+        try test.err(http.RequestHead.parse(b"CONNECT []%20%48%54%54%50%2f%31%2e%31%0a%4d%79%48%65%61%64%65%72%3a%20%31%32%33%0a%0a HTTP/1.0\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "escaped header injection, golang.org/issue/11208")
+    })
+    request_suite.test("relative targets are an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET ../../etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET foo/bar HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"GET ?a=b HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+        try test.err(http.RequestHead.parse(b"OPTIONS ** HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target)
+    })
+    request_suite.test("dot segments and escapes in the path reach the caller", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET /../%2e%2e/%2Fetc HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])
+        try test.eq(b"/../%2e%2e/%2Fetc", req.url.path)
+    })
+    request_suite.test("more targets with bytes that a URL cannot hold", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET /a\tb HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "tab")
+        try test.err(http.RequestHead.parse(b"GET /a\rb HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "CR")
+        try test.err(http.RequestHead.parse(b"GET /a\nb HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "LF")
+        try test.err(http.RequestHead.parse(b"GET /a\x7fb HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "DEL")
+        try test.err(http.RequestHead.parse(b"GET /\xce\xb4 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "UTF-8")
+        try test.err(http.RequestHead.parse(b"GET /?q=\xe2 HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "cut UTF-8")
+        try test.err(http.RequestHead.parse(b"GET /a%zz HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "broken escape")
+        try test.err(http.RequestHead.parse(b"GET http://a/b\x00c HTTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "NUL in a whole URL")
+    })
+    request_suite.test("more malformed request lines", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"\r\n\r\n", fields[..]), http.ParseErr.malformed, "empty")
+        try test.err(http.RequestHead.parse(b"GET\r\n\r\n", fields[..]), http.ParseErr.malformed, "only a method")
+        try test.err(http.RequestHead.parse(b"GET  HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_target, "no target")
+        try test.err(http.RequestHead.parse(b" / HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_method, "no method")
+        try test.err(http.RequestHead.parse(b"GET /a b HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "space in the target")
+        try test.err(http.RequestHead.parse(b"GET /  HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "two spaces before the version")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "CR before CRLF")
+        try test.err(http.RequestHead.parse(b"\nGET / HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_method, "leading LF")
+        try test.err(http.RequestHead.parse(b"\rGET / HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_method, "leading CR")
+        try test.err(http.RequestHead.parse(b"GET\n/\x0cHTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.malformed, "LF and FF as spaces")
+        try test.err(http.RequestHead.parse(b"\x16\x03\x03\x01F\x01\r\n\r\n", fields[..]), http.ParseErr.malformed, "a TLS handshake")
+    })
+    request_suite.test("more invalid versions", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / FTP/1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "FTP")
+        try test.err(http.RequestHead.parse(b"GET / IHTTP/1.0\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "IHTTP")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/01.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "leading zero")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1,1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "comma")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.x\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "no digit")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/-1.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "minus")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1111111111111111111111.1\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.invalid_version, "overflow")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/3.0\r\nHost: x\r\n\r\n", fields[..]), http.ParseErr.unsupported_version)
+    })
+    request_suite.test("more header names that are not tokens", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length : 3\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "space")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length\t: 3\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "tab before the colon")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nContent\rLength: 3\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "CR for the dash")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA\x00: 3\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "NUL")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length\xc3\x9f: 3\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "UTF-8")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nX[]: 3\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "brackets")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nGET /admin HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "a request line")
+    })
+    request_suite.test("a bare CR or LF never starts a new header", fun() !void {
+        -- Each of these hides a header from a parser that ends lines at CRLF
+        -- and shows it to one that is less strict, like CVE-2023-37276.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nA: \rTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "CR in an empty value")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nA:\nTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "LF in an empty value")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nA: 1\r\rB: 2\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "two CRs")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nA: 1\n\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "LF before CRLF")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nA: 1\r\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "CR before CRLF")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n\rGET /evil: HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "CR at the start of a line")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n\nGET /evil: HTTP/1.1\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "LF at the start of a line")
+    })
+    request_suite.test("more folded lines", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n\tContent-Length: 1\r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "tab")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA:\r\n 1\r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "after an empty value")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\n \r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "a line of one space")
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n  abc\r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "after chunked")
+    })
+    request_suite.test("the headers stop at the first empty line", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nA: 1\r\n\r\n", fields[..])
+        try test.eq(1, req.headers.fields.len)
+    })
+    request_suite.test("a request line and a header line of any length are fine", fun() !void {
+        -- read_head() limits the head as a whole. A limit per line in here
+        -- would refuse what that limit lets through.
+        let @local = Arena()
+        mut fields = [1 of http.Header(b"", b"")]
+        let len = 100 * 1024
+        mut long_line = @local.slice(len + 13, U8('a'))
+        _ = long_line[0..5].set(b"GET /")
+        _ = long_line[len..].set(b" HTTP/1.0\r\n\r\n")
+        let with_line = try http.RequestHead.parse(long_line, fields[..])
+        try test.eq(len - 4, with_line.url.path.len)
+        mut long_header = @local.slice(16 + len + 4, U8('a'))
+        _ = long_header[0..18].set(b"GET / HTTP/1.0\r\nA:")
+        _ = long_header[16 + len..].set(b"\r\n\r\n")
+        let with_header = try http.RequestHead.parse(long_header, fields[..])
+        try test.eq(len - 2, with_header.headers.fields[0].value.len)
+    })
+    request_suite.test("as many headers as fields has room for", fun() !void {
+        mut fields = [2 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\n\r\n", fields[..])
+        try test.eq(2, req.headers.fields.len)
+        let none = try http.RequestHead.parse(b"GET / HTTP/1.0\r\n\r\n", fields[0..0])
+        try test.eq(0, none.headers.fields.len)
+        try test.err(http.RequestHead.parse(b"GET / HTTP/1.0\r\nA: 1\r\n\r\n", fields[0..0]), http.ParseErr.too_many_headers)
+    })
+    _ = request_suite.run()
+
+    let length_suite = test.Suite.new("request body length", @local)
+    length_suite.test("Content-Length gives the length", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 42\r\n\r\n", fields[..])
+        let len = match req.body_len { case Int n: n else: -1 }
+        try test.eq(42, len)
+    })
+    length_suite.test("the same Content-Length twice is an error", fun() !void {
+        -- RFC 9110, 8.6 lets a recipient take the number once. Node.js, nginx
+        -- and Apache refuse, so no client can rely on it.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "a list")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "two lines")
+    })
+    length_suite.test("two different Content-Lengths are an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 6\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length)
+    })
+    length_suite.test("a Content-Length that is not plain digits is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "plus")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "minus")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0x5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "hex")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5 5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "space")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "empty")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "overflow")
+    })
+    length_suite.test("Transfer-Encoding chunked gives a chunked body", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: Chunked\r\n\r\n", fields[..])
+        let chunked = match req.body_len { case http.Chunked: true else: false }
+        try test.ok(chunked)
+    })
+    length_suite.test("Content-Length next to Transfer-Encoding is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length)
+    })
+    length_suite.test("a Transfer-Encoding that is not exactly chunked is an error", fun() !void {
+        -- Two parsers that read such a value in different ways see different
+        -- ends of the body. The rest of it can then pass as a request.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked,\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "comma at the end")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,chunked\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "comma at the start")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "chunked twice")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "gzip first")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "gzip last")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "gzip")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "identity")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity, chunked\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "identity first")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked;q=1\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "parameter")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: x-chunked\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "x-chunked")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: \"chunked\"\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "quoted")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "empty")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_transfer_encoding, "two lines with chunked")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_transfer_encoding, "a line with gzip and one with chunked")
+    })
+    length_suite.test("Transfer-Encoding in an HTTP/1.0 request is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_transfer_encoding)
+    })
+    length_suite.test("a Transfer-Encoding with a control character is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\x0b\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value)
+    })
+    length_suite.test("a request without a length has no body, whatever the method", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..])
+        let len = match req.body_len { case Int n: n else: -1 }
+        try test.eq(0, len)
+    })
+    length_suite.test("GET and HEAD may have a body", fun() !void {
+        -- A server that ignores it reads the body as the next request.
+        mut fields = [4 of http.Header(b"", b"")]
+        let get = try http.RequestHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\n", fields[..])
+        let get_len = match get.body_len { case Int n: n else: -1 }
+        try test.eq(5, get_len)
+        let head = try http.RequestHead.parse(b"HEAD / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..])
+        let is_chunked = match head.body_len { case http.Chunked: true else: false }
+        try test.ok(is_chunked)
+    })
+    length_suite.test("Content-Length works in HTTP/1.0 too", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.0\r\nconTENT-Length: 5\r\n\r\n", fields[..])
+        let len = match req.body_len { case Int n: n else: -1 }
+        try test.eq(5, len)
+    })
+    length_suite.test("Content-Length may have leading zeros and spaces around it", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let zeros = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 010\r\n\r\n", fields[..])
+        let zeros_len = match zeros.body_len { case Int n: n else: -1 }
+        try test.eq(10, zeros_len, "decimal, not octal")
+        let spaces = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\t 42 \t\r\n\r\n", fields[..])
+        let spaces_len = match spaces.body_len { case Int n: n else: -1 }
+        try test.eq(42, spaces_len)
+    })
+    length_suite.test("the largest Content-Length is the largest Int", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9223372036854775807\r\n\r\n", fields[..])
+        let len = match req.body_len { case Int n: n else: -1 }
+        try test.eq(Int.max_value, len)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 9223372036854775808\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 18446744073709551621\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "wraps to 5 in 64 bits")
+    })
+    length_suite.test("more Content-Lengths that are not plain digits", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: -0\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "minus zero")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1_0\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "underscore")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1e3\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "exponent")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5.0\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "decimal point")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "letters")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5;a=b\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "parameter")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \"5\"\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "quotes")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \xd9\xa5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "Arabic digit")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: \xa05\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "no-break space")
+    })
+    length_suite.test("a Content-Length with an empty list element is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5,\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "at the end")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ,5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "at the start")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5,,5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "in the middle")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\nContent-Length: 5\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length, "an empty line and a number")
+    })
+    length_suite.test("a third Content-Length that differs is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1, 1,2\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nCONTENT-LENGTH: 1\r\ncontent-length: 2\r\n\r\n", fields[..]), http.ParseErr.invalid_content_length)
+    })
+    length_suite.test("Content-Length and Transfer-Encoding are refused in every form", fun() !void {
+        mut fields = [8 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "the other order")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\ncontent-LengtH: 5\r\nTransFer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "another case")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:\r\nContent-Length: 5\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "an empty Transfer-Encoding")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\nContent-Length: 5\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "identity")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "a length of 0")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: abc\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "an invalid length")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", fields[..]), http.ParseErr.ambiguous_length, "HTTP/1.0")
+    })
+    length_suite.test("chunked may have spaces and tabs around it", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding:\t chunked \t\r\n\r\n", fields[..])
+        let chunked = match req.body_len { case http.Chunked: true else: false }
+        try test.ok(chunked)
+    })
+    length_suite.test("more ways to hide chunked are an error", fun() !void {
+        mut fields = [8 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunkedchunked\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "chunkedchunked")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked123\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "chunked123")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunk\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "chunk")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chun\xe2\x84\xaaed\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "a Kelvin sign, which lower-cases to k in Unicode")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked foo\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "text after a space")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: 'chunked'\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "single quotes")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: {chunked}\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "braces")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: ,  \t ,\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding, "only empty elements")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: \x0bchunked\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "vertical tab in front")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\x00\r\n\r\n", fields[..]), http.ParseErr.invalid_header_value, "NUL")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_header_name, "space before the colon")
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\n Transfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.obsolete_line_folding, "space before the name")
+    })
+    length_suite.test("chunked takes no parameters", fun() !void {
+        -- RFC 9112, 7.1 asks to treat them as an error.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked;a=b\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked;\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked ; q=1\r\n\r\n", fields[..]), http.ParseErr.unsupported_transfer_encoding)
+    })
+    length_suite.test("more than one Transfer-Encoding line is an error in any order", fun() !void {
+        mut fields = [8 of http.Header(b"", b"")]
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..]), http.ParseErr.invalid_transfer_encoding)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n", fields[..]), http.ParseErr.invalid_transfer_encoding)
+        try test.err(http.RequestHead.parse(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..]), http.ParseErr.invalid_transfer_encoding)
+    })
+    _ = length_suite.run()
+
+    let response_suite = test.Suite.new("ResponseHead.parse", @local)
+    response_suite.test("happy path", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n", fields[..], b"GET")
+        try test.ok(resp.version == http.Version.http_1_1)
+        try test.eq(200, resp.status)
+        try test.eq(b"OK", resp.reason)
+        let len = match resp.body_len { case Int n: n else: -1 }
+        try test.eq(3, len)
+        try test.ok(resp.keep_alive)
+    })
+    response_suite.test("the reason may hold spaces, be empty or be missing with its space", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let long = try http.ResponseHead.parse(b"HTTP/1.1 404 Not Found\r\n\r\n", fields[..], b"GET")
+        try test.eq(b"Not Found", long.reason)
+        let empty = try http.ResponseHead.parse(b"HTTP/1.1 404 \r\n\r\n", fields[..], b"GET")
+        try test.eq(b"", empty.reason)
+        let missing = try http.ResponseHead.parse(b"HTTP/1.1 404\r\n\r\n", fields[..], b"GET")
+        try test.eq(404, missing.status)
+    })
+    response_suite.test("the status code is three digits from 100 to 999", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 099 X\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status)
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 2x0 X\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status)
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 2000 X\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed)
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 20\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed)
+    })
+    response_suite.test("a reason with a control character is malformed", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 O\x00K\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed)
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 O\x7fK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "DEL")
+    })
+    response_suite.test("some responses never have a body", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let head = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", fields[..], b"HEAD")
+        let head_len = match head.body_len { case Int n: n else: -1 }
+        try test.eq(0, head_len, "HEAD")
+        let no_content = try http.ResponseHead.parse(b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..], b"GET")
+        let no_content_len = match no_content.body_len { case Int n: n else: -1 }
+        try test.eq(0, no_content_len, "204")
+        let not_modified = try http.ResponseHead.parse(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", fields[..], b"GET")
+        let not_modified_len = match not_modified.body_len { case Int n: n else: -1 }
+        try test.eq(0, not_modified_len, "304")
+        let informational = try http.ResponseHead.parse(b"HTTP/1.1 100 Continue\r\n\r\n", fields[..], b"POST")
+        let informational_len = match informational.body_len { case Int n: n else: -1 }
+        try test.eq(0, informational_len, "100")
+        let tunnel = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\n\r\n", fields[..], b"CONNECT")
+        let tunnel_len = match tunnel.body_len { case Int n: n else: -1 }
+        try test.eq(0, tunnel_len, "CONNECT")
+    })
+    response_suite.test("without a length the body ends with the connection", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\n\r\n", fields[..], b"GET")
+        let until_close = match resp.body_len { case http.UntilClose: true else: false }
+        try test.ok(until_close)
+        try test.not_ok(resp.keep_alive)
+    })
+    response_suite.test("Transfer-Encoding chunked gives a chunked body", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\t Chunked \t\r\n\r\n", fields[..], b"GET")
+        let chunked = match resp.body_len { case http.Chunked: true else: false }
+        try test.ok(chunked)
+    })
+    response_suite.test("Transfer-Encoding in HTTP/1.0 leaves only the end of the connection", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..], b"GET")
+        let until_close = match resp.body_len { case http.UntilClose: true else: false }
+        try test.ok(until_close)
+    })
+    response_suite.test("Content-Length next to Transfer-Encoding is an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.ambiguous_length)
+    })
+    response_suite.test("an HTTP/1.0 response keeps the connection only if asked", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let plain = try http.ResponseHead.parse(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", fields[..], b"GET")
+        try test.not_ok(plain.keep_alive)
+        let kept = try http.ResponseHead.parse(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: Keep-Alive\r\n\r\n", fields[..], b"GET")
+        try test.ok(kept.keep_alive)
+    })
+    response_suite.test("the first and the last status code", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.eq(100, (try http.ResponseHead.parse(b"HTTP/1.1 100 Continue\r\n\r\n", fields[..], b"GET")).status)
+        try test.eq(999, (try http.ResponseHead.parse(b"HTTP/1.1 999 X\r\n\r\n", fields[..], b"GET")).status)
+    })
+    response_suite.test("a status code above 599 has a body like a 5xx", fun() !void {
+        -- RFC 9110, 15 tells a client to treat such a code like a 5xx. A
+        -- server that sends one still frames its body with Content-Length.
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.1 600 X\r\nContent-Length: 5\r\n\r\n", fields[..], b"GET")
+        try test.eq(600, resp.status)
+        let len = match resp.body_len { case Int n: n else: -1 }
+        try test.eq(5, len)
+    })
+    response_suite.test("more malformed status lines", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "empty")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "only a version")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 \r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "no status code")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1  200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status, "two spaces")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1\t200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "tab after the version")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200\tOK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "tab after the status code")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200X OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "letter after the status code")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 2 OK now\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status, "one digit")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 +20 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status, "plus")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 -20 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status, "minus")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 2_0 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status, "underscore")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 000 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_status, "zero")
+        try test.err(http.ResponseHead.parse(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "a request")
+    })
+    response_suite.test("invalid versions", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"ICY/1.10 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_version, "another protocol")
+        try test.err(http.ResponseHead.parse(b"http/1.1 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_version, "lower case")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.x 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_version, "no digit")
+        try test.err(http.ResponseHead.parse(b"HTTP/01.1 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "leading zero")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.01 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "two minor digits")
+        try test.err(http.ResponseHead.parse(b"HTTP/2.0 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_version)
+        try test.err(http.ResponseHead.parse(b"HTTP/0.9 200 OK\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_version)
+    })
+    response_suite.test("a reason may start with a space and hold tabs and bytes above 127", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.eq(b" OK", (try http.ResponseHead.parse(b"HTTP/1.1 200  OK\r\n\r\n", fields[..], b"GET")).reason)
+        try test.eq(b"A\tB", (try http.ResponseHead.parse(b"HTTP/1.1 200 A\tB\r\n\r\n", fields[..], b"GET")).reason)
+        try test.eq(b"Ori\xc3\xabnt", (try http.ResponseHead.parse(b"HTTP/1.1 500 Ori\xc3\xabnt\r\n\r\n", fields[..], b"GET")).reason)
+    })
+    response_suite.test("a bare CR or LF in the status line is malformed", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\rContent-Length: 0\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "CR")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\rContent-Length: 4\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "two CRs")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "LF")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200\rOK\r\n\r\n", fields[..], b"GET"), http.ParseErr.malformed, "CR for the space")
+    })
+    response_suite.test("malformed headers are an error", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA : 1\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_header_name, "space before the colon")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nen-US A: 1\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_header_name, "space in the name")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\n: 1\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_header_name, "no name")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_header_name, "no colon")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA: 1\x002\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_header_value, "NUL")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA: 1\rB: 2\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_header_value, "bare CR")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA: 1\r\n 2\r\n\r\n", fields[..], b"GET"), http.ParseErr.obsolete_line_folding, "folded value")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\n A: 1\r\n\r\n", fields[..], b"GET"), http.ParseErr.obsolete_line_folding, "after the status line")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA: 1\r\n", fields[..], b"GET"), http.ParseErr.malformed, "no empty line")
+    })
+    response_suite.test("more headers than fields has room for are an error", fun() !void {
+        mut fields = [1 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nA: 1\r\nB: 2\r\n\r\n", fields[..], b"GET"), http.ParseErr.too_many_headers)
+    })
+    response_suite.test("a status line and a header line of any length are fine", fun() !void {
+        -- read_head() limits the head as a whole. A limit per line in here
+        -- would refuse what that limit lets through.
+        let @local = Arena()
+        mut fields = [1 of http.Header(b"", b"")]
+        let len = 100 * 1024
+        mut long_line = @local.slice(len + 4, U8('a'))
+        _ = long_line[0..13].set(b"HTTP/1.1 200 ")
+        _ = long_line[len..].set(b"\r\n\r\n")
+        let with_line = try http.ResponseHead.parse(long_line, fields[..], b"GET")
+        try test.eq(len - 13, with_line.reason.len)
+        mut long_header = @local.slice(17 + len + 4, U8('a'))
+        _ = long_header[0..19].set(b"HTTP/1.1 200 OK\r\nA:")
+        _ = long_header[17 + len..].set(b"\r\n\r\n")
+        let with_header = try http.ResponseHead.parse(long_header, fields[..], b"GET")
+        try test.eq(len - 2, with_header.headers.fields[0].value.len)
+    })
+    response_suite.test("a header that comes twice keeps both values", fun() !void {
+        -- Set-Cookie must not be joined, because a cookie may hold a comma.
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Expires=Wed, 21 Oct 2026\r\nSet-Cookie: b=2\r\n\r\n", fields[..], b"GET")
+        mut all = resp.headers.get_all(b"set-cookie")
+        try test.eq(Option(b"a=1; Expires=Wed, 21 Oct 2026"), all.next())
+        try test.eq(Option(b"b=2"), all.next())
+        try test.ok(all.next().is_none())
+    })
+    response_suite.test("Content-Length follows the same rules as in a request", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "the same number twice")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5, 5\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "a list")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "two numbers")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: +5\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "plus")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length:\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "empty")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 9223372036854775808\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "overflow")
+    })
+    response_suite.test("a Transfer-Encoding that is not exactly chunked is an error", fun() !void {
+        -- Nothing here decodes another coding. Without the error the caller
+        -- would get gzip data as the body and not notice.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked,\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "comma at the end")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ,chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "comma at the start")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "chunked twice")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "gzip first")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "gzip last")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "gzip")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "identity")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: identity, chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "identity first")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked;q=1\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "parameter")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: x-chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "x-chunked")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: \"chunked\"\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "quoted")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding:\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "empty")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_transfer_encoding, "two lines with chunked")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_transfer_encoding, "a line with gzip and one with chunked")
+    })
+    response_suite.test("another Transfer-Encoding is an error even where chunked is ignored", fun() !void {
+        -- A header that cannot be right is an error even where no body follows,
+        -- as it is for Content-Length. Go refuses the first three cases too and
+        -- ignores the header in HTTP/1.0.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..], b"HEAD"), http.ParseErr.unsupported_transfer_encoding, "HEAD")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 204 No Content\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "204")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "304")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.0 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", fields[..], b"GET"), http.ParseErr.unsupported_transfer_encoding, "HTTP/1.0")
+    })
+    response_suite.test("a response without a body ignores its length headers", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let tunnel = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n", fields[..], b"CONNECT")
+        let tunnel_len = match tunnel.body_len { case Int n: n else: -1 }
+        try test.eq(0, tunnel_len, "RFC 9110, 9.3.6 for CONNECT")
+        let head = try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", fields[..], b"HEAD")
+        let head_len = match head.body_len { case Int n: n else: -1 }
+        try test.eq(0, head_len, "HEAD")
+        let switching = try http.ResponseHead.parse(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\r\n", fields[..], b"GET")
+        let switching_len = match switching.body_len { case Int n: n else: -1 }
+        try test.eq(0, switching_len, "101")
+    })
+    response_suite.test("a broken Content-Length is an error even in a response without a body", fun() !void {
+        -- A response to HEAD reports the length to the caller, so a broken
+        -- one must not look like a missing one.
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", fields[..], b"HEAD"), http.ParseErr.invalid_content_length, "HEAD")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 100 Continue\r\nContent-Length: -1\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "100")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 204 No Content\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "204")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 304 Not Modified\r\nContent-Length: 5, 5\r\n\r\n", fields[..], b"GET"), http.ParseErr.invalid_content_length, "304")
+        try test.err(http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: abc\r\n\r\n", fields[..], b"CONNECT"), http.ParseErr.invalid_content_length, "CONNECT")
+    })
+    response_suite.test("a refused CONNECT has a body like any other response", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 5\r\n\r\n", fields[..], b"CONNECT")
+        let len = match resp.body_len { case Int n: n else: -1 }
+        try test.eq(5, len)
+    })
+    response_suite.test("Connection: close ends the connection after the response", fun() !void {
+        mut fields = [4 of http.Header(b"", b"")]
+        try test.not_ok((try http.ResponseHead.parse(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", fields[..], b"GET")).keep_alive)
+        try test.not_ok((try http.ResponseHead.parse(b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive, close\r\n\r\n", fields[..], b"GET")).keep_alive)
+        try test.ok((try http.ResponseHead.parse(b"HTTP/1.1 304 Not Modified\r\n\r\n", fields[..], b"GET")).keep_alive, "no body needs no length")
+        try test.not_ok((try http.ResponseHead.parse(b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n\r\n", fields[..], b"GET")).keep_alive, "no length")
+    })
+    _ = response_suite.run()
+
+    let read_suite = test.Suite.new("read_head", @local)
+    read_suite.test("happy path", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody")
+        let head = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", head)
+        try test.eq(b"body", buf.peek(), "the body stays in the buffer")
+    })
+    read_suite.test("the end of the head may be split across reads", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(4, U8(0)), &mut grower)
+        mut r = OneByteReader(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nX", 0)
+        let head = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", head)
+    })
+    read_suite.test("empty lines in front of the head are skipped", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"\r\n\r\nGET / HTTP/1.1\r\n\r\n")
+        let head = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET / HTTP/1.1\r\n\r\n", head)
+    })
+    read_suite.test("two heads in a row come out one after the other", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n")
+        let first = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET /1 HTTP/1.1\r\n\r\n", first)
+        let second = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET /2 HTTP/1.1\r\n\r\n", second)
+        try test.eq(b"GET /1 HTTP/1.1\r\n\r\n", first, "the first head stays valid")
+    })
+    read_suite.test("a head longer than max_len is an error", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\n\r\n")
+        let head = try http.read_head(&mut r, &mut buf, 18)
+        try test.eq(18, head.len, "a head of exactly max_len is fine")
+        mut long_buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut long = io.SliceReader.new(b"GET /a HTTP/1.1\r\n\r\n")
+        try test.err(http.read_head(&mut long, &mut long_buf, 18), http.ParseErr.head_too_long)
+    })
+    read_suite.test("a head that is already in the buffer still keeps to max_len", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        try buf.write(b"GET /a HTTP/1.1\r\n\r\n")
+        mut r = io.SliceReader.new(b"")
+        try test.err(http.read_head(&mut r, &mut buf, 18), http.ParseErr.head_too_long)
+    })
+    read_suite.test("empty lines in front of the head count toward max_len", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\n\r\n")
+        try test.err(http.read_head(&mut r, &mut buf, 20), http.ParseErr.head_too_long)
+    })
+    read_suite.test("a line that ends in a bare LF is an error right away", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"GET / HTTP/1.1\nHost: x\n\n")
+        try test.err(http.read_head(&mut r, &mut buf, 1024), http.ParseErr.malformed)
+    })
+    read_suite.test("the end of the input before and inside a head", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut nothing = io.SliceReader.new(b"")
+        try test.err(http.read_head(&mut nothing, &mut buf, 1024), http.ParseErr.closed)
+        mut part = io.SliceReader.new(b"GET / HTTP/1.1\r\n")
+        try test.err(http.read_head(&mut part, &mut buf, 1024), http.ParseErr.incomplete)
+    })
+    read_suite.test("input that ends after empty lines is closed, not incomplete", fun() !void {
+        -- Some clients send an empty line after a body and then close. No head
+        -- has begun then, so a server should not count it as a broken request.
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut lines = io.SliceReader.new(b"\r\n\r\n")
+        try test.err(http.read_head(&mut lines, &mut buf, 1024), http.ParseErr.closed)
+        mut half = io.SliceReader.new(b"\r\n\r")
+        try test.err(http.read_head(&mut half, &mut buf, 1024), http.ParseErr.incomplete, "half a line end")
+    })
+    read_suite.test("the error of the grower comes through", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\n\r\n")
+        try test.err(http.read_head(&mut r, &mut buf, 1024), mem.GrowErr.refused)
+    })
+    read_suite.test("two reads may split the head anywhere", fun() !void {
+        let @local = Arena()
+        let data = b"\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\nbody"
+        for split in 1..data.len {
+            mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            mut r = SplitReader(data, split, 0)
+            let head = try http.read_head(&mut r, &mut buf, 1024)
+            try test.eq(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", head)
+        }
+    })
+    read_suite.test("a head that is cut anywhere is incomplete", fun() !void {
+        let @local = Arena()
+        let data = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+        for len in 1..data.len {
+            mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            mut r = io.SliceReader.new(data[0..len])
+            try test.err(http.read_head(&mut r, &mut buf, 1024), http.ParseErr.incomplete)
+        }
+    })
+    read_suite.test("more line ends without CR", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(4096, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut leading = io.SliceReader.new(b"\nGET / HTTP/1.1\r\n\r\n")
+        try test.err(http.read_head(&mut leading, &mut buf, 1024), http.ParseErr.malformed, "in front of the head")
+        mut header_buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut header = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\nA: 1\r\n\r\n")
+        try test.err(http.read_head(&mut header, &mut header_buf, 1024), http.ParseErr.malformed, "in a header line")
+        mut end_buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut end = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\r\n\n")
+        try test.err(http.read_head(&mut end, &mut end_buf, 1024), http.ParseErr.malformed, "at the end")
+    })
+    read_suite.test("a bare LF is an error without more input", fun() !void {
+        -- Waiting for more would give a slow client a free connection.
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut r = OneByteReader(b"GET / HTTP/1.1\nHost: x\r\n\r\n", 0)
+        try test.err(http.read_head(&mut r, &mut buf, 1024), http.ParseErr.malformed)
+        try test.eq(15, r.pos, "nothing is read after the LF")
+    })
+    read_suite.test("input without a line end stops at max_len", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(@local.slice(5000, U8('A')))
+        try test.err(http.read_head(&mut r, &mut buf, 100), http.ParseErr.head_too_long)
+        try test.eq(100, r.pos, "nothing is read beyond the limit")
+    })
+    read_suite.test("endless empty lines stop at max_len", fun() !void {
+        let @local = Arena()
+        mut data = @local.slice(1000, U8('\n'))
+        for i in 0..500 {
+            data[2 * i] = '\r'
+        }
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(data)
+        try test.err(http.read_head(&mut r, &mut buf, 100), http.ParseErr.head_too_long)
+        try test.eq(100, r.pos)
+    })
+    read_suite.test("many small headers stop at max_len", fun() !void {
+        let @local = Arena()
+        mut data = @local.slice(1000, U8('a'))
+        for i in 0..200 {
+            _ = data[5 * i..5 * i + 5].set(b"a:b\r\n")
+        }
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(data)
+        try test.err(http.read_head(&mut r, &mut buf, 100), http.ParseErr.head_too_long)
+    })
+    read_suite.test("the error of the reader comes through", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut r = FailingReader()
+        try test.err(http.read_head(&mut r, &mut buf, 1024), io.IOErr.other)
+    })
+    read_suite.test("a head that is in the buffer needs no read", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        try buf.write(b"GET / HTTP/1.1\r\n\r\n")
+        mut r = FailingReader()
+        let head = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET / HTTP/1.1\r\n\r\n", head)
+    })
+    read_suite.test("a large buffer does not raise max_len", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [64 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        try test.err(http.read_head(&mut r, &mut buf, 20), http.ParseErr.head_too_long)
+        try test.eq(20, r.pos, "nothing is read beyond the limit")
+    })
+    read_suite.test("a small buffer is enough for a small head", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [18 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\n\r\nbody")
+        let head = try http.read_head(&mut r, &mut buf, 1024)
+        try test.eq(b"GET / HTTP/1.1\r\n\r\n", head)
+        try test.eq(b"body", r.remaining(), "nothing is read that does not fit")
+    })
+    read_suite.test("the space of the message before can be used again", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [20 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = io.SliceReader.new(b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\nGET /3 HTTP/1.1\r\n\r\n")
+        try test.eq(b"GET /1 HTTP/1.1\r\n\r\n", try http.read_head(&mut r, &mut buf, 20))
+        buf.compact()
+        try test.eq(b"GET /2 HTTP/1.1\r\n\r\n", try http.read_head(&mut r, &mut buf, 20))
+        buf.compact()
+        try test.eq(b"GET /3 HTTP/1.1\r\n\r\n", try http.read_head(&mut r, &mut buf, 20))
+    })
+    _ = read_suite.run()
+
+    let chunked_suite = test.Suite.new("ChunkedDecoder", @local)
+    chunked_suite.test("happy path", fun() !void {
+        let input = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+        mut out = [32 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(input, out[..])
+        try test.eq(input.len, r.consumed)
+        try test.eq(b"hello world", out[0..r.produced])
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("input that comes one byte at a time", fun() !void {
+        let input = b"5;a=b\r\nhello\r\n6\r\n world\r\n0\r\nX: y\r\n\r\n"
+        mut out = [32 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        mut produced = 0
+        for i in 0..input.len {
+            let r = try d.decode(input[i..i + 1], out[produced..])
+            try test.eq(1, r.consumed)
+            produced += r.produced
+        }
+        try test.eq(b"hello world", out[0..produced])
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("a full out stops the decoder until there is room again", fun() !void {
+        let input = b"5\r\nhello\r\n0\r\n\r\n"
+        mut out = [3 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let first = try d.decode(input, out[..])
+        try test.eq(b"hel", out[0..first.produced])
+        let second = try d.decode(input[first.consumed..], out[..])
+        try test.eq(b"lo", out[0..second.produced])
+        try test.eq(input.len, first.consumed + second.consumed)
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("the decoder stops at the end of the body", fun() !void {
+        let input = b"0\r\n\r\nGET / HTTP/1.1"
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(input, out[..])
+        try test.eq(5, r.consumed)
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("sizes are hex of any case with leading zeros", fun() !void {
+        let input = b"000a\r\n0123456789\r\nA\r\n0123456789\r\n0\r\n\r\n"
+        mut out = [32 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(input, out[..])
+        try test.eq(20, r.produced)
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("a malformed size is an error", fun() !void {
+        mut out = [8 of U8(0)]
+        mut empty = http.ChunkedDecoder.new()
+        try test.err(empty.decode(b"\r\n", out[..]), http.ParseErr.invalid_chunk, "empty")
+        mut prefix = http.ChunkedDecoder.new()
+        try test.err(prefix.decode(b"0x5\r\n", out[..]), http.ParseErr.invalid_chunk, "0x")
+        mut space = http.ChunkedDecoder.new()
+        try test.err(space.decode(b" 5\r\n", out[..]), http.ParseErr.invalid_chunk, "leading space")
+        mut minus = http.ChunkedDecoder.new()
+        try test.err(minus.decode(b"-5\r\n", out[..]), http.ParseErr.invalid_chunk, "minus")
+        mut inner = http.ChunkedDecoder.new()
+        try test.err(inner.decode(b"5 ;a=b\r\n", out[..]), http.ParseErr.invalid_chunk, "space in front of an extension")
+        mut bare_lf = http.ChunkedDecoder.new()
+        try test.err(bare_lf.decode(b"5\nhello", out[..]), http.ParseErr.invalid_chunk, "bare LF")
+    })
+    chunked_suite.test("a size that does not fit an Int is an error", fun() !void {
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        _ = try d.decode(b"7fffffffffffffff", out[..])
+        try test.err(d.decode(b"0", out[..]), http.ParseErr.chunk_too_large)
+    })
+    chunked_suite.test("spaces and tabs at the end of the size line are dropped", fun() !void {
+        -- Some servers send spaces after the size. A client that refuses them
+        -- cannot read such a response.
+        mut out = [8 of U8(0)]
+        mut space = http.ChunkedDecoder.new()
+        let a = try space.decode(b"5 \r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..a.produced])
+        try test.ok(space.is_done())
+        mut tab = http.ChunkedDecoder.new()
+        let b = try tab.decode(b"5\t\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..b.produced])
+        try test.ok(tab.is_done())
+        mut several = http.ChunkedDecoder.new()
+        let c = try several.decode(b"5 \t \r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..c.produced])
+        try test.ok(several.is_done())
+        mut name = http.ChunkedDecoder.new()
+        let d = try name.decode(b"5;a \r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..d.produced])
+        try test.ok(name.is_done())
+        mut value = http.ChunkedDecoder.new()
+        let e = try value.decode(b"5;a=b \t\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..e.produced])
+        try test.ok(value.is_done())
+        mut quoted = http.ChunkedDecoder.new()
+        let f = try quoted.decode(b"5;a=\"b\" \r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..f.produced])
+        try test.ok(quoted.is_done())
+        mut last = http.ChunkedDecoder.new()
+        let g = try last.decode(b"5\r\nhello\r\n0 \r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..g.produced])
+        try test.ok(last.is_done())
+    })
+    chunked_suite.test("valid extensions", fun() !void {
+        let input = b"5; a; b = c ;d=\"x;y\\\"\" ; e=f\r\nhello\r\n0;g\r\n\r\n"
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(input, out[..])
+        try test.eq(b"hello", out[0..r.produced])
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("a bare LF in an extension is an error", fun() !void {
+        -- A decoder that takes a bare LF as the end of the line sees other
+        -- data than one that reads on to the CRLF.
+        mut out = [8 of U8(0)]
+        mut first = http.ChunkedDecoder.new()
+        try test.err(first.decode(b"5;\nhello\r\n", out[..]), http.ParseErr.invalid_chunk, "after the semicolon")
+        mut name = http.ChunkedDecoder.new()
+        try test.err(name.decode(b"5;a\nhello", out[..]), http.ParseErr.invalid_chunk, "after a name")
+        mut inner = http.ChunkedDecoder.new()
+        try test.err(inner.decode(b"5;a\nb\r\n", out[..]), http.ParseErr.invalid_chunk, "in a name")
+        mut quoted = http.ChunkedDecoder.new()
+        try test.err(quoted.decode(b"5;a=\"x\ny\"\r\n", out[..]), http.ParseErr.invalid_chunk, "in a quoted value")
+        mut space = http.ChunkedDecoder.new()
+        try test.err(space.decode(b"5;a=b \nhello", out[..]), http.ParseErr.invalid_chunk, "after a space")
+        mut last = http.ChunkedDecoder.new()
+        try test.err(last.decode(b"0;a\n\r\n", out[..]), http.ParseErr.invalid_chunk, "in the last chunk")
+    })
+    chunked_suite.test("data must end with CRLF", fun() !void {
+        mut out = [8 of U8(0)]
+        mut extra = http.ChunkedDecoder.new()
+        try test.err(extra.decode(b"5\r\nhelloX\r\n", out[..]), http.ParseErr.invalid_chunk, "one byte too many")
+        mut bare_lf = http.ChunkedDecoder.new()
+        try test.err(bare_lf.decode(b"5\r\nhello\n0\r\n\r\n", out[..]), http.ParseErr.invalid_chunk, "bare LF")
+    })
+    chunked_suite.test("malformed trailers are an error", fun() !void {
+        mut out = [8 of U8(0)]
+        mut folded = http.ChunkedDecoder.new()
+        try test.err(folded.decode(b"0\r\nA: 1\r\n 2\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "folded")
+        mut no_colon = http.ChunkedDecoder.new()
+        try test.err(no_colon.decode(b"0\r\nbad line\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "no colon")
+        mut control = http.ChunkedDecoder.new()
+        try test.err(control.decode(b"0\r\nA: 1\x002\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "NUL")
+        mut bare_lf = http.ChunkedDecoder.new()
+        try test.err(bare_lf.decode(b"0\r\n\n", out[..]), http.ParseErr.invalid_trailer, "bare LF at the end")
+    })
+    chunked_suite.test("a line in front of a chunk may be 16 KiB long and no longer", fun() !void {
+        let @local = Arena()
+        mut out = [8 of U8(0)]
+        let max = 16 * 1024
+        mut fits = @local.slice(max + 2, U8('a'))
+        _ = fits[0..2].set(b"5;")
+        _ = fits[max..].set(b"\r\n")
+        mut at_limit = http.ChunkedDecoder.new()
+        _ = try at_limit.decode(fits, out[..])
+        mut long = @local.slice(max + 3, U8('a'))
+        _ = long[0..2].set(b"5;")
+        _ = long[max + 1..].set(b"\r\n")
+        mut over = http.ChunkedDecoder.new()
+        try test.err(over.decode(long, out[..]), http.ParseErr.chunk_line_too_long)
+    })
+    chunked_suite.test("long lines in front of tiny chunks are an error", fun() !void {
+        let @local = Arena()
+        mut chunk = @local.slice(107, U8('a'))
+        _ = chunk[0..2].set(b"1;")
+        _ = chunk[102..].set(b"\r\nx\r\n")
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        mut result = d.decode(chunk, out[..])
+        for _ in 0..300 {
+            if result.is_err() {
+                break
+            }
+            result = d.decode(chunk, out[..])
+        }
+        try test.err(result, http.ParseErr.too_much_chunk_overhead)
+    })
+    chunked_suite.test("many small chunks without extensions are fine", fun() !void {
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        for _ in 0..100000 {
+            _ = try d.decode(b"1\r\nx\r\n", out[..])
+        }
+        _ = try d.decode(b"0\r\n\r\n", out[..])
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("an empty body and more zeros in the last size", fun() !void {
+        mut out = [8 of U8(0)]
+        mut empty = http.ChunkedDecoder.new()
+        let r = try empty.decode(b"0\r\n\r\n", out[..])
+        try test.eq(0, r.produced)
+        try test.ok(empty.is_done())
+        mut zeros = http.ChunkedDecoder.new()
+        let s = try zeros.decode(b"5\r\nhello\r\n000\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..s.produced])
+        try test.ok(zeros.is_done())
+    })
+    chunked_suite.test("two calls may split the body anywhere", fun() !void {
+        let input = b"5;a=\"b\\\"c\"\r\nhello\r\n6; d \r\n world\r\n0 \r\nX: y\r\n\r\n"
+        for split in 0..input.len {
+            mut out = [32 of U8(0)]
+            mut d = http.ChunkedDecoder.new()
+            let first = try d.decode(input[0..split], out[..])
+            try test.eq(split, first.consumed)
+            try test.not_ok(d.is_done(), "a cut body is not done")
+            let second = try d.decode(input[split..], out[first.produced..])
+            try test.eq(b"hello world", out[0..first.produced + second.produced])
+            try test.ok(d.is_done())
+        }
+    })
+    chunked_suite.test("no input and no room are not an error", fun() !void {
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let nothing = try d.decode(b"", out[..])
+        try test.eq(0, nothing.consumed)
+        let no_room = try d.decode(b"5\r\nhello", out[0..0])
+        try test.eq(3, no_room.consumed, "the size needs no room")
+        try test.eq(0, no_room.produced)
+        try test.not_ok(d.is_done())
+    })
+    chunked_suite.test("the decoder reads nothing after the end", fun() !void {
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        _ = try d.decode(b"0\r\n\r\n", out[..])
+        let r = try d.decode(b"5\r\nhello\r\n", out[..])
+        try test.eq(0, r.consumed)
+        try test.eq(0, r.produced)
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("data may hold every byte, also line ends and sizes", fun() !void {
+        mut out = [16 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(b"b\r\n\r\n0\r\n\r\n\x00\xff\r\n\r\n0\r\n\r\n", out[..])
+        try test.eq(b"\r\n0\r\n\r\n\x00\xff\r\n", out[0..r.produced])
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("sizes with two hex digits of mixed case", fun() !void {
+        let @local = Arena()
+        mut input = @local.slice(4 + 170 + 7, U8('x'))
+        _ = input[0..4].set(b"aA\r\n")
+        _ = input[174..].set(b"\r\n0\r\n\r\n")
+        mut out = @local.slice(200, U8(0))
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(input, out)
+        try test.eq(170, r.produced)
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("more malformed sizes", fun() !void {
+        mut out = [16 of U8(0)]
+        mut letter = http.ChunkedDecoder.new()
+        try test.err(letter.decode(b"g\r\n", out[..]), http.ParseErr.invalid_chunk, "no hex digit")
+        mut later = http.ChunkedDecoder.new()
+        try test.err(later.decode(b"1x\r\n", out[..]), http.ParseErr.invalid_chunk, "no hex digit after one")
+        mut plus = http.ChunkedDecoder.new()
+        try test.err(plus.decode(b"+5\r\n", out[..]), http.ParseErr.invalid_chunk, "plus")
+        mut underscore = http.ChunkedDecoder.new()
+        try test.err(underscore.decode(b"0_2e\r\n", out[..]), http.ParseErr.invalid_chunk, "underscore")
+        mut nul = http.ChunkedDecoder.new()
+        try test.err(nul.decode(b"5\x00\r\n", out[..]), http.ParseErr.invalid_chunk, "NUL")
+        mut only_ext = http.ChunkedDecoder.new()
+        try test.err(only_ext.decode(b";a=b\r\n", out[..]), http.ParseErr.invalid_chunk, "only an extension")
+        mut text = http.ChunkedDecoder.new()
+        try test.err(text.decode(b"5 a\r\n", out[..]), http.ParseErr.invalid_chunk, "text without a semicolon")
+        mut two = http.ChunkedDecoder.new()
+        try test.err(two.decode(b"5 5\r\n", out[..]), http.ParseErr.invalid_chunk, "two sizes")
+        mut tab = http.ChunkedDecoder.new()
+        try test.err(tab.decode(b"5\t;a\r\n", out[..]), http.ParseErr.invalid_chunk, "tab in front of an extension")
+        mut leading = http.ChunkedDecoder.new()
+        try test.err(leading.decode(b"\t5\r\n", out[..]), http.ParseErr.invalid_chunk, "leading tab")
+        mut space_lf = http.ChunkedDecoder.new()
+        try test.err(space_lf.decode(b"5 \nhello", out[..]), http.ParseErr.invalid_chunk, "bare LF after a space")
+        mut last = http.ChunkedDecoder.new()
+        try test.err(last.decode(b"5\r\nhello\r\n0 ;a\r\n\r\n", out[..]), http.ParseErr.invalid_chunk, "space between the last size and an extension")
+        mut missing = http.ChunkedDecoder.new()
+        try test.err(missing.decode(b"3\r\nfoo\r\n\r\n", out[..]), http.ParseErr.invalid_chunk, "no last chunk")
+    })
+    chunked_suite.test("a CR must be followed by LF", fun() !void {
+        mut out = [16 of U8(0)]
+        mut size = http.ChunkedDecoder.new()
+        try test.err(size.decode(b"5\rX\nhello", out[..]), http.ParseErr.invalid_chunk, "after the size")
+        mut space = http.ChunkedDecoder.new()
+        try test.err(space.decode(b"5 \rX\nhello", out[..]), http.ParseErr.invalid_chunk, "after a space")
+        mut two = http.ChunkedDecoder.new()
+        try test.err(two.decode(b"5\r\r;ABCD\r\n", out[..]), http.ParseErr.invalid_chunk, "two CRs after the size")
+        mut ext = http.ChunkedDecoder.new()
+        try test.err(ext.decode(b"5;a\rb\r\n", out[..]), http.ParseErr.invalid_chunk, "in an extension")
+        mut two_ext = http.ChunkedDecoder.new()
+        try test.err(two_ext.decode(b"5;a\r\r\n", out[..]), http.ParseErr.invalid_chunk, "two CRs after an extension")
+        mut quoted = http.ChunkedDecoder.new()
+        try test.err(quoted.decode(b"5;a=\"b\rc\"\r\n", out[..]), http.ParseErr.invalid_chunk, "in a quoted value")
+        mut data = http.ChunkedDecoder.new()
+        try test.err(data.decode(b"5\r\nhello\rX", out[..]), http.ParseErr.invalid_chunk, "after the data")
+        mut trailer = http.ChunkedDecoder.new()
+        try test.err(trailer.decode(b"0\r\nA: 1\r\rB: 2\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "in a trailer")
+        mut hidden = http.ChunkedDecoder.new()
+        try test.err(hidden.decode(b"0\r\nA: 1\r_B: 2\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "in front of a whole trailer")
+        mut end = http.ChunkedDecoder.new()
+        try test.err(end.decode(b"0\r\n\rX", out[..]), http.ParseErr.invalid_trailer, "at the end")
+    })
+    chunked_suite.test("both bytes after the data are checked", fun() !void {
+        -- A decoder that skips two bytes reads the next size from another
+        -- place than one that looks for CRLF.
+        mut out = [16 of U8(0)]
+        mut both = http.ChunkedDecoder.new()
+        try test.err(both.decode(b"3\r\nxxx__1a\r\n", out[..]), http.ParseErr.invalid_chunk)
+        mut lf = http.ChunkedDecoder.new()
+        try test.err(lf.decode(b"3\r\nxxx\r_1a\r\n", out[..]), http.ParseErr.invalid_chunk)
+        mut cr = http.ChunkedDecoder.new()
+        try test.err(cr.decode(b"3\r\nxxx_\n1a\r\n", out[..]), http.ParseErr.invalid_chunk)
+        mut none = http.ChunkedDecoder.new()
+        try test.err(none.decode(b"5\r\nABCDE0\r\n\r\n", out[..]), http.ParseErr.invalid_chunk)
+        mut short = http.ChunkedDecoder.new()
+        try test.err(short.decode(b"2\r\nhello\r\n0\r\n\r\n", out[..]), http.ParseErr.invalid_chunk, "more data than the size says")
+    })
+    chunked_suite.test("the largest size is the largest Int", fun() !void {
+        -- The line is whole here, so sums with the size run too.
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(b"7fffffffffffffff\r\nabc", out[..])
+        try test.eq(b"abc", out[0..r.produced])
+        mut larger = http.ChunkedDecoder.new()
+        try test.err(larger.decode(b"8000000000000000\r\n", out[..]), http.ParseErr.chunk_too_large)
+        mut wraps = http.ChunkedDecoder.new()
+        try test.err(wraps.decode(b"10000000000000005\r\n", out[..]), http.ParseErr.chunk_too_large, "wraps to 5 in 64 bits")
+        mut after = http.ChunkedDecoder.new()
+        try test.err(after.decode(b"3\r\nabc\r\nffffffffffffffff\r\n", out[..]), http.ParseErr.chunk_too_large, "in a later chunk")
+    })
+    chunked_suite.test("more valid extensions", fun() !void {
+        mut out = [16 of U8(0)]
+        mut tabs = http.ChunkedDecoder.new()
+        _ = try tabs.decode(b"5;\ta\t=\tb\t;\tc\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(tabs.is_done())
+        mut quoted = http.ChunkedDecoder.new()
+        _ = try quoted.decode(b"5;a=\"I \\\"love\\\"; \\\\ext\\\\\";b=\"\";c;d=\"\xc3\xa4\t\"\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(quoted.is_done())
+        mut last = http.ChunkedDecoder.new()
+        _ = try last.decode(b"0;a=\"0\";b=c\r\n\r\n", out[..])
+        try test.ok(last.is_done())
+    })
+    chunked_suite.test("the content of an extension is not checked", fun() !void {
+        -- The decoder drops extensions. An error here would only refuse a body
+        -- that Go reads.
+        mut out = [16 of U8(0)]
+        mut nothing = http.ChunkedDecoder.new()
+        _ = try nothing.decode(b"5;\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(nothing.is_done(), "nothing after the semicolon")
+        mut only_space = http.ChunkedDecoder.new()
+        _ = try only_space.decode(b"5; \r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(only_space.is_done(), "only a space")
+        mut empty = http.ChunkedDecoder.new()
+        _ = try empty.decode(b"5;;a\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(empty.is_done(), "empty extension")
+        mut end = http.ChunkedDecoder.new()
+        _ = try end.decode(b"5;a;\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(end.is_done(), "semicolon at the end")
+        mut spaces = http.ChunkedDecoder.new()
+        _ = try spaces.decode(b"5;a b\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(spaces.is_done(), "two words")
+        mut no_name = http.ChunkedDecoder.new()
+        _ = try no_name.decode(b"5;=b\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(no_name.is_done(), "value without a name")
+        mut no_value = http.ChunkedDecoder.new()
+        _ = try no_value.decode(b"5;a=\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(no_value.is_done(), "no value")
+        mut two = http.ChunkedDecoder.new()
+        _ = try two.decode(b"5;a=b=c\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(two.is_done(), "two values")
+        mut after = http.ChunkedDecoder.new()
+        _ = try after.decode(b"5;a=\"b\"c\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(after.is_done(), "text after a quoted value")
+        mut nul = http.ChunkedDecoder.new()
+        _ = try nul.decode(b"5;a\x00\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(nul.is_done(), "NUL")
+        mut bytes = http.ChunkedDecoder.new()
+        _ = try bytes.decode(b"5;\xc3\xa4\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.ok(bytes.is_done(), "UTF-8 in a name")
+        mut last = http.ChunkedDecoder.new()
+        _ = try last.decode(b"0;;=\r\n\r\n", out[..])
+        try test.ok(last.is_done(), "in the last chunk")
+    })
+    chunked_suite.test("a CRLF in a quoted value ends the line", fun() !void {
+        -- A decoder that looks for the closing quote sees other data. This is
+        -- safe because Go ends the line at the same CRLF.
+        mut out = [16 of U8(0)]
+        mut open = http.ChunkedDecoder.new()
+        let r = try open.decode(b"5;a=\"b\r\nhello\r\n0\r\n\r\n", out[..])
+        try test.eq(b"hello", out[0..r.produced])
+        try test.ok(open.is_done())
+        mut escaped = http.ChunkedDecoder.new()
+        let s = try escaped.decode(b"3;a=\"b\\\r\nabc\r\n0\r\n\r\n", out[..])
+        try test.eq(b"abc", out[0..s.produced])
+        try test.ok(escaped.is_done())
+        mut closed = http.ChunkedDecoder.new()
+        let t = try closed.decode(b"5;a=\"b\r\nworld", out[..])
+        try test.eq(b"world", out[0..t.produced])
+        try test.err(closed.decode(b"\"\r\nhello\r\n", out[..]), http.ParseErr.invalid_chunk, "the quote is not CRLF")
+    })
+    chunked_suite.test("trailers are dropped and the next message stays", fun() !void {
+        let input = b"5\r\nhello\r\n0\r\nVary: *\r\nEmpty:\r\nContent-Length: 99\r\nTransfer-Encoding: chunked\r\n\r\nGET / HTTP/1.1"
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let r = try d.decode(input, out[..])
+        try test.eq(b"hello", out[0..r.produced])
+        try test.ok(d.is_done())
+        try test.eq(b"GET / HTTP/1.1", input[r.consumed..])
+    })
+    chunked_suite.test("more malformed trailers", fun() !void {
+        mut out = [8 of U8(0)]
+        mut no_name = http.ChunkedDecoder.new()
+        try test.err(no_name.decode(b"0\r\n: 1\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "no name")
+        mut leading = http.ChunkedDecoder.new()
+        try test.err(leading.decode(b"0\r\n A: 1\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "leading space")
+        mut space = http.ChunkedDecoder.new()
+        try test.err(space.decode(b"0\r\nA : 1\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "space before the colon")
+        mut value = http.ChunkedDecoder.new()
+        try test.err(value.decode(b"0\r\nA: 1\n2\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "LF in a value")
+        mut line = http.ChunkedDecoder.new()
+        try test.err(line.decode(b"0\r\nA: 1\n\nGET /admin HTTP/1.1\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "LF as the end")
+        mut name = http.ChunkedDecoder.new()
+        try test.err(name.decode(b"0\r\nA\n: 1\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "LF in a name")
+        mut request = http.ChunkedDecoder.new()
+        try test.err(request.decode(b"0\r\nGET /admin HTTP/1.1\r\n\r\n", out[..]), http.ParseErr.invalid_trailer, "a request")
+    })
+    chunked_suite.test("a limit holds across calls and across trailer lines", fun() !void {
+        let @local = Arena()
+        mut out = [8 of U8(0)]
+        let half = 8 * 1024
+        let extension = @local.slice(half, U8('a'))
+        mut line = http.ChunkedDecoder.new()
+        _ = try line.decode(b"5;", out[..])
+        _ = try line.decode(extension, out[..])
+        _ = try line.decode(extension[2..], out[..])
+        try test.err(line.decode(b"a", out[..]), http.ParseErr.chunk_line_too_long)
+        mut trailer = @local.slice(half, U8('a'))
+        _ = trailer[0..2].set(b"A:")
+        _ = trailer[half - 2..].set(b"\r\n")
+        mut trailers = http.ChunkedDecoder.new()
+        _ = try trailers.decode(b"0\r\n", out[..])
+        _ = try trailers.decode(trailer, out[..])
+        _ = try trailers.decode(trailer, out[..])
+        try test.err(trailers.decode(b"B", out[..]), http.ParseErr.trailers_too_long)
+    })
+    chunked_suite.test("the line limit counts each line on its own", fun() !void {
+        -- Three lines of 10 KiB are more than the limit together. Each chunk
+        -- holds enough data that the rule for overhead lets such a line pass.
+        let @local = Arena()
+        let line_len = 10 * 1024
+        mut chunk = @local.slice(line_len + 2 + 6000 + 2, U8('a'))
+        _ = chunk[0..5].set(b"1770;")
+        _ = chunk[line_len..line_len + 2].set(b"\r\n")
+        _ = chunk[line_len + 2 + 6000..].set(b"\r\n")
+        mut out = @local.slice(8192, U8(0))
+        mut d = http.ChunkedDecoder.new()
+        try test.eq(chunk.len, (try d.decode(chunk, out)).consumed)
+        try test.eq(chunk.len, (try d.decode(chunk, out)).consumed)
+        try test.eq(chunk.len, (try d.decode(chunk, out)).consumed)
+        _ = try d.decode(b"0\r\n\r\n", out)
+        try test.ok(d.is_done())
+    })
+    chunked_suite.test("zeros in front of a size count toward the line limit", fun() !void {
+        let @local = Arena()
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let zeros = @local.slice(16 * 1024, U8('0'))
+        _ = try d.decode(zeros, out[..])
+        try test.err(d.decode(b"0", out[..]), http.ParseErr.chunk_line_too_long)
+    })
+    chunked_suite.test("spaces after a size count toward the line limit", fun() !void {
+        let @local = Arena()
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let spaces = @local.slice(16 * 1024 - 1, U8(' '))
+        _ = try d.decode(b"5", out[..])
+        _ = try d.decode(spaces, out[..])
+        try test.err(d.decode(b" ", out[..]), http.ParseErr.chunk_line_too_long)
+    })
+    chunked_suite.test("the trailers may be 16 KiB long and no longer", fun() !void {
+        let @local = Arena()
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        mut trailer = @local.slice(16 * 1024, U8('a'))
+        trailer[1] = ':'
+        _ = try d.decode(b"0\r\n", out[..])
+        _ = try d.decode(trailer, out[..])
+        try test.err(d.decode(b"a", out[..]), http.ParseErr.trailers_too_long)
+    })
+    _ = chunked_suite.run()
+
+    let body_suite = test.Suite.new("BodyReader", @local)
+    body_suite.test("happy path with Content-Length", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 512), fields[..])
+        mut sut = http.BodyReader.new(&mut r, &mut buf, req.body_len)
+        try test.not_ok(sut.is_done())
+        try test.eq(b"hello", try io.read_all(&mut sut, -1, @local))
+        try test.ok(sut.is_done())
+    })
+    body_suite.test("happy path with chunks", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
+        mut fields = [4 of http.Header(b"", b"")]
+        let req = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 512), fields[..])
+        mut sut = http.BodyReader.new(&mut r, &mut buf, req.body_len)
+        try test.eq(b"hello world", try io.read_all(&mut sut, -1, @local))
+        try test.ok(sut.is_done())
+    })
+    body_suite.test("happy path until the connection closes", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(24, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"HTTP/1.1 200 OK\r\n\r\nhello world")
+        mut fields = [4 of http.Header(b"", b"")]
+        let resp = try http.ResponseHead.parse(try http.read_head(&mut r, &mut buf, 24), fields[..], b"GET")
+        mut sut = http.BodyReader.new(&mut r, &mut buf, resp.body_len)
+        try test.eq(b"hello world", try io.read_all(&mut sut, -1, @local), "the buffer and then the reader")
+        try test.ok(sut.is_done())
+    })
+    body_suite.test("no body reads nothing from the connection", fun() !void {
+        -- A read would wait for a request that the client only sends after the
+        -- response.
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [8 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = FailingReader()
+        mut sut = http.BodyReader.new(&mut r, &mut buf, 0)
+        try test.ok(sut.is_done())
+        mut out = [8 of U8(0)]
+        try test.eq(0, (try sut.read(out[..])).len)
+        try test.ok(try sut.skip_rest(100))
+    })
+    body_suite.test("a body with Content-Length leaves the next message alone", fun() !void {
+        let @local = Arena()
+        let data = b"helloGET / HTTP/1.1"
+        for buffered in 0..data.len + 1 {
+            mut grower = mem.NoGrower<U8>()
+            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            try buf.write(data[0..buffered])
+            mut r = io.SliceReader.new(data[buffered..])
+            mut sut = http.BodyReader.new(&mut r, &mut buf, 5)
+            mut out = [64 of U8(0)]
+            mut n = 0
+            for not sut.is_done() {
+                n += (try sut.read(out[n..])).len
+            }
+            try test.eq(b"hello", out[0..n])
+            try test.eq(0, (try sut.read(out[..])).len, "the end stays the end")
+            let left = buf.peek().len + r.remaining().len
+            try test.eq(14, left)
+            try test.eq(cmp.max(0, buffered - 5), buf.peek().len, "nothing moves into the buffer")
+        }
+    })
+    body_suite.test("a chunked body leaves the next message alone", fun() !void {
+        -- Nothing says how long a chunked body is. A reader that asks for a
+        -- full buffer gets the start of the next message with it.
+        let @local = Arena()
+        let data = b"5;a=\"b\"\r\nhello\r\n1\r\n \r\n05\r\nworld\r\n0;c\r\nX: y\r\n\r\nGET / HTTP/1.1"
+        for buffered in 0..data.len + 1 {
+            mut grower = mem.NoGrower<U8>()
+            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            try buf.write(data[0..buffered])
+            mut r = io.SliceReader.new(data[buffered..])
+            mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+            mut out = [64 of U8(0)]
+            mut n = 0
+            for not sut.is_done() {
+                n += (try sut.read(out[n..])).len
+            }
+            try test.eq(b"hello world", out[0..n])
+            try test.eq(0, (try sut.read(out[..])).len, "the end stays the end")
+            let left = buf.peek().len + r.remaining().len
+            try test.eq(14, left)
+            try test.eq(cmp.max(0, buffered - (data.len - 14)), buf.peek().len, "nothing moves into the buffer")
+        }
+    })
+    body_suite.test("the shortest chunked bodies leave the next message alone", fun() !void {
+        -- No byte of these can be left out, so a reader that asks for one too
+        -- many takes it from the next message.
+        let @local = Arena()
+        let one_chunk = b"5\r\nhello\r\n0\r\n\r\nGET"
+        for buffered in 0..one_chunk.len + 1 {
+            mut grower = mem.NoGrower<U8>()
+            mut buf = io.Buffer.new(@local.slice(32, U8(0)), &mut grower)
+            try buf.write(one_chunk[0..buffered])
+            mut r = io.SliceReader.new(one_chunk[buffered..])
+            mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+            try test.eq(b"hello", try io.read_all(&mut sut, -1, @local))
+            let left = buf.peek().len + r.remaining().len
+            try test.eq(3, left)
+        }
+        let empty = b"0\r\n\r\nGET"
+        for buffered in 0..empty.len + 1 {
+            mut grower = mem.NoGrower<U8>()
+            mut buf = io.Buffer.new(@local.slice(32, U8(0)), &mut grower)
+            try buf.write(empty[0..buffered])
+            mut r = io.SliceReader.new(empty[buffered..])
+            mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+            try test.eq(0, (try io.read_all(&mut sut, -1, @local)).len)
+            let left = buf.peek().len + r.remaining().len
+            try test.eq(3, left)
+        }
+    })
+    body_suite.test("a chunked body reads with any size of buf", fun() !void {
+        let @local = Arena()
+        for size in 1..20 {
+            mut grower = mem.NoGrower<U8>()
+            mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+            mut r = io.SliceReader.new(b"5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nX: y\r\n\r\nGET")
+            mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+            mut all = [11 of U8(0)]
+            mut n = 0
+            let out = @local.slice(size, U8(0))
+            for {
+                let got = try sut.read(out)
+                if got.len == 0 {
+                    break
+                }
+                n += all[n..].set(got)
+            }
+            try test.eq(b"hello world", all[..])
+            try test.ok(sut.is_done())
+            try test.eq(b"GET", r.remaining())
+        }
+    })
+    body_suite.test("a chunked body reads when it comes byte by byte", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut r = OneByteReader(b"5\r\nhello\r\n1\r\n!\r\n0\r\n\r\n", 0)
+        mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+        try test.eq(b"hello!", try io.read_all(&mut sut, -1, @local))
+    })
+    body_suite.test("a large chunk comes in few reads", fun() !void {
+        -- The size of a chunk is known before its data, so the reader can ask
+        -- for all of it at once.
+        let @local = Arena()
+        mut data = @local.slice(8 + 65536 + 7, U8('x'))
+        _ = data[0..7].set(b"10000\r\n")
+        _ = data[7 + 65536..].set(b"\r\n0\r\n\r\n"[0..7])
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(data)
+        mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+        let out = @local.slice(100000, U8(0))
+        let first = try sut.read(out)
+        let second = try sut.read(out[first.len..])
+        try test.eq(65536, first.len + second.len)
+    })
+    body_suite.test("a body that is cut anywhere is incomplete", fun() !void {
+        let @local = Arena()
+        let data = b"5;a=b\r\nhello\r\n0\r\nX: y\r\n\r\n"
+        for len in 0..data.len {
+            mut grower = mem.NoGrower<U8>()
+            mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+            mut r = io.SliceReader.new(data[0..len])
+            mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+            try test.err(io.read_all(&mut sut, -1, @local), http.ParseErr.incomplete, "chunked")
+            try test.not_ok(sut.is_done())
+        }
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"hell")
+        mut sut = http.BodyReader.new(&mut r, &mut buf, 5)
+        try test.err(io.read_all(&mut sut, -1, @local), http.ParseErr.incomplete, "Content-Length")
+        try test.not_ok(sut.is_done())
+    })
+    body_suite.test("an error is final", fun() !void {
+        -- Reading on would take whatever follows as a part of the body.
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"x\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+        mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+        mut out = [32 of U8(0)]
+        try test.err(sut.read(out[..]), http.ParseErr.invalid_chunk)
+        try test.err(sut.read(out[..]), http.ParseErr.invalid_chunk, "again")
+        try test.err(sut.skip_rest(100), http.ParseErr.invalid_chunk, "skip_rest")
+        try test.not_ok(sut.is_done())
+    })
+    body_suite.test("the error of the reader comes through", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [8 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = FailingReader()
+        mut sut = http.BodyReader.new(&mut r, &mut buf, http.UntilClose())
+        mut out = [8 of U8(0)]
+        try test.err(sut.read(out[..]), io.IOErr.other)
+    })
+    body_suite.test("the largest sizes do not overflow", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [8 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut out = [8 of U8(0)]
+        mut chunk = OneByteReader(b"7fffffffffffffff\r\nabc", 0)
+        mut chunked = http.BodyReader.new(&mut chunk, &mut buf, http.Chunked())
+        try test.eq(b"a", try chunked.read(out[..]))
+        try test.eq(b"b", try chunked.read(out[..]))
+        mut data = io.SliceReader.new(b"abc")
+        mut sized = http.BodyReader.new(&mut data, &mut buf, Int.max_value)
+        try test.eq(b"abc", try sized.read(out[..]))
+    })
+    body_suite.test("a read into an empty slice is not the end", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [8 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = io.SliceReader.new(b"hello")
+        mut sut = http.BodyReader.new(&mut r, &mut buf, http.UntilClose())
+        mut out = [8 of U8(0)]
+        try test.eq(0, (try sut.read(out[0..0])).len)
+        try test.not_ok(sut.is_done())
+        try test.eq(b"hello", try sut.read(out[..]))
+    })
+    body_suite.test("skip_rest drops the body up to a limit", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [8 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = io.SliceReader.new(b"helloGET")
+        mut sut = http.BodyReader.new(&mut r, &mut buf, 5)
+        try test.not_ok(try sut.skip_rest(0))
+        try test.not_ok(try sut.skip_rest(4), "one byte is left")
+        try test.ok(try sut.skip_rest(1))
+        try test.ok(try sut.skip_rest(0), "nothing is left to skip")
+        try test.eq(b"GET", r.remaining())
+    })
+    body_suite.test("skip_rest reads the end of a chunked body too", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut memory = [8 of U8(0)]
+        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut r = io.SliceReader.new(b"5\r\nhello\r\n0\r\nX: y\r\n\r\nGET")
+        mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
+        let @local = Arena()
+        try test.eq(b"hello", try io.read_all(&mut sut, 5, @local))
+        try test.not_ok(sut.is_done(), "the last chunk is still to come")
+        try test.ok(try sut.skip_rest(1))
+        try test.eq(b"GET", r.remaining())
+    })
+    _ = body_suite.run()
+
+    let connection_suite = test.Suite.new("messages in a row", @local)
+    connection_suite.test("one small buffer serves any number of requests", fun() !void {
+        -- This is the loop of a server. The handler reads only the first body.
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(80, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"PUT /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbodyPUT /2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nPUT /3 HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nxGET /4 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+        mut fields = [4 of http.Header(b"", b"")]
+        mut targets = [16 of U8(0)]
+        mut log = io.SliceWriter.new(targets[..])
+        for {
+            let head = try http.read_head(&mut r, &mut buf, 80)
+            let req = try http.RequestHead.parse(head, fields[..])
+            mut body = http.BodyReader.new(&mut r, &mut buf, req.body_len)
+            if req.target == b"/1" {
+                try test.eq(b"body", try io.read_all(&mut body, -1, @local))
+            }
+            try log.write(req.target)
+            if not req.keep_alive or not try body.skip_rest(1024) {
+                break
+            }
+            buf.compact()
+        }
+        try test.eq(b"/1/2/3/4", targets[0..log.pos])
+    })
+    connection_suite.test("a chunked request and the request after it", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"POST /1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\nA: b\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        mut fields = [4 of http.Header(b"", b"")]
+        let first = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..])
+        try test.eq(b"/1", first.target)
+        mut out = [8 of U8(0)]
+        mut d = http.ChunkedDecoder.new()
+        let body = try d.decode(buf.peek(), out[..])
+        try test.eq(b"data", out[0..body.produced])
+        try test.ok(d.is_done())
+        _ = try buf.take(body.consumed)
+        let second = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..])
+        try test.eq(b"/2", second.target)
+    })
+    connection_suite.test("a request inside a body is not a request", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 23\r\n\r\nGET /admin HTTP/1.1\r\n\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
+        mut fields = [4 of http.Header(b"", b"")]
+        let first = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..])
+        let len = match first.body_len { case Int n: n else: -1 }
+        try test.eq(23, len)
+        _ = try buf.take(len)
+        let second = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..])
+        try test.eq(b"/2", second.target, "the line end after the body is skipped")
+    })
+    connection_suite.test("a 100 response comes before the final one", fun() !void {
+        let @local = Arena()
+        mut grower = mem.NoGrower<U8>()
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        mut fields = [4 of http.Header(b"", b"")]
+        let interim = try http.ResponseHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..], b"POST")
+        try test.eq(100, interim.status)
+        let last = try http.ResponseHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..], b"POST")
+        try test.eq(200, last.status)
+        try test.eq(b"ok", buf.peek())
+    })
+    _ = connection_suite.run()
+
+    #if not os.wasm
+    let client_suite = test.Suite.new("Client", @local)
+    client_suite.test("happy path", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nhello"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let resp = try sut.get(server.url("/a?b=c", @local))
+        try test.eq(200, resp.status)
+        try test.eq(b"OK", resp.reason)
+        try test.eq(Option(b"text/plain"), resp.headers.get(b"content-type"))
+        try test.eq(Option(5), resp.content_length)
+        try test.eq(b"hello", try io.read_all(resp.body, -1, @local))
+        try test.eq(f"[connect]GET /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+    })
+    client_suite.test("post, put and patch send their body with its length", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 204 No Content\r\n\r\n"
+        let server = try TestServer.start([ok, ok, ok, ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.post(server.url("/1", @local), b"one", host)
+        _ = try sut.put(server.url("/2", @local), b"three", host)
+        _ = try sut.put(server.url("/3", @local), b"", host)
+        _ = try sut.patch(server.url("/4", @local), b"four", host)
+        _ = try sut.post(server.url("/5", @local), b"", host)
+        try test.eq(b"[connect]POST /1 HTTP/1.1\r\nContent-Length: 3\r\nHost: x\r\n\r\nonePUT /2 HTTP/1.1\r\nContent-Length: 5\r\nHost: x\r\n\r\nthreePUT /3 HTTP/1.1\r\nContent-Length: 0\r\nHost: x\r\n\r\nPATCH /4 HTTP/1.1\r\nContent-Length: 4\r\nHost: x\r\n\r\nfourPOST /5 HTTP/1.1\r\nContent-Length: 0\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("head, delete and request send no body", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.head(server.url("/1", @local), host)
+        _ = try sut.delete(server.url("/2", @local), host)
+        _ = try sut.request(b"OPTIONS", server.url("/3", @local), b"", host)
+        try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\n\r\nDELETE /2 HTTP/1.1\r\nHost: x\r\n\r\nOPTIONS /3 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("the target is the path and the query of the URL", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(server.url("", @local), host)
+        _ = try sut.get(server.url("?a=b", @local), host)
+        _ = try sut.get(server.url("/%2F/../a?b#c", @local), host)
+        try test.eq(b"[connect]GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /?a=b HTTP/1.1\r\nHost: x\r\n\r\nGET /%2F/../a?b HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local), "a fragment is never sent")
+    })
+    client_suite.test("bytes that browsers send without an escape go out as they are", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        -- A link from a page can hold these bytes, and escaping them here
+        -- would ask the server for another URL.
+        _ = try sut.get(server.url("/a[1]|b?ids[]=1&q=a|b\\^`", @local), host)
+        try test.eq(b"[connect]GET /a[1]|b?ids[]=1&q=a|b\\^` HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("the host can be a name", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        -- `localhost` can also be ::1, where the server does not listen. The
+        -- client then has to try the next address.
+        _ = try sut.get(f"http://localhost:{server.port}/".build(@local).as_bytes())
+        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: localhost:{server.port}\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+    })
+    client_suite.test("the host can be an IPv6 address", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local, "::1")
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        _ = try sut.get(f"http://[::1]:{server.port}/".build(@local).as_bytes())
+        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: [::1]:{server.port}\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+    })
+    client_suite.test("a status like 404 or a redirect is a response and not an error", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\n\r\ngone", b"HTTP/1.1 302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let missing = try sut.get(server.url("/", @local))
+        try test.eq(404, missing.status)
+        try test.eq(b"gone", try io.read_all(missing.body, -1, @local))
+        let redirect = try sut.get(server.url("/a", @local))
+        try test.eq(302, redirect.status)
+        try test.eq(Option(b"/b"), redirect.headers.get(b"location"))
+        _ = try server.received(@local)
+    })
+    client_suite.test("the URL and the headers may come from the response before", fun() !void {
+        -- They point into the memory that the next request uses again. This is
+        -- how a caller follows a redirect.
+        let @local = Arena()
+        let target = try TestServer.start([b"HTTP/1.1 200 OK\r\nX: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        let redirect = f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target.port}/next\r\nX-Token: secret\r\nContent-Length: 0\r\n\r\n".build(@local).as_bytes()
+        let server = try TestServer.start([redirect][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let first = try sut.get(server.url("/", @local))
+        let location = try first.headers.get(b"location").or_err(test.AssertErr.not_found)
+        let token = try first.headers.get(b"x-token").or_err(test.AssertErr.not_found)
+        let second = try sut.get(location, [http.Header(b"X-Token", token)][..])
+        try test.eq(200, second.status)
+        _ = try server.received(@local)
+        try test.eq(f"[connect]GET /next HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nX-Token: secret\r\n\r\n".build(@local).as_bytes(), try target.received(@local))
+    })
+    client_suite.test("a URL from the response before stays valid when the connection dies after an interim response", fun() !void {
+        -- The interim response is written over the URL. The client then has to
+        -- connect again, and must not take the host from there.
+        let @local = Arena()
+        let listener = @local.new(try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0)))
+        let port = (try listener.local_address()).port
+        let redirect = f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/next\r\nContent-Length: 0\r\n\r\n".build(@local).as_bytes()
+        let interim = b"HTTP/1.1 100 Continue\r\nX: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n\r\n"
+        let server = try TestServer.start_on(listener, [redirect, interim, b"", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let first = try sut.get(server.url("/", @local))
+        let location = try first.headers.get(b"location").or_err(test.AssertErr.not_found)
+        let second = try sut.get(location)
+        try test.eq(b"ok", try io.read_all(second.body, -1, @local))
+        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\nGET /next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n[connect]GET /next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+    })
+    client_suite.test("a chunked body and one that ends with the connection", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\nto the end", b""][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let chunked = try sut.get(server.url("/", @local))
+        try test.ok(chunked.content_length.is_none())
+        try test.eq(b"hello world", try io.read_all(chunked.body, -1, @local))
+        let until_close = try sut.get(server.url("/", @local))
+        try test.eq(b"to the end", try io.read_all(until_close.body, -1, @local))
+        _ = try server.received(@local)
+    })
+    client_suite.test("a response to HEAD has a length but no body", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let resp = try sut.head(server.url("/", @local))
+        try test.eq(Option(5), resp.content_length)
+        try test.eq(0, (try io.read_all(resp.body, -1, @local)).len)
+        let next = try sut.get(server.url("/", @local))
+        try test.eq(b"ok", try io.read_all(next.body, -1, @local), "the connection goes on")
+        _ = try server.received(@local)
+    })
+    client_suite.test("large bodies pass in both directions", fun() !void {
+        let @local = Arena()
+        let len = 1000000
+        let start = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n"
+        mut reply = @local.slice(start.len + len, U8('r'))
+        _ = reply[0..start.len].set(start)
+        let reply_view []U8 = reply
+        let server = try TestServer.start([reply_view][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let body = @local.slice(len, U8('q'))
+        let resp = try sut.put(server.url("/", @local), body)
+        let got = try io.read_all(resp.body, -1, @local)
+        try test.eq(len, got.len)
+        try test.ok(got.eq(reply[start.len..]))
+        let received = try server.received(@local)
+        try test.ok(received[received.len - len..].eq(body))
+    })
+    client_suite.test("a body that ends early is incomplete", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhello", b""][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let resp = try sut.get(server.url("/", @local))
+        try test.err(io.read_all(resp.body, -1, @local), http.ParseErr.incomplete)
+        _ = try server.received(@local)
+    })
+    client_suite.test("a body that was read to its end keeps the connection", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        let with_length = try sut.get(server.url("/1", @local), host)
+        try test.eq(b"hello", try io.read_all(with_length.body, -1, @local))
+        let chunked = try sut.get(server.url("/2", @local), host)
+        try test.eq(b"hello", try io.read_all(chunked.body, -1, @local))
+        _ = try sut.get(server.url("/3", @local), host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("a chunked body that was read only up to its last data gives a new connection", fun() !void {
+        -- The end of the body comes after the data, and only another read
+        -- would find it. A buffer of one byte never reads past the data.
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        let resp = try sut.get(server.url("/1", @local), host)
+        let one = @local.slice(1, U8(0))
+        try test.eq(b"o", try resp.body.read(one))
+        try test.eq(b"k", try resp.body.read(one))
+        _ = try sut.get(server.url("/2", @local), host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("an unread body gives a new connection and is never the next response", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 39\r\n\r\nHTTP/1.1 500 X\r\nContent-Length: 0\r\n\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(server.url("/1", @local), host)
+        let resp = try sut.get(server.url("/2", @local), host)
+        try test.eq(200, resp.status, "the body is not a response")
+        try test.eq(b"ok", try io.read_all(resp.body, -1, @local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("bytes after the response are never the next response", fun() !void {
+        -- Whoever gets a server to send a second response would otherwise
+        -- choose what the next request returns.
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        let first = try sut.get(server.url("/1", @local), host)
+        try test.eq(b"ok", try io.read_all(first.body, -1, @local))
+        let second = try sut.get(server.url("/2", @local), host)
+        try test.eq(b"good", try io.read_all(second.body, -1, @local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("bytes after a response that has no body are never the next response", fun() !void {
+        -- A broken server may send a body here anyway. Whoever controls that
+        -- body would otherwise choose what the next request returns.
+        let @local = Arena()
+        let to_head = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+        let no_content = b"HTTP/1.1 204 No Content\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+        let not_modified = b"HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+        let server = try TestServer.start([to_head, no_content, not_modified, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        let first = try sut.head(server.url("/1", @local), host)
+        try test.eq(200, first.status)
+        try test.eq(b"", try io.read_all(first.body, -1, @local), "HEAD")
+        let second = try sut.get(server.url("/2", @local), host)
+        try test.eq(204, second.status)
+        try test.eq(b"", try io.read_all(second.body, -1, @local), "204")
+        let third = try sut.get(server.url("/3", @local), host)
+        try test.eq(304, third.status)
+        try test.eq(b"", try io.read_all(third.body, -1, @local), "304")
+        let fourth = try sut.get(server.url("/4", @local), host)
+        try test.eq(200, fourth.status)
+        try test.eq(b"good", try io.read_all(fourth.body, -1, @local))
+        try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("bytes that still wait in the socket are never the next response", fun() !void {
+        -- The head is as long as the buffer of a new client, 4096 bytes. So
+        -- the client reads the second response neither with the head nor with
+        -- the body, and has to look at the socket to find it.
+        let @local = Arena()
+        let tail = b"\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
+        mut reply = @local.slice(4096 - 23 + tail.len, U8('a'))
+        _ = reply[0..19].set(b"HTTP/1.1 200 OK\r\nA:")
+        _ = reply[4096 - 23..].set(tail)
+        let two []U8 = reply
+        let server = try TestServer.start([two, b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ngood"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        let first = try sut.get(server.url("/1", @local), host)
+        try test.eq(b"ok", try io.read_all(first.body, -1, @local))
+        let second = try sut.get(server.url("/2", @local), host)
+        try test.eq(b"good", try io.read_all(second.body, -1, @local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("a response that ends the connection gives a new one", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(server.url("/1", @local), host)
+        _ = try sut.get(server.url("/2", @local), host)
+        _ = try sut.get(server.url("/3", @local), host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("a request with Connection: close gives a new connection", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        _ = try sut.get(server.url("/1", @local), [http.Header(b"Host", b"x"), http.Header(b"Connection", b"close")][..])
+        _ = try sut.get(server.url("/2", @local), [http.Header(b"Host", b"x")][..])
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("post and patch use a connection that was kept open", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(server.url("/1", @local), host)
+        _ = try sut.post(server.url("/2", @local), b"a", host)
+        _ = try sut.patch(server.url("/3", @local), b"b", host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\nPOST /2 HTTP/1.1\r\nContent-Length: 1\r\nHost: x\r\n\r\naPATCH /3 HTTP/1.1\r\nContent-Length: 1\r\nHost: x\r\n\r\nb", try server.received(@local))
+    })
+    client_suite.test("a post on a kept connection that dies is an error and is not sent again", fun() !void {
+        -- The server may have done the work already, so only the caller can
+        -- decide to send the request again. A second send would wait for an
+        -- answer on a connection that nobody accepts.
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.timeout = time.millisecond.times(2000)
+        let listener_ref = &mut listener
+        let state = ClosingServer(listener_ref)
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
+            mut stream = try state.listener.accept()
+            let @local = Arena()
+            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            _ = try stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            buf.compact()
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            try stream.close()
+        }))
+        _ = try sut.get(f"http://127.0.0.1:{port}/1".build(@local).as_bytes())
+        try test.err(sut.post(f"http://127.0.0.1:{port}/2".build(@local).as_bytes(), b""), http.ParseErr.closed)
+        try try t.join()
+    })
+    client_suite.test("a response that comes before the whole request is sent is returned", fun() !void {
+        -- The body is larger than what the OS takes without a reader, so the
+        -- client is still writing when the server closes the connection.
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let listener_ref = &mut listener
+        let state = ClosingServer(listener_ref)
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
+            mut stream = try state.listener.accept()
+            let @local = Arena()
+            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            try stream.write(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\ntoo big")
+            try stream.close()
+        }))
+        let body = @local.slice(20000000, U8('q'))
+        let resp = try sut.post(f"http://127.0.0.1:{port}/".build(@local).as_bytes(), body)
+        try test.eq(413, resp.status)
+        try test.eq(b"too big", try io.read_all(resp.body, -1, @local))
+        try try t.join()
+    })
+    client_suite.test("a put with an early response on a kept connection is not sent again", fun() !void {
+        -- A failed write on a kept connection sends a `PUT` again, but here
+        -- the server has answered. A second send would wait for an answer on
+        -- a connection that nobody accepts.
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.timeout = time.millisecond.times(2000)
+        let listener_ref = &mut listener
+        let state = ClosingServer(listener_ref)
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
+            mut stream = try state.listener.accept()
+            let @local = Arena()
+            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            try stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            buf.compact()
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            try stream.write(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
+            try stream.close()
+        }))
+        _ = try sut.get(f"http://127.0.0.1:{port}/1".build(@local).as_bytes())
+        let body = @local.slice(20000000, U8('q'))
+        let resp = try sut.put(f"http://127.0.0.1:{port}/2".build(@local).as_bytes(), body)
+        try test.eq(413, resp.status)
+        try try t.join()
+    })
+    client_suite.test("a failed write without a valid response returns the error of the write", fun() !void {
+        -- The error of the read would be `malformed`, which hides that the
+        -- request was never sent as a whole.
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let listener_ref = &mut listener
+        let state = ClosingServer(listener_ref)
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
+            mut stream = try state.listener.accept()
+            let @local = Arena()
+            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            try stream.write(b"hello\r\n\r\n")
+            try stream.close()
+        }))
+        let body = @local.slice(20000000, U8('q'))
+        let is_write_err = match sut.post(f"http://127.0.0.1:{port}/".build(@local).as_bytes(), body) {
+            case Err e: e == net.NetErr.connection_reset or e == net.NetErr.broken_pipe
+            else: false
+        }
+        try test.ok(is_write_err)
+        try try t.join()
+    })
+    client_suite.test("another host or port gives a new connection", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let a = try TestServer.start([ok, ok, ok][..], @local)
+        let b = try TestServer.start([ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(a.url("/1", @local), host)
+        _ = try sut.get(b.url("/2", @local), host)
+        _ = try sut.get(a.url("/3", @local), host)
+        _ = try sut.get(f"http://localhost:{a.port}/4".build(@local).as_bytes(), host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\n\r\n", try a.received(@local))
+        try test.eq(b"[connect]GET /2 HTTP/1.1\r\nHost: x\r\n\r\n", try b.received(@local))
+    })
+    client_suite.test("a connection is not used again after an error", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, b"hello\r\n\r\n", ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(server.url("/1", @local), host)
+        try test.err(sut.get(server.url("/2", @local), host), http.ParseErr.malformed)
+        _ = try sut.get(server.url("/3", @local), host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("a connection that died while it was idle is replaced", fun() !void {
+        -- The first response promises to keep the connection, but the server
+        -- closes it.
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b"", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let host = [http.Header(b"Host", b"x")][..]
+        _ = try sut.get(server.url("/1", @local), host)
+        let resp = try sut.put(server.url("/2", @local), b"data", host)
+        try test.eq(b"ok", try io.read_all(resp.body, -1, @local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]PUT /2 HTTP/1.1\r\nContent-Length: 4\r\nHost: x\r\n\r\ndata", try server.received(@local))
+    })
+    client_suite.test("a new connection that ends without a response is an error", fun() !void {
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let listener_ref = &mut listener
+        let state = ClosingServer(listener_ref)
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
+            mut stream = try state.listener.accept()
+            let @local = Arena()
+            _ = try stream.read(@local.slice(1024, U8(0)))
+            try stream.close()
+        }))
+        try test.err(sut.get(f"http://127.0.0.1:{port}/".build(@local).as_bytes()), http.ParseErr.closed)
+        try try t.join()
+    })
+    client_suite.test("interim responses are skipped", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a.css>\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let resp = try sut.get(server.url("/", @local))
+        try test.eq(200, resp.status)
+        try test.not_ok(resp.headers.has(b"link"))
+        try test.eq(b"ok", try io.read_all(resp.body, -1, @local))
+        _ = try server.received(@local)
+    })
+    client_suite.test("an interim response with a Content-Length has no body", fun() !void {
+        -- The length covers the head of the final response. A client that
+        -- skipped it would take the body for a response, and whoever controls
+        -- the body would choose the status and the headers.
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 100 Continue\r\nContent-Length: 38\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let resp = try sut.get(server.url("/", @local))
+        try test.eq(200, resp.status)
+        try test.eq(b"ok", try io.read_all(resp.body, -1, @local))
+        _ = try server.received(@local)
+    })
+    client_suite.test("101 is a final response", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: upgrade\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.eq(101, (try sut.get(server.url("/", @local))).status)
+        _ = try server.received(@local)
+    })
+    client_suite.test("the limit on the head counts interim responses too", fun() !void {
+        let @local = Arena()
+        mut reply = @local.slice(25 * 100, U8(0))
+        for i in 0..100 {
+            _ = reply[25 * i..].set(b"HTTP/1.1 100 Continue\r\n\r\n")
+        }
+        let endless []U8 = reply
+        let server = try TestServer.start([endless][..], @local)
+        mut sut = http.Client.new(@local, max_head_len = 1000)
+        defer { sut.close() }
+        try test.err(sut.get(server.url("/", @local)), http.ParseErr.head_too_long)
+        _ = try server.received(@local)
+    })
+    client_suite.test("an empty line in front of a response is an error", fun() !void {
+        -- A server could otherwise put empty lines in front of every interim
+        -- response, and they would not count toward the limit on the head.
+        let @local = Arena()
+        let server = try TestServer.start([b"\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", b"HTTP/1.1 100 Continue\r\n\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(server.url("/", @local)), http.ParseErr.malformed, "in front of the response")
+        try test.err(sut.get(server.url("/", @local)), http.ParseErr.malformed, "behind an interim response")
+        _ = try server.received(@local)
+    })
+    client_suite.test("the head of a response may be long up to the limit", fun() !void {
+        let @local = Arena()
+        mut long = @local.slice(20000, U8('a'))
+        _ = long[0..19].set(b"HTTP/1.1 200 OK\r\nA:")
+        _ = long[20000 - 23..].set(b"\r\nContent-Length: 0\r\n\r\n")
+        let reply []U8 = long
+        let server = try TestServer.start([reply, reply][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let resp = try sut.get(server.url("/", @local))
+        try test.eq(19958, resp.headers.fields[0].value.len)
+        sut.close()
+        mut small = http.Client.new(@local, max_head_len = 19999)
+        defer { small.close() }
+        try test.err(small.get(server.url("/", @local)), http.ParseErr.head_too_long)
+        _ = try server.received(@local)
+    })
+    client_suite.test("a malformed response is an error", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"hello\r\n\r\n", b"", b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\nab"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(server.url("/", @local)), http.ParseErr.malformed)
+        try test.err(sut.get(server.url("/", @local)), http.ParseErr.invalid_content_length)
+        _ = try server.received(@local)
+    })
+    client_suite.test("a client can be used again after close", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, b"", ok][..], @local)
+        mut sut = http.Client.new(@local)
+        sut.close()
+        _ = try sut.get(server.url("/", @local))
+        sut.close()
+        sut.close()
+        _ = try sut.get(server.url("/", @local))
+        sut.close()
+        _ = try server.received(@local)
+    })
+    client_suite.test("a server that does not answer runs into the timeout", fun() !void {
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.timeout = time.millisecond.times(50)
+        try test.err(sut.get(f"http://127.0.0.1:{port}/".build(@local).as_bytes()), net.NetErr.would_block)
+    })
+    client_suite.test("a host that cannot be reached is an error", fun() !void {
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        let port = (try listener.local_address()).port
+        try listener.close()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(f"http://127.0.0.1:{port}/".build(@local).as_bytes()), net.NetErr.connection_refused)
+        try test.err(sut.get(b"http://name.invalid/"), net.NetErr.host_not_found, "RFC 6761 reserves .invalid")
+    })
+    client_suite.test("a URL that cannot be requested is an error", fun() !void {
+        let @local = Arena()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(b"/a"), http.ClientErr.invalid_url, "relative")
+        try test.err(sut.get(b"//example.com/a"), http.ClientErr.invalid_url, "no scheme")
+        -- Browsers and Node.js find a host in the next three. An attacker could
+        -- otherwise get past a check that finds another host than the client.
+        try test.err(sut.get(b"http:/a"), http.ClientErr.invalid_url, "no authority")
+        try test.err(sut.get(b"http:@127.0.0.1/"), http.ClientErr.invalid_url, "no slashes")
+        try test.err(sut.get(b"http:///127.0.0.1/"), http.ClientErr.invalid_url, "an empty authority")
+        try test.err(sut.get(b"http://user:pw@127.0.0.1/"), http.ClientErr.invalid_url, "userinfo")
+        try test.err(sut.get(b"https://127.0.0.1/"), http.ClientErr.unsupported_scheme)
+        try test.err(sut.get(b"file:///etc/passwd"), http.ClientErr.unsupported_scheme)
+        try test.err(sut.get(b"http://127.0.0.1/a b"), url.ParseErr.invalid_path)
+        try test.err(sut.get(b"http://127.0.0.1/ HTTP/1.1\r\nX: y"), url.ParseErr.invalid_path, "a header in the URL")
+    })
+    client_suite.test("a host in brackets that is not an IPv6 address is an error", fun() !void {
+        -- RFC 3986 allows [v1.localhost] as an address of a future IP version.
+        -- A lookup of what stands in the brackets would find this machine.
+        let @local = Arena()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(b"http://[v1.localhost]:1/"), http.ClientErr.invalid_url)
+        try test.err(sut.get(b"http://[V1.localhost]:1/"), http.ClientErr.invalid_url, "upper case")
+    })
+    client_suite.test("an escaped host is looked up as it stands", fun() !void {
+        -- macOS reads a fullwidth letter in a name as its ASCII letter. A
+        -- client that decoded the escapes first would reach this machine
+        -- under a name that no check for "localhost" matches.
+        let @local = Arena()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(b"http://%EF%BD%8Cocalhost:1/"), net.NetErr.host_not_found, "a fullwidth l")
+        try test.err(sut.get(b"http://127%E3%80%820%E3%80%820%E3%80%821:1/"), net.NetErr.host_not_found, "ideographic full stops")
+        try test.err(sut.get(b"http://%6c%6f%63%61%6c%68%6f%73%74:1/"), url.ParseErr.invalid_host, "escaped ASCII letters")
+    })
+    client_suite.test("a header cannot smuggle in another one", fun() !void {
+        let @local = Arena()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"A", b"1\r\nB: 2")][..]), http.ClientErr.invalid_header, "CRLF in the value")
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"A", b"1\nB: 2")][..]), http.ClientErr.invalid_header, "LF in the value")
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"A", b"1\x00")][..]), http.ClientErr.invalid_header, "NUL in the value")
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"A\r\nB", b"1")][..]), http.ClientErr.invalid_header, "CRLF in the name")
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"A:", b"1")][..]), http.ClientErr.invalid_header, "colon in the name")
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"", b"1")][..]), http.ClientErr.invalid_header, "no name")
+    })
+    client_suite.test("headers that change the framing are refused", fun() !void {
+        let @local = Arena()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.post(b"http://127.0.0.1/", b"a", [http.Header(b"content-length", b"5")][..]), http.ClientErr.invalid_header)
+        try test.err(sut.post(b"http://127.0.0.1/", b"a", [http.Header(b"Transfer-Encoding", b"chunked")][..]), http.ClientErr.invalid_header)
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"Host", b"a"), http.Header(b"host", b"b")][..]), http.ClientErr.invalid_header)
+        try test.err(sut.get(b"http://127.0.0.1/", [http.Header(b"Content-Length", b"3")][..]), http.ClientErr.invalid_header, "a length without a body")
+        try test.err(sut.post(b"http://127.0.0.1/", b"a", [http.Header(b"Content-Length", b"+1")][..]), http.ClientErr.invalid_header, "a length that is not a number")
+        try test.err(sut.post(b"http://127.0.0.1/", b"a", [http.Header(b"Content-Length", b"1"), http.Header(b"Content-Length", b"1")][..]), http.ClientErr.invalid_header, "the right length twice")
+    })
+    client_suite.test("a Content-Length from the caller that is the length of the body is sent once", fun() !void {
+        -- A caller that copies the headers of another request has this header.
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        _ = try sut.post(server.url("/1", @local), b"abc", [http.Header(b"Host", b"x"), http.Header(b"content-length", b"3")][..])
+        _ = try sut.get(server.url("/2", @local), [http.Header(b"Host", b"x"), http.Header(b"Content-Length", b"0")][..])
+        try test.eq(b"[connect]POST /1 HTTP/1.1\r\nHost: x\r\ncontent-length: 3\r\n\r\nabcGET /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("a method that is not a token or CONNECT is an error", fun() !void {
+        let @local = Arena()
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.err(sut.request(b"", b"http://127.0.0.1/", b""), http.ClientErr.invalid_method)
+        try test.err(sut.request(b"GET /x HTTP/1.1\r\n\r\nGET", b"http://127.0.0.1/", b""), http.ClientErr.invalid_method)
+        try test.err(sut.request(b"CONNECT", b"http://127.0.0.1/", b""), http.ClientErr.invalid_method)
+    })
+    _ = client_suite.run()
+    #end
+}

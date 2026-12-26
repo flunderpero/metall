@@ -1,0 +1,1487 @@
+--- # HTTP
+
+    A client for HTTP/1.1, and a parser after RFC 9110 and RFC 9112 that does
+    not allocate and also serves to build a server.
+
+    The client sends a request and returns the response. The body is an
+    `io.Reader`, so a large one does not have to fit into memory.
+
+        mut client = http.Client.new(@local)
+        defer { client.close() }
+        let resp = try client.get(b"http://example.com/")
+        let body = try io.read_all(resp.body, 1024 * 1024, @local)
+
+    A server reads the requests of a connection one after another.
+    `read_head()` reads the head of a message into an `io.Buffer`,
+    `RequestHead.parse()` splits it into its parts, and `BodyReader` reads the
+    body. This loop needs no memory but `buffer` and `fields`:
+
+        for {
+            let head = try http.read_head(&mut stream, &mut buffer, http.default_max_request_head_len)
+            let req = try http.RequestHead.parse(head, fields[..])
+            mut body = http.BodyReader.new(&mut stream, &mut buffer, req.body_len)
+            -- Read `body` and write the response to `stream` here.
+            if not req.keep_alive or not try body.skip_rest(max_skipped) {
+                break
+            }
+            buffer.compact()
+        }
+
+    `req` points into `buffer`, so it is valid until `compact()`.
+
+    The parser is strict about where a message ends and where its lines end.
+    If a proxy and a server disagree on that, an attacker can sneak a second
+    request past the proxy. So these are errors: a line that ends in LF
+    without CR, a header that goes on in the next line, a second
+    Content-Length, and a Transfer-Encoding other than `chunked`.
+
+    For everything else the parser accepts what Go's `net/http` accepts. Go is
+    in wide use, so what works with Go should work here. A chunk extension is
+    skipped without a check, for example, and a status code may go up to 999.
+    A few checks are stricter than Go's.
+
+    The target of a request may hold the few bytes that browsers send without
+    an escape, like `[` and `|`. `std.url` lists them.
+
+    A limit whose name starts with `default_` can be changed by a call. The
+    others are fixed. ---
+use std.cmp
+use std.io
+use std.mem
+use std.net
+use std.scanner.Scanner
+use std.time
+use std.url
+
+--- The longest head of a request in bytes, unless a call sets its own limit.
+
+    Node.js             16 KiB
+    nginx               32 KiB
+    Go                  1 MiB ---
+pub let default_max_request_head_len = 32 * 1024
+
+--- The longest head of a response in bytes, unless a call sets its own limit.
+
+    curl                300 KiB
+    Go                  10 MiB ---
+pub let default_max_response_head_len = 300 * 1024
+
+--- How many header lines a message may have.
+
+    Apache              100
+    hyper               100 ---
+let max_headers = 100
+
+--- The longest line in front of a chunk in bytes, with the size and the
+    extensions.
+
+    Node.js             16 KiB, since CVE-2024-22019 ---
+let max_chunk_line_len = 16 * 1024
+
+--- The longest trailer section of a chunked body in bytes. ---
+let max_trailers_len = 16 * 1024
+
+--- How many bytes of framing a chunked body may have beyond 16 bytes and
+    twice the data of each chunk.
+
+    This is Go's rule since CVE-2023-39326. It stops a body that sends long
+    lines in front of tiny chunks. ---
+let max_chunk_overhead = 16 * 1024
+
+--- What is wrong with a message.
+
+    Each variant names the status that a server should answer with. A server
+    closes the connection after any of them, because it cannot know where the
+    next request starts. ---
+pub enum ParseErr Err =
+    --- A start line or a line end is malformed.
+
+        Answer 400. ---
+    | malformed
+    --- The connection ended before a head began.
+
+        This is how a client ends a connection that was kept alive. ---
+    | closed
+    --- The connection ended in the middle of a head. ---
+    | incomplete
+    --- The method is not a token.
+
+        Answer 400. ---
+    | invalid_method
+    --- The target is malformed or does not fit the method.
+
+        Answer 400. ---
+    | invalid_target
+    --- The version is not like `HTTP/1.1`.
+
+        Answer 400. ---
+    | invalid_version
+    --- The major version is not 1.
+
+        Answer 505. ---
+    | unsupported_version
+    --- The status code is not three digits from 100 to 999. ---
+    | invalid_status
+    --- A header name is not a token, or space stands before its colon.
+
+        Answer 400. ---
+    | invalid_header_name
+    --- A header value holds a control character.
+
+        Answer 400. ---
+    | invalid_header_value
+    --- A header line starts with a space or a tab, which continued the line
+        before it in old HTTP.
+
+        Answer 400. ---
+    | obsolete_line_folding
+    --- Answer 431. ---
+    | too_many_headers
+    --- The head is longer than the limit.
+
+        Answer 431. A request line that is too long ends here too, because one
+        limit covers the whole head. ---
+    | head_too_long
+    --- An HTTP/1.1 request has no Host header.
+
+        Answer 400. ---
+    | missing_host
+    --- Answer 400. ---
+    | duplicate_host
+    --- Answer 400. ---
+    | invalid_host
+    --- Content-Length is not a number, or it holds two different numbers.
+
+        Answer 400. ---
+    | invalid_content_length
+    --- A message has both Content-Length and Transfer-Encoding.
+
+        Answer 400. ---
+    | ambiguous_length
+    --- Transfer-Encoding comes twice or in an HTTP/1.0 request.
+
+        Answer 400. ---
+    | invalid_transfer_encoding
+    --- Transfer-Encoding is not exactly `chunked`.
+
+        Answer 501. ---
+    | unsupported_transfer_encoding
+    --- A chunked body breaks the grammar.
+
+        Answer 400. ---
+    | invalid_chunk
+    --- A chunk size does not fit an Int.
+
+        Answer 400. ---
+    | chunk_too_large
+    --- A line in front of a chunk is longer than 16 KiB.
+
+        Answer 400. ---
+    | chunk_line_too_long
+    --- A chunked body has far more framing than data.
+
+        Answer 400. ---
+    | too_much_chunk_overhead
+    --- A trailer line is malformed.
+
+        Answer 400. ---
+    | invalid_trailer
+    --- The trailers of a chunked body are longer than 16 KiB.
+
+        Answer 400. ---
+    | trailers_too_long
+
+pub enum Version U8 = http_1_0 = 1 | http_1_1 = 2
+
+--- A header line, with the spaces around the value removed. ---
+pub struct Header {
+    pub name []U8
+    pub value []U8
+}
+
+--- The header lines of a message in the order they came in.
+
+    Names are compared without regard to case. A name can come more than once.
+    Use `get_all()` or `elements()` to see every line of it. ---
+pub struct Headers {
+    pub fields []Header
+}
+
+--- Return the value of the first line named `name`. ---
+pub fun Headers.get(h Headers, name []U8) ?[]U8 {
+    for f in h.fields {
+        if eq_ignore_case(f.name, name) {
+            return f.value
+        }
+    }
+    None()
+}
+
+--- Return the values of all lines named `name`. ---
+pub fun Headers.get_all(h Headers, name []U8) HeaderIter {
+    HeaderIter(h.fields, name, 0)
+}
+
+pub fun Headers.has(h Headers, name []U8) Bool {
+    h.get(name).is_some()
+}
+
+--- Return how many lines are named `name`. ---
+pub fun Headers.count(h Headers, name []U8) Int {
+    mut n = 0
+    for f in h.fields {
+        if eq_ignore_case(f.name, name) {
+            n += 1
+        }
+    }
+    n
+}
+
+--- Return the elements of the comma-separated lists in all lines named
+    `name`, like `gzip` and `chunked` of `Transfer-Encoding: gzip, chunked`.
+
+    A comma inside a quoted string does not split. Empty elements are skipped,
+    and the spaces around an element are removed. ---
+pub fun Headers.elements(h Headers, name []U8) ElementIter {
+    let lines = h.get_all(name)
+    ElementIter(lines, b"")
+}
+
+--- Return whether one of the elements of `name` is `token`, compared without
+    regard to case, like `close` in `Connection: close`. ---
+pub fun Headers.has_token(h Headers, name []U8, token []U8) Bool {
+    for e in h.elements(name) {
+        if eq_ignore_case(e, token) {
+            return true
+        }
+    }
+    false
+}
+
+pub struct HeaderIter {
+    fields []Header
+    name []U8
+    pos Int
+}
+
+pub fun HeaderIter.next(it &mut HeaderIter) ?[]U8 {
+    for it.pos < it.fields.len {
+        let f = it.fields[it.pos]
+        it.pos += 1
+        if eq_ignore_case(f.name, it.name) {
+            return f.value
+        }
+    }
+    None()
+}
+
+pub struct ElementIter {
+    lines HeaderIter
+    rest []U8
+}
+
+pub fun ElementIter.next(it &mut ElementIter) ?[]U8 {
+    for {
+        if it.rest.len == 0 {
+            it.rest = try it.lines.next() else { return None() }
+        }
+        mut quoted = false
+        mut escaped = false
+        mut end = it.rest.len
+        for c, i in it.rest {
+            when {
+                case escaped: escaped = false
+                case quoted and c == '\\': escaped = true
+                case c == '"': quoted = not quoted
+                case not quoted and c == ',':
+                    end = i
+                    break
+                else:
+            }
+        }
+        let element = it.rest[0..end].ltrim(b" \t").rtrim(b" \t")
+        it.rest = if end < it.rest.len { it.rest[end + 1..] } else { it.rest[end..] }
+        if element.len > 0 {
+            return element
+        }
+    }
+    None()
+}
+
+pub struct Chunked {}
+pub struct UntilClose {}
+
+--- How the body of a message ends: after a number of bytes, which is 0 for
+    no body, with the last chunk, or when the connection closes. ---
+pub union BodyLen = Int | Chunked | UntilClose
+
+pub struct RequestHead {
+    pub method []U8
+    --- The target as it was sent. ---
+    pub target []U8
+    --- The target split into its parts.
+
+        For `OPTIONS *` the path is `*`, and for `CONNECT` only the host and
+        the port are set. ---
+    pub url url.URL
+    --- Where the request goes: the authority of the target if it has one,
+        otherwise the Host header.
+
+        It is `None` if the Host header is empty. ---
+    pub authority ?url.Authority
+    pub version Version
+    pub headers Headers
+    pub body_len BodyLen
+    --- Whether the connection may carry another request after this one. ---
+    pub keep_alive Bool
+}
+
+pub struct ResponseHead {
+    pub version Version
+    --- The status code is a number from 100 to 999.
+
+        RFC 9110, 15 defines 100 to 599 and tells a client to treat a higher
+        code like a 5xx. ---
+    pub status Int
+    --- The text after the status code, which a client should not rely on. ---
+    pub reason []U8
+    pub headers Headers
+    pub body_len BodyLen
+    --- Whether the connection may carry another request after this one. ---
+    pub keep_alive Bool
+}
+
+--- Read from `r` into `b` until `b` holds a whole head, then take the head
+    out of `b` and return it.
+
+    The head is the start line and the header lines up to and including the
+    empty line. What `b` holds behind it, like the start of the body, stays in
+    `b`. Empty lines in front of the head are skipped, as RFC 9112, 2.2 asks of
+    a server.
+
+    Return `ParseErr.head_too_long` if the head does not end within `max_len`
+    bytes. `b` only grows when it is full. If it cannot, the error of its
+    grower comes through. Return `ParseErr.closed` if `r` ends before a head
+    began, also after empty lines, and `ParseErr.incomplete` if it ends inside
+    a head. A line that ends in LF without CR is `ParseErr.malformed` right
+    away, so such a client does not wait for the limit. ---
+pub fun read_head<R io.Reader<U8>, G mem.HasGrow<U8>>(r &mut R, b &mut io.Buffer<U8, G>, max_len Int) ![]U8 {
+    mut skipped = 0
+    mut searched = 0
+    for {
+        -- Skip empty lines in front of a request. nginx, Node.js and hyper
+        -- agree. Apache and Go are stricter. Apache gives up after ten
+        -- empty lines, and Go skips them only after a `POST`.
+        for b.peek().starts_with(b"\r\n") {
+            _ = try b.take(2)
+            skipped += 2
+            searched = 0
+        }
+        let unread = b.peek()
+        mut end = -1
+        for i in searched..unread.len {
+            if unread[i] == '\n' {
+                -- Refuse LF without CR, because parsers disagree on whether
+                -- it ends a line. Node.js and Apache agree. Go, nginx,
+                -- hyper, curl and CPython are less strict and accept it,
+                -- as RFC 9112, 2.2 allows.
+                if i == 0 or unread[i - 1] != '\r' {
+                    return ParseErr.malformed
+                }
+                if i >= 3 and unread[i - 3] == '\r' and unread[i - 2] == '\n' {
+                    end = i + 1
+                    break
+                }
+            }
+        }
+        if end >= 0 {
+            -- The buffer can hold more than one read, like the body of the
+            -- request before, so the end may lie beyond the limit.
+            if skipped + end > max_len {
+                return ParseErr.head_too_long
+            }
+            return try b.take(end)
+        }
+        if skipped + unread.len >= max_len {
+            return ParseErr.head_too_long
+        }
+        searched = unread.len
+        let left = max_len - skipped - unread.len
+        let spare = b.spare()
+        let room = if spare.len > 0 { spare } else { try b.reserve(cmp.min(4096, left)) }
+        let read = try r.read(room[0..cmp.min(room.len, left)])
+        if read.len == 0 {
+            if unread.len == 0 {
+                return ParseErr.closed
+            }
+            return ParseErr.incomplete
+        }
+        b.advance(read.len)
+    }
+    panic("unreachable")
+}
+
+--- Parse the head of a request, as `read_head()` returns it.
+
+    The header lines go to `fields`. More lines than `fields` has room for are
+    `ParseErr.too_many_headers`.
+
+    Beyond the syntax, this checks what RFC 9112 asks of a server before it
+    reads a body: the Host header, and a length that cannot be read in two
+    ways. A request with both Content-Length and Transfer-Encoding is refused,
+    and so is any transfer coding other than `chunked`. ---
+pub fun RequestHead.parse(head []U8, fields []mut Header) !RequestHead {
+    mut s = Scanner.new(head)
+    let line = try s.take_until(b"\r\n") else { return ParseErr.malformed }
+    -- Refuse more than one space between the parts of the line. Go, hyper and
+    -- Apache agree. nginx and Node.js are less strict and skip extra spaces.
+    let first_space = try line.lfind(b" ") else { return ParseErr.malformed }
+    let method = line[0..first_space.start]
+    if method.len == 0 {
+        return ParseErr.invalid_method
+    }
+    -- Accept any token as a method. Go, hyper and Apache agree. nginx and
+    -- Node.js are stricter. nginx accepts only upper-case letters, `_` and
+    -- `-`, and Node.js only the methods on its own list.
+    for c in method {
+        if not is_tchar(c) {
+            return ParseErr.invalid_method
+        }
+    }
+    let rest = line[first_space.end..]
+    let second_space = try rest.lfind(b" ") else { return ParseErr.malformed }
+    let target = rest[0..second_space.start]
+    let version_text = rest[second_space.end..]
+    let target_url = when {
+        case target == b"*":
+            if method != b"OPTIONS" {
+                return ParseErr.invalid_target
+            }
+            url.URL(None(), None(), b"", None(), target, None(), None())
+        case method == b"CONNECT":
+            let a = try url.Authority.parse(target) else { return ParseErr.invalid_target }
+            if a.userinfo.is_some() or a.host.len == 0 or a.port.is_none() {
+                return ParseErr.invalid_target
+            }
+            url.URL(None(), None(), a.host, a.port, target[target.len..], None(), None())
+        else:
+            let u = try url.URL.parse_request_uri(target) else { return ParseErr.invalid_target }
+            match u.scheme {
+                case None:
+                else scheme:
+                    -- Without this, `example.com:443` is a URL with the scheme
+                    -- `example.com`.
+                    if u.host.len == 0 {
+                        return ParseErr.invalid_target
+                    }
+                    -- RFC 9110, 4.2.4 refuses a userinfo, which mostly serves to
+                    -- make a link look like another site.
+                    let is_http = eq_ignore_case(scheme, b"http") or eq_ignore_case(scheme, b"https")
+                    if is_http and u.userinfo.is_some() {
+                        return ParseErr.invalid_target
+                    }
+            }
+            u
+    }
+    let version = try Version.parse(version_text)
+
+    let headers = try Headers.parse(&mut s, fields)
+
+    let hosts = headers.count(b"host")
+    if hosts > 1 {
+        return ParseErr.duplicate_host
+    }
+    if hosts == 0 and version == Version.http_1_1 {
+        return ParseErr.missing_host
+    }
+    mut authority ?url.Authority = None()
+    if target_url.host.len > 0 {
+        authority = url.Authority(target_url.userinfo, target_url.host, target_url.port)
+    }
+    let host = headers.get(b"host").or_default(b"")
+    if host.len > 0 {
+        let a = try url.Authority.parse(host) else { return ParseErr.invalid_host }
+        if a.userinfo.is_some() or a.host.len == 0 {
+            return ParseErr.invalid_host
+        }
+        if authority.is_none() {
+            authority = a
+        }
+    }
+
+    let has_transfer_encoding = headers.has(b"transfer-encoding")
+    -- Refuse a request with both Content-Length and Transfer-Encoding. nginx
+    -- and Node.js agree. Go, hyper and Apache are less strict. They ignore
+    -- Content-Length and close the connection after the request.
+    if has_transfer_encoding and headers.has(b"content-length") {
+        return ParseErr.ambiguous_length
+    }
+    -- Refuse Transfer-Encoding in an HTTP/1.0 request. nginx and hyper agree.
+    -- Go is less strict. It ignores the header and closes the connection
+    -- after the request.
+    if has_transfer_encoding and version == Version.http_1_0 {
+        return ParseErr.invalid_transfer_encoding
+    }
+    let body_len BodyLen = if try is_chunked(headers) {
+        Chunked()
+    } else {
+        match try content_length(headers) {
+            case None: 0
+            else n: n
+        }
+    }
+
+    let keep_alive = not headers.has_token(b"connection", b"close") and
+        (version == Version.http_1_1 or headers.has_token(b"connection", b"keep-alive"))
+    RequestHead(method, target, target_url, authority, version, headers, body_len, keep_alive)
+}
+
+--- Parse the head of a response, as `read_head()` returns it.
+
+    `method` is the method of the request that this response answers. A
+    response to `HEAD` never has a body, for example.
+
+    A missing space after the status code is accepted, because RFC 9112, 4
+    tells a client not to rely on the reason. ---
+pub fun ResponseHead.parse(head []U8, fields []mut Header, method []U8) !ResponseHead {
+    mut s = Scanner.new(head)
+    let line = try s.take_until(b"\r\n") else { return ParseErr.malformed }
+    if line.len < 12 or line[8] != ' ' {
+        return ParseErr.malformed
+    }
+    let version = try Version.parse(line[0..8])
+    let code = line[9..12]
+    for c in code {
+        if not c.is_digit() {
+            return ParseErr.invalid_status
+        }
+    }
+    let status = try Int.from_ascii_str(code)
+    -- Accept a status code from 100 to 999. RFC 9110, 15 calls a code above
+    -- 599 invalid and tells a client to treat it like a 5xx. curl, CPython
+    -- and hyper agree. Go and Node.js are less strict and also accept a code
+    -- below 100.
+    if status < 100 {
+        return ParseErr.invalid_status
+    }
+    if line.len > 12 and line[12] != ' ' {
+        return ParseErr.malformed
+    }
+    let reason = line[cmp.min(13, line.len)..]
+    for c in reason {
+        if (c < 0x20 and c != '\t') or c == 0x7F {
+            return ParseErr.malformed
+        }
+    }
+
+    let headers = try Headers.parse(&mut s, fields)
+
+    -- Refuse a broken Content-Length even where no body follows. Go and
+    -- Node.js agree. curl and hyper are less strict. curl refuses it in a
+    -- response to HEAD and ignores it in a 204 or 304, and hyper ignores it.
+    let length = try content_length(headers)
+    let chunked = try is_chunked(headers)
+    let no_body = method == b"HEAD" or status < 200 or status == 204 or status == 304 or
+        (method == b"CONNECT" and status < 300)
+    let body_len BodyLen = when {
+        case no_body: 0
+        case chunked and length.is_some():
+            return ParseErr.ambiguous_length
+        case chunked:
+            -- RFC 9112, 6.1 calls the framing of an HTTP/1.0 message with
+            -- Transfer-Encoding faulty, so only the end of the connection is
+            -- left.
+            if version == Version.http_1_1 { Chunked() } else { UntilClose() }
+        else:
+            match length {
+                case None: UntilClose()
+                else n: n
+            }
+    }
+
+    let keep_alive = match body_len {
+        case UntilClose: false
+        else:
+            not headers.has_token(b"connection", b"close") and
+                (version == Version.http_1_1 or headers.has_token(b"connection", b"keep-alive"))
+    }
+    ResponseHead(version, status, reason, headers, body_len, keep_alive)
+}
+
+fun Version.parse(s []U8) !Version {
+    if s.len != 8 or not s.starts_with(b"HTTP/") or not s[5].is_digit() or s[6] != '.' or not s[7].is_digit() {
+        return ParseErr.invalid_version
+    }
+    if s[5] != '1' {
+        return ParseErr.unsupported_version
+    }
+    -- Read a higher minor version like `HTTP/1.2` as HTTP/1.1. RFC 9110, 6.2
+    -- says so. Go, nginx, Apache and CPython agree. Node.js, hyper and curl
+    -- are stricter and accept no other minor version than 0 and 1.
+    if s[7] == '0' { Version.http_1_0 } else { Version.http_1_1 }
+}
+
+--- Parse the header lines up to the empty line. ---
+fun Headers.parse(s &mut Scanner, fields []mut Header) !Headers {
+    mut n = 0
+    for {
+        let line = try s.take_until(b"\r\n") else { return ParseErr.malformed }
+        if line.len == 0 {
+            break
+        }
+        -- Refuse a header that goes on in the next line. nginx, Node.js and
+        -- hyper agree. Go, Apache, curl and CPython are less strict and
+        -- join it with the line before it. RFC 9112, 5.2 lets a server
+        -- refuse it and tells a client to join the lines. Node.js and
+        -- hyper refuse it in a response anyway.
+        if line[0] == ' ' or line[0] == '\t' {
+            return ParseErr.obsolete_line_folding
+        }
+        let colon = try line.lfind(b":") else { return ParseErr.invalid_header_name }
+        let name = line[0..colon.start]
+        if name.len == 0 {
+            return ParseErr.invalid_header_name
+        }
+        for c in name {
+            if not is_tchar(c) {
+                return ParseErr.invalid_header_name
+            }
+        }
+        let value = line[colon.end..].ltrim(b" \t").rtrim(b" \t")
+        -- Refuse control characters in a value. Go, Node.js, hyper and
+        -- Apache agree. nginx is less strict. It refuses NUL and accepts
+        -- most of the others.
+        for c in value {
+            if (c < 0x20 and c != '\t') or c == 0x7F {
+                return ParseErr.invalid_header_value
+            }
+        }
+        if n == fields.len {
+            return ParseErr.too_many_headers
+        }
+        fields[n] = Header(name, value)
+        n += 1
+    }
+    Headers(fields[0..n])
+}
+
+--- Return whether there is a Transfer-Encoding.
+
+    It is an error if it is anything but one line with the value `chunked`. ---
+fun is_chunked(h Headers) !Bool {
+    let value = try h.get(b"transfer-encoding") else { return false }
+    -- Refuse every Transfer-Encoding but one line with the value `chunked`.
+    -- nginx agrees for a request, and Go for a request and a response.
+    -- Node.js, hyper and Apache are less strict and take a list that ends in
+    -- `chunked`, like `gzip, chunked`. curl refuses `gzip`, but it skips
+    -- `identity` and a second `chunked`.
+    if h.count(b"transfer-encoding") > 1 {
+        return ParseErr.invalid_transfer_encoding
+    }
+    if not eq_ignore_case(value, b"chunked") {
+        return ParseErr.unsupported_transfer_encoding
+    }
+    true
+}
+
+--- Return the length that Content-Length gives, or `None` if there is none.
+
+    The header must come once and hold only digits. RFC 9110, 8.6 lets a
+    recipient refuse the same number twice, like `5, 5`.
+
+    nginx, Node.js and Apache refuse a second line and a list. Go refuses the
+    list and takes a second line with the same number. curl and CPython take
+    both in a response. ---
+fun content_length(h Headers) !?Int {
+    mut result ?Int = None()
+    for line in h.get_all(b"content-length") {
+        if result.is_some() or line.len == 0 {
+            return ParseErr.invalid_content_length
+        }
+        for c in line {
+            if not c.is_digit() {
+                return ParseErr.invalid_content_length
+            }
+        }
+        result = try Int.from_ascii_str(line) else { return ParseErr.invalid_content_length }
+    }
+    result
+}
+
+--- The states of `ChunkedDecoder`.
+
+    Those up to `size_lf` read the line in front of a chunk, and those from
+    `trailer_start` on read the trailers. The order lets the decoder count
+    both with one comparison. ---
+enum ChunkState U8 =
+    | size_start = 1
+    | size = 2
+    | size_ws = 3
+    | ext = 4
+    | size_lf = 5
+    | data = 6
+    | data_cr = 7
+    | data_lf = 8
+    | trailer_start = 9
+    | trailer_name = 10
+    | trailer_value = 11
+    | trailer_lf = 12
+    | final_lf = 13
+    | done = 14
+
+--- Decode a chunked body after RFC 9112, 7.1, piece by piece.
+
+    The decoder holds no buffer. Each call to `decode()` takes what has come so
+    far, so a chunk may be split across any number of calls. ---
+pub struct ChunkedDecoder {
+    state ChunkState
+    size Int
+    line_len Int
+    overhead Int
+    trailers_len Int
+}
+
+--- How much one call to `ChunkedDecoder.decode()` read and wrote. ---
+pub struct Decoded {
+    pub consumed Int
+    pub produced Int
+}
+
+pub fun ChunkedDecoder.new() ChunkedDecoder {
+    ChunkedDecoder(ChunkState.size_start, 0, 0, 0, 0)
+}
+
+--- Return whether the decoder has read the whole body. ---
+pub fun ChunkedDecoder.is_done(d &ChunkedDecoder) Bool {
+    d.state == ChunkState.done
+}
+
+--- Decode what `input` holds of the body into `out`.
+
+    Return how many bytes of `input` were used and how many bytes went to
+    `out`. Call it again with the rest, or with more input, until `is_done()`
+    is true. It stops at the end of the body, so the bytes after it belong to
+    the next message. It also stops when `out` is full. Trailer lines are
+    checked and then dropped.
+
+    The decoder must not be used again after an error. ---
+pub fun ChunkedDecoder.decode(d &mut ChunkedDecoder, input []U8, out []mut U8) !Decoded {
+    mut i = 0
+    mut j = 0
+    for i < input.len and d.state != ChunkState.done {
+        if d.state == ChunkState.data {
+            let n = cmp.min(d.size, cmp.min(input.len - i, out.len - j))
+            if n == 0 {
+                break
+            }
+            _ = out[j..j + n].set(input[i..i + n])
+            i += n
+            j += n
+            d.size -= n
+            if d.size == 0 {
+                d.state = ChunkState.data_cr
+            }
+            continue
+        }
+        let c = input[i]
+        i += 1
+        when {
+            case d.state.tag < ChunkState.size_lf.tag and c != '\r':
+                d.line_len += 1
+                if d.line_len > max_chunk_line_len {
+                    return ParseErr.chunk_line_too_long
+                }
+            case d.state.tag >= ChunkState.trailer_start.tag:
+                d.trailers_len += 1
+                if d.trailers_len > max_trailers_len {
+                    return ParseErr.trailers_too_long
+                }
+            else:
+        }
+        let is_ws = c == ' ' or c == '\t'
+        -- Refuse LF without CR in every state, also in the trailers. Go,
+        -- Node.js, nginx, hyper and Apache agree. curl and CPython are
+        -- less strict and accept it.
+        match d.state {
+            case ChunkState.size_start:
+                d.size = try c.to_digit(base = 16) else { return ParseErr.invalid_chunk }
+                d.state = ChunkState.size
+            case ChunkState.size:
+                match c.to_digit(base = 16) {
+                    case None:
+                        d.state = when {
+                            case c == ';': ChunkState.ext
+                            case is_ws: ChunkState.size_ws
+                            case c == '\r': ChunkState.size_lf
+                            else: return ParseErr.invalid_chunk
+                        }
+                    else digit:
+                        if d.size > (Int.max_value - digit) / 16 {
+                            return ParseErr.chunk_too_large
+                        }
+                        d.size = d.size * 16 + digit
+                }
+            case ChunkState.size_ws:
+                -- Accept spaces and tabs at the end of the line, but not
+                -- between the size and `;`. Go agrees. hyper, nginx, curl
+                -- and Apache are less strict and accept them in both
+                -- places. Node.js is stricter and refuses them in both
+                -- places.
+                d.state = when {
+                    case is_ws: ChunkState.size_ws
+                    case c == '\r': ChunkState.size_lf
+                    else: return ParseErr.invalid_chunk
+                }
+            case ChunkState.ext:
+                -- Skip an extension without a check of its content. Go,
+                -- hyper, nginx and curl agree. Apache and llhttp are
+                -- stricter. Apache refuses control characters in it, and
+                -- llhttp checks the names, the values and the quoted
+                -- strings.
+                d.state = when {
+                    case c == '\r': ChunkState.size_lf
+                    case c == '\n': return ParseErr.invalid_chunk
+                    else: ChunkState.ext
+                }
+            case ChunkState.size_lf:
+                if c != '\n' {
+                    return ParseErr.invalid_chunk
+                }
+                let line_and_crlf = d.line_len + 2
+                d.overhead = cmp.max(0, d.overhead + line_and_crlf - 16 - 2 * cmp.min(d.size, max_chunk_overhead))
+                if d.overhead > max_chunk_overhead {
+                    return ParseErr.too_much_chunk_overhead
+                }
+                d.line_len = 0
+                d.state = if d.size == 0 { ChunkState.trailer_start } else { ChunkState.data }
+            case ChunkState.data:
+                panic("unreachable")
+            case ChunkState.data_cr:
+                if c != '\r' {
+                    return ParseErr.invalid_chunk
+                }
+                d.state = ChunkState.data_lf
+            case ChunkState.data_lf:
+                if c != '\n' {
+                    return ParseErr.invalid_chunk
+                }
+                d.state = ChunkState.size_start
+            case ChunkState.trailer_start:
+                d.state = when {
+                    case c == '\r': ChunkState.final_lf
+                    case is_tchar(c): ChunkState.trailer_name
+                    else: return ParseErr.invalid_trailer
+                }
+            case ChunkState.trailer_name:
+                d.state = when {
+                    case is_tchar(c): ChunkState.trailer_name
+                    case c == ':': ChunkState.trailer_value
+                    else: return ParseErr.invalid_trailer
+                }
+            case ChunkState.trailer_value:
+                d.state = when {
+                    case c == '\r': ChunkState.trailer_lf
+                    case is_ws or (c >= 0x21 and c != 0x7F): ChunkState.trailer_value
+                    else: return ParseErr.invalid_trailer
+                }
+            case ChunkState.trailer_lf:
+                if c != '\n' {
+                    return ParseErr.invalid_trailer
+                }
+                d.state = ChunkState.trailer_start
+            case ChunkState.final_lf:
+                if c != '\n' {
+                    return ParseErr.invalid_trailer
+                }
+                d.state = ChunkState.done
+            case ChunkState.done:
+                panic("unreachable")
+        }
+    }
+    Decoded(i, j)
+}
+
+--- Return a number of bytes that must still come before the body can end.
+
+    A reader that asks for no more than this never reads into the next
+    message. While a chunk size is read, the digits so far already say that
+    at least so much data follows. ---
+fun ChunkedDecoder.min_remaining(d &ChunkedDecoder) Int {
+    -- After the data of a chunk comes at least CRLF and `0` CRLF CRLF.
+    let after_data = 7
+    let size = cmp.min(d.size, Int.max_value - 1 - after_data)
+    match d.state {
+        case ChunkState.done: 0
+        case ChunkState.data: size + after_data
+        case ChunkState.data_cr: after_data
+        case ChunkState.data_lf: after_data - 1
+        case ChunkState.size_start: after_data - 2
+        case ChunkState.trailer_start: 2
+        case ChunkState.trailer_name: 2
+        case ChunkState.trailer_value: 2
+        case ChunkState.trailer_lf: 2
+        case ChunkState.final_lf: 1
+        else: if size > 0 { 1 + size + after_data } else { 3 }
+    }
+}
+
+--- Reads the body of a message, however its end is marked. ---
+pub nocopy struct BodyReader<R io.Reader<U8>, G mem.HasGrow<U8>> {
+    r &mut R
+    b &mut io.Buffer<U8, G>
+    body_len BodyLen
+    --- What is left of a body whose length is known. ---
+    left Int
+    decoder ChunkedDecoder
+    done Bool
+    failed ?Err
+}
+
+--- Return a reader for the body that follows a head.
+
+    `b` is the buffer that the head was read into with `read_head()`. It may
+    already hold the start of the body. The rest comes straight from `r`. The
+    reader never takes anything that comes after the body. ---
+pub fun BodyReader.new(r &mut R, b &mut io.Buffer<U8, G>, body_len BodyLen) BodyReader<R, G> {
+    let left = match body_len {
+        case Int n: n
+        else: 0
+    }
+    let done = match body_len {
+        case Int n: n == 0
+        else: false
+    }
+    BodyReader(r, b, body_len, left, ChunkedDecoder.new(), done, None())
+}
+
+--- Read up to `buf.len` bytes of the body into `buf` and return the part of
+    `buf` that holds them.
+
+    An empty result means that the body has ended. Return
+    `ParseErr.incomplete` if the connection ends before the body does. An
+    error is final, so every later call returns it again. ---
+pub fun BodyReader.read(br &mut BodyReader, buf []mut U8) ![]mut U8 {
+    match br.failed {
+        case None:
+        else e: return e
+    }
+    let read = try br.read_some(buf) else e {
+        br.failed = e
+        return e
+    }
+    read
+}
+
+fun BodyReader.read_some(br &mut BodyReader, buf []mut U8) ![]mut U8 {
+    if br.done or buf.len == 0 {
+        return buf[0..0]
+    }
+    match br.body_len {
+        case Int n:
+            let got = try br.read_raw(buf[0..cmp.min(buf.len, br.left)])
+            if got.len == 0 {
+                return ParseErr.incomplete
+            }
+            br.left -= got.len
+            br.done = br.left == 0
+            got
+        case UntilClose:
+            let got = try br.read_raw(buf)
+            br.done = got.len == 0
+            got
+        case Chunked:
+            for {
+                let got = try br.read_raw(buf[0..cmp.min(buf.len, br.decoder.min_remaining())])
+                if got.len == 0 {
+                    return ParseErr.incomplete
+                }
+                -- Decoding in place works because the data only moves to the
+                -- front.
+                let decoded = try br.decoder.decode(got, buf)
+                br.done = br.decoder.is_done()
+                if decoded.produced > 0 or br.done {
+                    return buf[0..decoded.produced]
+                }
+            }
+            panic("unreachable")
+    }
+}
+
+--- Read what the buffer holds first, and then from the connection. ---
+fun BodyReader.read_raw(br &mut BodyReader, buf []mut U8) ![]mut U8 {
+    if br.b.peek().len > 0 { br.b.read(buf) } else { br.r.read(buf) }
+}
+
+--- Return whether the whole body has been read. ---
+pub fun BodyReader.is_done(br &BodyReader) Bool {
+    br.done
+}
+
+--- Read up to `max_len` bytes and drop them.
+
+    Return whether the body has ended. A connection can only carry the next
+    message once the body has been read. If this returns false, close the
+    connection. ---
+pub fun BodyReader.skip_rest(br &mut BodyReader, max_len Int) !Bool {
+    mut buf = unsafe [4096 uninit U8]
+    mut left = max_len
+    for not br.done and left > 0 {
+        let got = try br.read(buf[0..cmp.min(buf.len, left)])
+        left -= got.len
+    }
+    br.done
+}
+
+#if not os.wasm
+--- What is wrong with a request, or why it could not be sent. ---
+pub enum ClientErr Err =
+    --- The URL is relative, has no host, or holds a user name.
+
+        A host in brackets that is not an IPv6 address is refused too. ---
+    | invalid_url
+    --- The scheme is not `http`.
+
+        TLS is not supported yet. ---
+    | unsupported_scheme
+    --- The method is not a token, or it is `CONNECT`. ---
+    | invalid_method
+    --- A header from the caller cannot be sent.
+
+        Its name is not a token, its value holds a control character, or it is
+        a second Host or a Transfer-Encoding. A Content-Length is refused if it
+        is not the length of the body. ---
+    | invalid_header
+
+--- What a client allocates with its first connection and then uses again for
+    every other one. ---
+struct ClientConn {
+    stream &mut net.Stream
+    body &mut BodyReader<net.Stream, mem.ArenaGrower<U8>>
+}
+
+--- An HTTP client that sends one request at a time.
+
+    It keeps the connection of the last request open and uses it again for the
+    next request to the same host, if the body of the last response was read
+    to its end. ---
+pub nocopy struct Client {
+    @a Arena
+    conn ?ClientConn
+    --- The host and the port of the last connection. ---
+    host []mut U8
+    host_len Int
+    port U16
+    buf &mut io.Buffer<U8, mem.ArenaGrower<U8>>
+    fields []mut Header
+    --- Whether the response so far allows another request on the connection. ---
+    keep_alive Bool
+    max_head_len Int
+    --- How long a single read or write may wait, which is 30 seconds in a new
+        client.
+
+        `None` waits forever.
+
+        On Linux this is also how long connecting may take. On macOS the OS
+        decides that. The lookup of a host name waits as long as the OS lets
+        it. A request can take longer in total if the server keeps sending. ---
+    pub timeout ?time.Duration
+}
+
+--- A response and its body.
+
+    It is valid until the next request of the client, or until `close()`. ---
+pub struct Response {
+    pub version Version
+    --- The status code is a number from 100 to 999.
+
+        RFC 9110, 15 defines 100 to 599 and tells a client to treat a higher
+        code like a 5xx. ---
+    pub status Int
+    --- The text after the status code, which should not be relied on. ---
+    pub reason []U8
+    pub headers Headers
+    --- What Content-Length says.
+
+        For a response to `HEAD` this is the length that `GET` would return. ---
+    pub content_length ?Int
+    --- An `io.Reader` for the body.
+
+        The next request can use the connection again only if the body was
+        read to its end, where a read returns nothing. ---
+    pub body &mut BodyReader<net.Stream, mem.ArenaGrower<U8>>
+}
+
+--- Return a client that is not connected yet.
+
+    Its memory comes from `@a` and is used again for every request. It starts
+    with 8 KiB and grows only if a response has a head longer than 4 KiB, up
+    to `max_head_len`. The body of a response is never kept. ---
+pub fun Client.new(@a Arena, max_head_len Int = default_max_response_head_len) Client {
+    let grower = @a.new(mem.ArenaGrower<U8>.new(max_head_len, 2.0, @a, None()))
+    let buf = @a.new(io.Buffer.new(unsafe @a.slice_uninit.<U8>(cmp.min(4096, max_head_len)), grower))
+    let fields = @a.slice(max_headers, Header(b"", b""))
+    let host = unsafe @a.slice_uninit.<U8>(url.max_host_len + 2)
+    Client(@a, None(), host, 0, 0, buf, fields, false, max_head_len, time.second.times(30))
+}
+
+--- Close the connection.
+
+    A later request opens a new one. ---
+pub fun Client.close(c &mut Client) void {
+    c.keep_alive = false
+    match c.conn {
+        case None:
+        else conn: _ = conn.stream.close()
+    }
+}
+
+pub fun Client.get(c &mut Client, url_ []U8, headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    c.request(b"GET", url_, b"", headers)
+}
+
+pub fun Client.head(c &mut Client, url_ []U8, headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    c.request(b"HEAD", url_, b"", headers)
+}
+
+pub fun Client.delete(c &mut Client, url_ []U8, headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    c.request(b"DELETE", url_, b"", headers)
+}
+
+--- Send `body` with `POST`.
+
+    Say what it holds with a `Content-Type` header. ---
+pub fun Client.post(
+    c &mut Client, url_ []U8, body []U8, headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    -- todo: Take `body` as a union of bytes and any `io.Reader`.
+    c.request(b"POST", url_, body, headers)
+}
+
+--- Send `body` with `PUT`.
+
+    Say what it holds with a `Content-Type` header. ---
+pub fun Client.put(
+    c &mut Client, url_ []U8, body []U8, headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    -- todo: Take `body` as a union of bytes and any `io.Reader`.
+    c.request(b"PUT", url_, body, headers)
+}
+
+--- Send `body` with `PATCH`.
+
+    Say what it holds with a `Content-Type` header. ---
+pub fun Client.patch(
+    c &mut Client, url_ []U8, body []U8, headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    -- todo: Take `body` as a union of bytes and any `io.Reader`.
+    c.request(b"PATCH", url_, body, headers)
+}
+
+--- Send a request with any method and return the response.
+
+    The client writes Host and Content-Length unless `headers` has them. A
+    Content-Length in `headers` must be the length of `body`. The client sends
+    no User-Agent unless `headers` has one. libcurl and reqwest agree. Go,
+    requests and Java send their own name by default.
+
+    A status like 404 is not an error. A redirect is returned like any other
+    response and not followed. libcurl does not follow one by default either.
+    Go, reqwest, requests and .NET do.
+
+    `url_` and `headers` may point into the response before, like the
+    `Location` of a redirect. `body` must not, because the client uses that
+    memory again while it may still have to send the body a second time.
+
+    A server can respond before it has read the whole request and then close
+    the connection, for example with status 413. The client returns that
+    response like any other.
+
+    A connection that was kept open can be closed by the server at any moment.
+    The client then sends the request again on a new connection. It only does
+    so for a method that has the same effect when it arrives twice, like `GET`
+    or `PUT`.
+
+    For the others, like `POST`, it returns the error, because the server may
+    have done the work already. The error is `ParseErr.closed`,
+    `net.NetErr.connection_reset` or `net.NetErr.broken_pipe`. ---
+pub fun Client.request(
+    c &mut Client, method []U8, url_ []U8, body []U8,
+    headers []Header = [0 of Header(b"", b"")][..]) !Response {
+    -- todo: Take `body` as a union of bytes and any `io.Reader`. The compiler
+    -- cannot find the type of the reader in such a call yet.
+    let @local = Arena()
+    let u = try url.URL.parse(url_)
+    let scheme = try u.scheme else { return ClientErr.invalid_url }
+    if not eq_ignore_case(scheme, b"http") {
+        return ClientErr.unsupported_scheme
+    }
+    -- Refuse a URL with a user name. RFC 9110, 4.2.4 tells a recipient to
+    -- treat it as an error, because it can hide the real host. Go, curl and
+    -- requests are less strict. They accept one and send it in an
+    -- Authorization header.
+    if u.host.len == 0 or u.userinfo.is_some() {
+        return ClientErr.invalid_url
+    }
+    -- RFC 3986 also allows an address of a future IP version in brackets, like
+    -- `[v1.example.com]`. No socket can reach one, and the name lookup would
+    -- take what stands between the brackets for a name.
+    if u.host.starts_with(b"[v") or u.host.starts_with(b"[V") {
+        return ClientErr.invalid_url
+    }
+    let port = u.port.or_default(80)
+
+    mut grower = mem.ArenaGrower<U8>.new(Int.max_value, 2.0, @local, None())
+    mut head = io.Buffer.new(unsafe @local.slice_uninit.<U8>(256), &mut grower)
+    try write_request_head(&mut head, method, u, body.len, Headers(headers))
+    -- The arguments may point into the response before, and reading the new
+    -- response writes over it. The method is still needed then, and so is
+    -- the host if the request goes out again on a new connection.
+    let method_copy = head.peek()[0..method.len]
+    let host = u.host.copy(@local)
+    let wants_close = Headers(headers).has_token(b"connection", b"close")
+
+    -- Send only these methods a second time. RFC 9110, 9.2.2 calls them
+    -- idempotent, and urllib3 has the same list. Go is stricter and leaves
+    -- out `PUT` and `DELETE`. But it repeats any method if the request has an
+    -- Idempotency-Key header.
+    let repeatable = method == b"GET" or method == b"HEAD" or method == b"PUT" or method == b"DELETE" or
+        method == b"OPTIONS" or method == b"TRACE"
+    let same_host = port == c.port and eq_ignore_case(host, c.host[0..c.host_len])
+    let reuse = c.keep_alive and same_host and c.prepare_reuse()
+    if reuse {
+        let result = c.exchange(method_copy, head.peek(), body, wants_close)
+        let is_stale = match result {
+            case Err e:
+                e == ParseErr.closed or e == net.NetErr.connection_reset or e == net.NetErr.broken_pipe
+            else: false
+        }
+        -- Use a kept connection for every method. Go, curl, urllib3,
+        -- hyper-util, .NET and Java agree. Do not send a `POST` again that
+        -- was already written. Go, urllib3 and hyper-util agree. curl and
+        -- Java are less strict and send it again.
+        if not is_stale or not repeatable {
+            return result
+        }
+    }
+    c.close()
+    try c.connect(host, port)
+    c.exchange(method_copy, head.peek(), body, wants_close)
+}
+
+--- Return whether the connection can carry another request, and set its
+    timeouts for that request. ---
+fun Client.prepare_reuse(c &mut Client) Bool {
+    let conn = try c.conn else { return false }
+    -- Do not reuse a connection whose body was not read to its end. Reading
+    -- the rest here could hold up the next request. curl and requests agree.
+    -- hyper and Go try to keep the connection. hyper makes one read that does
+    -- not wait, and Go reads the rest in the background for up to 50 ms.
+    if not conn.body.is_done() {
+        return false
+    }
+    -- Bytes after the body belong to no request, so the server cannot be
+    -- trusted to answer the next one.
+    if c.buf.peek().len > 0 {
+        return false
+    }
+    -- macOS refuses to set a timeout once the server has reset the
+    -- connection. So this happens before the first write, while every method
+    -- can still go out on a new connection.
+    try conn.stream.set_read_timeout(c.timeout) else { return false }
+    try conn.stream.set_write_timeout(c.timeout) else { return false }
+    -- Bytes that came later still wait in the socket. They belong to no
+    -- request either. A connection that the server has closed shows up here
+    -- too, because its end can be read.
+    let readable = try conn.stream.is_readable() else { return false }
+    not readable
+}
+
+fun Client.connect(c &mut Client, host []U8, port U16) !void {
+    let @local = Arena()
+    -- A URL writes an IPv6 address in brackets. The lookup takes it without
+    -- them.
+    let name = if host[0] == '[' { host[1..host.len - 1] } else { host }
+    let addrs = try net.lookup(name, @local)
+    mut last_err ?Err = None()
+    -- Try one address after another and return the last error. Rust std and
+    -- CPython agree. Go, curl and hyper-util are faster when the first
+    -- address does not answer. They start a second attempt after 200 or
+    -- 300 ms while the first one still runs, for example IPv4 next to IPv6.
+    for ip in addrs {
+        mut socket = try net.Socket.new(ip.family())
+        defer { _ = socket.close() }
+        try socket.set_read_timeout(c.timeout)
+        try socket.set_write_timeout(c.timeout)
+        -- Send small writes at once. The head and the body are two writes,
+        -- and the second would otherwise wait until the server has
+        -- confirmed the first. Go, curl, urllib3, CPython and .NET agree.
+        -- hyper-util does not set this by default.
+        try socket.set_no_delay(true)
+        let stream = try socket.connect(net.Address(ip, port)) else e {
+            last_err = e
+            continue
+        }
+        match c.conn {
+            case None:
+                let place = c.@a.new(stream)
+                c.conn = ClientConn(place, c.@a.new(BodyReader.new(place, c.buf, 0)))
+            else conn: conn.stream.* = stream
+        }
+        c.host_len = c.host.set(host)
+        c.port = port
+        return void
+    }
+    -- The lookup returns at least one address, so the loop has left an error.
+    try last_err else { panic("unreachable") }
+}
+
+--- Send a request on the open connection and read the head of the response. ---
+fun Client.exchange(
+    c &mut Client, method []U8, head []U8, body []U8, wants_close Bool) !Response {
+    c.keep_alive = false
+    let conn = try c.conn else { panic("unreachable") }
+    for part in [head, body][..] {
+        try conn.stream.write(part) else e {
+            if e != net.NetErr.broken_pipe and e != net.NetErr.connection_reset {
+                return e
+            }
+            -- Read the response after a failed write. A server can respond
+            -- before it has read the whole body, like with status 413, and
+            -- then close the connection. urllib3 agrees. Go reads while it
+            -- writes and waits up to 50 ms for a response after the error.
+            -- curl and hyper only return a response that they read before
+            -- the write failed, so they can miss it.
+            let resp = try c.read_response(method, true) else { return e }
+            return resp
+        }
+    }
+    c.read_response(method, wants_close)
+}
+
+--- Read the head of the response.
+
+    With `close_after` the connection is not used again. ---
+fun Client.read_response(c &mut Client, method []U8, close_after Bool) !Response {
+    let conn = try c.conn else { panic("unreachable") }
+    try c.buf.close()
+    mut left = c.max_head_len
+    for {
+        let resp_head = try read_head(conn.stream, c.buf, left)
+        -- Refuse empty lines in front of a response. `read_head()` skips
+        -- them, because a request may start with them. The buffer has
+        -- then given out more than the head. Go, curl and CPython agree.
+        -- Node.js and hyper are less strict and skip the lines.
+        if c.buf.as_slice().len - c.buf.peek().len != resp_head.len {
+            return ParseErr.malformed
+        }
+        let resp = try ResponseHead.parse(resp_head, c.fields, method)
+        if resp.status < 200 and resp.status != 101 {
+            -- Any number of interim responses may come before the final one,
+            -- so the limit counts for all of them together.
+            left -= resp_head.len
+            c.buf.compact()
+            continue
+        }
+        conn.body.* = BodyReader.new(conn.stream, c.buf, resp.body_len)
+        c.keep_alive = resp.keep_alive and not close_after and resp.status != 101
+        let length = try content_length(resp.headers)
+        return Response(
+            resp.version, resp.status, resp.reason, resp.headers, length, conn.body)
+    }
+    panic("unreachable")
+}
+
+fun write_request_head<W io.Writer<U8>>(
+    w &mut W, method []U8, u url.URL, body_len Int, headers Headers) !void {
+    let @local = Arena()
+    if method.len == 0 or method == b"CONNECT" {
+        return ClientErr.invalid_method
+    }
+    for ch in method {
+        if not is_tchar(ch) {
+            return ClientErr.invalid_method
+        }
+    }
+    try w.write(method)
+    try w.write(b" ")
+    try w.write(if u.path.len == 0 { b"/" } else { u.path })
+    match u.query {
+        case None:
+        else q:
+            try w.write(b"?")
+            try w.write(q)
+    }
+    try w.write(b" HTTP/1.1\r\n")
+
+    if headers.count(b"host") > 1 or headers.has(b"transfer-encoding") {
+        return ClientErr.invalid_header
+    }
+    if not headers.has(b"host") {
+        try w.write(b"Host: ")
+        try w.write(u.host)
+        match u.port {
+            case None:
+            else p:
+                if p != 80 {
+                    try w.write(f":{p}".build(@local).as_bytes())
+                }
+        }
+        try w.write(b"\r\n")
+    }
+    -- Accept a Content-Length from the caller only if it is the length of the
+    -- body. undici agrees. Go skips the header of the caller and writes its
+    -- own, so a wrong number goes unseen. CPython and curl are less strict
+    -- and send a wrong number as it is.
+    let given_len = try content_length(headers) else { return ClientErr.invalid_header }
+    if given_len.or_default(body_len) != body_len {
+        return ClientErr.invalid_header
+    }
+    let writes_len = body_len > 0 or method == b"POST" or method == b"PUT" or method == b"PATCH"
+    if writes_len and given_len.is_none() {
+        try w.write(f"Content-Length: {body_len}\r\n".build(@local).as_bytes())
+    }
+    for h in headers.fields {
+        if h.name.len == 0 {
+            return ClientErr.invalid_header
+        }
+        for ch in h.name {
+            if not is_tchar(ch) {
+                return ClientErr.invalid_header
+            }
+        }
+        for ch in h.value {
+            if (ch < 0x20 and ch != '\t') or ch == 0x7F {
+                return ClientErr.invalid_header
+            }
+        }
+        try w.write(h.name)
+        try w.write(b": ")
+        try w.write(h.value)
+        try w.write(b"\r\n")
+    }
+    try w.write(b"\r\n")
+}
+
+#end
+
+--- Return whether `c` may stand in a token, like a method or a header name. ---
+fun is_tchar(c U8) Bool {
+    when c {
+        case 'a'..='z' or 'A'..='Z' or '0'..='9': true
+        case '!' or '#' or '$' or '%' or '&' or 0x27 or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~': true
+        else: false
+    }
+}
+
+fun eq_ignore_case(a []U8, b []U8) Bool {
+    if a.len != b.len {
+        return false
+    }
+    for c, i in a {
+        if to_lower(c) != to_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+fun to_lower(c U8) U8 {
+    if c >= 'A' and c <= 'Z' { c + 32 } else { c }
+}
