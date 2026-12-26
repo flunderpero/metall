@@ -23,7 +23,7 @@ pub fun Ordering.flip(o Ordering) Ordering {
 
 --- Explicit discriminants. They are all-or-none (no mixing). The backing can be
     any integer type. ---
-enum HttpStatus U16 = ok = 200 | not_found = 404 | teapot = 418
+enum HTTPStatus U16 = ok = 200 | not_found = 404 | teapot = 418
 
 --- A signed backing allows negative discriminants, which suits C-style three-way
     comparison results. `.tag` reads a variant's discriminant as the backing int. ---
@@ -104,7 +104,7 @@ fun main() void {
     io.println(Ordering.less.flip().debug_name)
 
     -- Explicit discriminant.
-    io.println(HttpStatus.teapot.debug_name)
+    io.println(HTTPStatus.teapot.debug_name)
 
     -- Signed backing stores negative discriminants verbatim; `.tag` reads one.
     io.println(Sign.negative.tag)

@@ -7966,7 +7966,7 @@ test.met:3:17: type mismatch: expected Int, got Str
 
 ```metall
 enum Ordering U8 = less | equal | greater
-enum HttpStatus U16 = ok = 200 | not_found = 404 | teapot = 418
+enum HTTPStatus U16 = ok = 200 | not_found = 404 | teapot = 418
 enum AppErr U32
 enum IOErr AppErr = file_not_found | permission_denied | broken_pipe
 enum ParseErr AppErr = unexpected_token | unexpected_eof
@@ -7989,7 +7989,7 @@ fun classify(e AppErr) Str {
 
 fun main() void {
     DebugIntern.print_str(Ordering.less.flip().debug_name)
-    DebugIntern.print_str(HttpStatus.teapot.debug_name)
+    DebugIntern.print_str(HTTPStatus.teapot.debug_name)
     let broken AppErr = IOErr.broken_pipe
     DebugIntern.print_str(broken.debug_name)
     DebugIntern.print_str(classify(IOErr.file_not_found))
