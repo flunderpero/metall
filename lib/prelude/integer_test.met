@@ -1102,13 +1102,22 @@ fun main() void {
         try test.eq("   42", fmt_ext_int(42, 10, false, 5, @local))
         try test.eq("  -42", fmt_ext_int(-42, 10, false, 5, @local))
         try test.eq("  FF", fmt_ext_int(255, 16, true, 4, @local))
+        try test.eq("00042", f"{42:width=5, fill='0'}".build(@local))
+        -- The fill comes before the sign.
+        try test.eq("00-42", f"{-42:width=5, fill='0'}".build(@local))
     })
     fmt_ext_suite.test("U64.fmt_ext", fun() !void {
         let @local = Arena()
         try test.eq("FF", fmt_ext_u64(U64(255), 16, true, 0, @local))
         try test.eq("   42", fmt_ext_u64(U64(42), 10, false, 5, @local))
+        try test.eq("00042", f"{U64(42):width=5, fill='0'}".build(@local))
     })
-    fmt_ext_suite.test("narrow integer fmt_ext delegates base/upper/width", fun() !void {
+    fmt_ext_suite.test("U128.fmt_ext and I128.fmt_ext", fun() !void {
+        let @local = Arena()
+        try test.eq("000FF", f"{U128(255):base=16, upper=true, width=5, fill='0'}".build(@local))
+        try test.eq("00-FF", f"{I128(-255):base=16, upper=true, width=5, fill='0'}".build(@local))
+    })
+    fmt_ext_suite.test("narrow integer fmt_ext delegates base/upper/width/fill", fun() !void {
         let @local = Arena()
         let sw = StrWriter.new(72, @local)
         I32(-42).fmt_ext(sw, 10, false, 5)
@@ -1122,6 +1131,12 @@ fun main() void {
         let sw4 = StrWriter.new(72, @local)
         U8(255).fmt_ext(sw4, 16)
         try test.eq("ff", sw4.as_str())
+        try test.eq("00042", f"{I32(42):width=5, fill='0'}".build(@local))
+        try test.eq("00042", f"{I16(42):width=5, fill='0'}".build(@local))
+        try test.eq("00042", f"{I8(42):width=5, fill='0'}".build(@local))
+        try test.eq("00042", f"{U32(42):width=5, fill='0'}".build(@local))
+        try test.eq("00042", f"{U16(42):width=5, fill='0'}".build(@local))
+        try test.eq("00042", f"{U8(42):width=5, fill='0'}".build(@local))
     })
     _ = fmt_ext_suite.run()
 

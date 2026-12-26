@@ -1,0 +1,290 @@
+[
+  {
+    "markdown": "line1\r\r\nline2\n",
+    "html": "<p>line1</p>\n<p>line2</p>\n",
+    "example": 1,
+    "start_line": 6,
+    "end_line": 12,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "By taking it apart\n\n- alternative solutions\n\t\nRepeatedly solving\n\t\n- how techniques\n",
+    "html": "<p>By taking it apart</p>\n<ul>\n<li>alternative solutions</li>\n</ul>\n<p>Repeatedly solving</p>\n<ul>\n<li>how techniques</li>\n</ul>\n",
+    "example": 2,
+    "start_line": 17,
+    "end_line": 34,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "<h1>lorem</h1>\n\n<h2>lorem</h2>\n\n<h3>lorem</h3>\n\n<h4>lorem</h4>\n\n<h5>lorem</h5>\n\n<h6>lorem</h6>\n",
+    "html": "<h1>lorem</h1>\n<h2>lorem</h2>\n<h3>lorem</h3>\n<h4>lorem</h4>\n<h5>lorem</h5>\n<h6>lorem</h6>\n",
+    "example": 3,
+    "start_line": 38,
+    "end_line": 57,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "hi\n--\t\n",
+    "html": "<h2>hi</h2>\n",
+    "example": 4,
+    "start_line": 62,
+    "end_line": 67,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "a***b* c*\n",
+    "html": "<p>a*<em><em>b</em> c</em></p>\n",
+    "example": 5,
+    "start_line": 71,
+    "end_line": 75,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[a]\n\n[a]: <te<st>\n",
+    "html": "<p>[a]</p>\n<p>[a]: &lt;te<st></p>\n",
+    "example": 6,
+    "start_line": 79,
+    "end_line": 86,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[a](te\\ st)\n",
+    "html": "<p>[a](te\\ st)</p>\n",
+    "example": 7,
+    "start_line": 91,
+    "end_line": 95,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "City:\n<span itemprop=\"contentLocation\" itemscope itemtype=\"https://schema.org/City\">\n  <meta itemprop=\"name\" content=\"Springfield\">\n</span>\n",
+    "html": "<p>City:\n<span itemprop=\"contentLocation\" itemscope itemtype=\"https://schema.org/City\">\n<meta itemprop=\"name\" content=\"Springfield\">\n</span></p>\n",
+    "example": 8,
+    "start_line": 99,
+    "end_line": 109,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "> `a\n b`\n\n- `c\n d`\n",
+    "html": "<blockquote>\n<p><code>a b</code></p>\n</blockquote>\n<ul>\n<li><code>c d</code></li>\n</ul>\n",
+    "example": 9,
+    "start_line": 114,
+    "end_line": 127,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[a](\\ b)\n\n[a](<<b)\n\n[a](<b\n)\n",
+    "html": "<p>[a](\\ b)</p>\n<p>[a](&lt;&lt;b)</p>\n<p>[a](&lt;b\n)</p>\n",
+    "example": 10,
+    "start_line": 131,
+    "end_line": 143,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[link](url ((title))\n",
+    "html": "<p>[link](url ((title))</p>\n",
+    "example": 11,
+    "start_line": 147,
+    "end_line": 151,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "</script>\n\n</pre>\n\n</style>\n",
+    "html": "</script>\n</pre>\n</style>\n",
+    "example": 12,
+    "start_line": 156,
+    "end_line": 166,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[a](<b) c>\n",
+    "html": "<p>[a](&lt;b) c&gt;</p>\n",
+    "example": 13,
+    "start_line": 170,
+    "end_line": 174,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "﻿# Hi\n",
+    "html": "<h1>Hi</h1>\n",
+    "example": 14,
+    "start_line": 178,
+    "end_line": 182,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "- <script>\n- some text\nsome other text\n</script>\n",
+    "html": "<ul>\n<li>\n<script>\n</li>\n<li>some text\nsome other text\n</script></li>\n</ul>\n",
+    "example": 15,
+    "start_line": 187,
+    "end_line": 201,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "*****Hello*world****\n",
+    "html": "<p>**<em><strong>Hello<em>world</em></strong></em></p>\n",
+    "example": 16,
+    "start_line": 205,
+    "end_line": 209,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "*text* [link](#section)\n",
+    "html": "<p><em>text</em> <a href=\"#section\">link</a></p>\n",
+    "example": 17,
+    "start_line": 213,
+    "end_line": 217,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "<!docType html>\n",
+    "html": "<!docType html>\n",
+    "example": 18,
+    "start_line": 220,
+    "end_line": 224,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "x <!A>\n",
+    "html": "<p>x <!A></p>\n",
+    "example": 19,
+    "start_line": 227,
+    "end_line": 231,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "a <!-- x <!B> <![CDATA[y]]> c\n",
+    "html": "<p>a &lt;!-- x <!B> <![CDATA[y]]> c</p>\n",
+    "example": 20,
+    "start_line": 235,
+    "end_line": 239,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "__!_!__\n\n__!x!__\n\n**!*!**\n\n---\n\n_*__*_*\n\n_*xx*_*\n\n_*__-_-\n\n_*xx-_-\n",
+    "html": "<p><strong>!_!</strong></p>\n<p><strong>!x!</strong></p>\n<p><strong>!*!</strong></p>\n<hr />\n<p><em><em>__</em></em>*</p>\n<p><em><em>xx</em></em>*</p>\n<p><em>*__-</em>-</p>\n<p><em>*xx-</em>-</p>\n",
+    "example": 21,
+    "start_line": 243,
+    "end_line": 268,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "```language-r\nx <- 1\n```\n\n```r\nx <- 1\n```\n",
+    "html": "<pre><code class=\"language-r\">x &lt;- 1\n</code></pre>\n<pre><code class=\"language-r\">x &lt;- 1\n</code></pre>\n",
+    "example": 22,
+    "start_line": 271,
+    "end_line": 284,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "x<!x>\n\nx<!>\n",
+    "html": "<p>x<!x></p>\n<p>x&lt;!&gt;</p>\n",
+    "example": 23,
+    "start_line": 287,
+    "end_line": 294,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[link][µÓĐĹŠƆƦǏǶȜɆΓΨϪЇЛЯҎҶӞԆԮՄႠႴᏸᲕᲩᲿḦṎṶẚỂỪἙἿὭᾑᾥᾼῢΩↃⓉⰍⰡⱩⲔⲼⳫꙢꜢꝌꝽꞪꟇꭾꮒꮦꮺＣＷ𐐐𐐤𐓀𐕰𐖅𐲅𐲙𐲭𑢮𖹂𖹖𞤊𞤞]\n\n[μóđĺšɔʀǐƕȝɇγψϫїляҏҷӟԇԯմⴀⴔᏰვჩჿḧṏṷaʾểừἑἷὥἡιὥιαιῢωↄⓣⰽⱑⱪⲕⲽⳬꙣꜣꝍᵹɦꟈᎮᏂᏖᏪｃｗ𐐸𐑌𐓨𐖗𐖬𐳅𐳙𐳭𑣎𖹢𖹶𞤬𞥀]: /url\n",
+    "html": "<p><a href=\"/url\">link</a></p>\n",
+    "example": 24,
+    "start_line": 297,
+    "end_line": 303,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "(&#xFFFE;&#xFFFF;)\n",
+    "html": "<p>(￾￿)</p>\n",
+    "example": 25,
+    "start_line": 306,
+    "end_line": 310,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[f]: z \"\\\"\n\n[f]\n",
+    "html": "<p>[f]: z &quot;&quot;</p>\n<p>[f]</p>\n",
+    "example": 26,
+    "start_line": 313,
+    "end_line": 320,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "-\n  ---\n\n  b\n",
+    "html": "<ul>\n<li>\n<hr />\n<p>b</p>\n</li>\n</ul>\n",
+    "example": 27,
+    "start_line": 323,
+    "end_line": 335,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "<![CDATA[ text ]]>\n<![cdata[ text ]]>\n<PrE>text</pRe>\n<foo>text</foo>\n",
+    "html": "<![CDATA[ text ]]>\n<p>&lt;![cdata[ text ]]&gt;</p>\n<PrE>text</pRe>\n<p><foo>text</foo></p>\n",
+    "example": 28,
+    "start_line": 338,
+    "end_line": 348,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[bla]: /bla\n\"The title\" garbage\n[bla]\n",
+    "html": "<p>&quot;The title&quot; garbage\n<a href=\"/bla\">bla</a></p>\n",
+    "example": 29,
+    "start_line": 352,
+    "end_line": 359,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[f]:r\n---\n",
+    "html": "<hr />\n",
+    "example": 30,
+    "start_line": 363,
+    "end_line": 368,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[foo]: /url\n---\n[foo]\n",
+    "html": "<hr />\n<p><a href=\"/url\">foo</a></p>\n",
+    "example": 31,
+    "start_line": 370,
+    "end_line": 377,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[a](<b\\\nc>)\n",
+    "html": "<p>[a](&lt;b<br />\nc&gt;)</p>\n",
+    "example": 32,
+    "start_line": 381,
+    "end_line": 387,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[a](\\&copy; \"\\&copy;\")\n\n[b](&#92;&#42;)\n",
+    "html": "<p><a href=\"&amp;copy;\" title=\"&amp;copy;\">a</a></p>\n<p><a href=\"%5C*\">b</a></p>\n",
+    "example": 33,
+    "start_line": 393,
+    "end_line": 400,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "[c]\n\n[c]: \\&amp; \"&#92;&#34;\"\n",
+    "html": "<p><a href=\"&amp;amp;\" title=\"\\&quot;\">c</a></p>\n",
+    "example": 34,
+    "start_line": 402,
+    "end_line": 408,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "``` \\&copy;\nx\n```\n",
+    "html": "<pre><code class=\"language-&amp;copy;\">x\n</code></pre>\n",
+    "example": 35,
+    "start_line": 410,
+    "end_line": 417,
+    "section": "Regression tests"
+  },
+  {
+    "markdown": "- [r]:x\n\n \n  l\n",
+    "html": "<ul>\n<li>l</li>\n</ul>\n",
+    "example": 36,
+    "start_line": 422,
+    "end_line": 431,
+    "section": "Regression tests"
+  }
+]

@@ -1,0 +1,1160 @@
+use std.test
+use std.markdown
+#if not os.wasm
+use std.fs
+use std.time
+use std.json
+use std.list.List
+#end
+
+fun test_md(expected Str, source Str, span Bool = false) !void {
+    let @local = Arena()
+    let doc = markdown.parse(source, @local)
+    test.eq(expected, f"{doc:spans=span,html=markdown.HTMLOutput.all}".build(@local))
+}
+
+--- Test the HTML that is written without any option. ---
+fun test_safe(expected Str, source Str) !void {
+    let @local = Arena()
+    let doc = markdown.parse(source, @local)
+    test.eq(expected, f"{doc}".build(@local))
+}
+
+--- Test the HTML that is written with `HTMLOutput.none`. ---
+fun test_none(expected Str, source Str) !void {
+    let @local = Arena()
+    let doc = markdown.parse(source, @local)
+    test.eq(expected, f"{doc:html=markdown.HTMLOutput.none}".build(@local))
+}
+
+#if not os.wasm
+--- Fail if parsing `piece` repeated `count` times takes two seconds or more.
+
+    The inputs of the tests take a few percent of that. An input that needs quadratic time takes
+    many times as long. ---
+fun test_time(piece Str, count Int = 1) !void {
+    let @local = Arena()
+    let source = piece.repeat(count, @local)
+    let start = time.Instant.new()
+    _ = markdown.parse(source, @local)
+    let elapsed = start.elapsed()
+    test.lt_int(elapsed.to(time.millisecond), 2000)
+}
+
+--- Run the examples of a file that has the form of `test/markdown/commonmark/spec.json`.
+
+    `excluded` holds the numbers of the examples to skip. ---
+fun run_examples(name Str, path Str, excluded []Int) void {
+    let @local = Arena()
+    let suite = test.Suite.new(name, @local)
+    let text = try fs.read_file(fs.Path.from_str(path), @local) else { panic("cannot read the examples") }
+    let spec = try json.decode(text, @local) else { panic("the examples are not JSON") }
+    let examples = try spec is &mut List<json.Value> else { panic("the examples are not an array") }
+    for example in examples.as_slice() {
+        let section = example.get("section").as_str().or_default("")
+        let number = example.get("example").as_int().or_default(0)
+        if excluded.contains([number][..]) {
+            continue
+        }
+        let source = example.get("markdown").as_str().or_default("")
+        let expected = example.get("html").as_str().or_default("")
+        let title = f"{section} {number}".build(@local)
+        suite.test(title, @local.closure(fun[expected, source]() !void {
+            test_md(expected, source)
+        }))
+    }
+    _ = suite.run()
+}
+#end
+
+fun main() void {
+    let @local = Arena()
+
+    let parse_suite = test.Suite.new("parse", @local)
+    parse_suite.test("happy path", fun() {
+        let @local = Arena()
+        let doc = markdown.parse(m#"
+            # Title
+
+            Some *emph*, **strong**, ~~strike~~ and `code`.
+            A [link](/url "title") and an ![image](/img.png "alt title").\\
+            After the break.
+
+            > A quote.
+
+            3. three
+            4. four
+
+            - [x] done
+            - [ ] open
+
+            ```go
+            let a = 1
+            ```
+
+            | Left | Center |
+            | :--- | :----: |
+            | 1    | 2      |
+
+            ***
+
+            Press <kbd>Esc</kbd>.
+
+            <div>As it is.</div>\n
+            "#, @local)
+        try test.eq(m#"
+            <h1 span="0..7">Title</h1>
+            <p span="9..136">Some <em span="14..20">emph</em>, <strong span="22..32">strong</strong>, <del span="34..44">strike</del> and <code span="49..55" text-span="50..54">code</code>.
+            A <a span="59..79" href="/url" url-span="66..70" title="title" title-span="72..77">link</a> and an <img span="87..117" src="/img.png" url-span="96..104" alt="image" title="alt title" title-span="106..115" />.<br span="118..120" />
+            After the break.</p>
+            <blockquote span="138..148">
+            <p span="140..148">A quote.</p>
+            </blockquote>
+            <ol span="150..166" start="3">
+            <li span="150..158">three</li>
+            <li span="159..166">four</li>
+            </ol>
+            <ul span="168..189">
+            <li span="168..178"><input checked="" disabled="" type="checkbox"> done</li>
+            <li span="179..189"><input disabled="" type="checkbox"> open</li>
+            </ul>
+            <pre span="191..210"><code class="language-go" info-span="194..196" text-span="197..207">let a = 1
+            </code></pre>
+            <table span="212..265">
+            <thead>
+            <tr>
+            <th span="214..218" align="left">Left</th>
+            <th span="221..227" align="center">Center</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td span="250..251" align="left">1</td>
+            <td span="257..258" align="center">2</td>
+            </tr>
+            </tbody>
+            </table>
+            <hr span="267..270" />
+            <p span="272..293">Press <kbd>Esc</kbd>.</p>
+            <div>As it is.</div>\n
+            "#, f"{doc:spans=true,html=markdown.HTMLOutput.all}".build(@local))
+    })
+    -- GitHub's extensions, which the CommonMark suite does not cover.
+    parse_suite.test("a table row gets as many cells as the header", fun() !void {
+        try test_md(m#"
+            <table>
+            <thead>
+            <tr>
+            <th align="right">a</th>
+            <th>b</th>
+            </tr>
+            </thead>
+            <tbody>
+            <tr>
+            <td align="right">1</td>
+            <td></td>
+            </tr>
+            <tr>
+            <td align="right">1</td>
+            <td>2</td>
+            </tr>
+            </tbody>
+            </table>\n
+            "#, m"
+            | a | b |
+            | -: | - |
+            | 1 |
+            1 | 2 | 3
+            ")
+    })
+    parse_suite.test("only the last line of a paragraph becomes a table header", fun() !void {
+        try test_md(m"
+            <p>text</p>
+            <table>
+            <thead>
+            <tr>
+            <th>a</th>
+            </tr>
+            </thead>
+            </table>
+            <blockquote>
+            <p>quote</p>
+            </blockquote>\n
+            ", m"
+            text
+            | a |
+            | - |
+            > quote
+            ")
+    })
+    parse_suite.test("a delimiter row with another number of cells makes no table", fun() !void {
+        try test_md("<p>| a | b |\n| - |</p>\n", "| a | b |\n| - |")
+    })
+    parse_suite.test("an escaped pipe does not end a cell, also in code", fun() !void {
+        try test_md(m#"
+            <table span="0..26">
+            <thead>
+            <tr>
+            <th span="2..4">|</th>
+            <th span="8..14"><code span="8..14" text-span="9..13">b|c</code></th>
+            </tr>
+            </thead>
+            </table>\n
+            "#, "| \\|  | `b\\|c` |\n| - | - |", span = true)
+    })
+    parse_suite.test("strikethrough needs the same number of tildes on both sides", fun() !void {
+        try test_md("<p><del>a</del> <del>b</del> ~~c~ ~~~d~~~</p>\n", "~a~ ~~b~~ ~~c~ ~~~d~~~")
+    })
+    parse_suite.test("bold text can start and end with strikethrough inside of a word", fun() !void {
+        try test_md("<p><strong><del>a</del></strong>b</p>\n", "**~~a~~**b")
+    })
+    parse_suite.test("a checkbox needs text after it", fun() !void {
+        try test_md(m#"
+            <ul>
+            <li><input checked="" disabled="" type="checkbox"> a</li>
+            <li>[x]b</li>
+            <li>[ ]</li>
+            </ul>\n
+            "#, "- [X] a\n- [x]b\n- [ ]")
+    })
+    parse_suite.test("a checkbox after five or more spaces is code", fun() !void {
+        try test_md("<ul>\n<li>\n<pre><code>[x] a\n</code></pre>\n</li>\n</ul>\n", "-     [x] a\n")
+        try test_md("<ul>\n<li>\n<pre><code>[ ] a\n</code></pre>\n</li>\n</ul>\n", "-     [ ] a\n")
+    })
+    parse_suite.test("a task item can have more than one paragraph", fun() !void {
+        -- cmark-gfm writes the checkbox before the first paragraph. GitHub's site moves it into the
+        -- paragraph.
+        try test_md("<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> \n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n",
+            "- [x] a\n\n  b")
+    })
+    parse_suite.test("a line of dashes right below a text is a thematic break", fun() !void {
+        try test_md(m"
+            <p>a</p>
+            <hr />\n
+            ", "a\n---")
+    })
+    parse_suite.test("fewer than three dashes right below a text are text", fun() !void {
+        try test_md(m"
+            <p>a
+            --</p>\n
+            ", "a\n--")
+    })
+    parse_suite.test("a line of `=` right below a text is text", fun() !void {
+        try test_md(m"
+            <p>a
+            ===</p>\n
+            ", "a\n===")
+    })
+    parse_suite.test("a definition after a blank line at the end of a list keeps the list tight", fun() !void {
+        try test_md(m"
+            <ul>
+            <li>a</li>
+            </ul>\n
+            ", "- a\n\n  [b]: /x")
+    })
+    parse_suite.test("a blank line after a `<pre>` in an item makes the list loose", fun() !void {
+        -- The HTML of a `<pre>` goes on over blank lines, so the blank line is first read as a part
+        -- of it.
+        try test_md(m"
+            <ul>
+            <li>
+            <pre>
+            </li>
+            <li>
+            <p>a</p>
+            </li>
+            </ul>\n
+            ", "- <pre>\n\n- a")
+    })
+    parse_suite.test("a bare url ends before the punctuation of the sentence", fun() !void {
+        try test_md(m#"
+            <p>See <a href="http://www.a.dev/b_(c)">www.a.dev/b_(c)</a>. (<a href="https://a.dev">https://a.dev</a>)
+            <em><a href="https://a.dev">https://a.dev</a></em>, <a href="mailto:me@a.dev">me@a.dev</a>!</p>\n
+            "#, m"
+            See www.a.dev/b_(c). (https://a.dev)
+            _https://a.dev_, me@a.dev!
+            ")
+    })
+    parse_suite.test("a bare url stays text without a domain or in brackets", fun() !void {
+        try test_md("<p>https:// www.a_b [https://a.dev]</p>\n", "https:// www.a_b [https://a.dev]")
+    })
+    parse_suite.test("`www.` starts a bare url whatever follows it", fun() !void {
+        -- GitHub takes the dot of `www.` as the dot that a domain needs.
+        try test_md(m#"
+            <p><a href="http://www">www</a>. <a href="http://www.-a.b">www.-a.b</a> <a href="http://www.%7Cc">www.|c</a></p>\n
+            "#, "www. www.-a.b www.|c")
+    })
+    parse_suite.test("a domain with a `_` in its last two parts is no bare url, however many dots it has", fun() !void {
+        -- GitHub stops looking at the `_` from 11 dots on, to bound its work. We do not need that.
+        try test_md("<p>www.a.b.c.d.e.f.g.h.i.j_k.l</p>\n", "www.a.b.c.d.e.f.g.h.i.j_k.l")
+        try test_md("<p>https://a.b.c.d.e.f.g.h.i.j.k_l.m</p>\n", "https://a.b.c.d.e.f.g.h.i.j.k_l.m")
+    })
+    parse_suite.test("what is read as a domain and is none is text as a whole", fun() !void {
+        -- On GitHub the second `www.` starts a link. We never read a text twice, so it is part of
+        -- the first try.
+        try test_md("<p>www.x_www.y</p>\n", "www.x_www.y")
+        try test_md("<p><em>www.a_b</em> https://a_b/<em>c</em></p>\n", "_www.a_b_ https://a_b/*c*")
+    })
+    parse_suite.test("a backtick is never part of a bare url, a tag or the url of a link", fun() !void {
+        -- This way a code span can be found without a look at what is between its backticks.
+        try test_md("<p><code>www.a.dev</code> <code>&lt;a b=&quot;</code>c&quot;&gt; <code>](d</code></p>\n",
+            "`www.a.dev` `<a b=\"`c\"> `](d`")
+        try test_md(m#"
+            <p><a href="http://www.a.dev/">www.a.dev/</a><code>b</code> [c](d<code>e</code>)</p>\n
+            "#, "www.a.dev/`b` [c](d`e`)")
+        try test_md("<p>&lt;a b='<code>c</code>'&gt;</p>\n", "<a b='`c`'>")
+    })
+    parse_suite.test("a backslash before a backtick does not keep it from ending a code span", fun() !void {
+        try test_md("<p><code>a\\</code> `b` `<code>c</code></p>\n", "`a\\` \\`b\\` \\``c`")
+    })
+    parse_suite.test("what starts like the url of a link and is none is text with its escapes", fun() !void {
+        try test_md("<p>[a](b*c d) [a](&lt;b&gt;c) [a](*b* c)</p>\n", "[a](b\\*c d) [a](<b>c) [a](*b* c)")
+    })
+    parse_suite.test("a url in angle brackets without its end is text", fun() !void {
+        try test_md("<p>&lt;https://a.dev b&gt; &lt;c<em>d</em></p>\n", "<https://a.dev b> <c*d*")
+    })
+    parse_suite.test("the start of a CDATA section without its end is text as a whole", fun() !void {
+        -- On GitHub the last `[` of the start can still open a link. Here the start is one piece.
+        try test_md("<p>x &lt;![CDATA[a](b)</p>\n", "x <![CDATA[a](b)")
+    })
+    parse_suite.test("a NUL character is written as U+FFFD", fun() !void {
+        try test_md("<p>a\u{FFFD}b</p>\n", "a\0b")
+    })
+    parse_suite.test("an email address in angle brackets is a link without them", fun() !void {
+        try test_md(m#"
+            <p><a href="mailto:a_b@c.dev">a_b@c.dev</a> [<a href="mailto:a@b.dev">a@b.dev</a>]</p>\n
+            "#, "<a_b@c.dev> [<a@b.dev>]")
+    })
+    parse_suite.test("a text with more than 10000 pieces is plain text after them", fun() !void {
+        let @local = Arena()
+        -- Each `*a* ` is four pieces: two runs of `*` and two texts.
+        let fits = "*a* ".repeat(2500, @local)
+        let fits_doc = markdown.parse(fits, @local)
+        let fits_html = f"{fits_doc}".build(@local)
+        try test.ok(fits_html.ends_with("<em>a</em> <em>a</em></p>\n"))
+        let too_long = "*a* ".repeat(2502, @local)
+        let too_long_doc = markdown.parse(too_long, @local)
+        let too_long_html = f"{too_long_doc}".build(@local)
+        try test.ok(too_long_html.ends_with("<em>a</em> *a* *a*</p>\n"))
+    })
+    parse_suite.test("a code span has no end once the search for ends took too many steps", fun() !void {
+        let @local = Arena()
+        -- Each `<!--` looks for its `-->` in all pieces after it, and the text gets 100 steps per piece.
+        let few_starts = "<!--".repeat(50, @local)
+        let few = f"a {few_starts}`b`".build(@local)
+        let few_doc = markdown.parse(few, @local)
+        let few_html = f"{few_doc}".build(@local)
+        try test.ok(few_html.ends_with("&lt;!--<code>b</code></p>\n"))
+        let many_starts = "<!--".repeat(500, @local)
+        let many = f"a {many_starts}`b`".build(@local)
+        let many_doc = markdown.parse(many, @local)
+        let many_html = f"{many_doc}".build(@local)
+        try test.ok(many_html.ends_with("&lt;!--`b`</p>\n"))
+    })
+    parse_suite.test("two bare links that touch do not overlap", fun() !void {
+        try test_md(m#"
+            <p span="0..16"><a span="0..10" href="mailto:a@b.dhttps" url-span="0..10">a@b.dhttps</a>://c.d</p>\n
+            "#, "a@b.dhttps://c.d", span = true)
+    })
+
+    parse_suite.test("a line that starts with an inline tag is a paragraph", fun() !void {
+        try test_md("<p><b>a</b> c</p>\n<b>\n", "<b>a</b> c\n\n<b>")
+    })
+    parse_suite.test("the tag of a block element starts HTML also with text after it", fun() !void {
+        -- These are all block elements of the CommonMark spec. Any other tag has to be alone on its line.
+        try test_md("<address>a\n", "<address>a")
+        try test_md("<article>a\n", "<article>a")
+        try test_md("<aside>a\n", "<aside>a")
+        try test_md("<base>a\n", "<base>a")
+        try test_md("<basefont>a\n", "<basefont>a")
+        try test_md("<blockquote>a\n", "<blockquote>a")
+        try test_md("<body>a\n", "<body>a")
+        try test_md("<caption>a\n", "<caption>a")
+        try test_md("<center>a\n", "<center>a")
+        try test_md("<col>a\n", "<col>a")
+        try test_md("<colgroup>a\n", "<colgroup>a")
+        try test_md("<dd>a\n", "<dd>a")
+        try test_md("<details>a\n", "<details>a")
+        try test_md("<dialog>a\n", "<dialog>a")
+        try test_md("<dir>a\n", "<dir>a")
+        try test_md("<div>a\n", "<div>a")
+        try test_md("<dl>a\n", "<dl>a")
+        try test_md("<dt>a\n", "<dt>a")
+        try test_md("<fieldset>a\n", "<fieldset>a")
+        try test_md("<figcaption>a\n", "<figcaption>a")
+        try test_md("<figure>a\n", "<figure>a")
+        try test_md("<footer>a\n", "<footer>a")
+        try test_md("<form>a\n", "<form>a")
+        try test_md("<frame>a\n", "<frame>a")
+        try test_md("<frameset>a\n", "<frameset>a")
+        try test_md("<h1>a\n", "<h1>a")
+        try test_md("<h2>a\n", "<h2>a")
+        try test_md("<h3>a\n", "<h3>a")
+        try test_md("<h4>a\n", "<h4>a")
+        try test_md("<h5>a\n", "<h5>a")
+        try test_md("<h6>a\n", "<h6>a")
+        try test_md("<head>a\n", "<head>a")
+        try test_md("<header>a\n", "<header>a")
+        try test_md("<hr>a\n", "<hr>a")
+        try test_md("<html>a\n", "<html>a")
+        try test_md("<iframe>a\n", "<iframe>a")
+        try test_md("<legend>a\n", "<legend>a")
+        try test_md("<li>a\n", "<li>a")
+        try test_md("<link>a\n", "<link>a")
+        try test_md("<main>a\n", "<main>a")
+        try test_md("<menu>a\n", "<menu>a")
+        try test_md("<menuitem>a\n", "<menuitem>a")
+        try test_md("<nav>a\n", "<nav>a")
+        try test_md("<noframes>a\n", "<noframes>a")
+        try test_md("<ol>a\n", "<ol>a")
+        try test_md("<optgroup>a\n", "<optgroup>a")
+        try test_md("<option>a\n", "<option>a")
+        try test_md("<p>a\n", "<p>a")
+        try test_md("<param>a\n", "<param>a")
+        try test_md("<search>a\n", "<search>a")
+        try test_md("<section>a\n", "<section>a")
+        try test_md("<summary>a\n", "<summary>a")
+        try test_md("<table>a\n", "<table>a")
+        try test_md("<tbody>a\n", "<tbody>a")
+        try test_md("<td>a\n", "<td>a")
+        try test_md("<tfoot>a\n", "<tfoot>a")
+        try test_md("<th>a\n", "<th>a")
+        try test_md("<thead>a\n", "<thead>a")
+        try test_md("<title>a\n", "<title>a")
+        try test_md("<tr>a\n", "<tr>a")
+        try test_md("<track>a\n", "<track>a")
+        try test_md("<ul>a\n", "<ul>a")
+    })
+    parse_suite.test("each inline tag is a node of its own", fun() !void {
+        let @local = Arena()
+        let doc = markdown.parse("a <b>c</b>", @local)
+        let paragraph = try doc.blocks[0] is markdown.Paragraph else { panic("not a paragraph") }
+        try test.eq(4, paragraph.content.len)
+        let tag = try paragraph.content[1] is markdown.HTML else { panic("not HTML") }
+        try test.eq("<b>", tag.text)
+    })
+    parse_suite.test("text after a definition stays a paragraph", fun() !void {
+        try test_md("<p>-\nb</p>\n", "[a]: /x\n-\nb")
+    })
+    parse_suite.test("an item that starts with a blank line ends at a line of spaces", fun() !void {
+        -- The spaces reach as far as the content of the item, so the line still belongs to it. It
+        -- must end the item like an empty line does.
+        try test_md(m"
+            <ul>
+            <li></li>
+            </ul>
+            <p>a</p>\n
+            ", "-\n   \n  a")
+    })
+    parse_suite.test("the span of a quote or an item ends before a definition at its end", fun() !void {
+        try test_md(m#"
+            <blockquote span="0..3">
+            <p span="2..3">a</p>
+            </blockquote>\n
+            "#, "> a\n>\n> [b]: /x", span = true)
+        try test_md(m#"
+            <ul span="0..3">
+            <li span="0..3">a</li>
+            </ul>\n
+            "#, "- a\n\n  [b]: /x", span = true)
+        try test_md(m#"
+            <blockquote span="0..1">
+            </blockquote>\n
+            "#, "> [a]: /url", span = true)
+    })
+    parse_suite.test("code without a newline at the end of the source gets one", fun() !void {
+        try test_md("<pre><code>a\n</code></pre>\n", " ```\n a")
+    })
+    parse_suite.test("the text of a fenced code block without lines is right after the first fence", fun() !void {
+        try test_md(m#"
+            <pre span="0..7"><code text-span="4..4"></code></pre>\n
+            "#, "```\n```", span = true)
+    })
+    parse_suite.test("the span of a fenced code block without a closing fence ends with its text", fun() !void {
+        try test_md(m#"
+            <pre span="0..5"><code text-span="4..5">a
+            </code></pre>\n
+            "#, "```\na", span = true)
+    })
+    parse_suite.test("the span of a link ends after its label or after its `[]`", fun() !void {
+        try test_md(m#"
+            <p span="0..6"><a span="0..6" href="/u" url-span="13..15">b</a></p>\n
+            "#, "[b][a]\n\n[a]: /u", span = true)
+        try test_md(m#"
+            <p span="0..5"><a span="0..5" href="/u" url-span="12..14">a</a></p>\n
+            "#, "[a][]\n\n[a]: /u", span = true)
+    })
+    parse_suite.test("windows line endings give the same result", fun() !void {
+        try test_md("<p>a\nb<br />\nc</p>\n<pre><code>d\n\ne\n</code></pre>\n", "a\r\nb  \r\nc\r\n\r\n    d\r\n\r\n    e\r\n")
+    })
+    parse_suite.test("a line of code or HTML that ends in a lone carriage return gets a newline instead", fun() !void {
+        try test_md("<pre><code>a\nb\n</code></pre>\n", "```\ra\rb\r```\r")
+        try test_md("<div>\na\n</div>\n", "<div>\ra\r</div>\r")
+        try test_md("<pre><code>a\n</code></pre>\n", "    a\r")
+    })
+    parse_suite.test("an empty source gives an empty document", fun() !void {
+        try test_md("", "")
+        try test_md("", " \n\t\n")
+    })
+    parse_suite.test("very deep nesting is text and does not overflow the stack", fun() !void {
+        let @local = Arena()
+        let quotes = markdown.parse("> ".repeat(100000, @local), @local)
+        try test.eq(1, quotes.blocks.len)
+        let stars = markdown.parse("*a **a ".repeat(100000, @local).concat("b** b* ".repeat(100000, @local), @local), @local)
+        try test.eq(1, stars.blocks.len)
+    })
+    parse_suite.test("a `>` at the deepest level is text and does not end a paragraph", fun() !void {
+        let @local = Arena()
+        let markers = "> ".repeat(100, @local)
+        let doc = markdown.parse(f"{markers}a\n{markers}> b".build(@local), @local)
+        let html = f"{doc}".build(@local)
+        try test.contains_str(html, "<p>a\n&gt; b</p>")
+    })
+    parse_suite.test("very deep emphasis and images are written as HTML without a stack overflow", fun() !void {
+        let @local = Arena()
+        -- A run of `*` that is closed by a second one nests as deep as it is long.
+        let stars = "**".repeat(20000, @local)
+        let strong = markdown.parse(f"{stars}a{stars}".build(@local), @local)
+        let strong_html = f"{strong}".build(@local)
+        try test.ok(strong_html.starts_with("<p><strong><strong>"))
+        try test.contains_str(strong_html, "<strong><strong>a</strong></strong>")
+        try test.ok(strong_html.ends_with("</strong></strong></p>\n"))
+        try test.eq(340009, strong_html.bytes_len())
+        -- The `alt` of an image is written by a function of its own.
+        let image = markdown.parse(f"![{stars}a{stars}](b)".build(@local), @local)
+        try test.eq("<p><img src=\"b\" alt=\"a\" /></p>\n", f"{image}".build(@local))
+        -- Images in the `alt` of an image have no limit of their own. More of them than this do not
+        -- fit into the pieces of one text.
+        let starts = "![".repeat(3000, @local)
+        let ends = "](b)".repeat(3000, @local)
+        let images = markdown.parse(f"{starts}a{ends}".build(@local), @local)
+        try test.eq("<p><img src=\"b\" alt=\"a\" /></p>\n", f"{images}".build(@local))
+    })
+    parse_suite.test("a `*` that is no emphasis is part of the text around it", fun() !void {
+        let @local = Arena()
+        let doc = markdown.parse("a*b _c", @local)
+        let paragraph = try doc.blocks[0] is markdown.Paragraph else { panic("not a paragraph") }
+        try test.eq(1, paragraph.content.len)
+        let text = try paragraph.content[0] is markdown.Text else { panic("not a text") }
+        try test.eq("a*b _c", text.text)
+    })
+    parse_suite.test("many links in one paragraph do not use up the memory", fun() !void {
+        let @local = Arena()
+        -- wasm never gives memory back. It runs out here if each link reserves room for the whole
+        -- paragraph.
+        let source = "[a](b) ".repeat(15000, @local)
+        let doc = markdown.parse(source, @local)
+        try test.eq(1, doc.blocks.len)
+    })
+
+    _ = parse_suite.run()
+
+    let safe_suite = test.Suite.new("safe", @local)
+    safe_suite.test("an HTML block is not written, but the blocks around it are", fun() !void {
+        try test_safe("<p>a</p>\n<p>c</p>\n", "a\n\n<div>b</div>\n\nc")
+    })
+    safe_suite.test("an inline tag is not written, but the text around it is", fun() !void {
+        try test_safe("<p>a c d</p>\n", "a <b>c</b> d")
+    })
+    safe_suite.test("a tag in the `alt` text of an image is never written", fun() !void {
+        try test_safe("<p><img src=\"d\" alt=\"a c\" /></p>\n", "![a <b>c</b>](d)")
+        try test_none("<p><img src=\"d\" alt=\"a c\" /></p>\n", "![a <b>c</b>](d)")
+        try test_md("<p><img src=\"d\" alt=\"a c\" /></p>\n", "![a <b>c</b>](d)")
+        try test_safe("<p><img src=\"c\" alt=\"ab\" /></p>\n", "![a<br>b](c)")
+        try test_none("<p><img src=\"c\" alt=\"ab\" /></p>\n", "![a<br>b](c)")
+        try test_md("<p><img src=\"c\" alt=\"ab\" /></p>\n", "![a<br>b](c)")
+    })
+    safe_suite.test("a `<br>`, `<br/>` or `<br />` in upper or lower case is written as `<br />`", fun() !void {
+        try test_safe("<p>a<br />b</p>\n", "a<br>b")
+        try test_safe("<p>a<br />b</p>\n", "a<br/>b")
+        try test_safe("<p>a<br />b</p>\n", "a<br />b")
+        try test_safe("<p>a<br />b</p>\n", "a<BR>b")
+        try test_safe("<p>a<br />b</p>\n", "a<Br />b")
+        try test_safe("<p>a<br />b</p>\n", "a<bR/>b")
+    })
+    safe_suite.test("a `<br>` in a table cell is kept", fun() !void {
+        try test_safe(m"
+            <table>
+            <thead>
+            <tr>
+            <th>a<br />b</th>
+            </tr>
+            </thead>
+            </table>\n
+            ", "| a<br>b |\n| --- |")
+    })
+    safe_suite.test("a `<br>` with an attribute and other tags are not written", fun() !void {
+        try test_safe("<p>ab</p>\n", "a<br onclick=x>b")
+        try test_safe("<p>ab</p>\n", "a<br class=\"a\">b")
+        try test_safe("<p>ab</p>\n", "a<brx>b")
+        try test_safe("<p>ab</p>\n", "a<b>b")
+    })
+    safe_suite.test("a `<br>` alone on its line is kept", fun() !void {
+        try test_safe("<p>a</p>\n<br />\n<p>b</p>\n", "a\n\n<br>\n\nb")
+        try test_safe("<p>a</p>\n<br />\n<p>b</p>\n", "a\n\n  <BR/>  \n\nb")
+        try test_none("<p>a</p>\n<p>b</p>\n", "a\n\n<br>\n\nb")
+        try test_md("<p>a</p>\n<br>\n<p>b</p>\n", "a\n\n<br>\n\nb")
+    })
+    safe_suite.test("an HTML block with more than a `<br>` is not written", fun() !void {
+        -- The block goes on to the next blank line, so `b` belongs to it.
+        try test_safe("<p>a</p>\n<p>c</p>\n", "a\n\n<br>\nb\n\nc")
+        try test_safe("<p>a</p>\n<p>c</p>\n", "a\n\n<br onclick=x>\n\nc")
+    })
+    safe_suite.test("no HTML is written with `none`, also no `<br>`", fun() !void {
+        try test_none("<p>ab</p>\n", "a<br>b")
+        try test_none("<p>a c d</p>\n", "a <b>c</b> d")
+        try test_none("<p>a</p>\n<p>c</p>\n", "a\n\n<div>b</div>\n\nc")
+        try test_none("<p><a href=\"\">a</a></p>\n", "[a](javascript:b)")
+    })
+    safe_suite.test("an HTML block between two texts of a tight list leaves a newline", fun() !void {
+        -- The texts have no `<p>`, so they would run together as `ab`.
+        try test_safe("<ul>\n<li>a\nb</li>\n</ul>\n", "- a\n  <!-- x -->\n  b")
+    })
+    safe_suite.test("HTML is written as it is in the source and every url is written with `all`", fun() !void {
+        try test_md("<div>a</div>\n<p>b <i>c</i> <a href=\"javascript:e\">d</a></p>\n", "<div>a</div>\n\nb <i>c</i> [d](javascript:e)")
+        try test_md("<p>a<BR>b</p>\n", "a<BR>b")
+    })
+    safe_suite.test("a link with a dangerous url gets an empty one and keeps its text", fun() !void {
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](javascript:b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](vbscript:b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](file:b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](data:text/html,b)")
+    })
+    safe_suite.test("a dangerous url is found in upper and mixed case", fun() !void {
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](JAVASCRIPT:b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](VbScript:b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](File:b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](dATA:b)")
+    })
+    safe_suite.test("a `data:` url is kept only for four types of images", fun() !void {
+        try test_safe("<p><img src=\"data:image/png;base64,iVBOR\" alt=\"a\" /></p>\n", "![a](data:image/png;base64,iVBOR)")
+        try test_safe("<p><img src=\"data:image/gif;base64,b\" alt=\"a\" /></p>\n", "![a](data:image/gif;base64,b)")
+        try test_safe("<p><img src=\"data:image/jpeg;base64,b\" alt=\"a\" /></p>\n", "![a](data:image/jpeg;base64,b)")
+        try test_safe("<p><img src=\"data:image/webp;base64,b\" alt=\"a\" /></p>\n", "![a](data:image/webp;base64,b)")
+        try test_safe("<p><img src=\"DATA:Image/PNG;base64,b\" alt=\"a\" /></p>\n", "![a](DATA:Image/PNG;base64,b)")
+        try test_safe("<p><a href=\"data:image/png;base64,b\">a</a></p>\n", "[a](data:image/png;base64,b)")
+        -- An SVG image can hold a script.
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/svg+xml,b)")
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/svg+xml;base64,PHN)")
+    })
+    safe_suite.test("a `data:` url of an image without a `;` after the type gets an empty url", fun() !void {
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/png,b)")
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/png)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](data:image/jpeg,b)")
+        -- A type that only starts like an image can be something else. `image/png+xml` would be XML.
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/png+xml,b)")
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/png+xml;base64,b)")
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a](data:image/pngx;base64,b)")
+    })
+    safe_suite.test("an image with a dangerous url gets an empty one", fun() !void {
+        try test_safe("<p><img src=\"\" alt=\"a\" title=\"c\" /></p>\n", "![a](javascript:b \"c\")")
+    })
+    safe_suite.test("a dangerous url in angle brackets or in a definition is found", fun() !void {
+        try test_safe("<p><a href=\"\">javascript:alert(1)</a></p>\n", "<javascript:alert(1)>")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a]\n\n[a]: javascript:alert(1)")
+    })
+    safe_suite.test("a dangerous url that is written with entities is found", fun() !void {
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](javascript&colon;alert(1))")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](javascript&#58;alert(1))")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](&#106;avascript:b)")
+    })
+    safe_suite.test("a space or a control character in a scheme is encoded, so there is no scheme", fun() !void {
+        -- A browser drops a space before a url and a tab anywhere in it, but not their encoded form.
+        try test_safe("<p><a href=\"%20javascript:b\">a</a></p>\n", "[a](< javascript:b>)")
+        try test_safe("<p><a href=\"%09javascript:b\">a</a></p>\n", "[a](&#9;javascript:b)")
+        try test_safe("<p><a href=\"%01javascript:b\">a</a></p>\n", "[a](&#1;javascript:b)")
+        try test_safe("<p><a href=\"%00javascript:b\">a</a></p>\n", "[a](<\0javascript:b>)")
+        try test_safe("<p><a href=\"java%20script:b\">a</a></p>\n", "[a](<java script:b>)")
+        try test_safe("<p><a href=\"java%09script:b\">a</a></p>\n", "[a](<java\tscript:b>)")
+        try test_safe("<p><a href=\"java%0Ascript:b\">a</a></p>\n", "[a](java&#10;script:b)")
+        try test_safe("<p><a href=\"java%0Dscript:b\">a</a></p>\n", "[a](java&#13;script:b)")
+    })
+    safe_suite.test("an ordinary url is kept", fun() !void {
+        try test_safe("<p><a href=\"https://a.dev\">a</a></p>\n", "[a](https://a.dev)")
+        try test_safe("<p><a href=\"mailto:b@c.dev\">a</a></p>\n", "[a](mailto:b@c.dev)")
+        try test_safe("<p><a href=\"/b\">a</a></p>\n", "[a](/b)")
+        try test_safe("<p><a href=\"javascript\">a</a></p>\n", "[a](javascript)")
+        try test_safe("<p><a href=\"/javascript:b\">a</a></p>\n", "[a](/javascript:b)")
+    })
+    safe_suite.test("a quote in a title is escaped, so it does not end the attribute", fun() !void {
+        try test_safe("<p><a href=\"/b\" title=\"x&quot; onclick=&quot;y\">a</a></p>\n", "[a](/b \"x\\\" onclick=\\\"y\")")
+        try test_safe("<p><a href=\"/b\" title=\"x&quot; onclick=&quot;y\">a</a></p>\n", "[a](/b 'x\" onclick=\"y')")
+        try test_safe("<p><a href=\"/b\" title=\"x&quot;&gt;&lt;script&gt;\">a</a></p>\n", "[a](/b (x\"><script>))")
+        try test_safe("<p><a href=\"/b\" title=\"x&quot; onclick=&quot;y\">a</a></p>\n", "[a](/b \"x&quot; onclick=&quot;y\")")
+        try test_safe("<p><img src=\"/b\" alt=\"a\" title=\"x&quot; onerror=&quot;y\" /></p>\n", "![a](/b 'x\" onerror=\"y')")
+        try test_safe("<p><a href=\"/b\" title=\"x&quot; onclick=&quot;y\">a</a></p>\n", "[a]\n\n[a]: /b 'x\" onclick=\"y'")
+    })
+    safe_suite.test("a quote in a url is encoded, so it does not end the attribute", fun() !void {
+        try test_safe("<p><a href=\"x%22%20onclick=%22y\">a</a></p>\n", "[a](<x\" onclick=\"y>)")
+        try test_safe("<p><a href=\"x%22onclick=%22y\">a</a></p>\n", "[a](x\"onclick=\"y)")
+        try test_safe("<p><a href=\"x%22onclick=%22y\">a</a></p>\n", "[a](x&quot;onclick=&quot;y)")
+        try test_safe("<p><img src=\"x%22%20onerror=%22y\" alt=\"a\" /></p>\n", "![a](<x\" onerror=\"y>)")
+        try test_safe("<p><a href=\"https://a.dev/%22onclick=%22x\">https://a.dev/&quot;onclick=&quot;x</a></p>\n", "<https://a.dev/\"onclick=\"x>")
+        try test_safe("<p><a href=\"x%22%20onclick=%22y\">a</a></p>\n", "[a]\n\n[a]: <x\" onclick=\"y>")
+        try test_safe("<p><a href=\"data:image/png;base64,%22%3E%3Cscript%3E\">a</a></p>\n", "[a](data:image/png;base64,\"><script>)")
+    })
+    safe_suite.test("a quote in an `alt` text is escaped, so it does not end the attribute", fun() !void {
+        try test_safe("<p><img src=\"z\" alt=\"x&quot; onerror=&quot;y\" /></p>\n", "![x\" onerror=\"y](z)")
+        try test_safe("<p><img src=\"z\" alt=\"x&quot; onerror=&quot;y\" /></p>\n", "![x&quot; onerror=&quot;y](z)")
+        try test_safe("<p><img src=\"z\" alt=\"x&quot; onerror=&quot;y\" /></p>\n", "![`x\" onerror=\"y`](z)")
+        try test_safe("<p><img src=\"z\" alt=\"a x&quot; onerror=&quot;y\" /></p>\n", "![a ![x\" onerror=\"y](b)](z)")
+    })
+    safe_suite.test("a quote in an info string is escaped, so it does not end the attribute", fun() !void {
+        try test_safe("<pre><code class=\"language-x&quot;&gt;&lt;script&gt;\">a\n</code></pre>\n", "```x\"><script>\na\n```")
+        try test_safe("<pre><code class=\"language-x&quot;onclick=&quot;y\">a\n</code></pre>\n", "```x&quot;onclick=&quot;y\na\n```")
+    })
+    safe_suite.test("only the first word of an info string is written, also if an entity ends it", fun() !void {
+        try test_safe("<pre><code class=\"language-js\">a\n</code></pre>\n", "```js&#32;custom-class\na\n```")
+        try test_safe("<pre><code class=\"language-js\">a\n</code></pre>\n", "```js&#x0C;custom-class\na\n```")
+        try test_safe("<pre><code class=\"language-js\">a\n</code></pre>\n", "```js onclick=x\na\n```")
+    })
+    safe_suite.test("a tag that is written with entities is escaped", fun() !void {
+        try test_safe("<p>&lt;script&gt;</p>\n", "&lt;script&gt;")
+        try test_safe("<p>&lt;script&gt;</p>\n", "&#60;script&#62;")
+        try test_safe("<p>&lt;script&gt;</p>\n", "&#x3C;script&#x3E;")
+        try test_safe("<p>&amp;lt;script&amp;gt;</p>\n", "&amp;lt;script&amp;gt;")
+        try test_safe("<p><a href=\"%3Cscript%3E\">a</a></p>\n", "[a](&lt;script&gt;)")
+        try test_safe("<p><a href=\"/b\" title=\"&lt;script&gt;\">a</a></p>\n", "[a](/b \"&lt;script&gt;\")")
+        try test_safe("<p><img src=\"a\" alt=\"&lt;script&gt;\" /></p>\n", "![&lt;script&gt;](a)")
+        try test_safe("<p>&lt;script&gt;</p>\n", "\\<script\\>")
+    })
+    safe_suite.test("a tag that is left when another tag is left out is escaped", fun() !void {
+        -- This is how a filter that only removes tags can be tricked.
+        try test_safe("<p>&lt;script&gt;alert(1)&lt;/script&gt;</p>\n", "<scr<script>ipt>alert(1)</scr</script>ipt>")
+        try test_safe("<p>a &lt;script&gt;</p>\n", "a <<b>script>")
+        try test_safe("<p>a &lt;<br />script&gt;</p>\n", "a <<br>script>")
+        try test_none("<p>a &lt;script&gt;</p>\n", "a <<br>script>")
+        try test_safe("<p><a href=\"b\">a&lt;script&gt;</a></p>\n", "[a<<b>script>](b)")
+        try test_safe("<p><img src=\"b\" alt=\"a&lt;script&gt;\" /></p>\n", "![a<<b>script>](b)")
+    })
+    safe_suite.test("a tag that is split by something else is escaped", fun() !void {
+        try test_safe("<p>a &lt;scr<em>ip</em>t&gt;</p>\n", "a <scr*ip*t>")
+        try test_safe("<p>a &lt;scr<code>ip</code>t&gt;</p>\n", "a <scr`ip`t>")
+        try test_safe("<p>a &lt;scr\\ipt&gt;</p>\n", "a <scr\\ipt>")
+        try test_safe("<p>a &lt;scr\u{FFFD}ipt&gt;</p>\n", "a <scr\0ipt>")
+        try test_safe("<p>a &lt;\nscript&gt;</p>\n", "a <\nscript>")
+    })
+    safe_suite.test("a tag that only a browser would accept is escaped", fun() !void {
+        -- Markdown needs a space before each attribute. A browser does not.
+        try test_safe("<p>a &lt;svg/onload=x&gt;</p>\n", "a <svg/onload=x>")
+        try test_safe("<p>a &lt;img/src=x/onerror=y&gt;</p>\n", "a <img/src=x/onerror=y>")
+        try test_safe("<p>a &lt;img src=&quot;x&quot;onerror=&quot;y&quot;&gt;</p>\n", "a <img src=\"x\"onerror=\"y\">")
+        try test_safe("<p>a &lt;br/onclick=x&gt;</p>\n", "a <br/onclick=x>")
+    })
+    safe_suite.test("a tag is not written in any kind of block", fun() !void {
+        try test_safe("<h1>a b</h1>\n", "# a <script>b")
+        try test_safe("<ul>\n<li>\n</li>\n</ul>\n", "- <script>b")
+        try test_safe("<blockquote>\n</blockquote>\n", "> <script>b")
+        try test_safe("<p>a b</p>\n", "a <script>b")
+        try test_safe("<ol>\n<li>a b</li>\n</ol>\n", "1. a <script>b")
+        try test_safe("<table>\n<thead>\n<tr>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n", "| <script>b |\n| --- |\n| <i>c</i> |")
+    })
+    safe_suite.test("a tag is not written in any kind of element", fun() !void {
+        try test_safe("<p><a href=\"c\">a b</a></p>\n", "[a <script>b](c)")
+        try test_safe("<p><em>a b</em></p>\n", "*a <script>b*")
+        try test_safe("<p><strong>a b</strong></p>\n", "**a <script>b**")
+        try test_safe("<p><del>a b</del></p>\n", "~~a <script>b~~")
+    })
+    safe_suite.test("a tag in code is escaped", fun() !void {
+        try test_safe("<p><code>&lt;script&gt;</code></p>\n", "`<script>`")
+        try test_safe("<p><code>`&lt;/code&gt;&lt;script&gt;</code></p>\n", "`` `</code><script> ``")
+        try test_safe("<pre><code>&lt;/code&gt;&lt;/pre&gt;&lt;script&gt;\n</code></pre>\n", "```\n</code></pre><script>\n```")
+        try test_safe("<pre><code>&lt;script&gt;\n</code></pre>\n", "    <script>")
+    })
+    safe_suite.test("every kind of HTML in a text is left out", fun() !void {
+        try test_safe("<p>a  b</p>\n", "a <!-- <script> --> b")
+        try test_safe("<p>a  b --&gt;</p>\n", "a <!--> b -->")
+        try test_safe("<p>a  b</p>\n", "a <![CDATA[ <script> ]]> b")
+        try test_safe("<p>a  b</p>\n", "a <?php echo ?> b")
+        try test_safe("<p>a  b</p>\n", "a <!DOCTYPE html> b")
+        try test_safe("<p>a  b</p>\n", "a </script> b")
+        try test_safe("<p>a  b</p>\n", "a <svg onload=x> b")
+        try test_safe("<p>a  b</p>\n", "a <script\u{C}> b")
+        try test_safe("<p>a  b</p>\n", "a <img src=x onerror=y> b")
+        try test_safe("<p>a b</p>\n", "a <a href=\"javascript:x\">b</a>")
+        try test_safe("<p>a  b</p>\n", "a <x-b onclick=\"y\"> b")
+    })
+    safe_suite.test("every kind of HTML in a block is left out", fun() !void {
+        try test_safe("", "<script>\nalert(1)\n</script>")
+        try test_safe("", "<style>\n* { color: red }\n</style>")
+        try test_safe("", "<!-- a\n\nb -->")
+        try test_safe("", "<?php\n\necho ?>")
+        try test_safe("", "<!DOCTYPE html>")
+        try test_safe("", "<![CDATA[\n\na ]]>")
+        try test_safe("", "<iframe src=\"javascript:x\">")
+        try test_safe("", "</p>")
+        try test_safe("", "<svg onload=x>")
+    })
+    safe_suite.test("a block of HTML without its end is left out up to the end of the source", fun() !void {
+        try test_safe("", "<script>\n\nalert(1)")
+        try test_safe("", "<!-- a\n\n<script>")
+        try test_safe("", "<style>\n\na")
+    })
+    safe_suite.test("a tag without its end is escaped in a text and left out in a block", fun() !void {
+        try test_safe("<p>a &lt;script</p>\n", "a <script")
+        try test_safe("<p>a &lt;img src=x onerror=y</p>\n", "a <img src=x onerror=y")
+        try test_safe("<p>a &lt;img src=&quot;x</p>\n", "a <img src=\"x")
+        try test_safe("<p>a &lt;!-- &lt;img src=x</p>\n", "a <!-- <img src=x")
+        try test_safe("", "<script")
+        try test_safe("", "<iframe src=x")
+    })
+    safe_suite.test("a tag next to a `<br>` is not written", fun() !void {
+        try test_safe("<p>a<br /></p>\n", "a<br><script>")
+        try test_none("<p>a</p>\n", "a<br><script>")
+        try test_safe("<p>a<br /></p>\n", "a<br><br onclick=x>")
+        try test_none("<p>a</p>\n", "a<br><br onclick=x>")
+        try test_safe("<p><br /></p>\n", "<br><script>")
+        try test_none("<p></p>\n", "<br><script>")
+        try test_safe("", "<br>\n<script>")
+        try test_safe("", "<br/>\n<br onclick=x>")
+    })
+    safe_suite.test("a quote in a bare link is encoded in the url and escaped in the text", fun() !void {
+        try test_safe("<p><a href=\"http://www.a.dev%22onclick=%22x\">www.a.dev&quot;onclick=&quot;x</a></p>\n", "www.a.dev\"onclick=\"x")
+        try test_safe("<p><a href=\"http://a.dev/%22onclick=%22x\">http://a.dev/&quot;onclick=&quot;x</a></p>\n", "http://a.dev/\"onclick=\"x")
+        try test_safe("<p><a href=\"http://a.dev/\">http://a.dev/</a></p>\n", "http://a.dev/<script>")
+        try test_safe("<p><a href=\"http://a.dev/&amp;lt;script\">http://a.dev/&amp;lt;script</a>&gt;</p>\n", "http://a.dev/&lt;script&gt;")
+        try test_safe("<p>x&quot;onclick=&quot;<a href=\"mailto:y@b.dev\">y@b.dev</a></p>\n", "x\"onclick=\"y@b.dev")
+        try test_safe("<p><a href=\"http://www.a.dev/'onclick='x\">www.a.dev/'onclick='x</a></p>\n", "www.a.dev/'onclick='x")
+        try test_safe("<p>javascript:alert(1)</p>\n", "javascript:alert(1)")
+        try test_safe("<p>javascript:alert(1)</p>\n", "javascript&#x3A;alert(1)")
+    })
+    safe_suite.test("what looks like a url in angle brackets and is none is escaped", fun() !void {
+        try test_safe("<p>&lt;a&quot;onclick=&quot;<a href=\"mailto:x@b.dev\">x@b.dev</a>&gt;</p>\n", "<a\"onclick=\"x@b.dev>")
+        try test_safe("<p>&lt;https://a.dev onclick=x&gt;</p>\n", "<https://a.dev onclick=x>")
+        try test_safe("<p>&lt;https://a.dev/&gt;</p>\n", "<https://a.dev/<script>>")
+        try test_safe("<p>&lt;javascript:alert(1)&gt;</p>\n", "<javascript&#x3A;alert(1)>")
+    })
+    safe_suite.test("a dangerous url is found however it is written", fun() !void {
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](<javascript:alert(1)>)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](javascript&#x3A;alert(1))")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](javascript\\:alert(1))")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](&#74;avascript:alert(1))")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](\njavascript:alert(1))")
+        try test_safe("<p><img src=\"\" alt=\"a\" /></p>\n", "![a][b]\n\n[b]:\njavascript:alert(1)")
+        try test_safe("<p><a href=\"\"><img src=\"\" alt=\"a\" /></a></p>\n", "[![a](javascript:b)](javascript:c)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](data:image/svg+xml;data:image/png,b)")
+        try test_safe("<p><a href=\"\">a</a></p>\n", "[a](data:&#105;mage/svg+xml,b)")
+    })
+    safe_suite.test("an entity that is still in a url stays one, so it cannot make a scheme", fun() !void {
+        try test_safe("<p><a href=\"&amp;#x000006A;avascript:alert(1)\">a</a></p>\n", "[a](&#x000006A;avascript:alert(1))")
+        try test_safe("<p><a href=\"&amp;#74;avascript:alert(1)\">a</a></p>\n", "[a](&#x26;#74;avascript:alert(1))")
+        try test_safe("<p><a href=\"&amp;#74;avascript:alert(1)\">a</a></p>\n", "[a](\\&#74;avascript:alert(1))")
+        try test_safe("<p><a href=\"javascript&amp;colon;alert(1)\">a</a></p>\n", "[a](javascript&amp;colon;alert(1))")
+        try test_safe("<p><a href=\"javascript&amp;#58;alert(1)\">a</a></p>\n", "[a](javascript&amp;#58;alert(1))")
+        try test_safe("<p><a href=\"javascript&amp;#58alert(1)\">a</a></p>\n", "[a](javascript&#58alert(1))")
+        try test_safe("<p><a href=\"javascript%3Aalert(1)\">a</a></p>\n", "[a](javascript%3Aalert(1))")
+    })
+    safe_suite.test("a character that cannot be in a scheme is encoded, so there is no scheme", fun() !void {
+        try test_safe("<p><a href=\"%C2%A0javascript:b\">a</a></p>\n", "[a](\u{A0}javascript:b)")
+        try test_safe("<p><a href=\"%EF%BB%BFjavascript:b\">a</a></p>\n", "[a](\u{FEFF}javascript:b)")
+        try test_safe("<p><a href=\"java%E2%80%8Bscript:b\">a</a></p>\n", "[a](java\u{200B}script:b)")
+        try test_safe("<p><a href=\"java%C5%BFcript:b\">a</a></p>\n", "[a](java\u{17F}cript:b)")
+        try test_safe("<p><a href=\"javascript%EF%BC%9Ab\">a</a></p>\n", "[a](javascript\u{FF1A}b)")
+        try test_safe("<p><a href=\"%5Cjavascript:b\">a</a></p>\n", "[a](\\javascript:b)")
+    })
+    safe_suite.test("a url that is HTML is encoded", fun() !void {
+        try test_safe("<p><a href=\"%22%3E%3Cscript%3Ealert(%22b%22)%3C/script%3E\">a</a></p>\n", "[a](&#34;&#62;&#60;script&#62;alert&#40;&#34;b&#34;&#41;&#60;/script&#62;)")
+        try test_safe("<p><a href=\"%22%3E%3Cscript%3E\">a</a></p>\n", "[a](<\"\\>\\<script\\>>)")
+    })
+    safe_suite.test("a tag in a definition is left out or escaped", fun() !void {
+        try test_safe("<p><a href=\"/a\"></a></p>\n", "[<script>]: /a\n\n[<script>]")
+        try test_safe("<p><a href=\"/b\" title=\"&lt;/a&gt;&lt;script&gt;\">a</a></p>\n", "[a]: /b \"</a><script>\"\n\n[a]")
+        try test_safe("<p>[a]: <a href=\"https://a.dev/%22\">https://a.dev/&quot;</a></p>\n<p>[a]</p>\n", "[a]: <https://a.dev/\"><script>\n\n[a]")
+    })
+
+    _ = safe_suite.run()
+
+    -- wasm never gives memory back. The long inputs of the time tests would use it up.
+    #if not os.wasm
+    -- A parser that searches for an end or a partner again and again needs quadratic time for these
+    -- inputs. Many of them are the pathological tests of cmark and cmark-gfm.
+    let time_suite = test.Suite.new("linear time", @local)
+    time_suite.test("emphasis closers without openers", fun() !void {
+        try test_time("a_ ", 50000)
+    })
+    time_suite.test("emphasis openers without closers", fun() !void {
+        try test_time("_a ", 50000)
+    })
+    time_suite.test("emphasis openers and closers of different kinds", fun() !void {
+        try test_time("*a_ ", 50000)
+    })
+    time_suite.test("emphasis closers that fit no opener by the rule of three", fun() !void {
+        let @local = Arena()
+        let closers = "c* ".repeat(50000, @local)
+        let source = f"a**b{closers}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("emphasis nested many times", fun() !void {
+        let @local = Arena()
+        let openers = "*a **a ".repeat(30000, @local)
+        let closers = " a** a*".repeat(30000, @local)
+        let strong_in_emphasis = f"{openers}b{closers}".build(@local)
+        try test_time(strong_in_emphasis)
+        let stars = "*".repeat(20000, @local)
+        let one_run = f"{stars}a{stars}".build(@local)
+        try test_time(one_run)
+    })
+    time_suite.test("emphasis closers inside openers of another kind", fun() !void {
+        let @local = Arena()
+        let openers = "*a ".repeat(20000, @local)
+        let closers = "_a*_ ".repeat(20000, @local)
+        let source = f"{openers}{closers}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("strikethrough that does not close", fun() !void {
+        try test_time("~a ~~b~ ", 50000)
+    })
+    time_suite.test("link closers without openers", fun() !void {
+        try test_time("a]", 50000)
+    })
+    time_suite.test("link openers without closers", fun() !void {
+        try test_time("[a", 50000)
+        try test_time("[ a_", 50000)
+    })
+    time_suite.test("brackets that only look like a link", fun() !void {
+        try test_time("[ (](", 50000)
+        try test_time("![[]()", 50000)
+    })
+    time_suite.test("nested brackets", fun() !void {
+        let @local = Arena()
+        let openers = "[".repeat(50000, @local)
+        let closers = "]".repeat(50000, @local)
+        let source = f"{openers}a{closers}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("links without the end of their url", fun() !void {
+        let @local = Arena()
+        try test_time("[a](<b", 30000)
+        try test_time("[a](b", 10000)
+        let parentheses = "(".repeat(30000, @local)
+        let source = f"[a]({parentheses}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("links without the end of their title", fun() !void {
+        try test_time("[a](b \"c ", 30000)
+        try test_time("[a](b (c ", 30000)
+    })
+    time_suite.test("a link label without an end", fun() !void {
+        let @local = Arena()
+        let label = "x".repeat(300000, @local)
+        let source = f"[a][{label}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("many links", fun() !void {
+        try test_time("[a](b) ", 30000)
+    })
+    time_suite.test("comments and other HTML without an end", fun() !void {
+        try test_time("<!--", 100000)
+        try test_time("<!a <?b <![CDATA[c ", 30000)
+    })
+    time_suite.test("tags without an end", fun() !void {
+        let @local = Arena()
+        try test_time("<a b=\"", 30000)
+        let spaces = " ".repeat(100, @local)
+        let tag = f"<a{spaces}".build(@local)
+        try test_time(tag, 2000)
+    })
+    time_suite.test("email addresses without a domain", fun() !void {
+        try test_time("a@", 50000)
+        try test_time("a.b-c_d+a.b-c_d+a.b-c_d+a.b-c_d+@", 10000)
+    })
+    time_suite.test("schemes that start no url", fun() !void {
+        try test_time("abcdefghabcdefghabcdefghabcdefgh://", 10000)
+    })
+    time_suite.test("domains with an underscore in their last part", fun() !void {
+        try test_time("(www.a_b_", 20000)
+    })
+    time_suite.test("many `www.` in one word", fun() !void {
+        try test_time("_www.x", 20000)
+        try test_time("_www.-x", 20000)
+    })
+    time_suite.test("code spans without an end", fun() !void {
+        let @local = Arena()
+        try test_time("``a`b ", 20000)
+        let each_length_once = StrWriter.new(1 << 20, @local)
+        for len in 1..1400 {
+            let run = "`".repeat(len, @local)
+            each_length_once.write(run)
+            each_length_once.write("a")
+        }
+        try test_time(each_length_once.as_str())
+    })
+    time_suite.test("a text with many pieces", fun() !void {
+        try test_time("*a* ", 300000)
+        try test_time("a>", 500000)
+    })
+    time_suite.test("texts that use up all their steps", fun() !void {
+        let @local = Arena()
+        -- Each `<!--` looks at every `>` after it, until the steps of the text are used up. None of
+        -- them is a `-->`.
+        let starts = "<!--".repeat(200, @local)
+        let ends = ">".repeat(9800, @local)
+        let paragraph = f"a {starts} {ends}\n\n".build(@local)
+        try test_time(paragraph, 20)
+    })
+    time_suite.test("many link reference definitions", fun() !void {
+        let @local = Arena()
+        let each_used = StrWriter.new(1 << 16, @local)
+        for i in 0..10000 {
+            let definition = f"[x{i}]: /url\n\n[x0]\n\n".build(@local)
+            each_used.write(definition)
+        }
+        try test_time(each_used.as_str())
+        let one_missing = StrWriter.new(1 << 16, @local)
+        for i in 1..25000 {
+            let definition = f"[{i}]: u\n".build(@local)
+            one_missing.write(definition)
+        }
+        let uses = "[0] ".repeat(2000, @local)
+        one_missing.write(uses)
+        try test_time(one_missing.as_str())
+    })
+    time_suite.test("link reference definitions without an end", fun() !void {
+        try test_time("[a]: <b\n\n", 30000)
+        try test_time("[a]: b \"c\n\n", 30000)
+    })
+    time_suite.test("blank lines in a deeply nested list", fun() !void {
+        let @local = Arena()
+        let markers = "- ".repeat(30000, @local)
+        let blank_lines = "\n".repeat(30000, @local)
+        let list = f"{markers}x{blank_lines}".build(@local)
+        try test_time(list)
+        let quoted_blank_lines = ">\n".repeat(30000, @local)
+        let quoted_list = f"> {markers}x\n{quoted_blank_lines}".build(@local)
+        try test_time(quoted_list)
+    })
+    time_suite.test("emphasis in a deeply nested quote", fun() !void {
+        let @local = Arena()
+        let markers = ">".repeat(50000, @local)
+        let closers = "a*".repeat(50000, @local)
+        let source = f"{markers}{closers}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("list items that are nested by their indentation", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(1 << 16, @local)
+        for depth in 0..400 {
+            let indentation = "  ".repeat(depth, @local)
+            sw.write(indentation)
+            sw.write("* a\n")
+        }
+        try test_time(sw.as_str())
+    })
+    time_suite.test("long indentation in a deeply nested list", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(1 << 16, @local)
+        for depth in 0..100 {
+            let indentation = "  ".repeat(depth, @local)
+            sw.write(indentation)
+            sw.write("- a\n")
+        }
+        let spaces = " ".repeat(1000, @local)
+        let blank_line = f"{spaces}\n".build(@local)
+        let blank_lines = blank_line.repeat(500, @local)
+        sw.write(blank_lines)
+        try test_time(sw.as_str())
+    })
+    time_suite.test("tabs in a deeply nested quote", fun() !void {
+        let @local = Arena()
+        let first_markers = "> ".repeat(50, @local)
+        let markers = ">".repeat(50, @local)
+        let line = f"{markers}\t\tb\n".build(@local)
+        let lines = line.repeat(20000, @local)
+        let source = f"{first_markers}a\n{lines}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("lines that only look like the start of a table", fun() !void {
+        try test_time("|a|b|\n", 30000)
+        try test_time("|-|-|-\n", 30000)
+        try test_time("aaa\rbbb\n-\u{b}\n", 30000)
+    })
+    time_suite.test("a table with many rows", fun() !void {
+        let @local = Arena()
+        let rows = "|c|d|\n".repeat(30000, @local)
+        let source = f"|a|b|\n|-|-|\n{rows}".build(@local)
+        try test_time(source)
+    })
+    time_suite.test("a table cell of escaped pipes", fun() !void {
+        let @local = Arena()
+        let pipes = "\\|".repeat(30000, @local)
+        let source = f"|a|\n|-|\n|{pipes}|\n".build(@local)
+        try test_time(source)
+    })
+    _ = time_suite.run()
+
+    run_examples("github", "test/markdown/github/cases.json", [
+        -- This has a bare url with a code span at its end. For us a bare url ends at a backtick.
+        48,
+        -- These have a domain with a `_` in its last two parts and more than 10 dots. GitHub makes
+        -- it a link, to bound its work.
+        188, 190,
+        -- These have a `www.` inside of what is no domain. GitHub tries it again as a link.
+        191, 192
+    ][..])
+    run_examples("commonmark", "test/markdown/commonmark/spec.json", [
+        -- These have a heading that is made by a line of `=` or `-` below it. We only support `#`.
+        59, 80, 81, 82, 83, 84, 86, 89, 90, 91, 95, 96, 102, 103, 115, 141, 215, 300,
+        -- These have a tag and a url in angle brackets with a backtick in them. For us a backtick
+        -- is never part of those.
+        344, 346,
+        -- These have a tag after `](` where no url is. For us what was read as a url is text.
+        491, 494,
+        -- These expect a url or an email address without angle brackets to stay text. On GitHub it
+        -- is a link, and we follow GitHub.
+        608, 611, 612
+    ][..])
+    run_examples("gfm spec", "test/markdown/cmark_gfm/spec.json", [
+        -- This expects tags like `<title>` to be escaped in the HTML. We write HTML as it is.
+        652
+    ][..])
+    run_examples("gfm extensions", "test/markdown/cmark_gfm/extensions.json", [
+        -- This expects two things that we do not do. `mailto:a@b.c` and `xmpp:a@b.c/d` are links
+        -- as a whole. A symbol like an emoji can come right after `://`.
+        19,
+        -- This has no expected HTML. It only shows that cmark-gfm does not crash.
+        20,
+        -- This expects tags like `<title>` to be escaped in the HTML. We write HTML as it is.
+        22,
+        -- These have footnotes, which we do not support.
+        23, 24, 25,
+        -- These write a checkbox as `<input type="checkbox" disabled="" />`. We write it like the
+        -- GFM spec does.
+        28, 29, 30
+    ][..])
+    run_examples("gfm regression", "test/markdown/cmark_gfm/regression.json", [
+        -- This has a heading that is made by a line of `-` below it.
+        4,
+        -- These have footnotes, which we do not support.
+        13, 20, 21, 22, 23, 24,
+        -- This expects that a header row of only a `|` makes no table. We make one with an empty cell.
+        19
+    ][..])
+    run_examples("cmark regression", "test/markdown/cmark/regression.json", [
+        -- This has a heading that is made by a line of `-` below it.
+        4,
+        -- This expects a byte order mark at the start of the source to be dropped. We keep it as text.
+        14,
+        -- This expects the class `language-r` for a code block with the info `language-r`. We write
+        -- `language-language-r`.
+        22,
+        -- This has a hard line break after `](` where no url is. For us what was read as a url is text.
+        32
+    ][..])
+    run_examples("commonmark.js regression", "test/markdown/commonmark_js/regression.json", [
+        -- These have a heading that is made by a line of `=` or `-` below it.
+        4, 43, 47,
+        -- commonmark.js and cmark disagree on these, and we follow cmark like GitHub does. 25 and 26
+        -- are about a list with a blank line next to an HTML block or a link reference definition.
+        -- 35 is about a tag in the text of an image.
+        25, 26, 35,
+        -- This expects the class `language-r` for a code block with the info `language-r`. We write
+        -- `language-language-r`.
+        28,
+        -- This expects `&gt;` in `<http://&gt;>` to stand for `>`. We take it as it is.
+        40,
+        -- This expects the info `&#x9;js` to give the class `language-js`. We keep the tab that
+        -- `&#x9;` stands for, so the class has no name.
+        41
+    ][..])
+    #end
+}

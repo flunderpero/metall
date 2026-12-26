@@ -204,9 +204,31 @@ pub fun Rune.is_valid_utf8(b U8) Bool {
     (b & 0xC0) != 0x80
 }
 
--- todo: This currently only supports ASCII runes.
+--- Check for a rune with the Unicode property White_Space. ---
 pub fun Rune.is_whitespace(r Rune) Bool {
-    r.is_ascii_whitespace()
+    when r.to_u32() {
+        case 0x09..=0x0D or 0x20 or 0x85 or 0xA0 or 0x1680 or 0x2000..=0x200A or 0x2028 or 0x2029 or 0x202F
+            or 0x205F or 0x3000: true
+        else: false
+    }
+}
+
+--- Check for punctuation or a symbol, i.e. a rune of the Unicode categories P and S.
+
+    For ASCII runes this is the same as `U8.is_punct()`. ---
+pub fun Rune.is_punct(r Rune) Bool {
+    let code = r.to_u32()
+    mut lo = 0
+    mut hi = punct_ranges.len
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if punct_ranges[mid][1] < code {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < punct_ranges.len and punct_ranges[lo][0] <= code
 }
 
 -- todo: This currently only supports ASCII runes.
@@ -437,6 +459,53 @@ pub fun Str.repeat(s Str, n Int, @a Arena) Str {
         i += s.data.len
     }
     Str(out)
+}
+
+--- Return the string with the full case folding of Unicode, to compare strings without regard to case.
+
+    This is not the same as lower case. "Straße" and "STRASSE" both fold to "strasse". ---
+pub fun Str.fold_case(s Str, @a Arena) Str {
+    let sw = StrWriter.new(s.data.len, @a)
+    for r in s.iter() {
+        let code = r.to_u32()
+        if code < 0x80 {
+            sw.write(if r.is_ascii_upper() { Rune.from_u32_lossy(code + 32) } else { r })
+            continue
+        }
+        mut lo = 0
+        mut hi = case_fold_ranges.len
+        for lo < hi {
+            let mid = (lo + hi) / 2
+            if case_fold_ranges[mid].end < code {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < case_fold_ranges.len {
+            let range = case_fold_ranges[lo]
+            if range.start <= code and (code - range.start) % range.step == 0 {
+                sw.write(Rune.from_u32_lossy((code.to_int() + range.delta).to_u32_wrapping()))
+                continue
+            }
+        }
+        lo = 0
+        hi = case_fold_strs.len
+        for lo < hi {
+            let mid = (lo + hi) / 2
+            if case_fold_strs[mid].code < code {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if lo < case_fold_strs.len and case_fold_strs[lo].code == code {
+            sw.write(case_fold_strs[lo].folded)
+        } else {
+            sw.write(r)
+        }
+    }
+    sw.as_str()
 }
 
 let default_trim_runes = [' ', '\t', '\n', '\r'][..]
@@ -1442,57 +1511,57 @@ pub fun U8.is_upper(u U8) Bool { u >= 'A' and u <= 'Z' }
 pub fun U8.is_xdigit(u U8) Bool { u.is_digit() or (u >= 'a' and u <= 'f') or (u >= 'A' and u <= 'F') }
 
 pub fun Str.fmt(s Str, sw &mut StrWriter) void { unsafe sw.write_utf8_unchecked(s.data) }
-pub fun Int.fmt_ext(i Int, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
+pub fun Int.fmt_ext(i Int, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
     -- An Int can be at most 64 bytes stringified.
     let buf = unsafe sw.reserve(if width > 64 { width } else { 64 })
-    let n = try i.fmt_into(buf, base, upper, width) else { panic("did not reserve enough bytes") }
+    let n = try i.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
     sw.advance(n)
 }
 pub fun Int.fmt(i Int, sw &mut StrWriter) void { i.fmt_ext(sw) }
-pub fun I32.fmt_ext(i I32, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
-    i.to_int().fmt_ext(sw, base, upper, width)
+pub fun I32.fmt_ext(i I32, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
+    i.to_int().fmt_ext(sw, base, upper, width, fill)
 }
 pub fun I32.fmt(i I32, sw &mut StrWriter) void { sw.write(i.to_int()) }
-pub fun I16.fmt_ext(i I16, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
-    i.to_int().fmt_ext(sw, base, upper, width)
+pub fun I16.fmt_ext(i I16, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
+    i.to_int().fmt_ext(sw, base, upper, width, fill)
 }
 pub fun I16.fmt(i I16, sw &mut StrWriter) void { sw.write(i.to_int()) }
-pub fun I8.fmt_ext(i I8, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
-    i.to_int().fmt_ext(sw, base, upper, width)
+pub fun I8.fmt_ext(i I8, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
+    i.to_int().fmt_ext(sw, base, upper, width, fill)
 }
 pub fun I8.fmt(i I8, sw &mut StrWriter) void { sw.write(i.to_int()) }
-pub fun U64.fmt_ext(u U64, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void { 
+pub fun U64.fmt_ext(u U64, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void { 
     -- An U64 can be at most 65 bytes stringified.
     let buf = unsafe sw.reserve(if width > 65 { width } else { 65 })
-    let n = try u.fmt_into(buf, base, upper, width) else { panic("did not reserve enough bytes") }
+    let n = try u.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
     sw.advance(n)
 }
 pub fun U64.fmt(u U64, sw &mut StrWriter) void { u.fmt_ext(sw) }
 pub fun U32.fmt(u U32, sw &mut StrWriter) void { sw.write(u.to_u64()) }
-pub fun U32.fmt_ext(u U32, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
-    u.to_u64().fmt_ext(sw, base, upper, width)
+pub fun U32.fmt_ext(u U32, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
+    u.to_u64().fmt_ext(sw, base, upper, width, fill)
 }
 pub fun U16.fmt(u U16, sw &mut StrWriter) void { sw.write(u.to_u64()) }
-pub fun U16.fmt_ext(u U16, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
-    u.to_u64().fmt_ext(sw, base, upper, width)
+pub fun U16.fmt_ext(u U16, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
+    u.to_u64().fmt_ext(sw, base, upper, width, fill)
 }
 pub fun U8.fmt(u U8, sw &mut StrWriter) void { sw.write(u.to_u64()) }
-pub fun U8.fmt_ext(u U8, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
-    u.to_u64().fmt_ext(sw, base, upper, width)
+pub fun U8.fmt_ext(u U8, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
+    u.to_u64().fmt_ext(sw, base, upper, width, fill)
 }
 pub fun Bool.fmt_ext(b Bool, sw &mut StrWriter, true_str Str = "true", false_str Str = "false") void {
     sw.write(if b { true_str } else { false_str })
 }
 pub fun Bool.fmt(b Bool, sw &mut StrWriter) void { b.fmt_ext(sw) }
-pub fun Float.fmt_ext(v Float, sw &mut StrWriter, precision Int = -1, width Int = 0) void {
+pub fun Float.fmt_ext(v Float, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
     -- A Float can be at most 48 bytes stringified.
     let buf = unsafe sw.reserve(if width > 48 { width } else { 48 })
-    let n = try v.fmt_into(buf, precision, width) else { panic("did not reserve enough bytes") }
+    let n = try v.fmt_into(buf, precision, width, fill) else { panic("did not reserve enough bytes") }
     sw.advance(n)
 }
 pub fun Float.fmt(f Float, sw &mut StrWriter) void { f.fmt_ext(sw) }
-pub fun F32.fmt_ext(v F32, sw &mut StrWriter, precision Int = -1, width Int = 0) void {
-    v.to_float().fmt_ext(sw, precision, width)
+pub fun F32.fmt_ext(v F32, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
+    v.to_float().fmt_ext(sw, precision, width, fill)
 }
 pub fun F32.fmt(f F32, sw &mut StrWriter) void { sw.write(f.to_float()) }
 
@@ -2270,17 +2339,17 @@ pub fun I128.from_ascii_str(str []U8, base Int = 10) !I128 {
     }
 }
 
-pub fun U128.fmt_ext(u U128, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
+pub fun U128.fmt_ext(u U128, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
     -- A U128 is at most 128 bytes stringified.
     let buf = unsafe sw.reserve(if width > 128 { width } else { 128 })
-    let n = try u.fmt_into(buf, base, upper, width) else { panic("did not reserve enough bytes") }
+    let n = try u.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
     sw.advance(n)
 }
 pub fun U128.fmt(u U128, sw &mut StrWriter) void { u.fmt_ext(sw) }
 
-pub fun I128.fmt_ext(i I128, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0) void {
+pub fun I128.fmt_ext(i I128, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
     let buf = unsafe sw.reserve(if width > 129 { width } else { 129 })
-    let n = try i.fmt_into(buf, base, upper, width) else { panic("did not reserve enough bytes") }
+    let n = try i.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
     sw.advance(n)
 }
 pub fun I128.fmt(i I128, sw &mut StrWriter) void { i.fmt_ext(sw) }
@@ -2353,3 +2422,247 @@ extern("llvm.fshl.i64") fun __llvm_fshl_i64(a U64, b U64, n U64) U64
 extern("llvm.fshl.i128") fun __llvm_fshl_i128(a U128, b U128, n U128) U128
 extern("cbrt") fun __cbrt_f64(x Float) Float
 extern("cbrtf") fun __cbrt_f32(x F32) F32
+
+--- The first and last rune of each range in the categories P and S of Unicode 15.0.0. ---
+let punct_ranges = [
+    [U32(0x21), 0x2F], [0x3A, 0x40], [0x5B, 0x60], [0x7B, 0x7E], [0xA1, 0xA9], [0xAB, 0xAC],
+    [0xAE, 0xB1], [0xB4, 0xB4], [0xB6, 0xB8], [0xBB, 0xBB], [0xBF, 0xBF], [0xD7, 0xD7],
+    [0xF7, 0xF7], [0x2C2, 0x2C5], [0x2D2, 0x2DF], [0x2E5, 0x2EB], [0x2ED, 0x2ED], [0x2EF, 0x2FF],
+    [0x375, 0x375], [0x37E, 0x37E], [0x384, 0x385], [0x387, 0x387], [0x3F6, 0x3F6], [0x482, 0x482],
+    [0x55A, 0x55F], [0x589, 0x58A], [0x58D, 0x58F], [0x5BE, 0x5BE], [0x5C0, 0x5C0], [0x5C3, 0x5C3],
+    [0x5C6, 0x5C6], [0x5F3, 0x5F4], [0x606, 0x60F], [0x61B, 0x61B], [0x61D, 0x61F], [0x66A, 0x66D],
+    [0x6D4, 0x6D4], [0x6DE, 0x6DE], [0x6E9, 0x6E9], [0x6FD, 0x6FE], [0x700, 0x70D], [0x7F6, 0x7F9],
+    [0x7FE, 0x7FF], [0x830, 0x83E], [0x85E, 0x85E], [0x888, 0x888], [0x964, 0x965], [0x970, 0x970],
+    [0x9F2, 0x9F3], [0x9FA, 0x9FB], [0x9FD, 0x9FD], [0xA76, 0xA76], [0xAF0, 0xAF1], [0xB70, 0xB70],
+    [0xBF3, 0xBFA], [0xC77, 0xC77], [0xC7F, 0xC7F], [0xC84, 0xC84], [0xD4F, 0xD4F], [0xD79, 0xD79],
+    [0xDF4, 0xDF4], [0xE3F, 0xE3F], [0xE4F, 0xE4F], [0xE5A, 0xE5B], [0xF01, 0xF17], [0xF1A, 0xF1F],
+    [0xF34, 0xF34], [0xF36, 0xF36], [0xF38, 0xF38], [0xF3A, 0xF3D], [0xF85, 0xF85], [0xFBE, 0xFC5],
+    [0xFC7, 0xFCC], [0xFCE, 0xFDA], [0x104A, 0x104F], [0x109E, 0x109F], [0x10FB, 0x10FB],
+    [0x1360, 0x1368], [0x1390, 0x1399], [0x1400, 0x1400], [0x166D, 0x166E], [0x169B, 0x169C],
+    [0x16EB, 0x16ED], [0x1735, 0x1736], [0x17D4, 0x17D6], [0x17D8, 0x17DB], [0x1800, 0x180A],
+    [0x1940, 0x1940], [0x1944, 0x1945], [0x19DE, 0x19FF], [0x1A1E, 0x1A1F], [0x1AA0, 0x1AA6],
+    [0x1AA8, 0x1AAD], [0x1B5A, 0x1B6A], [0x1B74, 0x1B7E], [0x1BFC, 0x1BFF], [0x1C3B, 0x1C3F],
+    [0x1C7E, 0x1C7F], [0x1CC0, 0x1CC7], [0x1CD3, 0x1CD3], [0x1FBD, 0x1FBD], [0x1FBF, 0x1FC1],
+    [0x1FCD, 0x1FCF], [0x1FDD, 0x1FDF], [0x1FED, 0x1FEF], [0x1FFD, 0x1FFE], [0x2010, 0x2027],
+    [0x2030, 0x205E], [0x207A, 0x207E], [0x208A, 0x208E], [0x20A0, 0x20C0], [0x2100, 0x2101],
+    [0x2103, 0x2106], [0x2108, 0x2109], [0x2114, 0x2114], [0x2116, 0x2118], [0x211E, 0x2123],
+    [0x2125, 0x2125], [0x2127, 0x2127], [0x2129, 0x2129], [0x212E, 0x212E], [0x213A, 0x213B],
+    [0x2140, 0x2144], [0x214A, 0x214D], [0x214F, 0x214F], [0x218A, 0x218B], [0x2190, 0x2426],
+    [0x2440, 0x244A], [0x249C, 0x24E9], [0x2500, 0x2775], [0x2794, 0x2B73], [0x2B76, 0x2B95],
+    [0x2B97, 0x2BFF], [0x2CE5, 0x2CEA], [0x2CF9, 0x2CFC], [0x2CFE, 0x2CFF], [0x2D70, 0x2D70],
+    [0x2E00, 0x2E2E], [0x2E30, 0x2E5D], [0x2E80, 0x2E99], [0x2E9B, 0x2EF3], [0x2F00, 0x2FD5],
+    [0x2FF0, 0x2FFB], [0x3001, 0x3004], [0x3008, 0x3020], [0x3030, 0x3030], [0x3036, 0x3037],
+    [0x303D, 0x303F], [0x309B, 0x309C], [0x30A0, 0x30A0], [0x30FB, 0x30FB], [0x3190, 0x3191],
+    [0x3196, 0x319F], [0x31C0, 0x31E3], [0x3200, 0x321E], [0x322A, 0x3247], [0x3250, 0x3250],
+    [0x3260, 0x327F], [0x328A, 0x32B0], [0x32C0, 0x33FF], [0x4DC0, 0x4DFF], [0xA490, 0xA4C6],
+    [0xA4FE, 0xA4FF], [0xA60D, 0xA60F], [0xA673, 0xA673], [0xA67E, 0xA67E], [0xA6F2, 0xA6F7],
+    [0xA700, 0xA716], [0xA720, 0xA721], [0xA789, 0xA78A], [0xA828, 0xA82B], [0xA836, 0xA839],
+    [0xA874, 0xA877], [0xA8CE, 0xA8CF], [0xA8F8, 0xA8FA], [0xA8FC, 0xA8FC], [0xA92E, 0xA92F],
+    [0xA95F, 0xA95F], [0xA9C1, 0xA9CD], [0xA9DE, 0xA9DF], [0xAA5C, 0xAA5F], [0xAA77, 0xAA79],
+    [0xAADE, 0xAADF], [0xAAF0, 0xAAF1], [0xAB5B, 0xAB5B], [0xAB6A, 0xAB6B], [0xABEB, 0xABEB],
+    [0xFB29, 0xFB29], [0xFBB2, 0xFBC2], [0xFD3E, 0xFD4F], [0xFDCF, 0xFDCF], [0xFDFC, 0xFDFF],
+    [0xFE10, 0xFE19], [0xFE30, 0xFE52], [0xFE54, 0xFE66], [0xFE68, 0xFE6B], [0xFF01, 0xFF0F],
+    [0xFF1A, 0xFF20], [0xFF3B, 0xFF40], [0xFF5B, 0xFF65], [0xFFE0, 0xFFE6], [0xFFE8, 0xFFEE],
+    [0xFFFC, 0xFFFD], [0x10100, 0x10102], [0x10137, 0x1013F], [0x10179, 0x10189],
+    [0x1018C, 0x1018E], [0x10190, 0x1019C], [0x101A0, 0x101A0], [0x101D0, 0x101FC],
+    [0x1039F, 0x1039F], [0x103D0, 0x103D0], [0x1056F, 0x1056F], [0x10857, 0x10857],
+    [0x10877, 0x10878], [0x1091F, 0x1091F], [0x1093F, 0x1093F], [0x10A50, 0x10A58],
+    [0x10A7F, 0x10A7F], [0x10AC8, 0x10AC8], [0x10AF0, 0x10AF6], [0x10B39, 0x10B3F],
+    [0x10B99, 0x10B9C], [0x10EAD, 0x10EAD], [0x10F55, 0x10F59], [0x10F86, 0x10F89],
+    [0x11047, 0x1104D], [0x110BB, 0x110BC], [0x110BE, 0x110C1], [0x11140, 0x11143],
+    [0x11174, 0x11175], [0x111C5, 0x111C8], [0x111CD, 0x111CD], [0x111DB, 0x111DB],
+    [0x111DD, 0x111DF], [0x11238, 0x1123D], [0x112A9, 0x112A9], [0x1144B, 0x1144F],
+    [0x1145A, 0x1145B], [0x1145D, 0x1145D], [0x114C6, 0x114C6], [0x115C1, 0x115D7],
+    [0x11641, 0x11643], [0x11660, 0x1166C], [0x116B9, 0x116B9], [0x1173C, 0x1173F],
+    [0x1183B, 0x1183B], [0x11944, 0x11946], [0x119E2, 0x119E2], [0x11A3F, 0x11A46],
+    [0x11A9A, 0x11A9C], [0x11A9E, 0x11AA2], [0x11B00, 0x11B09], [0x11C41, 0x11C45],
+    [0x11C70, 0x11C71], [0x11EF7, 0x11EF8], [0x11F43, 0x11F4F], [0x11FD5, 0x11FF1],
+    [0x11FFF, 0x11FFF], [0x12470, 0x12474], [0x12FF1, 0x12FF2], [0x16A6E, 0x16A6F],
+    [0x16AF5, 0x16AF5], [0x16B37, 0x16B3F], [0x16B44, 0x16B45], [0x16E97, 0x16E9A],
+    [0x16FE2, 0x16FE2], [0x1BC9C, 0x1BC9C], [0x1BC9F, 0x1BC9F], [0x1CF50, 0x1CFC3],
+    [0x1D000, 0x1D0F5], [0x1D100, 0x1D126], [0x1D129, 0x1D164], [0x1D16A, 0x1D16C],
+    [0x1D183, 0x1D184], [0x1D18C, 0x1D1A9], [0x1D1AE, 0x1D1EA], [0x1D200, 0x1D241],
+    [0x1D245, 0x1D245], [0x1D300, 0x1D356], [0x1D6C1, 0x1D6C1], [0x1D6DB, 0x1D6DB],
+    [0x1D6FB, 0x1D6FB], [0x1D715, 0x1D715], [0x1D735, 0x1D735], [0x1D74F, 0x1D74F],
+    [0x1D76F, 0x1D76F], [0x1D789, 0x1D789], [0x1D7A9, 0x1D7A9], [0x1D7C3, 0x1D7C3],
+    [0x1D800, 0x1D9FF], [0x1DA37, 0x1DA3A], [0x1DA6D, 0x1DA74], [0x1DA76, 0x1DA83],
+    [0x1DA85, 0x1DA8B], [0x1E14F, 0x1E14F], [0x1E2FF, 0x1E2FF], [0x1E95E, 0x1E95F],
+    [0x1ECAC, 0x1ECAC], [0x1ECB0, 0x1ECB0], [0x1ED2E, 0x1ED2E], [0x1EEF0, 0x1EEF1],
+    [0x1F000, 0x1F02B], [0x1F030, 0x1F093], [0x1F0A0, 0x1F0AE], [0x1F0B1, 0x1F0BF],
+    [0x1F0C1, 0x1F0CF], [0x1F0D1, 0x1F0F5], [0x1F10D, 0x1F1AD], [0x1F1E6, 0x1F202],
+    [0x1F210, 0x1F23B], [0x1F240, 0x1F248], [0x1F250, 0x1F251], [0x1F260, 0x1F265],
+    [0x1F300, 0x1F6D7], [0x1F6DC, 0x1F6EC], [0x1F6F0, 0x1F6FC], [0x1F700, 0x1F776],
+    [0x1F77B, 0x1F7D9], [0x1F7E0, 0x1F7EB], [0x1F7F0, 0x1F7F0], [0x1F800, 0x1F80B],
+    [0x1F810, 0x1F847], [0x1F850, 0x1F859], [0x1F860, 0x1F887], [0x1F890, 0x1F8AD],
+    [0x1F8B0, 0x1F8B1], [0x1F900, 0x1FA53], [0x1FA60, 0x1FA6D], [0x1FA70, 0x1FA7C],
+    [0x1FA80, 0x1FA88], [0x1FA90, 0x1FABD], [0x1FABF, 0x1FAC5], [0x1FACE, 0x1FADB],
+    [0x1FAE0, 0x1FAE8], [0x1FAF0, 0x1FAF8], [0x1FB00, 0x1FB92], [0x1FB94, 0x1FBCA],
+]
+
+--- Every `step`th rune from `start` to `end` folds to the rune `delta` after it. ---
+struct CaseFoldRange {
+    start U32
+    end U32
+    step U32
+    delta Int
+}
+
+--- The case foldings of Unicode 15.0.0 to a single rune. ---
+let case_fold_ranges = [
+    CaseFoldRange(0xB5, 0xB5, 1, 775), CaseFoldRange(0xC0, 0xD6, 1, 32),
+    CaseFoldRange(0xD8, 0xDE, 1, 32), CaseFoldRange(0x100, 0x12E, 2, 1),
+    CaseFoldRange(0x132, 0x136, 2, 1), CaseFoldRange(0x139, 0x147, 2, 1),
+    CaseFoldRange(0x14A, 0x176, 2, 1), CaseFoldRange(0x178, 0x178, 1, -121),
+    CaseFoldRange(0x179, 0x17D, 2, 1), CaseFoldRange(0x17F, 0x17F, 1, -268),
+    CaseFoldRange(0x181, 0x181, 1, 210), CaseFoldRange(0x182, 0x184, 2, 1),
+    CaseFoldRange(0x186, 0x186, 1, 206), CaseFoldRange(0x187, 0x187, 1, 1),
+    CaseFoldRange(0x189, 0x18A, 1, 205), CaseFoldRange(0x18B, 0x18B, 1, 1),
+    CaseFoldRange(0x18E, 0x18E, 1, 79), CaseFoldRange(0x18F, 0x18F, 1, 202),
+    CaseFoldRange(0x190, 0x190, 1, 203), CaseFoldRange(0x191, 0x191, 1, 1),
+    CaseFoldRange(0x193, 0x193, 1, 205), CaseFoldRange(0x194, 0x194, 1, 207),
+    CaseFoldRange(0x196, 0x196, 1, 211), CaseFoldRange(0x197, 0x197, 1, 209),
+    CaseFoldRange(0x198, 0x198, 1, 1), CaseFoldRange(0x19C, 0x19C, 1, 211),
+    CaseFoldRange(0x19D, 0x19D, 1, 213), CaseFoldRange(0x19F, 0x19F, 1, 214),
+    CaseFoldRange(0x1A0, 0x1A4, 2, 1), CaseFoldRange(0x1A6, 0x1A6, 1, 218),
+    CaseFoldRange(0x1A7, 0x1A7, 1, 1), CaseFoldRange(0x1A9, 0x1A9, 1, 218),
+    CaseFoldRange(0x1AC, 0x1AC, 1, 1), CaseFoldRange(0x1AE, 0x1AE, 1, 218),
+    CaseFoldRange(0x1AF, 0x1AF, 1, 1), CaseFoldRange(0x1B1, 0x1B2, 1, 217),
+    CaseFoldRange(0x1B3, 0x1B5, 2, 1), CaseFoldRange(0x1B7, 0x1B7, 1, 219),
+    CaseFoldRange(0x1B8, 0x1B8, 1, 1), CaseFoldRange(0x1BC, 0x1BC, 1, 1),
+    CaseFoldRange(0x1C4, 0x1C4, 1, 2), CaseFoldRange(0x1C5, 0x1C5, 1, 1),
+    CaseFoldRange(0x1C7, 0x1C7, 1, 2), CaseFoldRange(0x1C8, 0x1C8, 1, 1),
+    CaseFoldRange(0x1CA, 0x1CA, 1, 2), CaseFoldRange(0x1CB, 0x1DB, 2, 1),
+    CaseFoldRange(0x1DE, 0x1EE, 2, 1), CaseFoldRange(0x1F1, 0x1F1, 1, 2),
+    CaseFoldRange(0x1F2, 0x1F4, 2, 1), CaseFoldRange(0x1F6, 0x1F6, 1, -97),
+    CaseFoldRange(0x1F7, 0x1F7, 1, -56), CaseFoldRange(0x1F8, 0x21E, 2, 1),
+    CaseFoldRange(0x220, 0x220, 1, -130), CaseFoldRange(0x222, 0x232, 2, 1),
+    CaseFoldRange(0x23A, 0x23A, 1, 10795), CaseFoldRange(0x23B, 0x23B, 1, 1),
+    CaseFoldRange(0x23D, 0x23D, 1, -163), CaseFoldRange(0x23E, 0x23E, 1, 10792),
+    CaseFoldRange(0x241, 0x241, 1, 1), CaseFoldRange(0x243, 0x243, 1, -195),
+    CaseFoldRange(0x244, 0x244, 1, 69), CaseFoldRange(0x245, 0x245, 1, 71),
+    CaseFoldRange(0x246, 0x24E, 2, 1), CaseFoldRange(0x345, 0x345, 1, 116),
+    CaseFoldRange(0x370, 0x372, 2, 1), CaseFoldRange(0x376, 0x376, 1, 1),
+    CaseFoldRange(0x37F, 0x37F, 1, 116), CaseFoldRange(0x386, 0x386, 1, 38),
+    CaseFoldRange(0x388, 0x38A, 1, 37), CaseFoldRange(0x38C, 0x38C, 1, 64),
+    CaseFoldRange(0x38E, 0x38F, 1, 63), CaseFoldRange(0x391, 0x3A1, 1, 32),
+    CaseFoldRange(0x3A3, 0x3AB, 1, 32), CaseFoldRange(0x3C2, 0x3C2, 1, 1),
+    CaseFoldRange(0x3CF, 0x3CF, 1, 8), CaseFoldRange(0x3D0, 0x3D0, 1, -30),
+    CaseFoldRange(0x3D1, 0x3D1, 1, -25), CaseFoldRange(0x3D5, 0x3D5, 1, -15),
+    CaseFoldRange(0x3D6, 0x3D6, 1, -22), CaseFoldRange(0x3D8, 0x3EE, 2, 1),
+    CaseFoldRange(0x3F0, 0x3F0, 1, -54), CaseFoldRange(0x3F1, 0x3F1, 1, -48),
+    CaseFoldRange(0x3F4, 0x3F4, 1, -60), CaseFoldRange(0x3F5, 0x3F5, 1, -64),
+    CaseFoldRange(0x3F7, 0x3F7, 1, 1), CaseFoldRange(0x3F9, 0x3F9, 1, -7),
+    CaseFoldRange(0x3FA, 0x3FA, 1, 1), CaseFoldRange(0x3FD, 0x3FF, 1, -130),
+    CaseFoldRange(0x400, 0x40F, 1, 80), CaseFoldRange(0x410, 0x42F, 1, 32),
+    CaseFoldRange(0x460, 0x480, 2, 1), CaseFoldRange(0x48A, 0x4BE, 2, 1),
+    CaseFoldRange(0x4C0, 0x4C0, 1, 15), CaseFoldRange(0x4C1, 0x4CD, 2, 1),
+    CaseFoldRange(0x4D0, 0x52E, 2, 1), CaseFoldRange(0x531, 0x556, 1, 48),
+    CaseFoldRange(0x10A0, 0x10C5, 1, 7264), CaseFoldRange(0x10C7, 0x10C7, 1, 7264),
+    CaseFoldRange(0x10CD, 0x10CD, 1, 7264), CaseFoldRange(0x13F8, 0x13FD, 1, -8),
+    CaseFoldRange(0x1C80, 0x1C80, 1, -6222), CaseFoldRange(0x1C81, 0x1C81, 1, -6221),
+    CaseFoldRange(0x1C82, 0x1C82, 1, -6212), CaseFoldRange(0x1C83, 0x1C84, 1, -6210),
+    CaseFoldRange(0x1C85, 0x1C85, 1, -6211), CaseFoldRange(0x1C86, 0x1C86, 1, -6204),
+    CaseFoldRange(0x1C87, 0x1C87, 1, -6180), CaseFoldRange(0x1C88, 0x1C88, 1, 35267),
+    CaseFoldRange(0x1C90, 0x1CBA, 1, -3008), CaseFoldRange(0x1CBD, 0x1CBF, 1, -3008),
+    CaseFoldRange(0x1E00, 0x1E94, 2, 1), CaseFoldRange(0x1E9B, 0x1E9B, 1, -58),
+    CaseFoldRange(0x1EA0, 0x1EFE, 2, 1), CaseFoldRange(0x1F08, 0x1F0F, 1, -8),
+    CaseFoldRange(0x1F18, 0x1F1D, 1, -8), CaseFoldRange(0x1F28, 0x1F2F, 1, -8),
+    CaseFoldRange(0x1F38, 0x1F3F, 1, -8), CaseFoldRange(0x1F48, 0x1F4D, 1, -8),
+    CaseFoldRange(0x1F59, 0x1F5F, 2, -8), CaseFoldRange(0x1F68, 0x1F6F, 1, -8),
+    CaseFoldRange(0x1FB8, 0x1FB9, 1, -8), CaseFoldRange(0x1FBA, 0x1FBB, 1, -74),
+    CaseFoldRange(0x1FBE, 0x1FBE, 1, -7173), CaseFoldRange(0x1FC8, 0x1FCB, 1, -86),
+    CaseFoldRange(0x1FD8, 0x1FD9, 1, -8), CaseFoldRange(0x1FDA, 0x1FDB, 1, -100),
+    CaseFoldRange(0x1FE8, 0x1FE9, 1, -8), CaseFoldRange(0x1FEA, 0x1FEB, 1, -112),
+    CaseFoldRange(0x1FEC, 0x1FEC, 1, -7), CaseFoldRange(0x1FF8, 0x1FF9, 1, -128),
+    CaseFoldRange(0x1FFA, 0x1FFB, 1, -126), CaseFoldRange(0x2126, 0x2126, 1, -7517),
+    CaseFoldRange(0x212A, 0x212A, 1, -8383), CaseFoldRange(0x212B, 0x212B, 1, -8262),
+    CaseFoldRange(0x2132, 0x2132, 1, 28), CaseFoldRange(0x2160, 0x216F, 1, 16),
+    CaseFoldRange(0x2183, 0x2183, 1, 1), CaseFoldRange(0x24B6, 0x24CF, 1, 26),
+    CaseFoldRange(0x2C00, 0x2C2F, 1, 48), CaseFoldRange(0x2C60, 0x2C60, 1, 1),
+    CaseFoldRange(0x2C62, 0x2C62, 1, -10743), CaseFoldRange(0x2C63, 0x2C63, 1, -3814),
+    CaseFoldRange(0x2C64, 0x2C64, 1, -10727), CaseFoldRange(0x2C67, 0x2C6B, 2, 1),
+    CaseFoldRange(0x2C6D, 0x2C6D, 1, -10780), CaseFoldRange(0x2C6E, 0x2C6E, 1, -10749),
+    CaseFoldRange(0x2C6F, 0x2C6F, 1, -10783), CaseFoldRange(0x2C70, 0x2C70, 1, -10782),
+    CaseFoldRange(0x2C72, 0x2C72, 1, 1), CaseFoldRange(0x2C75, 0x2C75, 1, 1),
+    CaseFoldRange(0x2C7E, 0x2C7F, 1, -10815), CaseFoldRange(0x2C80, 0x2CE2, 2, 1),
+    CaseFoldRange(0x2CEB, 0x2CED, 2, 1), CaseFoldRange(0x2CF2, 0x2CF2, 1, 1),
+    CaseFoldRange(0xA640, 0xA66C, 2, 1), CaseFoldRange(0xA680, 0xA69A, 2, 1),
+    CaseFoldRange(0xA722, 0xA72E, 2, 1), CaseFoldRange(0xA732, 0xA76E, 2, 1),
+    CaseFoldRange(0xA779, 0xA77B, 2, 1), CaseFoldRange(0xA77D, 0xA77D, 1, -35332),
+    CaseFoldRange(0xA77E, 0xA786, 2, 1), CaseFoldRange(0xA78B, 0xA78B, 1, 1),
+    CaseFoldRange(0xA78D, 0xA78D, 1, -42280), CaseFoldRange(0xA790, 0xA792, 2, 1),
+    CaseFoldRange(0xA796, 0xA7A8, 2, 1), CaseFoldRange(0xA7AA, 0xA7AA, 1, -42308),
+    CaseFoldRange(0xA7AB, 0xA7AB, 1, -42319), CaseFoldRange(0xA7AC, 0xA7AC, 1, -42315),
+    CaseFoldRange(0xA7AD, 0xA7AD, 1, -42305), CaseFoldRange(0xA7AE, 0xA7AE, 1, -42308),
+    CaseFoldRange(0xA7B0, 0xA7B0, 1, -42258), CaseFoldRange(0xA7B1, 0xA7B1, 1, -42282),
+    CaseFoldRange(0xA7B2, 0xA7B2, 1, -42261), CaseFoldRange(0xA7B3, 0xA7B3, 1, 928),
+    CaseFoldRange(0xA7B4, 0xA7C2, 2, 1), CaseFoldRange(0xA7C4, 0xA7C4, 1, -48),
+    CaseFoldRange(0xA7C5, 0xA7C5, 1, -42307), CaseFoldRange(0xA7C6, 0xA7C6, 1, -35384),
+    CaseFoldRange(0xA7C7, 0xA7C9, 2, 1), CaseFoldRange(0xA7D0, 0xA7D0, 1, 1),
+    CaseFoldRange(0xA7D6, 0xA7D8, 2, 1), CaseFoldRange(0xA7F5, 0xA7F5, 1, 1),
+    CaseFoldRange(0xAB70, 0xABBF, 1, -38864), CaseFoldRange(0xFF21, 0xFF3A, 1, 32),
+    CaseFoldRange(0x10400, 0x10427, 1, 40), CaseFoldRange(0x104B0, 0x104D3, 1, 40),
+    CaseFoldRange(0x10570, 0x1057A, 1, 39), CaseFoldRange(0x1057C, 0x1058A, 1, 39),
+    CaseFoldRange(0x1058C, 0x10592, 1, 39), CaseFoldRange(0x10594, 0x10595, 1, 39),
+    CaseFoldRange(0x10C80, 0x10CB2, 1, 64), CaseFoldRange(0x118A0, 0x118BF, 1, 32),
+    CaseFoldRange(0x16E40, 0x16E5F, 1, 32), CaseFoldRange(0x1E900, 0x1E921, 1, 34),
+]
+
+struct CaseFoldStr {
+    code U32
+    folded Str
+}
+
+--- The case foldings of Unicode 15.0.0 to more than one rune. ---
+let case_fold_strs = [
+    CaseFoldStr(0xDF, "ss"), CaseFoldStr(0x130, "i\u{307}"), CaseFoldStr(0x149, "\u{2BC}n"),
+    CaseFoldStr(0x1F0, "j\u{30C}"), CaseFoldStr(0x390, "\u{3B9}\u{308}\u{301}"),
+    CaseFoldStr(0x3B0, "\u{3C5}\u{308}\u{301}"), CaseFoldStr(0x587, "\u{565}\u{582}"),
+    CaseFoldStr(0x1E96, "h\u{331}"), CaseFoldStr(0x1E97, "t\u{308}"),
+    CaseFoldStr(0x1E98, "w\u{30A}"), CaseFoldStr(0x1E99, "y\u{30A}"),
+    CaseFoldStr(0x1E9A, "a\u{2BE}"), CaseFoldStr(0x1E9E, "ss"),
+    CaseFoldStr(0x1F50, "\u{3C5}\u{313}"), CaseFoldStr(0x1F52, "\u{3C5}\u{313}\u{300}"),
+    CaseFoldStr(0x1F54, "\u{3C5}\u{313}\u{301}"), CaseFoldStr(0x1F56, "\u{3C5}\u{313}\u{342}"),
+    CaseFoldStr(0x1F80, "\u{1F00}\u{3B9}"), CaseFoldStr(0x1F81, "\u{1F01}\u{3B9}"),
+    CaseFoldStr(0x1F82, "\u{1F02}\u{3B9}"), CaseFoldStr(0x1F83, "\u{1F03}\u{3B9}"),
+    CaseFoldStr(0x1F84, "\u{1F04}\u{3B9}"), CaseFoldStr(0x1F85, "\u{1F05}\u{3B9}"),
+    CaseFoldStr(0x1F86, "\u{1F06}\u{3B9}"), CaseFoldStr(0x1F87, "\u{1F07}\u{3B9}"),
+    CaseFoldStr(0x1F88, "\u{1F00}\u{3B9}"), CaseFoldStr(0x1F89, "\u{1F01}\u{3B9}"),
+    CaseFoldStr(0x1F8A, "\u{1F02}\u{3B9}"), CaseFoldStr(0x1F8B, "\u{1F03}\u{3B9}"),
+    CaseFoldStr(0x1F8C, "\u{1F04}\u{3B9}"), CaseFoldStr(0x1F8D, "\u{1F05}\u{3B9}"),
+    CaseFoldStr(0x1F8E, "\u{1F06}\u{3B9}"), CaseFoldStr(0x1F8F, "\u{1F07}\u{3B9}"),
+    CaseFoldStr(0x1F90, "\u{1F20}\u{3B9}"), CaseFoldStr(0x1F91, "\u{1F21}\u{3B9}"),
+    CaseFoldStr(0x1F92, "\u{1F22}\u{3B9}"), CaseFoldStr(0x1F93, "\u{1F23}\u{3B9}"),
+    CaseFoldStr(0x1F94, "\u{1F24}\u{3B9}"), CaseFoldStr(0x1F95, "\u{1F25}\u{3B9}"),
+    CaseFoldStr(0x1F96, "\u{1F26}\u{3B9}"), CaseFoldStr(0x1F97, "\u{1F27}\u{3B9}"),
+    CaseFoldStr(0x1F98, "\u{1F20}\u{3B9}"), CaseFoldStr(0x1F99, "\u{1F21}\u{3B9}"),
+    CaseFoldStr(0x1F9A, "\u{1F22}\u{3B9}"), CaseFoldStr(0x1F9B, "\u{1F23}\u{3B9}"),
+    CaseFoldStr(0x1F9C, "\u{1F24}\u{3B9}"), CaseFoldStr(0x1F9D, "\u{1F25}\u{3B9}"),
+    CaseFoldStr(0x1F9E, "\u{1F26}\u{3B9}"), CaseFoldStr(0x1F9F, "\u{1F27}\u{3B9}"),
+    CaseFoldStr(0x1FA0, "\u{1F60}\u{3B9}"), CaseFoldStr(0x1FA1, "\u{1F61}\u{3B9}"),
+    CaseFoldStr(0x1FA2, "\u{1F62}\u{3B9}"), CaseFoldStr(0x1FA3, "\u{1F63}\u{3B9}"),
+    CaseFoldStr(0x1FA4, "\u{1F64}\u{3B9}"), CaseFoldStr(0x1FA5, "\u{1F65}\u{3B9}"),
+    CaseFoldStr(0x1FA6, "\u{1F66}\u{3B9}"), CaseFoldStr(0x1FA7, "\u{1F67}\u{3B9}"),
+    CaseFoldStr(0x1FA8, "\u{1F60}\u{3B9}"), CaseFoldStr(0x1FA9, "\u{1F61}\u{3B9}"),
+    CaseFoldStr(0x1FAA, "\u{1F62}\u{3B9}"), CaseFoldStr(0x1FAB, "\u{1F63}\u{3B9}"),
+    CaseFoldStr(0x1FAC, "\u{1F64}\u{3B9}"), CaseFoldStr(0x1FAD, "\u{1F65}\u{3B9}"),
+    CaseFoldStr(0x1FAE, "\u{1F66}\u{3B9}"), CaseFoldStr(0x1FAF, "\u{1F67}\u{3B9}"),
+    CaseFoldStr(0x1FB2, "\u{1F70}\u{3B9}"), CaseFoldStr(0x1FB3, "\u{3B1}\u{3B9}"),
+    CaseFoldStr(0x1FB4, "\u{3AC}\u{3B9}"), CaseFoldStr(0x1FB6, "\u{3B1}\u{342}"),
+    CaseFoldStr(0x1FB7, "\u{3B1}\u{342}\u{3B9}"), CaseFoldStr(0x1FBC, "\u{3B1}\u{3B9}"),
+    CaseFoldStr(0x1FC2, "\u{1F74}\u{3B9}"), CaseFoldStr(0x1FC3, "\u{3B7}\u{3B9}"),
+    CaseFoldStr(0x1FC4, "\u{3AE}\u{3B9}"), CaseFoldStr(0x1FC6, "\u{3B7}\u{342}"),
+    CaseFoldStr(0x1FC7, "\u{3B7}\u{342}\u{3B9}"), CaseFoldStr(0x1FCC, "\u{3B7}\u{3B9}"),
+    CaseFoldStr(0x1FD2, "\u{3B9}\u{308}\u{300}"), CaseFoldStr(0x1FD3, "\u{3B9}\u{308}\u{301}"),
+    CaseFoldStr(0x1FD6, "\u{3B9}\u{342}"), CaseFoldStr(0x1FD7, "\u{3B9}\u{308}\u{342}"),
+    CaseFoldStr(0x1FE2, "\u{3C5}\u{308}\u{300}"), CaseFoldStr(0x1FE3, "\u{3C5}\u{308}\u{301}"),
+    CaseFoldStr(0x1FE4, "\u{3C1}\u{313}"), CaseFoldStr(0x1FE6, "\u{3C5}\u{342}"),
+    CaseFoldStr(0x1FE7, "\u{3C5}\u{308}\u{342}"), CaseFoldStr(0x1FF2, "\u{1F7C}\u{3B9}"),
+    CaseFoldStr(0x1FF3, "\u{3C9}\u{3B9}"), CaseFoldStr(0x1FF4, "\u{3CE}\u{3B9}"),
+    CaseFoldStr(0x1FF6, "\u{3C9}\u{342}"), CaseFoldStr(0x1FF7, "\u{3C9}\u{342}\u{3B9}"),
+    CaseFoldStr(0x1FFC, "\u{3C9}\u{3B9}"), CaseFoldStr(0xFB00, "ff"), CaseFoldStr(0xFB01, "fi"),
+    CaseFoldStr(0xFB02, "fl"), CaseFoldStr(0xFB03, "ffi"), CaseFoldStr(0xFB04, "ffl"),
+    CaseFoldStr(0xFB05, "st"), CaseFoldStr(0xFB06, "st"), CaseFoldStr(0xFB13, "\u{574}\u{576}"),
+    CaseFoldStr(0xFB14, "\u{574}\u{565}"), CaseFoldStr(0xFB15, "\u{574}\u{56B}"),
+    CaseFoldStr(0xFB16, "\u{57E}\u{576}"), CaseFoldStr(0xFB17, "\u{574}\u{56D}"),
+]

@@ -1,0 +1,2138 @@
+--- # Markdown
+
+    Parse GitHub Flavored Markdown into a `Document` with `parse()`. Format the document to get
+    HTML, like `f"{doc}"`.
+
+    This deviates from the standard:
+
+    - Only `#` makes a heading. A line of `=` or `-` right below a text does not. It is text as
+      well, or a thematic break if it has three or more `-`.
+    - A text is read only once. What starts like a tag, like a url in `<` and `>`, like the `(/url)`
+      of a link or like a bare link, and then is none, is plain text as a whole. Nothing in it is
+      looked at again, so `[a](*b* c)` has no emphasis.
+    - A backtick always belongs to a code span. A tag, a url and the title of a link cannot have
+      one in them, and a bare link ends before it. ---
+use std.cmp
+use std.html
+use std.pattern
+use std.list.List
+use std.map.Map
+use std.scanner.Scanner
+
+pub struct Document {
+    pub source Str
+    pub blocks []Block
+}
+
+pub struct Span {
+    pub start Int
+    pub end Int
+}
+
+pub struct Text {
+    pub span Span
+    pub text Str
+}
+
+pub struct Code {
+    pub span Span
+    pub text Text
+}
+
+pub struct Emph {
+    pub span Span
+    pub content []Inline
+}
+
+pub struct Strong {
+    pub span Span
+    pub content []Inline
+}
+
+pub struct Link {
+    pub span Span
+    pub url Text
+    pub title ?Text
+    pub content []Inline
+}
+
+pub struct Image {
+    pub span Span
+    pub url Text
+    pub title ?Text
+    pub alt []Inline
+}
+
+pub struct Strike {
+    pub span Span
+    pub content []Inline
+}
+
+pub struct LineBreak { pub span Span }
+
+pub struct SoftBreak { pub span Span }
+
+pub struct HTML {
+    pub span Span
+    pub text Str
+}
+
+pub union Inline = Text | Code | Emph | Strong | Strike | Link | Image | LineBreak | SoftBreak | HTML
+
+pub fun Inline.span(i Inline) Span {
+    match i {
+        case Text n: n.span
+        case Code n: n.span
+        case Emph n: n.span
+        case Strong n: n.span
+        case Strike n: n.span
+        case Link n: n.span
+        case Image n: n.span
+        case LineBreak n: n.span
+        case SoftBreak n: n.span
+        case HTML n: n.span
+    }
+}
+
+pub struct Heading {
+    pub span Span
+    pub level Int
+    pub content []Inline
+}
+
+pub struct Paragraph {
+    pub span Span
+    pub content []Inline
+}
+
+pub struct CodeBlock {
+    pub span Span
+    pub info ?Text
+    pub text Text
+}
+
+pub struct Quote {
+    pub span Span
+    pub blocks []Block
+}
+
+pub struct ListItem {
+    pub span Span
+    pub checked ?Bool
+    pub blocks []Block
+}
+
+pub struct ItemList {
+    pub span Span
+    pub start ?Int
+    pub tight Bool
+    pub items []ListItem
+}
+
+pub enum Align U8 = | none = 0 | left = 1 | center = 2 | right = 3
+
+pub struct Cell {
+    pub span Span
+    pub content []Inline
+}
+
+pub struct Table {
+    pub span Span
+    pub align []Align
+    pub header []Cell
+    pub rows [][]Cell
+}
+
+pub struct Rule { pub span Span }
+
+pub union Block = Heading | Paragraph | CodeBlock | Quote | ItemList | Table | Rule | HTML
+
+pub fun Block.span(b Block) Span {
+    match b {
+        case Heading n: n.span
+        case Paragraph n: n.span
+        case CodeBlock n: n.span
+        case Quote n: n.span
+        case ItemList n: n.span
+        case Table n: n.span
+        case Rule n: n.span
+        case HTML n: n.span
+    }
+}
+
+--- This says what is written of the HTML in the source, see `Document.fmt_ext()`. ---
+pub enum HTMLOutput U8 =
+    --- Write all HTML as it is in the source, and every url.
+
+        Do not use this for a source that you do not trust. ---
+    | all = 1
+    --- Leave out all HTML and every dangerous url. ---
+    | none = 2
+    --- Leave out the same as `none`, but keep a `<br>`. ---
+    | br_only = 3
+
+--- Write the document as HTML.
+
+    Every block ends with a newline.
+
+    `html` says what is written of the HTML in the source. The first column is the source:
+
+        Source              all                 br_only     none
+        a <b>c</b> d        a <b>c</b> d        a c d       a c d
+        a<br>b              a<br>b              a<br />b    ab
+        a<br class="c">b    a<br class="c">b    ab          ab
+
+    `br_only` is the default, because a `<br>` is the only way to break a line in a table cell.
+
+    `br_only` and `none` also write an empty url for a link or an image whose url starts with
+    `javascript:`, `vbscript:`, `file:` or `data:`. So `[a](javascript:b)` gives
+    `<a href="">a</a>`.
+
+    A `data:` url is kept only for a PNG, GIF, JPEG or WebP image, and only if a `;` follows the
+    type. The first column is the url:
+
+        Url                              br_only and none
+        data:image/png;base64,iVBOR      kept
+        data:image/png,b                 empty
+        data:image/png+xml,b             empty
+        data:image/svg+xml;base64,PHN    empty
+        data:text/html,b                 empty
+
+    An SVG image in a `data:` url is not kept, because it can hold a script.
+
+    Do not use `all` for a source that you do not trust. It can run scripts on the web page that
+    shows the document.
+
+    `br_only` and `none` can lose text. Markdown reads these three lines as one block of HTML, and
+    the whole block is left out:
+
+        <div>
+        a
+        </div>
+
+    The same happens here. With an empty line below the `<br>`, the `a` is written.
+
+        <br>
+        a
+
+    With `spans` the elements get an attribute like `span="0..7"`. A `Text` that is a field of a
+    node has its own attribute, like `url-span` for the url of a link. Other text and HTML
+    have no element, so their spans are not shown.
+
+    The HTML can be much longer than the source. This source defines a url once and uses it three
+    times, so the url is written three times:
+
+        [a]: https://example.com/a/long/url
+
+        [a] [a] [a]
+
+    A source with one long url and very many `[a]` gives HTML that is many times as long. For
+    example 40 KB of source can give 80 MB of HTML. The title of a definition is written again
+    in the same way, and an image does the same as a link.
+
+    Quotes and list items are written by recursion, and `parse()` nests them at most 100 levels
+    deep. Everything else is written in loops, also emphasis that is nested very deep. ---
+pub fun Document.fmt_ext(d Document, sw &mut StrWriter, spans Bool = false, html HTMLOutput = HTMLOutput.br_only) void {
+    let @local = Arena()
+    let levels = List<Level>.new(8, @local)
+    let w = HTMLWriter(sw, sw.len, spans, html, levels)
+    w.write_blocks(d.blocks, false)
+}
+
+--- Write the document as safe HTML, see `Document.fmt_ext()`. ---
+pub fun Document.fmt(d Document, sw &mut StrWriter) void { d.fmt_ext(sw) }
+
+struct HTMLWriter {
+    sw &mut StrWriter
+    --- This is the length of `sw` before the document. ---
+    start Int
+    spans Bool
+    html HTMLOutput
+    --- These are the elements that are open while the inlines of a text are written. ---
+    levels &mut List<Level>
+}
+
+--- The inlines of an element that are not written yet. ---
+struct Level {
+    inlines []Inline
+    --- This is written after the last of the inlines. ---
+    end Str
+}
+
+--- Write blocks one after the other.
+
+    `tight` is true for the blocks of an item in a tight list. Their paragraphs are written
+    without `<p>`. ---
+fun HTMLWriter.write_blocks(w &HTMLWriter, blocks []Block, tight Bool) void {
+    for block in blocks {
+        match block {
+            case Paragraph n if tight: w.write_inlines(n.content)
+            case Paragraph n:
+                w.write_break()
+                w.write_tag("p", n.span)
+                w.sw.write(">")
+                w.write_inlines(n.content)
+                w.sw.write("</p>\n")
+            case Heading n:
+                w.write_break()
+                w.write_tag(f"h{n.level}", n.span)
+                w.sw.write(">")
+                w.write_inlines(n.content)
+                w.sw.write(f"</h{n.level}>\n")
+            case CodeBlock n:
+                w.write_break()
+                w.write_tag("pre", n.span)
+                w.sw.write("><code")
+                match n.info {
+                    case Text info:
+                        w.sw.write(" class=\"language-")
+                        w.write_escaped(info.text.lsplit(pattern.rune_pred(Rune.is_whitespace)).next().or_default(""))
+                        w.sw.write("\"")
+                        w.write_span("info-span", info.span)
+                    case None: {}
+                }
+                w.write_span("text-span", n.text.span)
+                w.sw.write(">")
+                w.write_escaped(n.text.text)
+                w.sw.write("</code></pre>\n")
+            case Quote n:
+                w.write_break()
+                w.write_tag("blockquote", n.span)
+                w.sw.write(">\n")
+                w.write_blocks(n.blocks, false)
+                w.sw.write("</blockquote>\n")
+            case ItemList n:
+                let name = if n.start.is_none() { "ul" } else { "ol" }
+                w.write_break()
+                w.write_tag(name, n.span)
+                match n.start {
+                    case Int start if start != 1: w.sw.write(f#" start="#{start}""#)
+                    else: {}
+                }
+                w.sw.write(">\n")
+                for item in n.items {
+                    w.write_tag("li", item.span)
+                    w.sw.write(">")
+                    match item.checked {
+                        case Bool checked:
+                            w.sw.write(if checked { "<input checked=\"\"" } else { "<input" })
+                            w.sw.write(" disabled=\"\" type=\"checkbox\"> ")
+                        case None: {}
+                    }
+                    w.write_blocks(item.blocks, n.tight)
+                    w.sw.write("</li>\n")
+                }
+                w.sw.write(f"</{name}>\n")
+            case Table n:
+                w.write_break()
+                w.write_tag("table", n.span)
+                w.sw.write(">\n<thead>\n")
+                w.write_row("th", n.header, n.align)
+                w.sw.write("</thead>\n")
+                if n.rows.len > 0 {
+                    w.sw.write("<tbody>\n")
+                    for row in n.rows {
+                        w.write_row("td", row, n.align)
+                    }
+                    w.sw.write("</tbody>\n")
+                }
+                w.sw.write("</table>\n")
+            case Rule n:
+                w.write_break()
+                w.write_tag("hr", n.span)
+                w.sw.write(" />\n")
+            case HTML n:
+                w.write_break()
+                match w.html {
+                    case HTMLOutput.all:
+                        w.sw.write(n.text)
+                        w.write_break()
+                    case HTMLOutput.br_only if is_br(n.text.trim()): w.sw.write("<br />\n")
+                    else: {}
+                }
+        }
+    }
+}
+
+fun HTMLWriter.write_row(w &HTMLWriter, name Str, cells []Cell, align []Align) void {
+    w.sw.write("<tr>\n")
+    for cell, i in cells {
+        w.write_tag(name, cell.span)
+        match align[i] {
+            case Align.none: {}
+            case Align.left: w.sw.write(" align=\"left\"")
+            case Align.center: w.sw.write(" align=\"center\"")
+            case Align.right: w.sw.write(" align=\"right\"")
+        }
+        w.sw.write(">")
+        w.write_inlines(cell.content)
+        w.sw.write(f"</{name}>\n")
+    }
+    w.sw.write("</tr>\n")
+}
+
+--- Write the inlines of a text.
+
+    The open elements are in a list. Emphasis can be nested as deep as a text is long, so recursion
+    would overflow the stack. ---
+fun HTMLWriter.write_inlines(w &HTMLWriter, inlines []Inline) void {
+    w.levels.push(Level(inlines, ""))
+    for w.levels.len > 0 {
+        let top = w.levels.len - 1
+        let level = w.levels.get(top)
+        if level.inlines.len == 0 {
+            w.sw.write(level.end)
+            _ = w.levels.pop()
+            continue
+        }
+        w.levels.set(top, Level(level.inlines[1..], level.end))
+        match level.inlines[0] {
+            case Text n: w.write_escaped(n.text)
+            case HTML n:
+                match w.html {
+                    case HTMLOutput.all: w.sw.write(n.text)
+                    case HTMLOutput.br_only if is_br(n.text): w.sw.write("<br />")
+                    else: {}
+                }
+            case Code n:
+                w.write_tag("code", n.span)
+                w.write_span("text-span", n.text.span)
+                w.sw.write(">")
+                w.write_escaped(n.text.text)
+                w.sw.write("</code>")
+            case Emph n:
+                w.write_tag("em", n.span)
+                w.sw.write(">")
+                w.levels.push(Level(n.content, "</em>"))
+            case Strong n:
+                w.write_tag("strong", n.span)
+                w.sw.write(">")
+                w.levels.push(Level(n.content, "</strong>"))
+            case Strike n:
+                w.write_tag("del", n.span)
+                w.sw.write(">")
+                w.levels.push(Level(n.content, "</del>"))
+            case Link n:
+                w.write_tag("a", n.span)
+                w.sw.write(" href=\"")
+                w.write_url(n.url.text)
+                w.sw.write("\"")
+                w.write_span("url-span", n.url.span)
+                w.write_title(n.title)
+                w.sw.write(">")
+                w.levels.push(Level(n.content, "</a>"))
+            case Image n:
+                w.write_tag("img", n.span)
+                w.sw.write(" src=\"")
+                w.write_url(n.url.text)
+                w.sw.write("\"")
+                w.write_span("url-span", n.url.span)
+                w.sw.write(" alt=\"")
+                w.write_plain(n.alt)
+                w.sw.write("\"")
+                w.write_title(n.title)
+                w.sw.write(" />")
+            case LineBreak n:
+                w.write_tag("br", n.span)
+                w.sw.write(" />\n")
+            case SoftBreak: w.sw.write("\n")
+        }
+    }
+}
+
+--- Write only the text of the inlines, because an `alt` attribute cannot hold elements. ---
+fun HTMLWriter.write_plain(w &HTMLWriter, inlines []Inline) void {
+    -- The levels below this one belong to the text that the image is in.
+    let bottom = w.levels.len
+    w.levels.push(Level(inlines, ""))
+    for w.levels.len > bottom {
+        let top = w.levels.len - 1
+        let level = w.levels.get(top)
+        if level.inlines.len == 0 {
+            _ = w.levels.pop()
+            continue
+        }
+        w.levels.set(top, Level(level.inlines[1..], ""))
+        match level.inlines[0] {
+            case Text n: w.write_escaped(n.text)
+            case Code n: w.write_escaped(n.text.text)
+            case HTML: {}
+            case Emph n: w.levels.push(Level(n.content, ""))
+            case Strong n: w.levels.push(Level(n.content, ""))
+            case Strike n: w.levels.push(Level(n.content, ""))
+            case Link n: w.levels.push(Level(n.content, ""))
+            case Image n: w.levels.push(Level(n.alt, ""))
+            case LineBreak or SoftBreak: w.sw.write(" ")
+        }
+    }
+}
+
+--- Start a new line, unless this is the start of one. ---
+fun HTMLWriter.write_break(w &HTMLWriter) void {
+    let written = w.sw.as_str().as_bytes()[w.start..]
+    if written.len > 0 and written[written.len - 1] != '\n' {
+        w.sw.write("\n")
+    }
+}
+
+--- Write the start of a tag up to its span. The caller adds attributes and the `>`. ---
+fun HTMLWriter.write_tag<T HasFmt>(w &HTMLWriter, name T, span Span) void {
+    w.sw.write("<")
+    w.sw.write(name)
+    w.write_span("span", span)
+}
+
+--- Write the attribute `name` with the span, if spans are asked for. ---
+fun HTMLWriter.write_span(w &HTMLWriter, name Str, span Span) void {
+    if w.spans {
+        w.sw.write(f#" #{name}="#{span.start}..#{span.end}""#)
+    }
+}
+
+fun HTMLWriter.write_title(w &HTMLWriter, title ?Text) void {
+    match title {
+        case Text t if not t.text.is_empty():
+            w.sw.write(" title=\"")
+            w.write_escaped(t.text)
+            w.sw.write("\"")
+            w.write_span("title-span", t.span)
+        else: {}
+    }
+}
+
+fun HTMLWriter.write_escaped(w &HTMLWriter, s Str) void {
+    for r in s.iter() {
+        when r {
+            case '&': w.sw.write("&amp;")
+            case '<': w.sw.write("&lt;")
+            case '>': w.sw.write("&gt;")
+            case '"': w.sw.write("&quot;")
+            case '\0': w.sw.write("\u{FFFD}")
+            else: w.sw.write(r)
+        }
+    }
+}
+
+--- Check for `<br>`, `<br/>` or `<br />` in upper or lower case. ---
+fun is_br(tag Str) Bool {
+    let has_name = tag.starts_with("<br") or tag.starts_with("<BR") or tag.starts_with("<Br") or tag.starts_with("<bR")
+    has_name and (tag.substr(3) == ">" or tag.substr(3) == "/>" or tag.substr(3) == " />")
+}
+
+--- Write a URL with percent-encoding for the bytes that a URL cannot hold.
+
+    A `%` is kept, because the URL may already be encoded in the source. Nothing is written
+    for a URL that can run a script or read a file, unless all HTML is asked for. ---
+fun HTMLWriter.write_url(w &HTMLWriter, url Str) void {
+    if w.html != HTMLOutput.all {
+        -- `Str.fold_case()` would also turn `javaſcript:` into `javascript:`. No browser does that.
+        mut start = [16 of U8(0)]
+        for b, i in url.as_bytes()[..cmp.min(url.bytes_len(), start.len)] {
+            start[i] = if b.is_upper() { b + 32 } else { b }
+        }
+        let s = start[..]
+        -- The `;` keeps out a type that only starts like one of the four, like `image/png+xml`.
+        let is_image = s.starts_with(b"data:image/png;") or s.starts_with(b"data:image/gif;") or
+            s.starts_with(b"data:image/jpeg;") or s.starts_with(b"data:image/webp;")
+        let is_dangerous = s.starts_with(b"javascript:") or s.starts_with(b"vbscript:") or
+            s.starts_with(b"file:") or s.starts_with(b"data:")
+        if is_dangerous and not is_image {
+            return void
+        }
+    }
+    -- todo: Use the percent-encoding of `std.url` once it exists.
+    for b in url.as_bytes() {
+        when b {
+            case '&': w.sw.write("&amp;")
+            case 'a'..='z' or 'A'..='Z' or '0'..='9' or '-' or '_' or '.' or '~' or '!' or '*' or '\'' or '('
+                or ')' or '%' or '#' or ';' or '/' or '?' or ':' or '@' or '=' or '+' or '$' or ',':
+                w.sw.write(Rune.from_u32_lossy(b.to_u32()))
+            else:
+                w.sw.write("%")
+                b.fmt_ext(w.sw, 16, upper = true, width = 2, fill = '0')
+        }
+    }
+}
+
+--- Parse GitHub Flavored Markdown.
+
+    Every text is Markdown, so this cannot fail. What does not parse as something else is plain
+    text. HTML is not checked. In a line of text, each tag is an `HTML` of its own.
+
+    The document refers to `source` where it can. Text that is not in the source in one piece, like
+    a url with an escape, is allocated in `@a`.
+
+    Quotes and list items are parsed by recursion, at most 100 levels deep. What is nested deeper
+    is plain text. Everything else is parsed in loops. So the stack does not grow with the length
+    of `source`, and emphasis can be nested as deep as a text is long.
+
+    The work for one text is limited. A text has at most 10000 pieces, like a `*`, a `[` or the
+    words between two of them, and what comes after them is plain text. The search for the ends of
+    code spans and of HTML like a comment is limited as well. A text with very many starts that have
+    no end can leave a later code span as plain text.
+
+    These limits keep the time and the memory in proportion to the length of `source`. A table is
+    the exception. Each row gets as many cells as the header has, so many short rows below a header
+    of many cells cost the time and the memory of all these cells.
+
+    For ordinary text the document takes about 4 times the length of `source` in `@a`. While it
+    runs, `parse()` needs a little more memory, less than the length of `source`. In the worst
+    case the document and this memory together take about 120 times the length of `source`. That
+    is a source where almost every byte is an element of its own, like a paragraph of many lines
+    with one letter each. A table as described above can take more. ---
+pub fun parse(source Str, @a Arena) Document {
+    let @local = Arena()
+    mut p = Parser(
+        source.as_bytes(), Map<Str, Reference>.new(16, @local), source.contains("]:"), List<Int>.new(16, @local), 0,
+        Line(0, 0, 0, 0), 0, false, List<U8>.new(1024, @local), List<Int>.new(1024, @local), @a)
+    let blocks = List<Block>.new(16, @local)
+    -- `[a]: /url` can come after the text that uses it, so the first run only looks for these.
+    if p.only_references {
+        p.advance()
+        _ = p.parse_blocks(blocks)
+        blocks.reset()
+        p.only_references = false
+        p.next_line = 0
+    }
+    p.advance()
+    _ = p.parse_blocks(blocks)
+    Document(source, to_slice(blocks, @a))
+}
+
+--- How many quotes and list items may be open at once.
+
+    Quotes and list items are parsed and written recursively, so without a limit a line of many `>`
+    overflows the stack. Every line is also compared with each open quote and list item, so the
+    limit bounds the work for a line. ---
+let max_open = 100
+
+--- How many pieces a text is split into. What comes after them is plain text.
+
+    This bounds the memory for one text. It also bounds the time to pair up the pieces, where a
+    closing delimiter can look at every open delimiter before it. ---
+let max_pieces = 10000
+
+--- How many steps per piece it may take in all to find the ends of the code spans and of the HTML
+    in a text. After that, no code span and no HTML has an end. ---
+let max_steps = 100
+
+--- One line of a block, without the markers and the indentation of the blocks around it. ---
+struct Line {
+    start Int
+    end Int
+    --- This is the column of `start`, which decides how wide a tab is. ---
+    column Int
+    --- This many spaces belong before `start`. They are what is left of a tab when a block took only
+        some of its columns. ---
+    pad Int
+}
+
+--- The url and title of a line like `[label]: /url "title"`. ---
+struct Reference {
+    url Text
+    title ?Text
+}
+
+--- What all the functions share.
+
+    The functions for blocks look at the current line and call `advance()` to get the next one. The
+    functions for inlines get a `Scanner` over `bytes`. ---
+struct Parser {
+    source []U8
+    refs &mut Map<Str, Reference>
+    only_references Bool
+
+    --- These are the quotes and list items around the current line. It is the indentation of the
+        content of a list item, or 0 for a quote. ---
+    containers &mut List<Int>
+    --- This many of the containers go on in the current line, or -1 at the end of the source. ---
+    matched Int
+    --- The current line. At the end of the source it is empty. ---
+    line Line
+    next_line Int
+    --- Whether there is a blank line right before the current line. ---
+    is_after_blank Bool
+
+    --- The text whose inlines are parsed, without what is between its lines in the source. ---
+    bytes &mut List<U8>
+    --- This is where each of the `bytes` is in the source. ---
+    positions &mut List<Int>
+
+    @a Arena
+}
+
+--- Go to the next line and step over the markers and indentation of the containers. ---
+fun Parser.advance(p &mut Parser) void {
+    p.is_after_blank = false
+    let end = skip(p.source, p.next_line, is_not_newline)
+    p.line = Line(p.next_line, end, 0, 0)
+    if p.next_line == p.source.len {
+        p.matched = -1
+        return void
+    }
+    p.next_line = after_newline(p.source, end)
+    p.matched = 0
+    for indent in p.containers.as_slice() {
+        let goes_on = if indent == 0 { p.skip_quote_marker() } else { p.is_blank() or p.indent() >= indent }
+        if not goes_on {
+            break
+        }
+        p.skip_columns(indent)
+        p.matched += 1
+    }
+}
+
+--- Return whether the current line is in the innermost container. ---
+fun Parser.goes_on(p &Parser) Bool { p.matched >= p.containers.len }
+
+--- Return the current line without its indentation. ---
+fun Parser.rest(p &Parser) []U8 { p.source[p.text_start()..p.line.end] }
+
+fun Parser.text_start(p &Parser) Int { skip(p.source[..p.line.end], p.line.start, U8.is_blank) }
+
+fun Parser.is_blank(p &Parser) Bool { p.text_start() == p.line.end }
+
+--- Return by how many columns the current line is indented. ---
+fun Parser.indent(p &Parser) Int {
+    mut column = p.line.column
+    for b in p.source[p.line.start..p.text_start()] {
+        column += if b == '\t' { 4 - column % 4 } else { 1 }
+    }
+    p.line.pad + column - p.line.column
+}
+
+--- Step over `n` columns, or to the end of the line. ---
+fun Parser.skip_columns(p &mut Parser, n Int) void {
+    let from_pad = cmp.min(n, p.line.pad)
+    p.line.pad -= from_pad
+    mut left = n - from_pad
+    for left > 0 and p.line.start < p.line.end {
+        let width = if p.source[p.line.start] == '\t' { 4 - p.line.column % 4 } else { 1 }
+        p.line.start += 1
+        p.line.column += width
+        p.line.pad = cmp.max(0, width - left)
+        left -= width
+    }
+}
+
+--- Step over a `>` and the space after it, if they come next. ---
+fun Parser.skip_quote_marker(p &mut Parser) Bool {
+    let indent = p.indent()
+    if indent > 3 or not p.rest().starts_with(b">") {
+        return false
+    }
+    p.skip_columns(indent + 1)
+    if p.indent() > 0 {
+        p.skip_columns(1)
+    }
+    true
+}
+
+fun Parser.skip_blank_lines(p &mut Parser) void {
+    for p.goes_on() and p.is_blank() {
+        p.advance()
+        p.is_after_blank = true
+    }
+}
+
+--- Step over the current line and return the span of its text. ---
+fun Parser.take_line(p &mut Parser) Span {
+    let span = trim(p.source, p.line.start, p.line.end)
+    p.advance()
+    span
+}
+
+--- Add all blocks up to the end of the innermost container.
+
+    Return whether there is no blank line between two of them, which is what makes a list tight. ---
+fun Parser.parse_blocks(p &mut Parser, blocks &mut List<Block>) Bool {
+    mut is_tight = true
+    p.skip_blank_lines()
+    for p.goes_on() {
+        let count = blocks.len
+        let is_after_blank = p.is_after_blank and count > 0
+        let rest = p.rest()
+        let can_nest = p.containers.len < max_open
+        when {
+            case p.indent() > 3: p.parse_indented_code(blocks)
+            case rest[0] == '>' and can_nest: p.parse_quote(blocks)
+            case heading_level(rest) > 0: p.parse_heading(blocks)
+            case fence_len(rest) > 0: p.parse_fenced_code(blocks)
+            case html_kind(rest) > 0: p.parse_html(blocks)
+            case is_rule(rest):
+                let span = p.take_line()
+                blocks.push(Rule(span))
+            case marker_len(rest) > 0 and can_nest: p.parse_list(blocks)
+            else: p.parse_paragraph(blocks)
+        }
+        if blocks.len == count {
+            -- A link reference definition is not a block, so the blank line before it still counts.
+            p.is_after_blank = is_after_blank
+        } else {
+            is_tight = is_tight and not is_after_blank
+        }
+        p.skip_blank_lines()
+    }
+    is_tight
+}
+
+--- Return whether the current line starts a block, so that it is not the next line of a paragraph.
+
+    `is_lazy` is true if the line is not in the same container as the paragraph. ---
+fun Parser.starts_block(p &Parser, is_lazy Bool) Bool {
+    let rest = p.rest()
+    let html = html_kind(rest)
+    let len = marker_len(rest)
+    -- Otherwise a number at the start of a line of text would start a list.
+    let is_item = len > 0 and (is_lazy or (not is_blank(rest[len..]) and marker_number(rest).or_default(1) == 1))
+    let is_container = p.containers.len < max_open and (rest[0] == '>' or is_item)
+    let is_leaf = heading_level(rest) > 0 or fence_len(rest) > 0 or (html > 0 and html < 7) or is_rule(rest)
+    p.indent() < 4 and (is_container or is_leaf)
+}
+
+fun Parser.parse_quote(p &mut Parser, blocks &mut List<Block>) void {
+    let @local = Arena()
+    let start = p.text_start()
+    _ = p.skip_quote_marker()
+    p.containers.push(0)
+    p.matched = p.containers.len
+    let content = List<Block>.new(4, @local)
+    _ = p.parse_blocks(content)
+    p.containers.len -= 1
+    -- A line with only a `>` belongs to the quote.
+    p.is_after_blank = false
+    let end = if content.len == 0 { start + 1 } else { content.get(content.len - 1).span().end }
+    blocks.push(Quote(Span(start, end), to_slice(content, p.@a)))
+}
+
+fun Parser.parse_list(p &mut Parser, blocks &mut List<Block>) void {
+    let @local = Arena()
+    let start = p.text_start()
+    let first = p.rest()
+    let marker = first[marker_len(first) - 1]
+    let items = List<ListItem>.new(8, @local)
+    let content = List<Block>.new(4, @local)
+    mut is_tight = true
+    mut end = start
+    for p.goes_on() and p.indent() < 4 {
+        let rest = p.rest()
+        let len = marker_len(rest)
+        if len == 0 or rest[len - 1] != marker or is_rule(rest) {
+            break
+        }
+        is_tight = is_tight and not (p.is_after_blank and items.len > 0)
+        let item_start = p.text_start()
+        let marker_width = p.indent() + len
+        p.skip_columns(marker_width)
+        let is_empty = p.is_blank()
+        -- Five or more columns are one column and an indented code block.
+        let padding = if is_empty or p.indent() > 4 { 1 } else { p.indent() }
+        p.skip_columns(padding)
+        p.containers.push(marker_width + padding)
+        p.matched = p.containers.len
+
+        content.reset()
+        let checked = if p.indent() < 4 { checkbox(p.rest()) } else { Option<Bool>(None()) }
+        if checked.is_some() {
+            p.line.start = p.text_start() + 3
+            p.parse_paragraph(content)
+        }
+        if is_empty {
+            p.advance()
+        }
+        if is_empty and p.is_blank() {
+            -- An item that starts with a blank line ends at the next one.
+            p.containers.len -= 1
+            p.skip_blank_lines()
+        } else {
+            let is_item_tight = p.parse_blocks(content)
+            is_tight = is_tight and is_item_tight
+            p.containers.len -= 1
+        }
+        end = if content.len == 0 { item_start + len } else { content.get(content.len - 1).span().end }
+        items.push(ListItem(Span(item_start, end), checked, to_slice(content, p.@a)))
+    }
+    blocks.push(ItemList(Span(start, end), marker_number(first), is_tight, to_slice(items, p.@a)))
+}
+
+fun Parser.parse_heading(p &mut Parser, blocks &mut List<Block>) void {
+    let level = heading_level(p.rest())
+    let span = p.take_line()
+    let text = trim(p.source, span.start + level, span.end)
+    let before_hashes = p.source[text.start..text.end].rtrim(b"#")
+    let has_hashes = before_hashes.len == 0 or before_hashes[before_hashes.len - 1].is_blank()
+    let line = if has_hashes { trim(p.source, text.start, text.start + before_hashes.len) } else { text }
+    p.set_lines([line][..])
+    let content = p.parse_inlines(0)
+    blocks.push(Heading(span, level, content))
+}
+
+fun Parser.parse_indented_code(p &mut Parser, blocks &mut List<Block>) void {
+    let @local = Arena()
+    let lines = List<Line>.new(16, @local)
+    -- Blank lines at the end are not part of the block.
+    mut len = 0
+    for p.goes_on() and (p.indent() > 3 or p.is_blank()) {
+        let is_blank = p.is_blank()
+        p.skip_columns(4)
+        lines.push(p.line)
+        if not is_blank {
+            len = lines.len
+        }
+        p.advance()
+    }
+    p.is_after_blank = len < lines.len
+    let text = p.raw_text(lines.as_slice()[..len])
+    blocks.push(CodeBlock(text.span, None(), text))
+}
+
+fun Parser.parse_fenced_code(p &mut Parser, blocks &mut List<Block>) void {
+    let @local = Arena()
+    let indent = p.indent()
+    let char = p.rest()[0]
+    let len = fence_len(p.rest())
+    let content_start = p.next_line
+    let first = p.take_line()
+    let info = if first.start + len == first.end {
+        Option<Text>(None())
+    } else {
+        p.set_lines([trim(p.source, first.start + len, first.end)][..])
+        Option(p.unescape(0, p.bytes.len))
+    }
+    let lines = List<Line>.new(16, @local)
+    mut end = content_start
+    for p.goes_on() {
+        let rest = p.rest()
+        let is_fence = p.indent() < 4 and rest.starts_with([char][..]) and run_len(rest) >= len
+        if is_fence and is_blank(rest[run_len(rest)..]) {
+            end = p.take_line().end
+            break
+        }
+        p.skip_columns(cmp.min(indent, p.indent()))
+        lines.push(p.line)
+        end = after_newline(p.source, p.line.end)
+        p.advance()
+    }
+    let text = if lines.len == 0 { Text(Span(content_start, content_start), "") } else { p.raw_text(lines.as_slice()) }
+    blocks.push(CodeBlock(Span(first.start, end), info, text))
+}
+
+fun Parser.parse_html(p &mut Parser, blocks &mut List<Block>) void {
+    let @local = Arena()
+    let kind = html_kind(p.rest())
+    let end = html_end(p.rest()).or_default(b"")
+    let lines = List<Line>.new(16, @local)
+    -- Blank lines at the end are not part of the block.
+    mut len = 0
+    for p.goes_on() and not (kind > 5 and p.is_blank()) {
+        lines.push(p.line)
+        let line = p.source[p.line.start..p.line.end]
+        if not is_blank(line) {
+            len = lines.len
+        }
+        p.advance()
+        let lower = if kind == 1 { (unsafe line.as_str()).fold_case(@local) } else { "" }
+        let has_raw_end = lower.contains("</pre>") or lower.contains("</script>") or lower.contains("</style>") or
+            lower.contains("</textarea>")
+        if has_raw_end or (kind == 2 and line.contains(end)) {
+            break
+        }
+    }
+    p.is_after_blank = len < lines.len
+    let text = p.raw_text(lines.as_slice()[..len])
+    let bytes = text.text.as_bytes()
+    blocks.push(HTML(Span(text.span.start, lines.get(len - 1).end), unsafe bytes[..bytes.len - 1].as_str()))
+}
+
+--- Parse a paragraph, or what turns out to be a table. ---
+fun Parser.parse_paragraph(p &mut Parser, blocks &mut List<Block>) void {
+    let @local = Arena()
+    let lines = List<Span>.new(8, @local)
+    for {
+        let line = p.take_line()
+        lines.push(line)
+        if p.is_blank() {
+            break
+        }
+        let is_lazy = not p.goes_on()
+        if p.starts_block(is_lazy) {
+            break
+        }
+        if is_lazy {
+            continue
+        }
+        let align = try p.table_align(line) else { continue }
+        p.add_paragraph(blocks, lines.as_slice()[..lines.len - 1])
+        p.parse_table(blocks, line, align)
+        return void
+    }
+    p.add_paragraph(blocks, lines.as_slice())
+}
+
+--- Add a paragraph with what is left of the lines without the link reference definitions. ---
+fun Parser.add_paragraph(p &mut Parser, blocks &mut List<Block>, lines []Span) void {
+    p.set_lines(lines)
+    mut s = Scanner.new(p.bytes.as_slice())
+    -- Each turn reads one definition with its line end. Only a whole definition moves `s`.
+    for {
+        mut ahead = s
+        if not ahead.accept(b"[") {
+            break
+        }
+        let label = ahead.take_while(pattern.matcher(match_label_char))
+        if not is_label_text(label) or not ahead.accept(b"]") or not ahead.accept(b":") {
+            break
+        }
+        _ = ahead.take_while(pattern.pred(U8.is_space))
+        let url_start = ahead.pos()
+        let url = try p.read_url(&mut ahead) else { break }
+        if ahead.pos() == url_start {
+            break
+        }
+        -- With more text after it, the title is the next line of the paragraph instead.
+        mut after_title = ahead
+        let title = p.read_title(&mut after_title)
+        let has_title = title.is_some() and skip_line_end(&mut after_title)
+        if has_title {
+            ahead = after_title
+        } else {
+            if not skip_line_end(&mut ahead) {
+                break
+            }
+        }
+        s = ahead
+        -- The first definition of a label wins.
+        let key = normalize_label(label, p.@a)
+        if not p.refs.has(key) {
+            p.refs.set(key, Reference(url, if has_title { title } else { None() }))
+        }
+    }
+    if not s.is_at_end() {
+        let content = p.parse_inlines(s.pos())
+        blocks.push(Paragraph(p.span(s.pos(), p.bytes.len), content))
+    }
+}
+
+--- Return how the columns of a table are aligned, if the current line is a row like `| - | :-: |`
+    with as many cells as the header. ---
+fun Parser.table_align(p &Parser, header Span) ?[]Align {
+    let @local = Arena()
+    let rest = p.rest()
+    -- Below a line of text, something like `--` is text as well.
+    let is_run = is_blank(rest[run_len(rest)..])
+    if p.indent() > 3 or is_run or not b"|:-".contains(rest[..1]) {
+        return None()
+    }
+    let cells = split_row(p.source, trim(p.source, p.line.start, p.line.end), @local)
+    if split_row(p.source, header, @local).len != cells.len {
+        return None()
+    }
+    let align = p.@a.slice(cells.len, Align.none)
+    for cell, i in cells {
+        mut s = Scanner.new(p.source[cell.start..cell.end])
+        let left = s.accept(b":")
+        let dashes = s.take_while(b"-")
+        let right = s.accept(b":")
+        if dashes.len == 0 or not s.is_at_end() {
+            return None()
+        }
+        align[i] = when {
+            case left and right: Align.center
+            case left: Align.left
+            case right: Align.right
+            else: Align.none
+        }
+    }
+    align
+}
+
+--- Parse a table from its delimiter row on. ---
+fun Parser.parse_table(p &mut Parser, blocks &mut List<Block>, header Span, align []Align) void {
+    let @local = Arena()
+    mut end = p.take_line().end
+    let header_cells = p.parse_row(header, align.len)
+    let rows = List<[]Cell>.new(8, @local)
+    for p.goes_on() and not p.is_blank() and p.indent() < 4 {
+        if p.starts_block(true) or html_kind(p.rest()) > 0 {
+            break
+        }
+        let row = p.take_line()
+        end = row.end
+        let cells = p.parse_row(row, align.len)
+        rows.push(cells)
+    }
+    blocks.push(Table(Span(header.start, end), align, header_cells, to_slice(rows, p.@a)))
+}
+
+--- Parse a row into exactly `count` cells. ---
+fun Parser.parse_row(p &mut Parser, row Span, count Int) []Cell {
+    let @local = Arena()
+    let cells = p.@a.slice(count, Cell(Span(row.end, row.end), [][..]))
+    for cell, i in split_row(p.source, row, @local) {
+        if i < count {
+            p.bytes.reset()
+            p.positions.reset()
+            for pos in cell.start..cell.end {
+                -- `\|` stands for `|` everywhere, also in code.
+                if not p.source[pos..cell.end].starts_with(b"\\|") {
+                    p.add_bytes(pos, pos + 1)
+                }
+            }
+            cells[i] = Cell(cell, p.parse_inlines(0))
+        }
+    }
+    cells
+}
+
+--- Return the lines as they are, with a newline after each. ---
+fun Parser.raw_text(p &Parser, lines []Line) Text {
+    let span = Span(lines[0].start, after_newline(p.source, lines[lines.len - 1].end))
+    mut len = 0
+    mut is_view = true
+    for line in lines {
+        is_view = is_view and line.pad == 0 and line.start == span.start + len and
+            p.source[line.end..].starts_with(b"\n")
+        len += line.pad + line.end - line.start + 1
+    }
+    if is_view {
+        return p.source_text(span.start, span.end)
+    }
+    let sw = StrWriter.new(len, p.@a)
+    for line in lines {
+        for _ in 0..line.pad {
+            sw.write(" ")
+        }
+        unsafe sw.write_utf8_unchecked(p.source[line.start..line.end])
+        sw.write("\n")
+    }
+    Text(span, sw.as_str())
+}
+
+fun Parser.add_bytes(p &mut Parser, start Int, end Int) void {
+    for i in start..end {
+        p.bytes.push(p.source[i])
+        p.positions.push(i)
+    }
+}
+
+--- Set `bytes` to the lines with a newline between them. ---
+fun Parser.set_lines(p &mut Parser, lines []Span) void {
+    p.bytes.reset()
+    p.positions.reset()
+    for line, i in lines {
+        p.add_bytes(line.start, line.end)
+        if i + 1 < lines.len {
+            -- The blanks before a newline decide whether it is a hard line break.
+            let newline = skip(p.source, line.end, U8.is_blank)
+            p.add_bytes(line.end, newline)
+            p.bytes.push('\n')
+            p.positions.push(after_newline(p.source, newline) - 1)
+        }
+    }
+}
+
+--- Return where a part of `bytes` is in the source. ---
+fun Parser.span(p &Parser, start Int, end Int) Span {
+    let source_start = if start < p.positions.len { p.positions.get(start) } else { p.positions.get(start - 1) + 1 }
+    Span(source_start, if start == end { source_start } else { p.positions.get(end - 1) + 1 })
+}
+
+fun Parser.source_text(p &Parser, start Int, end Int) Text {
+    Text(Span(start, end), unsafe p.source[start..end].as_str())
+}
+
+--- Return a part of `bytes`. It is a copy only if it is not in the source in one piece. ---
+fun Parser.text(p &Parser, start Int, end Int) Text {
+    let span = p.span(start, end)
+    if span.end - span.start == end - start {
+        return p.source_text(span.start, span.end)
+    }
+    let copy = p.bytes.as_slice()[start..end].copy(p.@a)
+    Text(span, unsafe copy.as_str())
+}
+
+--- Same as `text()`, but replace backslash escapes and character references. ---
+fun Parser.unescape(p &Parser, start Int, end Int) Text {
+    let @local = Arena()
+    let bytes = p.bytes.as_slice()[start..end]
+    if not bytes.contains(pattern.any_of(b"\\&")) {
+        return p.text(start, end)
+    }
+    let sw = StrWriter.new(end - start, p.@a)
+    mut s = Scanner.new(bytes)
+    for not s.is_at_end() {
+        mut from = s.pos()
+        match read_entity(&mut s, @local) {
+            case Str text: sw.write(text)
+            case None:
+                -- What starts like a character reference and is none is text as it is.
+                if s.pos() == from {
+                    if s.accept(pattern.matcher(match_backslash)) {
+                        from = s.pos()
+                    }
+                    _ = s.take(1)
+                }
+                unsafe sw.write_utf8_unchecked(s.since(from))
+        }
+    }
+    Text(p.span(start, end), sw.as_str())
+}
+
+--- Copy the elements from `first` on. ---
+fun to_slice<T>(list &List<T>, @a Arena, first Int = 0) []T {
+    let slice = unsafe @a.slice_uninit.<T>(list.len - first)
+    for i in 0..slice.len {
+        slice[i] = list.get(first + i)
+    }
+    slice
+}
+
+--- Return the index of the first byte from `start` on for which `pred` is false. ---
+fun skip(bytes []U8, start Int, pred fun(U8) Bool) Int {
+    mut i = start
+    for i < bytes.len and pred(bytes[i]) {
+        i += 1
+    }
+    i
+}
+
+--- Return where the bytes before `end` start for which `pred` is true. ---
+fun skip_back(bytes []U8, end Int, pred fun(U8) Bool) Int {
+    mut i = end
+    for i > 0 and pred(bytes[i - 1]) {
+        i -= 1
+    }
+    i
+}
+
+fun is_not_newline(b U8) Bool { b != '\n' and b != '\r' }
+
+--- Return where the line after the one that ends at `end` starts. ---
+fun after_newline(source []U8, end Int) Int {
+    when {
+        case end == source.len: end
+        case source[end..].starts_with(b"\r\n"): end + 2
+        else: end + 1
+    }
+}
+
+--- Step over the blanks at the end of a line and the newline. ---
+fun skip_line_end(s &mut Scanner) Bool {
+    _ = s.take_while(pattern.pred(U8.is_blank))
+    s.accept(b"\n") or s.is_at_end()
+}
+
+fun is_blank(bytes []U8) Bool { skip(bytes, 0, U8.is_blank) == bytes.len }
+
+--- Return the part from `start` to `end` without the blanks around it. ---
+fun trim(source []U8, start Int, end Int) Span {
+    let trimmed_end = start + source[start..end].rtrim(b" \t").len
+    Span(skip(source[..trimmed_end], start, U8.is_blank), trimmed_end)
+}
+
+--- Count how often the first byte is repeated. ---
+fun run_len(bytes []U8) Int {
+    mut s = Scanner.new(bytes)
+    s.take_while(bytes[..1]).len
+}
+
+--- Return the level of a heading like `## Title`, or 0. ---
+fun heading_level(line []U8) Int {
+    let len = run_len(line)
+    if line[0] == '#' and len <= 6 and (len == line.len or line[len].is_blank()) { len } else { 0 }
+}
+
+--- Return how many characters start a fenced code block, or 0. ---
+fun fence_len(line []U8) Int {
+    let len = run_len(line)
+    let is_fence = line[0] == '~' or (line[0] == '`' and not line[len..].contains(b"`"))
+    if is_fence and len > 2 { len } else { 0 }
+}
+
+--- Return the length of the marker of a list item, like `-` or `12.`, or 0. ---
+fun marker_len(line []U8) Int {
+    mut s = Scanner.new(line)
+    let digits = s.take_while(pattern.pred(U8.is_digit))
+    let has_marker = s.accept(pattern.any_of(if digits.len == 0 { b"-+*" } else { b".)" }))
+    let has_end = s.is_at_end() or s.look_ahead(pattern.pred(U8.is_blank)).is_some()
+    if has_marker and has_end and digits.len < 10 { s.pos() } else { 0 }
+}
+
+fun marker_number(line []U8) ?Int {
+    mut s = Scanner.new(line)
+    let number = try s.expect_int(signed = false) else { return None() }
+    number
+}
+
+--- Return whether the item starts with `[ ]` or `[x]` and has text after it. ---
+fun checkbox(line []U8) ?Bool {
+    if line.len < 5 or not line[3].is_blank() or is_blank(line[3..]) {
+        return None()
+    }
+    when {
+        case line.starts_with(b"[ ]"): Option(false)
+        case line.starts_with(b"[x]") or line.starts_with(b"[X]"): Option(true)
+        else: None()
+    }
+}
+
+--- Return whether the line is a thematic break like `***` or `- - -`. ---
+fun is_rule(line []U8) Bool {
+    let marker = line[0]
+    mut count = 0
+    for b in line {
+        when {
+            case b == marker: count += 1
+            case not b.is_blank(): return false
+            else: {}
+        }
+    }
+    count >= 3 and (marker == '*' or marker == '-' or marker == '_')
+}
+
+--- Split a table row at each `|` that is not escaped. ---
+fun split_row(source []U8, row Span, @a Arena) []Span {
+    let cells = List<Span>.new(8, @a)
+    mut start = if source[row.start] == '|' { row.start + 1 } else { row.start }
+    mut i = start
+    for i < row.end {
+        if source[i] == '|' {
+            cells.push(trim(source, start, i))
+            start = i + 1
+        }
+        i += if source[i] == '\\' { 2 } else { 1 }
+    }
+    -- After the `|` at the end of the row there is no other cell.
+    if start < row.end {
+        cells.push(trim(source, start, row.end))
+    }
+    to_slice(cells, @a)
+}
+
+--- Return what ends HTML that is not a tag, like `-->` for a comment. ---
+fun html_end(rest []U8) ?[]U8 {
+    when {
+        case rest.starts_with(b"<!--"): Option(b"-->")
+        case rest.starts_with(b"<?"): Option(b"?>")
+        case rest.starts_with(b"<![CDATA["): Option(b"]]>")
+        case rest.starts_with(b"<!") and rest.len > 2 and rest[2].is_alpha(): Option(b">")
+        else: None()
+    }
+}
+
+--- Return what kind of HTML block the line starts, or 0 if it is none.
+
+    1 ends with the end tag of an element with raw text, 2 ends with `html_end()`, 6 and 7 end at a
+    blank line. 7 cannot interrupt a paragraph. The CommonMark spec splits 2 into 2 to 5. ---
+fun html_kind(line []U8) Int {
+    let @local = Arena()
+    mut s = Scanner.new(line)
+    if not s.accept(b"<") {
+        return 0
+    }
+    if html_end(line).is_some() {
+        return 2
+    }
+    let is_closing = s.accept(b"/")
+    let name = (unsafe s.take_while(pattern.pred(is_tag_char)).as_str()).fold_case(@local)
+    let rest = line[s.pos()..]
+    let ends_name = rest.len == 0 or rest[0].is_blank() or rest[0] == '>'
+    if not is_closing and raw_elements[..].contains([name][..]) {
+        return if ends_name { 1 } else { 0 }
+    }
+    if (ends_name or rest.starts_with(b"/>")) and block_elements[..].contains([name][..]) {
+        return 6
+    }
+    let is_tag = not name.is_empty() and name.as_bytes()[0].is_alpha() and read_tag_end(&mut s, is_closing)
+    if is_tag and is_blank(s.rest()) { 7 } else { 0 }
+}
+
+--- Read what comes after the name of an opening or closing tag. ---
+fun read_tag_end(s &mut Scanner, is_closing Bool) Bool {
+    if not is_closing {
+        _ = s.take_while(pattern.matcher(match_attribute))
+    }
+    _ = s.take_while(pattern.pred(U8.is_space))
+    if not is_closing {
+        _ = s.accept(b"/")
+    }
+    s.accept(b">")
+}
+
+--- Match an attribute of a tag with the whitespace before it. ---
+fun match_attribute(rest []U8) ?Int {
+    mut s = Scanner.new(rest)
+    let spaces = pattern.pred(U8.is_space)
+    if s.take_while(spaces).len == 0 or not s.accept(pattern.pred(is_attribute_start)) {
+        return None()
+    }
+    _ = s.take_while(pattern.pred(is_attribute_char))
+    let name_end = s.pos()
+    _ = s.take_while(spaces)
+    if not s.accept(b"=") {
+        return name_end
+    }
+    _ = s.take_while(spaces)
+    let has_value = when {
+        case s.accept(b"\""):
+            _ = s.take_while(pattern.pred(is_double_quoted_char))
+            s.accept(b"\"")
+        case s.accept(b"'"):
+            _ = s.take_while(pattern.pred(is_single_quoted_char))
+            s.accept(b"'")
+        else: s.take_while(pattern.pred(is_unquoted_value_char)).len > 0
+    }
+    if has_value { Option(s.pos()) } else { None() }
+}
+
+fun is_tag_char(b U8) Bool { b.is_alnum() or b == '-' }
+
+fun is_attribute_start(b U8) Bool { b.is_alpha() or b == '_' or b == ':' }
+
+fun is_attribute_char(b U8) Bool { is_attribute_start(b) or b.is_digit() or b == '.' or b == '-' }
+
+fun is_unquoted_value_char(b U8) Bool { not b.is_space() and not b"\"'=<>`".contains([b][..]) }
+
+fun is_double_quoted_char(b U8) Bool { b != '"' and b != '`' }
+
+fun is_single_quoted_char(b U8) Bool { b != '\'' and b != '`' }
+
+--- The content of these elements is not markup, so blank lines do not end them. ---
+let raw_elements = ["pre", "script", "style", "textarea"]
+
+--- These tags start an HTML block also when there is more on the line. ---
+let block_elements = [
+    "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center", "col", "colgroup",
+    "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "frame",
+    "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hr", "html", "iframe", "legend", "li", "link",
+    "main", "menu", "menuitem", "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search", "section",
+    "summary", "table", "tbody", "td", "tfoot", "th", "thead", "title", "tr", "track", "ul"
+]
+
+--- Match the backslash of an escape like `\*`, but not the character after it. ---
+fun match_backslash(rest []U8) ?Int {
+    if rest[0] == '\\' and rest.len > 1 and rest[1].is_punct() { Option(1) } else { None() }
+}
+
+--- Read the url of a link. It is empty if there is none, because `[a]()` is a link.
+
+    Like all `read_` functions this can move the scanner also if it returns `None`. ---
+fun Parser.read_url(p &Parser, s &mut Scanner) ?Text {
+    if s.accept(b"<") {
+        let start = s.pos()
+        _ = s.take_while(pattern.matcher(match_bracketed_url_char))
+        let end = s.pos()
+        return if s.accept(b">") { Option(p.unescape(start, end)) } else { None() }
+    }
+    let start = s.pos()
+    mut parens = 0
+    -- A url has at most 32 levels of parentheses, as in cmark.
+    for parens <= 32 {
+        _ = s.take_while(pattern.matcher(match_url_char))
+        when {
+            case s.accept(b"("): parens += 1
+            case parens > 0 and s.accept(b")"): parens -= 1
+            else: break
+        }
+    }
+    if parens == 0 { Option(p.unescape(start, s.pos())) } else { None() }
+}
+
+--- Read the title of a link with the whitespace before it. It is in `"`, `'` or parentheses. ---
+fun Parser.read_title(p &Parser, s &mut Scanner) ?Text {
+    if s.take_while(pattern.pred(U8.is_space)).len == 0 {
+        return None()
+    }
+    let open = try s.read(pattern.any_of(b"\"'("))
+    let close = if open[0] == '(' { b")" } else { open }
+    let start = s.pos()
+    for {
+        _ = s.take_while(pattern.matcher(match_title_char))
+        let end = s.pos()
+        when {
+            case s.accept(close): return p.unescape(start, end)
+            case s.accept(open) or s.is_at_end(): return None()
+            else: _ = s.take(1)
+        }
+    }
+    panic("unreachable")
+}
+
+fun match_label_char(rest []U8) ?Int { match_unless(rest, b"[]") }
+
+fun match_bracketed_url_char(rest []U8) ?Int { match_unless(rest, b"<>\n`") }
+
+fun match_url_char(rest []U8) ?Int { if rest[0].is_cntrl() { None() } else { match_unless(rest, b"() `") } }
+
+fun match_title_char(rest []U8) ?Int { match_unless(rest, b"\"'()`") }
+
+--- Match a character that is not in `stop`, or a backslash escape. ---
+fun match_unless(rest []U8, stop []U8) ?Int {
+    when {
+        case stop.contains(rest[..1]): None()
+        case match_backslash(rest).is_some(): Option(2)
+        else: Option(1)
+    }
+}
+
+--- Read a character reference like `&amp;` or `&#38;` and return the text it stands for. ---
+fun read_entity(s &mut Scanner, @a Arena) ?Str {
+    if s.accept(b"&#") {
+        let is_hex = s.accept(pattern.any_of(b"xX"))
+        let digits = s.take_while(pattern.pred(if is_hex { U8.is_xdigit } else { U8.is_digit }))
+        if digits.len == 0 or digits.len > (if is_hex { 6 } else { 7 }) or not s.accept(b";") {
+            return None()
+        }
+        let code = try U32.from_ascii_str(digits, if is_hex { 16 } else { 10 }) else { return None() }
+        let rune = if code == 0 { '\u{FFFD}' } else { Rune.from_u32_lossy(code) }
+        let bytes = rune.to_bytes().as_slice().copy(@a)
+        return unsafe bytes.as_str()
+    }
+    if not s.accept(b"&") {
+        return None()
+    }
+    let name = s.take_while(pattern.pred(U8.is_alnum))
+    if s.accept(b";") { html.lookup_entity(unsafe name.as_str()) } else { None() }
+}
+
+--- Return the form of a link label in which labels are compared.
+
+    Case does not matter, and any whitespace counts as one space. ---
+fun normalize_label(label []U8, @a Arena) Str {
+    let sw = StrWriter.new(label.len, @a)
+    for b, i in label {
+        if not b.is_space() {
+            if i > 0 and label[i - 1].is_space() and sw.len > 0 {
+                sw.write(" ")
+            }
+            unsafe sw.write_utf8_unchecked([b][..])
+        }
+    }
+    sw.as_str().fold_case(@a)
+}
+
+--- A run of `*`, `_` or `~` that can open or close an element. ---
+struct Delimiter {
+    char U8
+    --- This is the length of the whole run. ---
+    len Int
+    can_open Bool
+    can_close Bool
+    --- The characters from `start` to `end` in the source are not part of an element yet. ---
+    start Int
+    end Int
+}
+
+--- A delimiter run that can still open an element. ---
+struct Opener {
+    run Delimiter
+    --- This is where the text of the run is in the nested inlines. ---
+    index Int
+}
+
+--- An inline or a delimiter run in a row, where emphasis is not nested yet. ---
+union Part = Inline | Delimiter
+
+--- Something that starts or ends an inline only together with a second marker. ---
+struct Marker {
+    --- This is '`' for a run of backticks, and '\\' if a backslash is before the run. It is '[', ']',
+        or '!' for `![`. It is '<' for the start of HTML that is not a tag, and '>'. ---
+    kind U8
+    --- The marker is from `start` to `end` in `bytes`. ---
+    start Int
+    end Int
+}
+
+--- The `(/url "title")` right after a `]`. ---
+struct Tail {
+    start Int
+    end Int
+    target Reference
+}
+
+--- One piece of a text. The text is split into pieces first, and then the markers are paired up. ---
+union Piece = Inline | Delimiter | Marker | Tail
+
+--- A `[` or `![` that may start a link or an image. ---
+struct Bracket {
+    is_image Bool
+    --- This is where the bracket starts in `bytes`. ---
+    start Int
+    --- This is where the text of the bracket is in the parts. ---
+    part Int
+    --- This is where the bracket is in the pieces. ---
+    piece Int
+}
+
+--- Parse the `bytes` from `start` on.
+
+    The text is read once from left to right, and what is read is never read again. This gives the
+    pieces. Then the markers in the pieces are paired up, without another look at the text. ---
+fun Parser.parse_inlines(p &mut Parser, start Int) []Inline {
+    if p.only_references {
+        return [][..]
+    }
+    let @local = Arena()
+    let bytes = p.bytes.as_slice()
+    let pieces = List<Piece>.new(64, @local)
+    -- The text from here on is not in `pieces` yet.
+    mut plain = start
+    -- This many `[` have no `]` yet.
+    mut open = 0
+    mut s = Scanner.new(bytes)
+    _ = s.take(start)
+    for pieces.len < max_pieces {
+        let pos = s.pos()
+        let next = try s.peek() else { break }
+        -- This is where the piece starts. It is before `pos` if the piece takes text that is already read.
+        mut from = pos
+        -- An arm that finds no piece steps over what is plain text and goes on with the loop. What is
+        -- read as a tag or as the url of a link and turns out to be none is text. It only is a
+        -- piece if it has escapes.
+        let piece = when next {
+            case '\n':
+                -- The blanks before a newline are not text. Two spaces or more make a hard line break.
+                let text = s.since(plain)
+                from = pos - (text.len - text.rtrim(b" \t").len)
+                _ = s.take(1)
+                if text.ends_with(b"  ") {
+                    Piece(Inline(LineBreak(p.span(from, s.pos()))))
+                } else {
+                    Piece(Inline(SoftBreak(p.span(pos, s.pos()))))
+                }
+            case '\\':
+                when {
+                    case s.accept(b"\\\n"): Piece(Inline(LineBreak(p.span(pos, s.pos()))))
+                    case s.accept(pattern.matcher(match_backslash)):
+                        -- The character after the backslash is text, whatever it starts otherwise. Only
+                        -- backticks stay a marker, because they end a code span also after a backslash.
+                        if s.take_while(b"`").len > 0 {
+                            Piece(Marker('\\', pos + 1, s.pos()))
+                        } else {
+                            _ = s.take(1)
+                            Piece(Inline(p.text(pos + 1, s.pos())))
+                        }
+                    else:
+                        _ = s.take(1)
+                        continue
+                }
+            case '`':
+                _ = s.take_while(b"`")
+                Piece(Marker('`', pos, s.pos()))
+            case '*' or '_' or '~':
+                let run = s.take_while([next][..])
+                if next == '~' and run.len > 2 {
+                    continue
+                }
+                -- GitHub looks through the `~` in `**~~a~~**b`. Otherwise the last `**` would not close.
+                let skipped = if next == '~' { b"" } else { b"~" }
+                let before = last_rune(bytes[..pos].rtrim(skipped))
+                let after = first_rune(bytes[s.pos()..].ltrim(skipped))
+                let is_left = not after.is_whitespace() and
+                    (not after.is_punct() or before.is_whitespace() or before.is_punct())
+                let is_right = not before.is_whitespace() and
+                    (not before.is_punct() or after.is_whitespace() or after.is_punct())
+                -- A `_` inside of a word is text.
+                let can_open = is_left and (next != '_' or not is_right or before.is_punct())
+                let can_close = is_right and (next != '_' or not is_left or after.is_punct())
+                -- A run that can neither open nor close an element is text.
+                if not can_open and not can_close {
+                    continue
+                }
+                let span = p.span(pos, s.pos())
+                Piece(Delimiter(next, run.len, can_open, can_close, span.start, span.end))
+            case '[' or '!':
+                if not (s.accept(b"[") or s.accept(b"![")) {
+                    _ = s.take(1)
+                    continue
+                }
+                open += 1
+                Piece(Marker(next, pos, s.pos()))
+            case ']':
+                _ = s.take(1)
+                p.add_text(pieces, plain, pos)
+                pieces.push(Marker(']', pos, s.pos()))
+                plain = s.pos()
+                -- Without a `[` before it, the `]` ends no link, so what follows is no url.
+                if open == 0 {
+                    continue
+                }
+                open -= 1
+                match p.read_inline_target(&mut s) {
+                    case Reference target: Piece(Tail(plain, s.pos(), target))
+                    case None:
+                        if not s.since(plain).contains(pattern.any_of(b"\\&")) {
+                            continue
+                        }
+                        Piece(Inline(p.unescape(plain, s.pos())))
+                }
+            case '<':
+                if html_end(bytes[pos..]).is_some() {
+                    _ = s.accept(b"<![CDATA[") or s.accept(b"<!") or s.accept(b"<?")
+                    Piece(Marker('<', pos, s.pos()))
+                } else {
+                    match p.read_angle(&mut s) {
+                        case Inline inline: Piece(inline)
+                        case None:
+                            if not s.since(pos).contains(pattern.any_of(b"\\&")) {
+                                continue
+                            }
+                            Piece(Inline(p.unescape(pos, s.pos())))
+                    }
+                }
+            case '>':
+                _ = s.take(1)
+                Piece(Marker('>', pos, s.pos()))
+            case '&':
+                let text = try read_entity(&mut s, p.@a) else { continue }
+                Piece(Inline(Text(p.span(pos, s.pos()), text)))
+            case 'w' or ':' or '@':
+                -- A link cannot be inside another one, and an open bracket may become one. Only an
+                -- email address in `<` and `>` is a link there as well.
+                if open > 0 and next != '@' {
+                    _ = s.take(1)
+                    continue
+                }
+                from = try p.read_bare_link(&mut s, plain) else { continue }
+                if open > 0 and bytes[from] != '<' {
+                    continue
+                }
+                let prefix = when next { case 'w': "http://" case '@': "mailto:" else: "" }
+                Piece(p.autolink(from, s.pos(), prefix))
+            else:
+                _ = s.take(1)
+                continue
+        }
+        p.add_text(pieces, plain, from)
+        pieces.push(piece)
+        plain = s.pos()
+    }
+    p.add_text(pieces, plain, bytes.len)
+
+    let parts = List<Part>.new(64, @local)
+    let brackets = List<Bracket>.new(8, @local)
+    -- This is where the last link starts.
+    mut last_link = -1
+    -- This is where the last `[` or `![` is in the pieces.
+    mut last_bracket = -1
+    mut steps = max_steps * pieces.len
+    mut i = 0
+    for i < pieces.len {
+        let piece = pieces.get(i)
+        i += 1
+        let marker = match piece {
+            case Inline inline:
+                parts.push(inline)
+                continue
+            case Delimiter run:
+                parts.push(run)
+                continue
+            case Tail tail:
+                -- The `]` before it ends no link.
+                parts.push(Inline(p.text(tail.start, tail.end)))
+                continue
+            case Marker marker: marker
+        }
+        when marker.kind {
+            case '[' or '!':
+                last_bracket = i - 1
+                brackets.push(Bracket(marker.kind == '!', marker.start, parts.len, i - 1))
+            case ']':
+                -- At the end of the pieces this is the `]` itself, which is no target.
+                let next = if i < pieces.len { pieces.get(i) } else { piece }
+                match brackets.pop() {
+                    -- A link cannot be inside another link.
+                    case Bracket bracket if bracket.is_image or last_link < bracket.start:
+                        let text_start = bracket.start + (if bracket.is_image { 2 } else { 1 })
+                        -- With a bracket in it, the text of a link is not a label.
+                        let is_label = last_bracket == bracket.piece
+                        mut label = if is_label { bytes[text_start..marker.start] } else { b"" }
+                        mut target = Option<Reference>(None())
+                        mut end = marker.end
+                        mut after = i
+                        match next {
+                            case Tail tail:
+                                target = tail.target
+                                end = tail.end
+                                after = i + 1
+                            case Marker own_start if own_start.kind == '[' and own_start.start == marker.end:
+                                -- A label of its own ends at the next bracket, which has to be a `]`. No
+                                -- other `]` looks at these pieces, so this needs no limit.
+                                mut j = i + 1
+                                mut own_end = Option<Marker>(None())
+                                for j < pieces.len and own_end.is_none() {
+                                    match pieces.get(j) {
+                                        case Marker m if b"[!]".contains([m.kind][..]): own_end = m
+                                        else: {}
+                                    }
+                                    j += 1
+                                }
+                                match own_end {
+                                    case Marker m if m.kind == ']':
+                                        let own = bytes[own_start.end..m.start]
+                                        if is_label_text(own) {
+                                            label = own
+                                        }
+                                        -- After `[]` the text is the label.
+                                        if own.len == 0 or is_label_text(own) {
+                                            end = m.end
+                                            after = j
+                                        }
+                                    else: {}
+                                }
+                            else: {}
+                        }
+                        if target.is_none() and is_label_text(label) {
+                            target = p.refs.get(normalize_label(label, @local))
+                        }
+                        match target {
+                            case Reference target:
+                                let content = p.nest(parts, bracket.part + 1)
+                                parts.len = bracket.part
+                                let span = p.span(bracket.start, end)
+                                if bracket.is_image {
+                                    parts.push(Inline(Image(span, target.url, target.title, content)))
+                                } else {
+                                    last_link = bracket.start
+                                    parts.push(Inline(Link(span, target.url, target.title, content)))
+                                }
+                                i = after
+                                continue
+                            case None: {}
+                        }
+                    else: {}
+                }
+            case '>': {}
+            else:
+                -- A code span or other HTML ends at the next marker that fits. A backslash before the
+                -- first backtick makes it text, and the rest of the run starts the code span.
+                let token = html_end(bytes[marker.start..]).or_default(b"")
+                let first = if marker.kind == '\\' { marker.start + 1 } else { marker.start }
+                let len = marker.end - first
+                mut closer = Option<Marker>(None())
+                mut j = i
+                for j < pieces.len and closer.is_none() and steps > 0 and len > 0 {
+                    steps -= 1
+                    match pieces.get(j) {
+                        case Marker m if marker.kind == '<':
+                            if m.kind == '>' and m.end - token.len >= marker.start + 2 and bytes[..m.end].ends_with(token) {
+                                closer = m
+                            }
+                        case Marker m if (m.kind == '`' or m.kind == '\\') and m.end - m.start == len: closer = m
+                        else: {}
+                    }
+                    j += 1
+                }
+                match closer {
+                    case Marker m if marker.kind == '<':
+                        let text = p.text(marker.start, m.end)
+                        parts.push(Inline(HTML(text.span, text.text)))
+                        i = j
+                        continue
+                    case Marker m:
+                        if first > marker.start {
+                            parts.push(Inline(p.text(marker.start, first)))
+                        }
+                        let code = bytes[marker.end..m.start]
+                        let is_padded = is_code_space(code[0]) and is_code_space(code[code.len - 1]) and
+                            skip(code, 0, is_code_space) < code.len
+                        let pad = if is_padded { 1 } else { 0 }
+                        let text = p.text(marker.end + pad, m.start - pad)
+                        let span = p.span(first, m.end)
+                        if code.contains(b"\n") {
+                            let copy = code[pad..code.len - pad].copy(p.@a)
+                            for &mut byte in copy {
+                                if byte.* == '\n' {
+                                    byte.* = ' '
+                                }
+                            }
+                            parts.push(Inline(Code(span, Text(text.span, unsafe copy.as_str()))))
+                        } else {
+                            parts.push(Inline(Code(span, text)))
+                        }
+                        i = j
+                        continue
+                    case None: {}
+                }
+        }
+        -- A marker without a partner is text.
+        parts.push(Inline(p.text(marker.start, marker.end)))
+    }
+    p.nest(parts, 0)
+}
+
+--- Add the text from `start` to `end` to the pieces, if there is any. ---
+fun Parser.add_text(p &Parser, pieces &mut List<Piece>, start Int, end Int) void {
+    if start < end {
+        pieces.push(Inline(p.text(start, end)))
+    }
+}
+
+--- Return whether the text between two brackets can be a link label. ---
+fun is_label_text(label []U8) Bool { label.len < 1000 and skip(label, 0, U8.is_space) < label.len }
+
+--- A newline in a code span counts as a space. ---
+fun is_code_space(b U8) Bool { b == ' ' or b == '\n' }
+
+--- Return the first rune. The start and the end of a text count as whitespace. ---
+fun first_rune(bytes []U8) Rune {
+    if bytes.len == 0 { '\n' } else { Rune.decode_utf8(bytes).rune.or_default('\u{FFFD}') }
+}
+
+fun last_rune(bytes []U8) Rune {
+    let start = skip_back(bytes, bytes.len, is_utf8_continuation)
+    first_rune(if start == 0 { bytes } else { bytes[start - 1..] })
+}
+
+fun is_utf8_continuation(b U8) Bool { not Rune.is_valid_utf8(b) }
+
+--- Return the parts from `first` on with the emphasis nested.
+
+    This is the "process emphasis" procedure of the CommonMark spec. ---
+fun Parser.nest(p &Parser, parts &List<Part>, first Int) []Inline {
+    let @local = Arena()
+    let nested = List<Inline>.new(parts.len - first + 1, @local)
+    let openers = List<Opener>.new(16, @local)
+    for i in first..parts.len {
+        mut closer = match parts.get(i) {
+            case Inline inline:
+                nested.push(inline)
+                continue
+            case Delimiter run: run
+        }
+        mut o = if closer.can_close { openers.len - 1 } else { -1 }
+        for closer.start < closer.end and o >= 0 {
+            mut opener = openers.get(o)
+            -- A run of `~` needs one of the same length. The other rule is what makes `*a**b*` one
+            -- emphasis with `a**b` in it.
+            let is_ambiguous = opener.run.can_close or closer.can_open
+            let fits = if closer.char == '~' {
+                opener.run.len == closer.len
+            } else {
+                not is_ambiguous or closer.len % 3 == 0 or (opener.run.len + closer.len) % 3 != 0
+            }
+            if opener.run.char != closer.char or not fits {
+                o -= 1
+                continue
+            }
+            let size = if opener.run.end - opener.run.start >= 2 and closer.end - closer.start >= 2 { 2 } else { 1 }
+            opener.run.end -= size
+            closer.start += size
+            let content = p.take_nested(nested, opener.index + 1)
+            -- The delimiters between the two are text now.
+            openers.len = o
+            if opener.run.start < opener.run.end {
+                openers.push(opener)
+                nested.set(opener.index, p.source_text(opener.run.start, opener.run.end))
+            } else {
+                nested.len = opener.index
+                o -= 1
+            }
+            let span = Span(opener.run.end, closer.start)
+            nested.push(when {
+                case closer.char == '~': Inline(Strike(span, content))
+                case size == 2: Inline(Strong(span, content))
+                else: Inline(Emph(span, content))
+            })
+        }
+        if closer.start == closer.end {
+            continue
+        }
+        if closer.can_open {
+            openers.push(Opener(closer, nested.len))
+        }
+        nested.push(p.source_text(closer.start, closer.end))
+    }
+    p.take_nested(nested, 0)
+}
+
+--- Remove the inlines from `first` on from `nested` and return them.
+
+    Texts that follow each other in the source become one. ---
+fun Parser.take_nested(p &Parser, nested &mut List<Inline>, first Int) []Inline {
+    mut end = first
+    for i in first..nested.len {
+        let inline = nested.get(i)
+        nested.set(end, inline)
+        end += 1
+        if end - first < 2 {
+            continue
+        }
+        let left = try nested.get(end - 2) is Text else { continue }
+        let right = try inline is Text else { continue }
+        if left.span.end == right.span.start and p.is_view(left) and p.is_view(right) {
+            end -= 1
+            nested.set(end - 1, p.source_text(left.span.start, right.span.end))
+        }
+    }
+    nested.len = end
+    let inlines = to_slice(nested, p.@a, first)
+    nested.len = first
+    inlines
+}
+
+--- Return whether the text is the same as in the source.
+
+    A character reference and the copy of a table cell are not. The copy is shorter than the cell.
+    The reference starts with `&` in the source, and if its text starts with `&` as well, it is
+    shorter. ---
+fun Parser.is_view(p &Parser, t Text) Bool {
+    let bytes = t.text.as_bytes()
+    bytes.len == t.span.end - t.span.start and bytes[0] == p.source[t.span.start]
+}
+
+--- Read the `(/url "title")` of a link. ---
+fun Parser.read_inline_target(p &Parser, s &mut Scanner) ?Reference {
+    if not s.accept(b"(") {
+        return None()
+    }
+    let spaces = pattern.pred(U8.is_space)
+    _ = s.take_while(spaces)
+    let url = try p.read_url(s) else { return None() }
+    let title = p.read_title(s)
+    _ = s.take_while(spaces)
+    if s.accept(b")") { Option(Reference(url, title)) } else { None() }
+}
+
+--- Return a link from `start` to `end` whose text is its url, without the angle brackets if it
+    has them. `prefix` goes before the text to make it a url. ---
+fun Parser.autolink(p &Parser, start Int, end Int, prefix Str) Inline {
+    let brackets = if p.bytes.get(start) == '<' { 1 } else { 0 }
+    let text = p.text(start + brackets, end - brackets)
+    let url = if prefix.is_empty() { text } else { Text(text.span, prefix.concat(text.text, p.@a)) }
+    Link(p.span(start, end), url, None(), p.@a.slice(1, Inline(text)))
+}
+
+--- Read a url or an email address in angle brackets, or a tag. ---
+fun Parser.read_angle(p &Parser, s &mut Scanner) ?Inline {
+    let start = s.pos()
+    _ = s.take(1)
+    let is_closing = s.accept(b"/")
+    let name = s.take_while(pattern.pred(is_scheme_char))
+    let is_scheme = not is_closing and name.len >= 2 and name.len <= 32 and name[0].is_alpha()
+    if is_scheme and s.accept(b":") {
+        _ = s.take_while(pattern.pred(is_autolink_char))
+        return if s.accept(b">") { Option(p.autolink(start, s.pos(), "")) } else { None() }
+    }
+    let after = s.peek().or_default(0)
+    if after.is_space() or after == '>' or after == '/' {
+        let is_tag = name.len > 0 and name[0].is_alpha() and skip(name, 0, is_tag_char) == name.len
+        if not is_tag or not read_tag_end(s, is_closing) {
+            return None()
+        }
+        let text = p.text(start, s.pos())
+        return Inline(HTML(text.span, text.text))
+    }
+    None()
+}
+
+fun is_scheme_char(b U8) Bool { b.is_alnum() or b"+.-".contains([b][..]) }
+
+fun is_autolink_char(b U8) Bool { not b"<> `".contains([b][..]) and not b.is_cntrl() }
+
+--- Read a url or an email address in plain text, without angle brackets around it. Return where
+    it starts, which is not before `min`.
+
+    The scanner is at the `w` of `www.`, the `:` of `https://` or the `@` of an email address. The
+    text from `min` on is plain text that the scanner has just read, and the start of the link is
+    in it. This follows the GitHub implementation, also where it takes less or more than a url can
+    hold. ---
+fun Parser.read_bare_link(p &Parser, s &mut Scanner, min Int) ?Int {
+    let @local = Arena()
+    let pos = s.pos()
+    let bytes = p.bytes.as_slice()
+    let rest = bytes[pos..]
+    let read = bytes[min..pos]
+    if rest[0] == '@' {
+        let name_start = min + skip_back(read, read.len, is_bare_email_char)
+        mut ahead = Scanner.new(rest[1..])
+        let domain = ahead.take_while(pattern.matcher(match_email_domain_char))
+        let is_email = name_start < pos and domain.contains(b".") and domain[domain.len - 1].is_alpha() and
+            not ahead.accept(b"@")
+        if not is_email {
+            -- A `_` at the end can still end an emphasis.
+            _ = s.take(1 + (if name_start < pos { domain.rtrim(b"_").len } else { 0 }))
+            return None()
+        }
+        _ = s.take(1 + domain.len)
+        -- With `<` and `>` around it, they belong to the link.
+        let has_brackets = name_start > min and bytes[name_start - 1] == '<' and s.accept(b">")
+        return if has_brackets { name_start - 1 } else { name_start }
+    }
+    mut start = pos
+    mut domain_start = pos
+    when {
+        case rest.starts_with(b"www."):
+            let is_start = pos == 0 or bytes[pos - 1].is_space() or b"*_~(".contains(bytes[pos - 1..pos])
+            if not is_start {
+                _ = s.take(1)
+                return None()
+            }
+        case rest.starts_with(b"://"):
+            start = min + skip_back(read, read.len, U8.is_alpha)
+            let lower = (unsafe bytes[start..pos].as_str()).fold_case(@local)
+            if not ["http", "https", "ftp"][..].contains([lower][..]) {
+                _ = s.take(1)
+                return None()
+            }
+            domain_start = pos + 3
+        else:
+            _ = s.take(1)
+            return None()
+    }
+    -- The `_` at the end of `_https://metall.dev_` is not part of the domain.
+    mut ahead = Scanner.new(bytes[domain_start..])
+    let domain = ahead.take_while(pattern.rune_pred(is_domain_rune)).rtrim(b"_")
+    mut parts = domain.rsplit(b".")
+    let last = parts.next().or_default(b"")
+    let second_last = parts.next().or_default(b"")
+    -- A domain has no `_` in its last two parts.
+    let is_domain = domain.len > 0 and not b"-_.".contains(domain[..1]) and not last.contains(b"_") and
+        not second_last.contains(b"_")
+    if not is_domain {
+        -- What was read as a domain is text now. The next `www.` in it is not tried again.
+        _ = s.take(domain_start + domain.len - pos)
+        return None()
+    }
+    _ = s.take(bare_link_end(bytes, pos) - pos)
+    start
+}
+
+fun is_bare_email_char(b U8) Bool { is_scheme_char(b) or b == '_' }
+
+--- Match a character of a domain, where a dot must have a letter or digit after it. ---
+fun match_email_domain_char(rest []U8) ?Int {
+    let is_dot = rest[0] == '.' and rest.len > 1 and rest[1].is_alnum()
+    if is_dot or is_tag_char(rest[0]) or rest[0] == '_' { Option(1) } else { None() }
+}
+
+fun is_domain_rune(r Rune) Bool {
+    r == '-' or r == '_' or r == '.' or not (r.is_whitespace() or r.is_punct())
+}
+
+--- Return where the link from `start` on ends, without punctuation that belongs to the sentence. ---
+fun bare_link_end(bytes []U8, start Int) Int {
+    mut end = skip(bytes, start, is_bare_link_char)
+    -- A `)` at the end is only part of the link if it has a partner.
+    mut unopened = 0
+    for b in bytes[start..end] {
+        unopened += when b { case '(': -1 case ')': 1 else: 0 }
+    }
+    for end > start {
+        let last = bytes[end - 1]
+        when {
+            case b"?!.,:*_~'\"".contains([last][..]): end -= 1
+            case last == ')' and unopened > 0:
+                unopened -= 1
+                end -= 1
+            case last == ';':
+                -- Something like `&copy;` at the end is a character reference.
+                let name_start = skip_back(bytes, end - 1, U8.is_alpha)
+                end = if name_start < end - 1 and bytes[name_start - 1] == '&' { name_start - 1 } else { end - 1 }
+            else: break
+        }
+    }
+    end
+}
+
+fun is_bare_link_char(b U8) Bool { not b.is_space() and b != '<' and b != '`' }

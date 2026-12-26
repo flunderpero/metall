@@ -1,0 +1,2972 @@
+[
+  {
+    "markdown": "www.a.b.\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>.</p>\n",
+    "example": 1,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b,\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>,</p>\n",
+    "example": 2,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b?c=d\n",
+    "html": "<p><a href=\"http://www.a.b?c=d\">www.a.b?c=d</a></p>\n",
+    "example": 3,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c?d=e&f=g\n",
+    "html": "<p><a href=\"http://www.a.b/c?d=e&amp;f=g\">www.a.b/c?d=e&amp;f=g</a></p>\n",
+    "example": 4,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c_(d)\n",
+    "html": "<p><a href=\"http://www.a.b/c_(d)\">www.a.b/c_(d)</a></p>\n",
+    "example": 5,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c(d)\n",
+    "html": "<p><a href=\"http://www.a.b/c(d)\">www.a.b/c(d)</a></p>\n",
+    "example": 6,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c)\n",
+    "html": "<p><a href=\"http://www.a.b/c\">www.a.b/c</a>)</p>\n",
+    "example": 7,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "(www.a.b/c)\n",
+    "html": "<p>(<a href=\"http://www.a.b/c\">www.a.b/c</a>)</p>\n",
+    "example": 8,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "(www.a.b/c))\n",
+    "html": "<p>(<a href=\"http://www.a.b/c\">www.a.b/c</a>))</p>\n",
+    "example": 9,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c(d))\n",
+    "html": "<p><a href=\"http://www.a.b/c(d)\">www.a.b/c(d)</a>)</p>\n",
+    "example": 10,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c((d)\n",
+    "html": "<p><a href=\"http://www.a.b/c((d)\">www.a.b/c((d)</a></p>\n",
+    "example": 11,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/&copy;\n",
+    "html": "<p><a href=\"http://www.a.b/\">www.a.b/</a>©</p>\n",
+    "example": 12,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c&copy;\n",
+    "html": "<p><a href=\"http://www.a.b/c\">www.a.b/c</a>©</p>\n",
+    "example": 13,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c&copy\n",
+    "html": "<p><a href=\"http://www.a.b/c&amp;copy\">www.a.b/c&amp;copy</a></p>\n",
+    "example": 14,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c&#35;\n",
+    "html": "<p><a href=\"http://www.a.b/c&amp;#35\">www.a.b/c&amp;#35</a>;</p>\n",
+    "example": 15,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c;\n",
+    "html": "<p><a href=\"http://www.a.b/c\">www.a.b/c</a>;</p>\n",
+    "example": 16,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b\"c\n",
+    "html": "<p><a href=\"http://www.a.b%22c\">www.a.b&quot;c</a></p>\n",
+    "example": 17,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b'\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>'</p>\n",
+    "example": 18,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b*\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>*</p>\n",
+    "example": 19,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b_\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>_</p>\n",
+    "example": 20,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b~\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>~</p>\n",
+    "example": 21,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b!\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>!</p>\n",
+    "example": 22,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b:\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a>:</p>\n",
+    "example": 23,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b:80/c\n",
+    "html": "<p><a href=\"http://www.a.b:80/c\">www.a.b:80/c</a></p>\n",
+    "example": 24,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a\n",
+    "html": "<p><a href=\"http://www.a\">www.a</a></p>\n",
+    "example": 25,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.\n",
+    "html": "<p><a href=\"http://www\">www</a>.</p>\n",
+    "example": 26,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www\n",
+    "html": "<p>www</p>\n",
+    "example": 27,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a..b\n",
+    "html": "<p><a href=\"http://www.a..b\">www.a..b</a></p>\n",
+    "example": 28,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a_b.c.d\n",
+    "html": "<p><a href=\"http://www.a_b.c.d\">www.a_b.c.d</a></p>\n",
+    "example": 29,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b_c.d\n",
+    "html": "<p>www.a.b_c.d</p>\n",
+    "example": 30,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b.c_d\n",
+    "html": "<p>www.a.b.c_d</p>\n",
+    "example": 31,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a-b.c\n",
+    "html": "<p><a href=\"http://www.a-b.c\">www.a-b.c</a></p>\n",
+    "example": 32,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.-a.b\n",
+    "html": "<p><a href=\"http://www.-a.b\">www.-a.b</a></p>\n",
+    "example": 33,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www._a.b.c\n",
+    "html": "<p><a href=\"http://www._a.b.c\">www._a.b.c</a></p>\n",
+    "example": 34,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "xwww.a.b\n",
+    "html": "<p>xwww.a.b</p>\n",
+    "example": 35,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "*www.a.b*\n",
+    "html": "<p><em><a href=\"http://www.a.b\">www.a.b</a></em></p>\n",
+    "example": 36,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "_www.a.b_\n",
+    "html": "<p><em><a href=\"http://www.a.b\">www.a.b</a></em></p>\n",
+    "example": 37,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "~www.a.b~\n",
+    "html": "<p><del><a href=\"http://www.a.b\">www.a.b</a></del></p>\n",
+    "example": 38,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "~~www.a.b~~\n",
+    "html": "<p><del><a href=\"http://www.a.b\">www.a.b</a></del></p>\n",
+    "example": 39,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "**www.a.b**\n",
+    "html": "<p><strong><a href=\"http://www.a.b\">www.a.b</a></strong></p>\n",
+    "example": 40,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "(www.a.b)\n",
+    "html": "<p>(<a href=\"http://www.a.b\">www.a.b</a>)</p>\n",
+    "example": 41,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c*d*e\n",
+    "html": "<p><a href=\"http://www.a.b/c*d*e\">www.a.b/c*d*e</a></p>\n",
+    "example": 42,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c_d_e\n",
+    "html": "<p><a href=\"http://www.a.b/c_d_e\">www.a.b/c_d_e</a></p>\n",
+    "example": 43,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c~~d~~e\n",
+    "html": "<p><a href=\"http://www.a.b/c~~d~~e\">www.a.b/c~~d~~e</a></p>\n",
+    "example": 44,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/[c]\n",
+    "html": "<p><a href=\"http://www.a.b/%5Bc%5D\">www.a.b/[c]</a></p>\n",
+    "example": 45,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c\\*d\n",
+    "html": "<p><a href=\"http://www.a.b/c%5C*d\">www.a.b/c\\*d</a></p>\n",
+    "example": 46,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c\\)\n",
+    "html": "<p><a href=\"http://www.a.b/c%5C\">www.a.b/c\\</a>)</p>\n",
+    "example": 47,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/`c`\n",
+    "html": "<p><a href=\"http://www.a.b/%60c%60\">www.a.b/`c`</a></p>\n",
+    "example": 48,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c d\n",
+    "html": "<p><a href=\"http://www.a.b/c\">www.a.b/c</a> d</p>\n",
+    "example": 49,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b www.c.d\n",
+    "html": "<p><a href=\"http://www.a.b\">www.a.b</a> <a href=\"http://www.c.d\">www.c.d</a></p>\n",
+    "example": 50,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.bwww.c.d\n",
+    "html": "<p><a href=\"http://www.a.bwww.c.d\">www.a.bwww.c.d</a></p>\n",
+    "example": 51,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/http://c.d\n",
+    "html": "<p><a href=\"http://www.a.b/http://c.d\">www.a.b/http://c.d</a></p>\n",
+    "example": 52,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b/c@d.e\n",
+    "html": "<p><a href=\"http://www.a.b/c@d.e\">www.a.b/c@d.e</a></p>\n",
+    "example": 53,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b\n",
+    "html": "<p><a href=\"http://a.b\">http://a.b</a></p>\n",
+    "example": 54,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "https://a.b/c\n",
+    "html": "<p><a href=\"https://a.b/c\">https://a.b/c</a></p>\n",
+    "example": 55,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "HTTP://A.B\n",
+    "html": "<p><a href=\"HTTP://A.B\">HTTP://A.B</a></p>\n",
+    "example": 56,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "Https://a.b\n",
+    "html": "<p><a href=\"Https://a.b\">Https://a.b</a></p>\n",
+    "example": 57,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "xhttp://a.b\n",
+    "html": "<p>xhttp://a.b</p>\n",
+    "example": 58,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "x-http://a.b\n",
+    "html": "<p>x-<a href=\"http://a.b\">http://a.b</a></p>\n",
+    "example": 59,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "x.http://a.b\n",
+    "html": "<p>x.<a href=\"http://a.b\">http://a.b</a></p>\n",
+    "example": 60,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http//a.b\n",
+    "html": "<p>http//a.b</p>\n",
+    "example": 61,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http:/a.b\n",
+    "html": "<p>http:/a.b</p>\n",
+    "example": 62,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://\n",
+    "html": "<p>http://</p>\n",
+    "example": 63,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a\n",
+    "html": "<p><a href=\"http://a\">http://a</a></p>\n",
+    "example": 64,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.\n",
+    "html": "<p><a href=\"http://a\">http://a</a>.</p>\n",
+    "example": 65,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://.a\n",
+    "html": "<p>http://.a</p>\n",
+    "example": 66,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a_b.c\n",
+    "html": "<p>http://a_b.c</p>\n",
+    "example": 67,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b_c\n",
+    "html": "<p>http://a.b_c</p>\n",
+    "example": 68,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a_b\n",
+    "html": "<p>http://a_b</p>\n",
+    "example": 69,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://localhost\n",
+    "html": "<p><a href=\"http://localhost\">http://localhost</a></p>\n",
+    "example": 70,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://localhost:80/x\n",
+    "html": "<p><a href=\"http://localhost:80/x\">http://localhost:80/x</a></p>\n",
+    "example": 71,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://1.2.3.4/x\n",
+    "html": "<p><a href=\"http://1.2.3.4/x\">http://1.2.3.4/x</a></p>\n",
+    "example": 72,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c.\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>.</p>\n",
+    "example": 73,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c..\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>..</p>\n",
+    "example": 74,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c?\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>?</p>\n",
+    "example": 75,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c?d\n",
+    "html": "<p><a href=\"http://a.b/c?d\">http://a.b/c?d</a></p>\n",
+    "example": 76,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c!\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>!</p>\n",
+    "example": 77,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c,d\n",
+    "html": "<p><a href=\"http://a.b/c,d\">http://a.b/c,d</a></p>\n",
+    "example": 78,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c,\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>,</p>\n",
+    "example": 79,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c'\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>'</p>\n",
+    "example": 80,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c\"\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>&quot;</p>\n",
+    "example": 81,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c)\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>)</p>\n",
+    "example": 82,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "(http://a.b/c)\n",
+    "html": "<p>(<a href=\"http://a.b/c\">http://a.b/c</a>)</p>\n",
+    "example": 83,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "(see http://a.b/c).\n",
+    "html": "<p>(see <a href=\"http://a.b/c\">http://a.b/c</a>).</p>\n",
+    "example": 84,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c(d)e)\n",
+    "html": "<p><a href=\"http://a.b/c(d)e\">http://a.b/c(d)e</a>)</p>\n",
+    "example": 85,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c&amp;d\n",
+    "html": "<p><a href=\"http://a.b/c&amp;amp;d\">http://a.b/c&amp;amp;d</a></p>\n",
+    "example": 86,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c&amp;\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>&amp;</p>\n",
+    "example": 87,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c&amp\n",
+    "html": "<p><a href=\"http://a.b/c&amp;amp\">http://a.b/c&amp;amp</a></p>\n",
+    "example": 88,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c&d;\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>&amp;d;</p>\n",
+    "example": 89,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/&lt;\n",
+    "html": "<p><a href=\"http://a.b/\">http://a.b/</a>&lt;</p>\n",
+    "example": 90,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "[http://a.b](http://c.d)\n",
+    "html": "<p><a href=\"http://c.d\">http://a.b</a></p>\n",
+    "example": 91,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "[a](http://b.c)\n",
+    "html": "<p><a href=\"http://b.c\">a</a></p>\n",
+    "example": 92,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "![http://a.b](c)\n",
+    "html": "<p><img src=\"c\" alt=\"http://a.b\" /></p>\n",
+    "example": 93,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "`http://a.b`\n",
+    "html": "<p><code>http://a.b</code></p>\n",
+    "example": 94,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "*http://a.b*\n",
+    "html": "<p><em><a href=\"http://a.b\">http://a.b</a></em></p>\n",
+    "example": 95,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "**http://a.b**\n",
+    "html": "<p><strong><a href=\"http://a.b\">http://a.b</a></strong></p>\n",
+    "example": 96,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "_http://a.b_\n",
+    "html": "<p><em><a href=\"http://a.b\">http://a.b</a></em></p>\n",
+    "example": 97,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "__http://a.b__\n",
+    "html": "<p><strong><a href=\"http://a.b\">http://a.b</a></strong></p>\n",
+    "example": 98,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "~~http://a.b~~\n",
+    "html": "<p><del><a href=\"http://a.b\">http://a.b</a></del></p>\n",
+    "example": 99,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/*c*\n",
+    "html": "<p><a href=\"http://a.b/*c\">http://a.b/*c</a>*</p>\n",
+    "example": 100,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/_c_\n",
+    "html": "<p><a href=\"http://a.b/_c\">http://a.b/_c</a>_</p>\n",
+    "example": 101,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/__c__\n",
+    "html": "<p><a href=\"http://a.b/__c\">http://a.b/__c</a>__</p>\n",
+    "example": 102,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/**c**\n",
+    "html": "<p><a href=\"http://a.b/**c\">http://a.b/**c</a>**</p>\n",
+    "example": 103,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/~~c~~\n",
+    "html": "<p><a href=\"http://a.b/~~c\">http://a.b/~~c</a>~~</p>\n",
+    "example": 104,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c\\\\\n",
+    "html": "<p><a href=\"http://a.b/c%5C%5C\">http://a.b/c\\\\</a></p>\n",
+    "example": 105,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/\\*\n",
+    "html": "<p><a href=\"http://a.b/%5C\">http://a.b/\\</a>*</p>\n",
+    "example": 106,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/[c](d)\n",
+    "html": "<p><a href=\"http://a.b/%5Bc%5D(d)\">http://a.b/[c](d)</a></p>\n",
+    "example": 107,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c]\n",
+    "html": "<p><a href=\"http://a.b/c%5D\">http://a.b/c]</a></p>\n",
+    "example": 108,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c[\n",
+    "html": "<p><a href=\"http://a.b/c%5B\">http://a.b/c[</a></p>\n",
+    "example": 109,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "[x http://a.b/c](d)\n",
+    "html": "<p><a href=\"d\">x http://a.b/c</a></p>\n",
+    "example": 110,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "[x](y) http://a.b\n",
+    "html": "<p><a href=\"y\">x</a> <a href=\"http://a.b\">http://a.b</a></p>\n",
+    "example": 111,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/ü\n",
+    "html": "<p><a href=\"http://a.b/%C3%BC\">http://a.b/ü</a></p>\n",
+    "example": 112,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://ü.b/c\n",
+    "html": "<p><a href=\"http://%C3%BC.b/c\">http://ü.b/c</a></p>\n",
+    "example": 113,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/%20\n",
+    "html": "<p><a href=\"http://a.b/%20\">http://a.b/%20</a></p>\n",
+    "example": 114,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/#c\n",
+    "html": "<p><a href=\"http://a.b/#c\">http://a.b/#c</a></p>\n",
+    "example": 115,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b:8080\n",
+    "html": "<p><a href=\"http://a.b:8080\">http://a.b:8080</a></p>\n",
+    "example": 116,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://user:pw@a.b/c\n",
+    "html": "<p><a href=\"http://user:pw@a.b/c\">http://user:pw@a.b/c</a></p>\n",
+    "example": 117,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c@d\n",
+    "html": "<p><a href=\"http://a.b/c@d\">http://a.b/c@d</a></p>\n",
+    "example": 118,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "ssh://a.b\n",
+    "html": "<p>ssh://a.b</p>\n",
+    "example": 119,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "git://a.b\n",
+    "html": "<p>git://a.b</p>\n",
+    "example": 120,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "irc://a.b\n",
+    "html": "<p>irc://a.b</p>\n",
+    "example": 121,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a:b\n",
+    "html": "<p>a:b</p>\n",
+    "example": 122,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "://a.b\n",
+    "html": "<p>://a.b</p>\n",
+    "example": 123,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b//c\n",
+    "html": "<p><a href=\"http://a.b//c\">http://a.b//c</a></p>\n",
+    "example": 124,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c;d\n",
+    "html": "<p><a href=\"http://a.b/c;d\">http://a.b/c;d</a></p>\n",
+    "example": 125,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c;\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>;</p>\n",
+    "example": 126,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c:\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>:</p>\n",
+    "example": 127,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c~\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>~</p>\n",
+    "example": 128,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c*\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>*</p>\n",
+    "example": 129,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c_\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>_</p>\n",
+    "example": 130,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b/c__\n",
+    "html": "<p><a href=\"http://a.b/c\">http://a.b/c</a>__</p>\n",
+    "example": 131,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a></p>\n",
+    "example": 132,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b\n",
+    "html": "<p>a@b</p>\n",
+    "example": 133,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.\n",
+    "html": "<p>a@b.</p>\n",
+    "example": 134,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c.\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>.</p>\n",
+    "example": 135,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c,\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>,</p>\n",
+    "example": 136,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c-\n",
+    "html": "<p>a@b.c-</p>\n",
+    "example": 137,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c_\n",
+    "html": "<p>a@b.c_</p>\n",
+    "example": 138,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b-c.d\n",
+    "html": "<p><a href=\"mailto:a@b-c.d\">a@b-c.d</a></p>\n",
+    "example": 139,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b_c.d\n",
+    "html": "<p><a href=\"mailto:a@b_c.d\">a@b_c.d</a></p>\n",
+    "example": 140,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a.b@c.d\n",
+    "html": "<p><a href=\"mailto:a.b@c.d\">a.b@c.d</a></p>\n",
+    "example": 141,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a+b@c.d\n",
+    "html": "<p><a href=\"mailto:a+b@c.d\">a+b@c.d</a></p>\n",
+    "example": 142,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a-b@c.d\n",
+    "html": "<p><a href=\"mailto:a-b@c.d\">a-b@c.d</a></p>\n",
+    "example": 143,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a_b@c.d\n",
+    "html": "<p><a href=\"mailto:a_b@c.d\">a_b@c.d</a></p>\n",
+    "example": 144,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a!b@c.d\n",
+    "html": "<p>a!<a href=\"mailto:b@c.d\">b@c.d</a></p>\n",
+    "example": 145,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a/b@c.d\n",
+    "html": "<p>a/<a href=\"mailto:b@c.d\">b@c.d</a></p>\n",
+    "example": 146,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c/d\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>/d</p>\n",
+    "example": 147,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c@d.e\n",
+    "html": "<p>a@<a href=\"mailto:b.c@d.e\">b.c@d.e</a></p>\n",
+    "example": 148,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "@a.b\n",
+    "html": "<p>@a.b</p>\n",
+    "example": 149,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@\n",
+    "html": "<p>a@</p>\n",
+    "example": 150,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@@b.c\n",
+    "html": "<p>a@@b.c</p>\n",
+    "example": 151,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b..c\n",
+    "html": "<p>a@b..c</p>\n",
+    "example": 152,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c1\n",
+    "html": "<p>a@b.c1</p>\n",
+    "example": 153,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.1\n",
+    "html": "<p>a@b.1</p>\n",
+    "example": 154,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@1.2\n",
+    "html": "<p>a@1.2</p>\n",
+    "example": 155,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "A@B.C\n",
+    "html": "<p><a href=\"mailto:A@B.C\">A@B.C</a></p>\n",
+    "example": 156,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "ü@b.c\n",
+    "html": "<p>ü@b.c</p>\n",
+    "example": 157,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@ü.c\n",
+    "html": "<p>a@ü.c</p>\n",
+    "example": 158,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.ü\n",
+    "html": "<p>a@b.ü</p>\n",
+    "example": 159,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "(a@b.c)\n",
+    "html": "<p>(<a href=\"mailto:a@b.c\">a@b.c</a>)</p>\n",
+    "example": 160,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "*a@b.c*\n",
+    "html": "<p><em><a href=\"mailto:a@b.c\">a@b.c</a></em></p>\n",
+    "example": 161,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "~a@b.c~\n",
+    "html": "<p><del><a href=\"mailto:a@b.c\">a@b.c</a></del></p>\n",
+    "example": 162,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "~~a@b.c~~\n",
+    "html": "<p><del><a href=\"mailto:a@b.c\">a@b.c</a></del></p>\n",
+    "example": 163,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "[a@b.c](d)\n",
+    "html": "<p><a href=\"d\">a@b.c</a></p>\n",
+    "example": 164,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "`a@b.c`\n",
+    "html": "<p><code>a@b.c</code></p>\n",
+    "example": 165,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c:d\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>:d</p>\n",
+    "example": 166,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "x:a@b.c\n",
+    "html": "<p>x:<a href=\"mailto:a@b.c\">a@b.c</a></p>\n",
+    "example": 167,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c?d\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>?d</p>\n",
+    "example": 168,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c#d\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>#d</p>\n",
+    "example": 169,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "\"a@b.c\"\n",
+    "html": "<p>&quot;<a href=\"mailto:a@b.c\">a@b.c</a>&quot;</p>\n",
+    "example": 170,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c d@e.f\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a> <a href=\"mailto:d@e.f\">d@e.f</a></p>\n",
+    "example": 171,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c;d@e.f\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>;<a href=\"mailto:d@e.f\">d@e.f</a></p>\n",
+    "example": 172,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c&amp;\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>&amp;</p>\n",
+    "example": 173,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c.d.e.f\n",
+    "html": "<p><a href=\"mailto:a@b.c.d.e.f\">a@b.c.d.e.f</a></p>\n",
+    "example": 174,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": ".a@b.c\n",
+    "html": "<p><a href=\"mailto:.a@b.c\">.a@b.c</a></p>\n",
+    "example": 175,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "-a@b.c\n",
+    "html": "<p><a href=\"mailto:-a@b.c\">-a@b.c</a></p>\n",
+    "example": 176,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "+a@b.c\n",
+    "html": "<p><a href=\"mailto:+a@b.c\">+a@b.c</a></p>\n",
+    "example": 177,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a.@b.c\n",
+    "html": "<p><a href=\"mailto:a.@b.c\">a.@b.c</a></p>\n",
+    "example": 178,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a..b@c.d\n",
+    "html": "<p><a href=\"mailto:a..b@c.d\">a..b@c.d</a></p>\n",
+    "example": 179,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "1@2.c\n",
+    "html": "<p><a href=\"mailto:1@2.c\">1@2.c</a></p>\n",
+    "example": 180,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c-d\n",
+    "html": "<p><a href=\"mailto:a@b.c-d\">a@b.c-d</a></p>\n",
+    "example": 181,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c_d\n",
+    "html": "<p><a href=\"mailto:a@b.c_d\">a@b.c_d</a></p>\n",
+    "example": 182,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.cd-\n",
+    "html": "<p>a@b.cd-</p>\n",
+    "example": 183,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.cd_\n",
+    "html": "<p>a@b.cd_</p>\n",
+    "example": 184,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "a@b.c+d\n",
+    "html": "<p><a href=\"mailto:a@b.c\">a@b.c</a>+d</p>\n",
+    "example": 185,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b.c_d.e\n",
+    "html": "<p>www.a.b.c_d.e</p>\n",
+    "example": 186,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b.c.d.e.f.g.h.i_j.k\n",
+    "html": "<p>www.a.b.c.d.e.f.g.h.i_j.k</p>\n",
+    "example": 187,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.a.b.c.d.e.f.g.h.i.j_k.l\n",
+    "html": "<p><a href=\"http://www.a.b.c.d.e.f.g.h.i.j_k.l\">www.a.b.c.d.e.f.g.h.i.j_k.l</a></p>\n",
+    "example": 188,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b.c.d.e.f.g.h.i.j_k.l\n",
+    "html": "<p>http://a.b.c.d.e.f.g.h.i.j_k.l</p>\n",
+    "example": 189,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "http://a.b.c.d.e.f.g.h.i.j.k_l.m\n",
+    "html": "<p><a href=\"http://a.b.c.d.e.f.g.h.i.j.k_l.m\">http://a.b.c.d.e.f.g.h.i.j.k_l.m</a></p>\n",
+    "example": 190,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "_www.x_www.x_www.x\n",
+    "html": "<p>_www.x_www.x_<a href=\"http://www.x\">www.x</a></p>\n",
+    "example": 191,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "www.x_www.y\n",
+    "html": "<p>www.x_<a href=\"http://www.y\">www.y</a></p>\n",
+    "example": 192,
+    "section": "Bare urls"
+  },
+  {
+    "markdown": "~a~\n",
+    "html": "<p><del>a</del></p>\n",
+    "example": 193,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~\n",
+    "html": "<p><del>a</del></p>\n",
+    "example": 194,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~~a~~~ b\n",
+    "html": "<pre><code class=\"language-a~~~\"></code></pre>\n",
+    "example": 195,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "x ~~~a~~~\n",
+    "html": "<p>x ~~~a~~~</p>\n",
+    "example": 196,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~\n",
+    "html": "<p>~~a~</p>\n",
+    "example": 197,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~a~~\n",
+    "html": "<p>~a~~</p>\n",
+    "example": 198,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a ~~\n",
+    "html": "<p>~~a ~~</p>\n",
+    "example": 199,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~ a~~\n",
+    "html": "<p>~~ a~~</p>\n",
+    "example": 200,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~ a ~~\n",
+    "html": "<p>~~ a ~~</p>\n",
+    "example": 201,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a~~b~~c\n",
+    "html": "<p>a<del>b</del>c</p>\n",
+    "example": 202,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a~b~c\n",
+    "html": "<p>a<del>b</del>c</p>\n",
+    "example": 203,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a ~~b~~ c\n",
+    "html": "<p>a <del>b</del> c</p>\n",
+    "example": 204,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~b\n",
+    "html": "<p><del>a</del>b</p>\n",
+    "example": 205,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a~~b~~\n",
+    "html": "<p>a<del>b</del></p>\n",
+    "example": 206,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~*a*~~\n",
+    "html": "<p><del><em>a</em></del></p>\n",
+    "example": 207,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "*~~a~~*\n",
+    "html": "<p><em><del>a</del></em></p>\n",
+    "example": 208,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "**~~a~~**\n",
+    "html": "<p><strong><del>a</del></strong></p>\n",
+    "example": 209,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~**a**~~\n",
+    "html": "<p><del><strong>a</strong></del></p>\n",
+    "example": 210,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a *b~~ c*\n",
+    "html": "<p><del>a *b</del> c*</p>\n",
+    "example": 211,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "*a ~~b* c~~\n",
+    "html": "<p><em>a ~~b</em> c~~</p>\n",
+    "example": 212,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~~~b~~\n",
+    "html": "<p><del>a~~~~b</del></p>\n",
+    "example": 213,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~ ~~b~~\n",
+    "html": "<p><del>a</del> <del>b</del></p>\n",
+    "example": 214,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "x ~~~~a~~~~\n",
+    "html": "<p>x ~~~~a~~~~</p>\n",
+    "example": 215,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~a~b~\n",
+    "html": "<p><del>a</del>b~</p>\n",
+    "example": 216,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~b~~\n",
+    "html": "<p><del>a~b</del></p>\n",
+    "example": 217,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~b~~\n",
+    "html": "<p><del>a</del>b~~</p>\n",
+    "example": 218,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~ a ~\n",
+    "html": "<p>~ a ~</p>\n",
+    "example": 219,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~[a](b)~~\n",
+    "html": "<p><del><a href=\"b\">a</a></del></p>\n",
+    "example": 220,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "[~~a~~](b)\n",
+    "html": "<p><a href=\"b\"><del>a</del></a></p>\n",
+    "example": 221,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~`a`~~\n",
+    "html": "<p><del><code>a</code></del></p>\n",
+    "example": 222,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "`~~a~~`\n",
+    "html": "<p><code>~~a~~</code></p>\n",
+    "example": 223,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a\\~~\n",
+    "html": "<p>~~a~~</p>\n",
+    "example": 224,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "\\~~a~~\n",
+    "html": "<p>~~a~~</p>\n",
+    "example": 225,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~.\n",
+    "html": "<p><del>a</del>.</p>\n",
+    "example": 226,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": ".~~a~~\n",
+    "html": "<p>.<del>a</del></p>\n",
+    "example": 227,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "(~~a~~)\n",
+    "html": "<p>(<del>a</del>)</p>\n",
+    "example": 228,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "\"~~a~~\"\n",
+    "html": "<p>&quot;<del>a</del>&quot;</p>\n",
+    "example": 229,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~\"a\"~~\n",
+    "html": "<p><del>&quot;a&quot;</del></p>\n",
+    "example": 230,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a~~\"b\"~~\n",
+    "html": "<p>a~~&quot;b&quot;~~</p>\n",
+    "example": 231,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a~~.b~~\n",
+    "html": "<p>a~~.b~~</p>\n",
+    "example": 232,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a.~~b\n",
+    "html": "<p>~~a.~~b</p>\n",
+    "example": 233,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~~\n",
+    "html": "<p>~~a~~~</p>\n",
+    "example": 234,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "x ~~~a~~\n",
+    "html": "<p>x ~~~a~~</p>\n",
+    "example": 235,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "- ~~a~~\n",
+    "html": "<ul>\n<li><del>a</del></li>\n</ul>\n",
+    "example": 236,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "> ~~a~~\n",
+    "html": "<blockquote>\n<p><del>a</del></p>\n</blockquote>\n",
+    "example": 237,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "# ~~a~~\n",
+    "html": "<h1><del>a</del></h1>\n",
+    "example": 238,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "x~~\n",
+    "html": "<p>x~~</p>\n",
+    "example": 239,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~x\n",
+    "html": "<p>~~x</p>\n",
+    "example": 240,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~\n",
+    "html": "<p>~</p>\n",
+    "example": 241,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~\n",
+    "html": "<p>~~</p>\n",
+    "example": 242,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a ~~~ b\n",
+    "html": "<p>a ~~~ b</p>\n",
+    "example": 243,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~ ~b~\n",
+    "html": "<p><del>a</del> <del>b</del></p>\n",
+    "example": 244,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~a~ ~~b~~ c\n",
+    "html": "<p><del>a</del> <del>b</del> c</p>\n",
+    "example": 245,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "H~2~O\n",
+    "html": "<p>H<del>2</del>O</p>\n",
+    "example": 246,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "a ~b c~ d\n",
+    "html": "<p>a <del>b c</del> d</p>\n",
+    "example": 247,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a_b_~~\n",
+    "html": "<p><del>a_b_</del></p>\n",
+    "example": 248,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "_~~a~~_\n",
+    "html": "<p><em><del>a</del></em></p>\n",
+    "example": 249,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "__~~a~~__\n",
+    "html": "<p><strong><del>a</del></strong></p>\n",
+    "example": 250,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~__a__~~\n",
+    "html": "<p><del><strong>a</strong></del></p>\n",
+    "example": 251,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "*a~~b~~*\n",
+    "html": "<p><em>a<del>b</del></em></p>\n",
+    "example": 252,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~*b*\n",
+    "html": "<p><del>a</del><em>b</em></p>\n",
+    "example": 253,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a\nb~~\n",
+    "html": "<p><del>a\nb</del></p>\n",
+    "example": 254,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a\n\nb~~\n",
+    "html": "<p>~~a</p>\n<p>b~~</p>\n",
+    "example": 255,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a\n~~\n",
+    "html": "<p>~~a\n~~</p>\n",
+    "example": 256,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a~~\n~~b~~\n",
+    "html": "<p><del>a</del>\n<del>b</del></p>\n",
+    "example": 257,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "~~a  \nb~~\n",
+    "html": "<p><del>a<br />\nb</del></p>\n",
+    "example": 258,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "*a\n~~b~~*\n",
+    "html": "<p><em>a\n<del>b</del></em></p>\n",
+    "example": 259,
+    "section": "Strikethrough"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 260,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|b\n-|-\nc|d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 261,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|c|\n|:-|:-:|-:|\n|d|e|f|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n<th align=\"center\">b</th>\n<th align=\"right\">c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">d</td>\n<td align=\"center\">e</td>\n<td align=\"right\">f</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 262,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| a | b |\n| - | - |\n| c | d |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 263,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|---|---|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 264,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| a | b |\n| :--- | ---: |\n| c | d |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n<th align=\"right\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">c</td>\n<td align=\"right\">d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 265,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 266,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|\n-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 267,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a\n|-\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 268,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|b\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 269,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n-|-\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 270,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|\n|c|d|\n",
+    "html": "<p>|a|b|\n|-|\n|c|d|</p>\n",
+    "example": 271,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|-|-|\n|c|d|\n",
+    "html": "<p>|a|\n|-|-|\n|c|d|</p>\n",
+    "example": 272,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 273,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|e|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 274,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|=|\n",
+    "html": "<p>|a|b|\n|-|=|</p>\n",
+    "example": 275,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|- -|\n",
+    "html": "<p>|a|b|\n|-|- -|</p>\n",
+    "example": 276,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|:|\n",
+    "html": "<p>|a|b|\n|-|:|</p>\n",
+    "example": 277,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|::|\n",
+    "html": "<p>|a|b|\n|-|::|</p>\n",
+    "example": 278,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|:-:-|\n",
+    "html": "<p>|a|b|\n|-|:-:-|</p>\n",
+    "example": 279,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n| - | -- |x\n",
+    "html": "<p>|a|b|\n| - | -- |x</p>\n",
+    "example": 280,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|--|--|--|\n",
+    "html": "<p>|a|b|\n|--|--|--|</p>\n",
+    "example": 281,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n\n|-|-|\n",
+    "html": "<p>|a|b|</p>\n<p>|-|-|</p>\n",
+    "example": 282,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|*a*|`b`|\n|-|-|\n|**c**|~~d~~|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th><em>a</em></th>\n<th><code>b</code></th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><strong>c</strong></td>\n<td><del>d</del></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 283,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a\\|b|c|\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a|b</th>\n<th>c</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 284,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|`a|b`|c|\n|-|-|\n",
+    "html": "<p>|<code>a|b</code>|c|\n|-|-|</p>\n",
+    "example": 285,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|`a\\|b`|c|\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th><code>a|b</code></th>\n<th>c</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 286,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|[a](b|c)|d|\n|-|-|\n",
+    "html": "<p>|<a href=\"b%7Cc\">a</a>|d|\n|-|-|</p>\n",
+    "example": 287,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|\\||\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>|</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 288,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| a | b |\n|-|-|\n| *c | d* |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>*c</td>\n<td>d*</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 289,
+    "section": "Tables"
+  },
+  {
+    "markdown": "text\n|a|b|\n|-|-|\n|c|d|\n",
+    "html": "<p>text</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 290,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|\ntext\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n<tr>\n<td>text</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 291,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|\n\ntext\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n<p>text</p>\n",
+    "example": 292,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n> q\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<blockquote>\n<p>q</p>\n</blockquote>\n",
+    "example": 293,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n# h\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<h1>h</h1>\n",
+    "example": 294,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n- l\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<ul>\n<li>l</li>\n</ul>\n",
+    "example": 295,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n1. l\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<ol>\n<li>l</li>\n</ol>\n",
+    "example": 296,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n2. l\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<ol start=\"2\">\n<li>l</li>\n</ol>\n",
+    "example": 297,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n```\ncode\n```\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<pre><code>code\n</code></pre>\n",
+    "example": 298,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n    code\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<pre><code>code\n</code></pre>\n",
+    "example": 299,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n***\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<hr />\n",
+    "example": 300,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>-</td>\n<td>-</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 301,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\nc\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 302,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n c|d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 303,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n   c|d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 304,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n    c|d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<pre><code>c|d\n</code></pre>\n",
+    "example": 305,
+    "section": "Tables"
+  },
+  {
+    "markdown": " |a|b|\n |-|-|\n |c|d|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 306,
+    "section": "Tables"
+  },
+  {
+    "markdown": "   |a|b|\n   |-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 307,
+    "section": "Tables"
+  },
+  {
+    "markdown": "    |a|b|\n    |-|-|\n",
+    "html": "<pre><code>|a|b|\n|-|-|\n</code></pre>\n",
+    "example": 308,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n    |-|-|\n",
+    "html": "<p>|a|b|\n|-|-|</p>\n",
+    "example": 309,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n   |-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 310,
+    "section": "Tables"
+  },
+  {
+    "markdown": "> |a|b|\n> |-|-|\n> |c|d|\n",
+    "html": "<blockquote>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n</blockquote>\n",
+    "example": 311,
+    "section": "Tables"
+  },
+  {
+    "markdown": "> |a|b|\n> |-|-|\n|c|d|\n",
+    "html": "<blockquote>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n</blockquote>\n<p>|c|d|</p>\n",
+    "example": 312,
+    "section": "Tables"
+  },
+  {
+    "markdown": "> |a|b|\n|-|-|\n",
+    "html": "<blockquote>\n<p>|a|b|\n|-|-|</p>\n</blockquote>\n",
+    "example": 313,
+    "section": "Tables"
+  },
+  {
+    "markdown": "- |a|b|\n  |-|-|\n  |c|d|\n",
+    "html": "<ul>\n<li>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n</li>\n</ul>\n",
+    "example": 314,
+    "section": "Tables"
+  },
+  {
+    "markdown": "- |a|b|\n  |-|-|\n|c|d|\n",
+    "html": "<ul>\n<li>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n</li>\n</ul>\n<p>|c|d|</p>\n",
+    "example": 315,
+    "section": "Tables"
+  },
+  {
+    "markdown": "- |a|b|\n|-|-|\n",
+    "html": "<ul>\n<li>|a|b|\n|-|-|</li>\n</ul>\n",
+    "example": 316,
+    "section": "Tables"
+  },
+  {
+    "markdown": "1. a\n   |b|c|\n   |-|-|\n",
+    "html": "<ol>\n<li>a\n<table>\n<thead>\n<tr>\n<th>b</th>\n<th>c</th>\n</tr>\n</thead>\n</table>\n</li>\n</ol>\n",
+    "example": 317,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a\t|\tb|\n|-\t|\t-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 318,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|  \n|-|-|  \n|c|d|  \n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 319,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| a |  b  |\n|---|---|\n|  |  |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td></td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 320,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a||b|\n|-|-|-|\n||||\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th></th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td></td>\n<td></td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 321,
+    "section": "Tables"
+  },
+  {
+    "markdown": "||\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th></th>\n</tr>\n</thead>\n</table>\n",
+    "example": 322,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| |\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th></th>\n</tr>\n</thead>\n</table>\n",
+    "example": 323,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n||\n",
+    "html": "<p>|a|\n||</p>\n",
+    "example": 324,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|-|\n||\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 325,
+    "section": "Tables"
+  },
+  {
+    "markdown": "# a|b\n-|-\n",
+    "html": "<h1>a|b</h1>\n<p>-|-</p>\n",
+    "example": 326,
+    "section": "Tables"
+  },
+  {
+    "markdown": "> a|b\n-|-\n",
+    "html": "<blockquote>\n<p>a|b\n-|-</p>\n</blockquote>\n",
+    "example": 327,
+    "section": "Tables"
+  },
+  {
+    "markdown": "*a|b*\n-|-\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>*a</th>\n<th>b*</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 328,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|b\n:-|-:\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n<th align=\"right\">b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 329,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|b\n-:|:-\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"right\">a</th>\n<th align=\"left\">b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 330,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|:-:|:-:|\n|c|d|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"center\">a</th>\n<th align=\"center\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"center\">c</td>\n<td align=\"center\">d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 331,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|:|\n",
+    "html": "<p>|a|\n|:|</p>\n",
+    "example": 332,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|-:|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"right\">a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 333,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|:-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 334,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n| :-: |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"center\">a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 335,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|- |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 336,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n| -|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 337,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|--------|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 338,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 339,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|\n|-\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 340,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|ä|ö|\n|-|-|\n|ü|ß|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>ä</th>\n<th>ö</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>ü</td>\n<td>ß</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 341,
+    "section": "Tables"
+  },
+  {
+    "markdown": "\\|a|b|\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>|a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 342,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b\\|\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b|</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 343,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|\\-|\n",
+    "html": "<p>|a|b|\n|-|-|</p>\n",
+    "example": 344,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n\\|-|-|\n",
+    "html": "<p>|a|b|\n|-|-|</p>\n",
+    "example": 345,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|[a]|\n|-|\n\n[a]: /u\n",
+    "html": "<table>\n<thead>\n<tr>\n<th><a href=\"/u\">a</a></th>\n</tr>\n</thead>\n</table>\n",
+    "example": 346,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|www.a.b|c@d.e|\n|-|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th><a href=\"http://www.a.b\">www.a.b</a></th>\n<th><a href=\"mailto:c@d.e\">c@d.e</a></th>\n</tr>\n</thead>\n</table>\n",
+    "example": 347,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|`a|\n|-|\n|b`|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>`a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b`</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 348,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a\nb|c\n-|-\nd|e\n",
+    "html": "<p>a</p>\n<table>\n<thead>\n<tr>\n<th>b</th>\n<th>c</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>d</td>\n<td>e</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 349,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n\\|c|d|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>|c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 350,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d\n|e|f\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n<tr>\n<td>e</td>\n<td>f</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 351,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a | b\n- | -\nc | d\n",
+    "html": "<p>a | b</p>\n<ul>\n<li>| -\nc | d</li>\n</ul>\n",
+    "example": 352,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a | b\n-- | --\nc | d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 353,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n| - |- |\n\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 354,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|- - -|-|\n",
+    "html": "<p>|a|b|\n|- - -|-|</p>\n",
+    "example": 355,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a|b\n-|-\n\nc|d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<p>c|d</p>\n",
+    "example": 356,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|\n|-|-|\n|e|f|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n<tr>\n<td>-</td>\n<td>-</td>\n</tr>\n<tr>\n<td>e</td>\n<td>f</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 357,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n<!-- x -->\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n</table>\n<!-- x -->\n",
+    "example": 358,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| a |\n| - |\n| b\\\n| c |\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b\\</td>\n</tr>\n<tr>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 359,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|\n> e\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n<blockquote>\n<p>e</p>\n</blockquote>\n",
+    "example": 360,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\nc|d\ne\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n<tr>\n<td>e</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 361,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|-|\n|b|\n\n|c|\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b</td>\n</tr>\n</tbody>\n</table>\n<table>\n<thead>\n<tr>\n<th>c</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 362,
+    "section": "Tables"
+  },
+  {
+    "markdown": "x\n\n|a|\n|-|\ny\n",
+    "html": "<p>x</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>y</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 363,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|  \\|  |x|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>|</td>\n<td>x</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 364,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|:--|--:|\n|c|d|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th align=\"left\">a</th>\n<th align=\"right\">b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"left\">c</td>\n<td align=\"right\">d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 365,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d| e\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 366,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b| c\n|-|-|\n",
+    "html": "<p>|a|b| c\n|-|-|</p>\n",
+    "example": 367,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-| c\n",
+    "html": "<p>|a|b|\n|-|-| c</p>\n",
+    "example": 368,
+    "section": "Tables"
+  },
+  {
+    "markdown": "| a | b\n| - | -\n| c | d\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 369,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a | b |\n- | - |\nc | d |\n",
+    "html": "<p>a | b |</p>\n<ul>\n<li>| - |\nc | d |</li>\n</ul>\n",
+    "example": 370,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|*c|d*|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>*c</td>\n<td>d*</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 371,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|`c|d`|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>`c</td>\n<td>d`</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 372,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|\\`c|d`|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>`c</td>\n<td>d`</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 373,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|[c|d](e)|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>[c</td>\n<td>d](e)</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 374,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|\n|-|\n|b  |\n|c|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b</td>\n</tr>\n<tr>\n<td>c</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 375,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|!|\n|-|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>!</th>\n</tr>\n</thead>\n</table>\n",
+    "example": 376,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|![c](d)|e|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><img src=\"d\" alt=\"c\" /></td>\n<td>e</td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 377,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|1|2|\n|-|-|\n|3|4|\n5\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>1</th>\n<th>2</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>3</td>\n<td>4</td>\n</tr>\n<tr>\n<td>5</td>\n<td></td>\n</tr>\n</tbody>\n</table>\n",
+    "example": 378,
+    "section": "Tables"
+  },
+  {
+    "markdown": "|a|b|\n|-|-|\n|c|d|\n\n\n|e|f|\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>c</td>\n<td>d</td>\n</tr>\n</tbody>\n</table>\n<p>|e|f|</p>\n",
+    "example": 379,
+    "section": "Tables"
+  },
+  {
+    "markdown": "- [ ] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 380,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x] a\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 381,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [X] a\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 382,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "* [ ] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 383,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "+ [x] a\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 384,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "1. [ ] a\n",
+    "html": "<ol>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ol>\n",
+    "example": 385,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "1) [x] a\n",
+    "html": "<ol>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</li>\n</ol>\n",
+    "example": 386,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]a\n",
+    "html": "<ul>\n<li>[ ]a</li>\n</ul>\n",
+    "example": 387,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]\n",
+    "html": "<ul>\n<li>[ ]</li>\n</ul>\n",
+    "example": 388,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] \n",
+    "html": "<ul>\n<li>[ ]</li>\n</ul>\n",
+    "example": 389,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x]\n",
+    "html": "<ul>\n<li>[x]</li>\n</ul>\n",
+    "example": 390,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "-  [ ] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 391,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "-   [ ] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 392,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "-    [ ] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 393,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [] a\n",
+    "html": "<ul>\n<li>[] a</li>\n</ul>\n",
+    "example": 394,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [  ] a\n",
+    "html": "<ul>\n<li>[  ] a</li>\n</ul>\n",
+    "example": 395,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [y] a\n",
+    "html": "<ul>\n<li>[y] a</li>\n</ul>\n",
+    "example": 396,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]  a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 397,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]\ta\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 398,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x]\ta\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 399,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "-\t[ ] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n",
+    "example": 400,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] [x] a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> [x] a</li>\n</ul>\n",
+    "example": 401,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] # a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> # a</li>\n</ul>\n",
+    "example": 402,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] > a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> &gt; a</li>\n</ul>\n",
+    "example": 403,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] - a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> - a</li>\n</ul>\n",
+    "example": 404,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] `a`\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> <code>a</code></li>\n</ul>\n",
+    "example": 405,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] *a*\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> <em>a</em></li>\n</ul>\n",
+    "example": 406,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] [a](b)\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> <a href=\"b\">a</a></li>\n</ul>\n",
+    "example": 407,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] a\n  - [x] b\n    - [ ] c\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a\n<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> b\n<ul>\n<li><input disabled=\"\" type=\"checkbox\"> c</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n",
+    "example": 408,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "> - [ ] a\n",
+    "html": "<blockquote>\n<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n</blockquote>\n",
+    "example": 409,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- > [ ] a\n",
+    "html": "<ul>\n<li>\n<blockquote>\n<p>[ ] a</p>\n</blockquote>\n</li>\n</ul>\n",
+    "example": 410,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x] ~~a~~\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> <del>a</del></li>\n</ul>\n",
+    "example": 411,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "[ ] a\n",
+    "html": "<p>[ ] a</p>\n",
+    "example": 412,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "a [ ] b\n",
+    "html": "<p>a [ ] b</p>\n",
+    "example": 413,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- a [ ] b\n",
+    "html": "<ul>\n<li>a [ ] b</li>\n</ul>\n",
+    "example": 414,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] a\n- b\n- [x] c\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n<li>b</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> c</li>\n</ul>\n",
+    "example": 415,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x]: /url\n\n[x]\n",
+    "html": "<ul>\n<li></li>\n</ul>\n<p><a href=\"/url\">x</a></p>\n",
+    "example": 416,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]\n- [x]\n",
+    "html": "<ul>\n<li>[ ]</li>\n<li>[x]</li>\n</ul>\n",
+    "example": 417,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "1. [ ] a\n2. [x] b\n",
+    "html": "<ol>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> b</li>\n</ol>\n",
+    "example": 418,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x] www.a.b\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> <a href=\"http://www.a.b\">www.a.b</a></li>\n</ul>\n",
+    "example": 419,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "-[ ] a\n",
+    "html": "<p>-[ ] a</p>\n",
+    "example": 420,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] 1. a\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> 1. a</li>\n</ul>\n",
+    "example": 421,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "10. [ ] a\n",
+    "html": "<ol start=\"10\">\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ol>\n",
+    "example": 422,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]\\\n  a\n",
+    "html": "<ul>\n<li>[ ]<br />\na</li>\n</ul>\n",
+    "example": 423,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ] &amp;\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> &amp;</li>\n</ul>\n",
+    "example": 424,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x] **a**\n  - [ ] b\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> <strong>a</strong>\n<ul>\n<li><input disabled=\"\" type=\"checkbox\"> b</li>\n</ul>\n</li>\n</ul>\n",
+    "example": 425,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- - [ ] a\n",
+    "html": "<ul>\n<li>\n<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n</ul>\n</li>\n</ul>\n",
+    "example": 426,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- 1. [x] a\n",
+    "html": "<ul>\n<li>\n<ol>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a</li>\n</ol>\n</li>\n</ul>\n",
+    "example": 427,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [ ]\n\n  a\n",
+    "html": "<ul>\n<li>\n<p>[ ]</p>\n<p>a</p>\n</li>\n</ul>\n",
+    "example": 428,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x] a  \n  b\n",
+    "html": "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> a<br />\nb</li>\n</ul>\n",
+    "example": 429,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [X]a\n",
+    "html": "<ul>\n<li>[X]a</li>\n</ul>\n",
+    "example": 430,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "- [x] \n",
+    "html": "<ul>\n<li>[x]</li>\n</ul>\n",
+    "example": 431,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "* [ ]\ta\n* [x]\tb\n",
+    "html": "<ul>\n<li><input disabled=\"\" type=\"checkbox\"> a</li>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\"> b</li>\n</ul>\n",
+    "example": 432,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "-\n \n  foo\n",
+    "html": "<ul>\n<li></li>\n</ul>\n<p>foo</p>\n",
+    "example": 433,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- a\n\n\n  b\n",
+    "html": "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n",
+    "example": 434,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-\n  foo\n",
+    "html": "<ul>\n<li>foo</li>\n</ul>\n",
+    "example": 435,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-\n  foo\n-\n  bar\n",
+    "html": "<ul>\n<li>foo</li>\n<li>bar</li>\n</ul>\n",
+    "example": 436,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- \n  foo\n",
+    "html": "<ul>\n<li>foo</li>\n</ul>\n",
+    "example": 437,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-\n   \n\n",
+    "html": "<ul>\n<li></li>\n</ul>\n",
+    "example": 438,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-\n   \n-\n  a\n",
+    "html": "<ul>\n<li></li>\n<li>\n<p>a</p>\n</li>\n</ul>\n",
+    "example": 439,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- a\n-\n   \n- c\n",
+    "html": "<ul>\n<li>\n<p>a</p>\n</li>\n<li></li>\n<li>\n<p>c</p>\n</li>\n</ul>\n",
+    "example": 440,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- [a]: /u\n\n  b\n- c\n",
+    "html": "<ul>\n<li>b</li>\n<li>c</li>\n</ul>\n",
+    "example": 441,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-\ta\n",
+    "html": "<ul>\n<li>a</li>\n</ul>\n",
+    "example": 442,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-\t\ta\n",
+    "html": "<ul>\n<li>\n<pre><code>  a\n</code></pre>\n</li>\n</ul>\n",
+    "example": 443,
+    "section": "Lists"
+  },
+  {
+    "markdown": " -\ta\n\n\tb\n",
+    "html": "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ul>\n",
+    "example": 444,
+    "section": "Lists"
+  },
+  {
+    "markdown": ">\ta\n",
+    "html": "<blockquote>\n<p>a</p>\n</blockquote>\n",
+    "example": 445,
+    "section": "Lists"
+  },
+  {
+    "markdown": ">\t\ta\n",
+    "html": "<blockquote>\n<pre><code>  a\n</code></pre>\n</blockquote>\n",
+    "example": 446,
+    "section": "Lists"
+  },
+  {
+    "markdown": "1.\ta\n\n\tb\n",
+    "html": "<ol>\n<li>\n<p>a</p>\n<p>b</p>\n</li>\n</ol>\n",
+    "example": 447,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- a\n\tb\n",
+    "html": "<ul>\n<li>a\nb</li>\n</ul>\n",
+    "example": 448,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- # a\n",
+    "html": "<ul>\n<li>\n<h1>a</h1>\n</li>\n</ul>\n",
+    "example": 449,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- a\n  # b\n",
+    "html": "<ul>\n<li>a\n<h1>b</h1>\n</li>\n</ul>\n",
+    "example": 450,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- + ```\n \ta\n",
+    "html": "<ul>\n<li>\n<ul>\n<li>\n<pre><code>a\n</code></pre>\n</li>\n</ul>\n</li>\n</ul>\n",
+    "example": 451,
+    "section": "Lists"
+  },
+  {
+    "markdown": "-     a\n\n- b\n",
+    "html": "<ul>\n<li>\n<pre><code>a\n</code></pre>\n</li>\n<li>\n<p>b</p>\n</li>\n</ul>\n",
+    "example": 452,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- a\n\n  b\n  # c\n",
+    "html": "<ul>\n<li>\n<p>a</p>\n<p>b</p>\n<h1>c</h1>\n</li>\n</ul>\n",
+    "example": 453,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- a\n<hr/>\n",
+    "html": "<ul>\n<li>a</li>\n</ul>\n<hr/>\n",
+    "example": 454,
+    "section": "Lists"
+  },
+  {
+    "markdown": "- [ ]  \n",
+    "html": "<ul>\n<li>[ ]</li>\n</ul>\n",
+    "example": 455,
+    "section": "Task lists"
+  },
+  {
+    "markdown": "> a\n    > b\n",
+    "html": "<blockquote>\n<p>a\n&gt; b</p>\n</blockquote>\n",
+    "example": 456,
+    "section": "Quotes"
+  },
+  {
+    "markdown": "> > a\n     > b\n",
+    "html": "<blockquote>\n<blockquote>\n<p>a\n&gt; b</p>\n</blockquote>\n</blockquote>\n",
+    "example": 457,
+    "section": "Quotes"
+  },
+  {
+    "markdown": "|a|\n|-|\n<br>\n",
+    "html": "<table>\n<thead>\n<tr>\n<th>a</th>\n</tr>\n</thead>\n</table>\n<br>\n",
+    "example": 458,
+    "section": "Tables"
+  },
+  {
+    "markdown": "\ta\n\tb",
+    "html": "<pre><code>a\nb\n</code></pre>\n",
+    "example": 459,
+    "section": "Code"
+  },
+  {
+    "markdown": "`a `\n",
+    "html": "<p><code>a </code></p>\n",
+    "example": 460,
+    "section": "Code"
+  },
+  {
+    "markdown": "` a`\n",
+    "html": "<p><code> a</code></p>\n",
+    "example": 461,
+    "section": "Code"
+  },
+  {
+    "markdown": "a\n<hr/>\n",
+    "html": "<p>a</p>\n<hr/>\n",
+    "example": 462,
+    "section": "HTML"
+  },
+  {
+    "markdown": "<div/>a\n",
+    "html": "<div/>a\n",
+    "example": 463,
+    "section": "HTML"
+  },
+  {
+    "markdown": "<div=>\n",
+    "html": "<p>&lt;div=&gt;</p>\n",
+    "example": 464,
+    "section": "HTML"
+  },
+  {
+    "markdown": "<1a>\n",
+    "html": "<p>&lt;1a&gt;</p>\n",
+    "example": 465,
+    "section": "HTML"
+  },
+  {
+    "markdown": "x <a -b>\n",
+    "html": "<p>x &lt;a -b&gt;</p>\n",
+    "example": 466,
+    "section": "HTML"
+  },
+  {
+    "markdown": "x <b b.c-d1=e>c</b>\n",
+    "html": "<p>x <b b.c-d1=e>c</b></p>\n",
+    "example": 467,
+    "section": "HTML"
+  },
+  {
+    "markdown": "x <a b=c'd>\n",
+    "html": "<p>x &lt;a b=c'd&gt;</p>\n",
+    "example": 468,
+    "section": "HTML"
+  },
+  {
+    "markdown": "a <?>\n",
+    "html": "<p>a &lt;?&gt;</p>\n",
+    "example": 469,
+    "section": "HTML"
+  },
+  {
+    "markdown": "a <!\n",
+    "html": "<p>a &lt;!</p>\n",
+    "example": 470,
+    "section": "HTML"
+  },
+  {
+    "markdown": "<!\n",
+    "html": "<p>&lt;!</p>\n",
+    "example": 471,
+    "section": "HTML"
+  },
+  {
+    "markdown": "a]: /u\n",
+    "html": "<p>a]: /u</p>\n",
+    "example": 472,
+    "section": "Links"
+  },
+  {
+    "markdown": "a](*b*)\n",
+    "html": "<p>a](<em>b</em>)</p>\n",
+    "example": 473,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a](b!c)\n",
+    "html": "<p><a href=\"b!c\">a</a></p>\n",
+    "example": 474,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a](b$c)\n",
+    "html": "<p><a href=\"b$c\">a</a></p>\n",
+    "example": 475,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a b]\n\n[ab]: /u\n",
+    "html": "<p>[a b]</p>\n",
+    "example": 476,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a  b]\n\n[a b]: /u\n",
+    "html": "<p><a href=\"/u\">a  b</a></p>\n",
+    "example": 477,
+    "section": "Links"
+  },
+  {
+    "markdown": "[ a]\n\n[a]: /u\n",
+    "html": "<p><a href=\"/u\"> a</a></p>\n",
+    "example": 478,
+    "section": "Links"
+  },
+  {
+    "markdown": "x </ab:c>\n",
+    "html": "<p>x &lt;/ab:c&gt;</p>\n",
+    "example": 479,
+    "section": "Links"
+  },
+  {
+    "markdown": "x <-a:b>\n",
+    "html": "<p>x &lt;-a:b&gt;</p>\n",
+    "example": 480,
+    "section": "Links"
+  },
+  {
+    "markdown": "x <1a:b>\n",
+    "html": "<p>x &lt;1a:b&gt;</p>\n",
+    "example": 481,
+    "section": "Links"
+  },
+  {
+    "markdown": "<ab:c\nd>\n",
+    "html": "<p>&lt;ab:c\nd&gt;</p>\n",
+    "example": 482,
+    "section": "Links"
+  },
+  {
+    "markdown": "x a@b.c>\n",
+    "html": "<p>x <a href=\"mailto:a@b.c\">a@b.c</a>&gt;</p>\n",
+    "example": 483,
+    "section": "Links"
+  },
+  {
+    "markdown": "www.a.b/&;\n",
+    "html": "<p><a href=\"http://www.a.b/&amp;\">www.a.b/&amp;</a>;</p>\n",
+    "example": 484,
+    "section": "Links"
+  },
+  {
+    "markdown": "[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n\n[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]: /u\n",
+    "html": "<p><a href=\"/u\">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</a></p>\n",
+    "example": 485,
+    "section": "Links"
+  },
+  {
+    "markdown": "[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]\n\n[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]: /u\n",
+    "html": "<p>[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]</p>\n<p>[aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa]: /u</p>\n",
+    "example": 486,
+    "section": "Links"
+  },
+  {
+    "markdown": "x <aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b>\n",
+    "html": "<p>x &lt;aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:b&gt;</p>\n",
+    "example": 487,
+    "section": "Links"
+  },
+  {
+    "markdown": "|\n|-|\n",
+    "html": "<p>|\n|-|</p>\n",
+    "example": 488,
+    "section": "Tables"
+  },
+  {
+    "markdown": "a\n|\n|-|\n",
+    "html": "<p>a\n|\n|-|</p>\n",
+    "example": 489,
+    "section": "Tables"
+  },
+  {
+    "markdown": "[w\n",
+    "html": "<p>[w</p>\n",
+    "example": 490,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a:\n",
+    "html": "<p>[a:</p>\n",
+    "example": 491,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a]]b]\n\n[b]: /u\n",
+    "html": "<p>[a]]b]</p>\n",
+    "example": 492,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     b]\n\n[a b]: /u\n",
+    "html": "<p><a href=\"/u\">a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     b</a></p>\n",
+    "example": 493,
+    "section": "Links"
+  },
+  {
+    "markdown": "[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       b]\n\n[a b]: /u\n",
+    "html": "<p>[a                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       b]</p>\n",
+    "example": 494,
+    "section": "Links"
+  },
+  {
+    "markdown": "*a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a *a b a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a* a*\n",
+    "html": "<p><em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a <em>a b a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em> a</em></p>\n",
+    "example": 495,
+    "section": "Emphasis"
+  }
+]

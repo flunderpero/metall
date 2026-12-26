@@ -210,6 +210,20 @@ pub fun main() void {
         try test.eq(b"on 2026-12", sut.since(0), "from the start of the input")
     })
 
+    bytes_suite.test("peek", fun() !void {
+        mut sut = Scanner.new(b"hi")
+        try test.eq(Option(U8('h')), sut.peek())
+        try test.eq(b"hi", sut.view, "does not move")
+        _ = sut.rest()
+        try test.ok(sut.peek().is_none(), "nothing is left")
+    })
+    bytes_suite.test("look_ahead", fun() !void {
+        mut sut = Scanner.new(b"hi there")
+        try test.eq(Option(b"hi"), sut.look_ahead(b"hi"))
+        try test.eq(b"hi there", sut.view, "does not move")
+        try test.ok(sut.look_ahead(b"there").is_none(), "does not search ahead")
+    })
+
     bytes_suite.test("expect_int with a base other than 2, 8, 10 and 16 panics", fun() !void {
         try test.panics(fun() !void {
             mut sut = Scanner.new(b"42")
@@ -328,6 +342,19 @@ pub fun main() void {
         try test.eq(b"!", sut.scanner.view, "does not move")
     })
 
+    str_suite.test("peek", fun() !void {
+        mut sut = StrScanner.new("ß😀")
+        try test.eq(Option('ß'), sut.peek())
+        try test.eq("ß😀", sut.rest(), "does not move")
+        try test.ok(sut.peek().is_none(), "nothing is left")
+    })
+    str_suite.test("look_ahead", fun() !void {
+        mut sut = StrScanner.new("süß 😀")
+        try test.eq(Option("sü"), sut.look_ahead("sü"))
+        try test.ok(sut.look_ahead("ß").is_none(), "does not search ahead")
+        try test.eq("süß 😀", sut.rest(), "does not move")
+    })
+
     str_suite.test("expect_int with a base other than 2, 8, 10 and 16 panics", fun() !void {
         try test.panics(fun() !void {
             mut sut = StrScanner.new("42")
@@ -371,6 +398,12 @@ pub fun main() void {
             mut sut = StrScanner.new("ö")
             _ = sut.take_to(b"\xb6")
         }, "invalid utf8 range", "take_to")
+    })
+    str_suite.test("look_ahead that ends inside a rune panics", fun() !void {
+        try test.panics(fun() !void {
+            mut sut = StrScanner.new("ö")
+            _ = sut.look_ahead(b"\xc3")
+        }, "invalid utf8 range")
     })
     str_suite.test("since_bytes_pos from inside a rune panics", fun() !void {
         try test.panics(fun() !void {

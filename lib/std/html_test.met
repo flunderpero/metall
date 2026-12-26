@@ -1,0 +1,31 @@
+use std.test
+use std.html
+
+fun main() void {
+    let @local = Arena()
+
+    let entity_suite = test.Suite.new("lookup_entity", @local)
+    entity_suite.test("happy path", fun() {
+        try test.eq(Option("&"), html.lookup_entity("amp"))
+        try test.eq(Option("ö"), html.lookup_entity("ouml"))
+        try test.eq(Option("\u{A0}"), html.lookup_entity("nbsp"))
+    })
+    entity_suite.test("the first and the last name are found", fun() {
+        try test.eq(Option("Æ"), html.lookup_entity("AElig"))
+        try test.eq(Option("\u{200C}"), html.lookup_entity("zwnj"))
+    })
+    -- `ngE` is a single character with a combining one after it.
+    entity_suite.test("an entity can stand for two runes", fun() {
+        try test.eq(Option("\u{2267}\u{338}"), html.lookup_entity("ngE"))
+    })
+    entity_suite.test("case matters", fun() {
+        try test.eq(Option("Ö"), html.lookup_entity("Ouml"))
+        try test.ok(html.lookup_entity("OUML").is_none())
+    })
+    entity_suite.test("unknown names are None", fun() {
+        try test.ok(html.lookup_entity("").is_none())
+        try test.ok(html.lookup_entity("nope").is_none())
+        try test.ok(html.lookup_entity("zzz").is_none())
+    })
+    _ = entity_suite.run()
+}

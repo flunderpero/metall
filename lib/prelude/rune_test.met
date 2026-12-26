@@ -141,6 +141,28 @@ fun main() void {
         try test.eq(true, '\r'.is_whitespace())
         try test.eq(true, '\x0C'.is_whitespace())
         try test.eq(false, 'a'.is_whitespace())
+        -- The no-break space, the em space and the ideographic space.
+        try test.eq(true, '\u{A0}'.is_whitespace())
+        try test.eq(true, '\u{2003}'.is_whitespace())
+        try test.eq(true, '\u{3000}'.is_whitespace())
+        -- The zero width space is not whitespace in Unicode.
+        try test.eq(false, '\u{200B}'.is_whitespace())
+    })
+    suite.test("is_punct", fun() !void {
+        try test.eq(true, '!'.is_punct())
+        try test.eq(true, '$'.is_punct())
+        try test.eq(true, '~'.is_punct())
+        try test.eq(false, ' '.is_punct())
+        try test.eq(false, '0'.is_punct())
+        try test.eq(false, 'a'.is_punct())
+        try test.eq(true, '€'.is_punct())
+        try test.eq(true, '„'.is_punct())
+        try test.eq(true, '😀'.is_punct())
+        try test.eq(false, 'ä'.is_punct())
+        try test.eq(false, '漢'.is_punct())
+        -- The last rune of the last range, and the one after it.
+        try test.eq(true, '\u{1FBCA}'.is_punct())
+        try test.eq(false, '\u{1FBCB}'.is_punct())
     })
     suite.test("is_lower", fun() !void {
         try test.eq(true, 'a'.is_lower())

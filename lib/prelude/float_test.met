@@ -41,6 +41,8 @@ fun main() void {
         let sw3 = StrWriter.new(48, @local)
         F32(2.5).fmt_ext(sw3, 3, 7)
         try test.eq("  2.500", sw3.as_str())
+        try test.eq("00003.14", f"{Float(3.14):width=8, fill='0'}".build(@local))
+        try test.eq("002.500", f"{F32(2.5):precision=3, width=7, fill='0'}".build(@local))
     })
     _ = fmt_suite.run()
 

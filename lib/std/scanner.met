@@ -36,6 +36,17 @@ pub fun Scanner.since(s &Scanner, start Int) []U8 {
     s.data[start..s.pos()]
 }
 
+--- Return the next byte without moving, or `None` at the end. ---
+pub fun Scanner.peek(s &Scanner) ?U8 {
+    if s.view.len == 0 { None() } else { Option(s.view[0]) }
+}
+
+--- Return what `read()` would return, but do not move. ---
+pub fun Scanner.look_ahead<P LPattern<[]U8>>(s &Scanner, p P) ?[]U8 {
+    let range = try p.lfind_pattern(s.view, anchored = true) else { return None() }
+    s.view[..range.end]
+}
+
 --- Skip to the next match, step over it and return it.
 
     Return None and stay put if nothing matched. ---
@@ -166,6 +177,18 @@ pub fun StrScanner.bytes_pos(s &StrScanner) Int {
 pub fun StrScanner.since_bytes_pos(s &StrScanner, start Int) Str {
     let bytes = s.scanner.since(start)
     s.to_str(bytes)
+}
+
+--- Return the next rune without moving, or `None` at the end. ---
+pub fun StrScanner.peek(s &StrScanner) ?Rune {
+    if s.is_at_end() { None() } else { Rune.decode_utf8(s.scanner.view).rune }
+}
+
+--- Return what `read()` would return, but do not move. ---
+pub fun StrScanner.look_ahead<P LPattern<[]U8>>(s &StrScanner, p P) ?Str {
+    let bytes = try s.scanner.look_ahead(p) else { return None() }
+    check_rune_start(s.scanner.view[bytes.len..])
+    unsafe bytes.as_str()
 }
 
 --- Skip to the next match, step over it and return it.

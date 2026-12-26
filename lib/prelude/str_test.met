@@ -50,6 +50,21 @@ fun main() void {
         try test.eq("abc", " \n \r \t abc \r \n \t ".trim())
         try test.eq("\n abc \r", " \n abc \r".trim([' '][..]))
     })
+    suite.test("fold_case", fun() !void {
+        let @local = Arena()
+        try test.eq("", "".fold_case(@local))
+        try test.eq("hello, world 1", "Hello, WORLD 1".fold_case(@local))
+        try test.eq("äöü", "ÄÖÜ".fold_case(@local))
+        try test.eq("толпой", "ТОЛПОЙ".fold_case(@local))
+        -- Every second rune from U+0100 on is an upper case one.
+        try test.eq("āā", "Āā".fold_case(@local))
+        -- Both forms of the small sigma fold to the same rune.
+        try test.eq("σσσ", "Σσς".fold_case(@local))
+        -- One rune can fold to more than one.
+        try test.eq("strasse", "Straße".fold_case(@local))
+        try test.eq("ss", "ẞ".fold_case(@local))
+        try test.eq("漢字", "漢字".fold_case(@local))
+    })
     suite.test("runes_len", fun() !void {
         try test.eq(0, "".runes_len())
         try test.eq(3, "abc".runes_len())
