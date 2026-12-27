@@ -294,24 +294,39 @@ pub fun Pipeline.fold<B>(p Pipeline, initial B, f fun(B, A) B) B {
 
 --- Collect all elements in the pipeline into a slice. ---
 pub fun Pipeline.collect(p Pipeline, initial_capacity Int, @a Arena) []mut A {
-    mut slice = unsafe @a.slice_uninit.<A>(initial_capacity)
-    mut slice_len = slice.len
+    let first = unsafe @a.slice_uninit.<A>(initial_capacity)
     mut len = 0
     mut it = p.it
-    for {
+    for len < first.len {
         match it.next() {
-            case None: break
-            case Skip: 
-            else v: 
-                if len == slice_len {
-                    slice = unsafe @a.grow_uninit.<A>(slice, slice.len * 2) 
-                    slice_len = slice.len
-                }
-                slice[len] = v
+            case None: return first[0..len]
+            case Skip:
+            else v:
+                first[len] = v
                 len += 1
         }
     }
-    slice[0..len]
+    -- What does not fit goes into a `List` first. Growing `first` instead would leave its old
+    -- places in `@a`.
+    let @local = Arena()
+    let rest = List<A>.new(16, @local)
+    for {
+        match it.next() {
+            case None: break
+            case Skip:
+            else v: rest.push(v)
+        }
+    }
+    if rest.len == 0 {
+        return first
+    }
+    let all = unsafe @a.slice_uninit.<A>(len + rest.len)
+    _ = all.set(first)
+    for s in rest.segments() {
+        _ = all[len..].set(s)
+        len += s.len
+    }
+    all
 }
 
 --- Collect all elements in the pipeline into a `List`. ---

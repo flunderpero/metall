@@ -221,10 +221,10 @@ pub fun read_all<T, R Reader<T>>(r &mut R, cap Int, @a Arena) ![] mut T {
     let cap = if cap < 0 { Int.max_value } else { cap }
     let @local = Arena()
     let buf = unsafe @local.slice_uninit.<T>(4096)
-    mut res = unsafe @local.slice_uninit.<T>(0)
+    let list = List<T>.new(4096, @local)
 
     for {
-        let to_read = if res.len + buf.len > cap { cap - res.len } else { buf.len }
+        let to_read = if list.len + buf.len > cap { cap - list.len } else { buf.len }
         if to_read == 0 {
             break
         }
@@ -232,10 +232,9 @@ pub fun read_all<T, R Reader<T>>(r &mut R, cap Int, @a Arena) ![] mut T {
         if read.len == 0 {
             break 
         }
-        res = unsafe @local.grow_uninit.<T>(res, res.len + read.len)
-        _ = res[res.len - read.len..].set(read)
+        list.push_all(read)
     }
-    res.copy(@a)
+    list.to_slice(@a)
 }
 
 --- Copy all of `r` into `w` using `buf` as an intermediate buffer.

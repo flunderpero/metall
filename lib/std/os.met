@@ -4,6 +4,7 @@ use std.ffi.PtrMut
 use std.posix
 use std.fs
 use std.io
+use std.list.List
 #if flags.errtrace
 use std.errors
 #end
@@ -63,7 +64,7 @@ pub fun shell(cmd []Str, @a Arena) !RunResult {
         }
         return io.IOErr.from_errno(errno)
     }
-    mut out = unsafe @local.slice_uninit.<U8>(0)
+    let out = List<U8>.new(4096, @local)
     let buf = unsafe @local.slice_uninit.<U8>(4096)
     let buf_ptr = ffi.slice_ptr_mut(buf)
     for {
@@ -76,8 +77,7 @@ pub fun shell(cmd []Str, @a Arena) !RunResult {
             }
             return io.IOErr.from_errno(errno)
         }
-        out = unsafe @local.grow_uninit.<U8>(out, out.len + bytes_read)
-        _ = out[out.len - bytes_read..].set(buf[0..bytes_read])
+        out.push_all(buf[0..bytes_read])
     }
     posix.reset_errno()
     let raw_status = unsafe pclose(f)
@@ -91,7 +91,7 @@ pub fun shell(cmd []Str, @a Arena) !RunResult {
     } else {
         ((raw_status >> 8) & 0xFF).to_int()
     }
-    RunResult(status, out.copy(@a))
+    RunResult(status, out.to_slice(@a))
 }
 
 pub enum ShellErr Err = failed

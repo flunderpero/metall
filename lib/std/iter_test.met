@@ -69,6 +69,25 @@ fun main() void {
         try test.eq(Option('O'), it.next())
         try test.eq(Option<Rune>(None()), it.next())
     })
+    suite.test("collect with a capacity that is too small", fun() !void {
+        let @local = Arena()
+        let sut = iter.pipe([1, 2, 3, 4, 5][..].iter())
+        try test.eq([1, 2, 3, 4, 5][..], sut.collect(0, @local))
+        try test.eq([1, 2, 3, 4, 5][..], sut.collect(1, @local))
+        try test.eq([1, 2, 3, 4, 5][..], sut.collect(4, @local))
+        try test.eq([1, 2, 3, 4, 5][..], sut.collect(5, @local))
+        let many = iter.pipe(0..1000).collect(3, @local)
+        try test.eq(1000, many.len)
+        for x, i in many {
+            try test.eq(i, x)
+        }
+    })
+    suite.test("collect nothing", fun() !void {
+        let @local = Arena()
+        let sut = iter.pipe([1, 2, 3][..].iter()).filter(fun(x) { x > 3 })
+        try test.eq(0, sut.collect(0, @local).len)
+        try test.eq(0, sut.collect(8, @local).len)
+    })
     suite.test("count", fun() !void {
         try test.eq(5, iter.count("hello".iter()))
         try test.eq(0, iter.count("".iter()))
