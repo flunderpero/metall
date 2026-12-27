@@ -1568,6 +1568,11 @@ func (g *graph) store( //nolint:funlen // the two rules a store is held to, one 
 				break
 			}
 		}
+		// No value lies in an arena itself, only in what the arena allocated,
+		// which is storage of its own.
+		if d.kind == kindArena {
+			continue
+		}
 		if step != "" {
 			kept = kept.step(site, step)
 		}

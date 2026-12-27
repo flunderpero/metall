@@ -65,7 +65,6 @@ func TestCompilerSpeedOneLargeFunction(t *testing.T) {
 }
 
 func TestCompilerSpeedClosuresSharingOneArena(t *testing.T) {
-	t.Skip("skipped: the lifetime analysis takes 10 seconds for 100 closures")
 	program := func(n int) string {
 		sb := &strings.Builder{}
 		sb.WriteString("use std.test\n\nfun main() void {\n    let @a = Arena()\n")

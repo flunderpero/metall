@@ -1624,6 +1624,129 @@ test.met:9:19: reference escaping its allocation scope (via mutation of outer va
                     ^^^^^^^^^^^^^
 ```
 
+**what one holder in an arena stores is not found through another holder in the same arena**
+
+`short` is stored into the memory of `one`. The two holders share `@a`, but an
+arena is not a place that a value is stored in. `two` still holds only `long`,
+which outlives `keep`.
+
+```metall module
+use std.ffi
+use std.ffi.PtrMut
+
+struct Cell {
+    data PtrMut<&Int>
+    @a Arena
+}
+
+struct Holder { cell &mut Cell }
+
+fun Holder.new(v &Int, @a Arena) Holder {
+    let data = ffi.slice_ptr_mut.<&Int>(@a.slice.<&Int>(1, v))
+    Holder(@a.new(Cell(data, @a)))
+}
+
+fun Holder.set(h &Holder, v &Int) void {
+    unsafe h.cell.data.write(v)
+}
+
+fun Holder.get(h &Holder) &Int {
+    unsafe h.cell.data.read()
+}
+
+fun main() void {
+    let long = 1
+    mut keep = &long
+    {
+        let short = 2
+        let @a = Arena()
+        let one = Holder.new(&long, @a)
+        let two = Holder.new(&long, @a)
+        one.set(&short)
+        two.set(&long)
+        keep = two.get()
+    }
+}
+```
+
+```error
+```
+
+**reading a short-lived value back from the holder that stores it is an error**
+
+This is the same program, but `keep` gets what `one` holds. That is `short`, and
+it dies with the block.
+
+```metall module
+use std.ffi
+use std.ffi.PtrMut
+
+struct Cell {
+    data PtrMut<&Int>
+    @a Arena
+}
+
+struct Holder { cell &mut Cell }
+
+fun Holder.new(v &Int, @a Arena) Holder {
+    let data = ffi.slice_ptr_mut.<&Int>(@a.slice.<&Int>(1, v))
+    Holder(@a.new(Cell(data, @a)))
+}
+
+fun Holder.set(h &Holder, v &Int) void {
+    unsafe h.cell.data.write(v)
+}
+
+fun Holder.get(h &Holder) &Int {
+    unsafe h.cell.data.read()
+}
+
+fun main() void {
+    let long = 1
+    mut keep = &long
+    {
+        let short = 2
+        let @a = Arena()
+        let one = Holder.new(&long, @a)
+        let two = Holder.new(&long, @a)
+        one.set(&short)
+        two.set(&long)
+        keep = one.get()
+    }
+}
+```
+
+```error
+test.met:32:17: reference escaping its allocation scope (via mutation of outer variable)
+            let two = Holder.new(&long, @a)
+            one.set(&short)
+                    ^^^^^^
+            two.set(&long)
+    trace:
+      test.met:32:17: borrowed here
+                one.set(&short)
+                        ^^^^^^
+      test.met:32:17: passed to `main.Holder.set` here
+                one.set(&short)
+                        ^^^^^^
+      test.met:17:12: stored into `h` here
+            unsafe h.cell.data.write(v)
+                   ^^^^^^^^^^^^^^^^^^^^
+      test.met:29:9: stored into `@a` here
+                let @a = Arena()
+                ^^^^^^^^^^^^^^^^
+      ... 5 more steps
+      test.met:34:16: passed to `main.Holder.get` here
+                keep = one.get()
+                       ^^^
+      test.met:34:16: returned from `main.Holder.get` here
+                keep = one.get()
+                       ^^^^^^^^^
+      test.met:34:9: escapes here
+                keep = one.get()
+                ^^^^^^^^^^^^^^^^
+```
+
 ## What a sub-arena allocates lives as long as the parent
 
 `let @sub = @a.arena()` creates an arena inside `@a`. The parent `@a` frees it,
