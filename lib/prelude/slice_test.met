@@ -34,6 +34,24 @@ fun main() void {
         try test.eq(2, dst[1..=2].set(src))
         try test.eq([11, 11, 12, 0, 0][..], dst)
     })
+    suite.test("set with a source that overlaps", fun() !void {
+        mut up = [1, 2, 3, 4, 5, 6][..]
+        try test.eq(4, up[2..].set(up))
+        try test.eq([1, 2, 1, 2, 3, 4][..], up)
+
+        mut down = [1, 2, 3, 4, 5, 6][..]
+        try test.eq(4, down.set(down[2..]))
+        try test.eq([3, 4, 5, 6, 5, 6][..], down)
+
+        mut same = [1, 2, 3][..]
+        try test.eq(3, same.set(same))
+        try test.eq([1, 2, 3][..], same)
+
+        -- `dst` ends before `src` does.
+        mut inside = [1, 2, 3, 4, 5, 6][..]
+        try test.eq(2, inside[1..3].set(inside))
+        try test.eq([1, 1, 2, 4, 5, 6][..], inside)
+    })
     suite.test("starts_with", fun() !void {
         let s = [1, 2, 3][..]
         try test.ok(s.starts_with([1, 2][..]))

@@ -2820,6 +2820,12 @@ func (lw *mirLowerer) lowerBuiltinCall(e *hir.Call, kind check.BuiltinKind) Expr
 		return &PtrCast{node: n, Value: lw.lowerExpr(args[0])}
 	case check.BuiltinSlicePtr:
 		return &SlicePtr{node: n, Slice: lw.lowerExpr(args[0])}
+	case check.BuiltinSliceAddress:
+		// The same as `ffi.slice_ptr(s).as_u64()`. The prelude cannot import std.ffi.
+		slice := lw.lowerExpr(args[0])
+		elemT := base.Cast[types.SliceType](slice.Type().Kind).Elem
+		ptrT := lw.reg.Ptr(elemT, false, e.Origin())
+		return &PtrToInt{node: n, Value: &SlicePtr{node: newNode(ptrT, e.Origin()), Slice: slice}}
 	case check.BuiltinPtrAsU64:
 		return &PtrToInt{node: n, Value: lw.lowerExpr(args[0])}
 	case check.BuiltinPtrNull:

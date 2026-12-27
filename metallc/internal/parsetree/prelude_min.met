@@ -234,6 +234,9 @@ pub union Result_<T> = T | Err
 --- Placeholder type for slice method namespace. ---
 pub struct Slice_<T> {}
 
+--- Return the address of the first element. ---
+fun Slice.address(s []T) U64 {}
+
 --- An iterator.
 
     A `for` loop runs on this. `for x in it` copies `it` and calls `next()` on

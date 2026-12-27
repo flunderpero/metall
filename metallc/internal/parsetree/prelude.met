@@ -850,16 +850,44 @@ pub fun Slice.swap(s []mut T, i1 Int, i2 Int) void {
     s[i2] = v1
 }
 
---- Copy the `src` elements to `dest` up to `dest.len`. 
+--- Copy the elements of `src` to `dst` until one of them ends.
 
-    Return the number of elements written. ---
+    Return the number of elements written. `src` and `dst` can overlap. ---
 pub fun Slice.set(dst []mut T, src []T) Int {
+    -- This function must stay small enough for LLVM to inline it. Otherwise
+    -- every copy of a few bytes costs a function call, and code that makes many
+    -- of them gets noticeably slower. LLVM inlines up to a cost of 250, and this
+    -- function costs 210 for bytes. To see the cost, build with `-keep-ir` and
+    -- run `opt -passes='default<O3>' -pass-remarks=inline
+    -- -pass-remarks-missed=inline` on the `.ll` file.
+
+    -- If `dst` starts inside of `src`, going forward would overwrite elements
+    -- before they are read. The subtraction wraps around if `dst` starts before
+    -- `src`, so one comparison is enough.
+    let start = src.address()
+    if dst.address() -% start < src[src.len..].address() -% start {
+        return dst.set_backward(src)
+    }
     mut i = 0
     for i < dst.len and i < src.len {
         dst[i] = src[i]
         i += 1
     }
     i
+}
+
+--- Do the same as `set()`, but copy the last element first. ---
+fun Slice.set_backward(dst []mut T, src []T) Int {
+    let n = if dst.len < src.len { dst.len } else { src.len }
+    mut i = n
+    -- `i` is never larger than the lengths. The conditions let LLVM drop the
+    -- bounds checks. LLVM inlines this function into `set()`, which would be too
+    -- big to be inlined itself with these checks.
+    for i > 0 and i <= dst.len and i <= src.len {
+        i -= 1
+        dst[i] = src[i]
+    }
+    n
 }
 
 --- Interpret the byte-slice as an utf8 Str.

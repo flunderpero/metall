@@ -1692,7 +1692,7 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 		c.info.FunTypeParams[d] = tps
 	}
 	if d.Builtin {
-		if kind, isIntrinsic := resolveArenaBuiltinKind(d); isIntrinsic {
+		if kind, isIntrinsic := resolvePreludeBuiltinKind(d); isIntrinsic {
 			c.info.Builtins[d] = kind
 		}
 	}
@@ -1967,12 +1967,18 @@ const (
 	// BuiltinReplace is std.mem's replace(place, value): the old value is
 	// read out of the place and the new one stored in its stead.
 	BuiltinReplace
+	// BuiltinSliceAddress is the prelude's Slice.address: the address of the
+	// first element as a number.
+	BuiltinSliceAddress
 )
 
-// resolveArenaBuiltinKind identifies the prelude's arena intrinsics by their
+// resolvePreludeBuiltinKind identifies the prelude's intrinsics by their
 // declaration, the same load-time mapping declareStruct applies to the
 // prelude's placeholder type names.
-func resolveArenaBuiltinKind(d *hir.Fun) (BuiltinKind, bool) {
+func resolvePreludeBuiltinKind(d *hir.Fun) (BuiltinKind, bool) {
+	if d.Owner.Name == "Slice" && d.Name.Name == "address" {
+		return BuiltinSliceAddress, true
+	}
 	if d.Owner.Name != "Arena" {
 		return 0, false
 	}
