@@ -1292,8 +1292,10 @@ func (f *funGen) genArenaSliceNew(e *mir.ArenaSliceNew) string {
 	arena := f.genExpr(e.Arena)
 	length := f.genExpr(e.Len)
 	elemT := base.Cast[types.SliceType](e.Type().Kind).Elem
+	elemSize := f.g.measureIRTypeSize(elemT)
+	f.genSliceLenCheck(length, elemSize, e.Span())
 	size := f.allocReg()
-	f.writeLinef("%s = mul i64 %d, %s", size, f.g.measureIRTypeSize(elemT), length)
+	f.writeLinef("%s = mul i64 %d, %s", size, elemSize, length)
 	data := f.allocReg()
 	f.writeLinef("%s = call ptr @runtime$arena.arena_alloc(ptr %s, i64 %s)", data, arena, size)
 	if e.Default != nil {
@@ -1318,6 +1320,7 @@ func (f *funGen) genArenaGrow(e *mir.ArenaGrow) string {
 	f.writeLinef("%s = getelementptr {ptr, i64}, ptr %s, i32 0, i32 1", oldLen+"_field", slice)
 	f.writeLinef("%s = load i64, ptr %s", oldLen, oldLen+"_field")
 	newLen := f.genExpr(e.NewLen)
+	f.genSliceLenCheck(newLen, elemSize, e.Span())
 	data := oldPtr
 	// Elements without a size need no memory, however many there are.
 	// arena_realloc panics if the size in bytes does not grow.
@@ -1339,6 +1342,16 @@ func (f *funGen) genArenaGrow(e *mir.ArenaGrow) string {
 		f.genFillElems(fillStart, elemT, value, fillCount)
 	}
 	return f.genSliceHeader(data, newLen)
+}
+
+// genSliceLenCheck panics when length is negative or the size in bytes does not
+// fit into an Int. Every bounds check trusts the length of a slice, so the check
+// is there at every opt level.
+func (f *funGen) genSliceLenCheck(length string, elemSize int64, span base.Span) {
+	outOfRange := f.allocReg()
+	// The comparison is unsigned, so a negative length is a very large one.
+	f.writeLinef("%s = icmp ugt i64 %s, %d", outOfRange, length, math.MaxInt64/max(elemSize, 1))
+	f.genPanicIf(outOfRange, "@str_slice_length_out_of_range", span)
 }
 
 // genFillElems copies value into count consecutive elements starting at

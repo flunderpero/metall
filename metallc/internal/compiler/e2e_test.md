@@ -2428,6 +2428,55 @@ fun main() void {
 5
 ```
 
+**arena slice panics when the size in bytes overflows**
+
+2^61 elements of 8 bytes are 2^64 bytes, which wraps to 0. Without the panic the
+slice has a length of 2^61 and no memory, and a write to it lands in other
+allocations.
+
+```metall
+fun main() void {
+    let @a = Arena()
+    _ = @a.slice.<Int>(0x2000000000000000, 0)
+}
+```
+
+```panic
+test.met:3:9: slice length out of range
+```
+
+**arena slice panics when the length is negative**
+
+The size of -2^61 elements wraps to 0 as well.
+
+```metall
+fun main() void {
+    let @a = Arena()
+    _ = @a.slice.<Int>(-0x2000000000000000, 0)
+}
+```
+
+```panic
+test.met:3:9: slice length out of range
+```
+
+**arena grow panics when the size in bytes overflows**
+
+The size of 2^61 + 5 elements wraps to 40 bytes. That is more than the 32 bytes of
+`s`, so it looks like a slice that grows by one element.
+
+```metall
+fun main() void {
+    let @a = Arena()
+    let s = @a.slice.<Int>(4, 5)
+    _ = @a.grow.<Int>(s, 0x2000000000000005, 7)
+}
+```
+
+```panic
+test.met:4:9: slice length out of range
+```
+
 **arena grow_uninit with padded struct**
 
 ```metall
