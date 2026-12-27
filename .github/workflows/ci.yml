@@ -71,6 +71,12 @@ jobs:
       - name: just test ${{ matrix.opt }}
         run: just test ${{ matrix.opt }}
 
+      # Times only compare on the same machine, so this runs on the self-hosted
+      # one only. It covers every opt level itself, so once is enough.
+      - name: just test-compiler-speed
+        if: matrix.platform.name == 'darwin' && matrix.opt == 'safe'
+        run: just test-compiler-speed
+
       # wasm runs through node, so it's platform-independent; test it on linux only.
       - name: just test ${{ matrix.opt }} wasm32
         if: matrix.platform.name == 'linux'

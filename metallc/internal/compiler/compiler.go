@@ -127,6 +127,8 @@ type CompileOpts struct {
 	// compilation ever sees.
 	DumpStage  string
 	DumpFormat string
+	// phases, when set, receives how long each phase took.
+	phases *[]phaseTime
 }
 
 // NewCompileOptsWithDefaults returns CompileOpts with the runtime defaults set,
@@ -454,6 +456,9 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 		); err != nil {
 			return base.WrapErrorf(err, "failed to write TypeScript bindings")
 		}
+	}
+	if opts.phases != nil {
+		*opts.phases = timing.phases
 	}
 	if opts.PrintTiming {
 		fmt.Print(timing)

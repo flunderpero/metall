@@ -2,6 +2,7 @@ package base
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -14,6 +15,8 @@ type Source struct {
 	// called their file, and a program may be called prelude.met.
 	Prelude PreludeKind
 	Content []rune
+	// Where each line starts in Content, in ascending order.
+	lines []int
 }
 
 // PreludeKind names the two files the prelude is written in, so the rules
@@ -33,6 +36,7 @@ const (
 func NewSource(fileName string, module string, main bool, content []rune) *Source {
 	return &Source{
 		FileName: fileName, Module: module, Main: main, Prelude: NotPrelude, Content: content,
+		lines: findLines(content),
 	}
 }
 
@@ -41,7 +45,28 @@ func NewSource(fileName string, module string, main bool, content []rune) *Sourc
 func NewPreludeSource(fileName string, kind PreludeKind, content []rune) *Source {
 	return &Source{
 		FileName: fileName, Module: "", Main: false, Prelude: kind, Content: content,
+		lines: findLines(content),
 	}
+}
+
+func findLines(content []rune) []int {
+	lines := []int{0}
+	for i, c := range content {
+		if c == '\n' {
+			lines = append(lines, i+1)
+		}
+	}
+	return lines
+}
+
+// position returns the line and the column of an index into Content. Both
+// count from 1.
+func (s *Source) position(index int) (row, col int) {
+	row, found := slices.BinarySearch(s.lines, index)
+	if found {
+		row++
+	}
+	return row, index - s.lines[row-1] + 1
 }
 
 type Span struct {
@@ -133,33 +158,11 @@ func (s Span) BuildDebugLine() string {
 }
 
 func (s Span) StartPos() (row, col int) {
-	row = 1
-	col = 1
-	src := s.Source.Content
-	for i := range s.Start {
-		if src[i] == '\n' {
-			row++
-			col = 1
-		} else {
-			col++
-		}
-	}
-	return row, col
+	return s.Source.position(s.Start)
 }
 
 func (s Span) EndPos() (row, col int) {
-	row = 1
-	col = 1
-	src := s.Source.Content
-	for i := range s.End {
-		if src[i] == '\n' {
-			row++
-			col = 1
-		} else {
-			col++
-		}
-	}
-	return row, col
+	return s.Source.position(s.End)
 }
 
 // NodeID identifies a parse-tree node.

@@ -12,6 +12,7 @@ precommit:
     just lint
     just test safe native off
     just test none wasm32
+    just test-compiler-speed
     just examples
     just benchmarks compile-check
 
@@ -46,6 +47,18 @@ test opt="none" target="native" asan="on": (test-go opt target asan) (test-lib o
 #   asan:   on, off - run the native E2E tests with the address sanitizer
 test-go opt="none" target="native" asan="on":
     {{ if opt != "" { "METALL_E2E_TEST_OPTLEVEL=" + opt } else { "" } }} {{ if target != "" { "METALL_E2E_TEST_TARGET=" + target } else { "" } }} METALL_E2E_TEST_ASAN={{asan}} go test ./metallc/... -count 1
+
+# Check that no phase of the compiler is very slow or grows much faster than
+# the program. Prints how long each phase takes at every opt level.
+#
+# The output of every run is kept in .tmp/compiler-speed. The limits only catch
+# a phase that is several times too slow, so compare two files to find less.
+test-compiler-speed:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p .tmp/compiler-speed
+    METALL_TEST_COMPILER_SPEED=1 go test ./metallc/internal/compiler -run TestCompilerSpeed -count 1 -v \
+        | tee ".tmp/compiler-speed/$(date +%Y-%m-%d_%H%M%S)_$(git rev-parse --short HEAD).txt"
 
 # Build the compiler for the recipes that call it in a loop. `go run` checks
 # every source file again on each call, which takes 0.1 s.

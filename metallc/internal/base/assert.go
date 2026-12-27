@@ -316,7 +316,7 @@ func stringifyValue(v reflect.Value, indent int) string { //nolint:funlen
 
 func (a Assert) Greater(x, y any, msg ...any) {
 	a.tb.Helper()
-	a.compare(x, y, func(xv, yv reflect.Value) bool {
+	a.compare(x, y, ">", func(xv, yv reflect.Value) bool {
 		switch xv.Kind() { //nolint:exhaustive
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			return xv.Int() > yv.Int()
@@ -334,7 +334,7 @@ func (a Assert) Greater(x, y any, msg ...any) {
 
 func (a Assert) Less(x, y any, msg ...any) {
 	a.tb.Helper()
-	a.compare(x, y, func(xv, yv reflect.Value) bool {
+	a.compare(x, y, "<", func(xv, yv reflect.Value) bool {
 		switch xv.Kind() { //nolint:exhaustive
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 			return xv.Int() < yv.Int()
@@ -434,7 +434,7 @@ func (a Assert) NoError(err error, msg ...any) {
 	a.tb.Fatalf("%sexpected no error, got %v", buildDetails(msg), err)
 }
 
-func (a Assert) compare(x, y any, compare func(x, y reflect.Value) bool, msg ...any) {
+func (a Assert) compare(x, y any, op string, compare func(x, y reflect.Value) bool, msg ...any) {
 	a.tb.Helper()
 	if x == nil || y == nil {
 		a.tb.Fatalf("%snil values cannot be compared: %v and %v", buildDetails(msg), x, y)
@@ -445,7 +445,7 @@ func (a Assert) compare(x, y any, compare func(x, y reflect.Value) bool, msg ...
 		a.tb.Fatalf("%sexpected same type kind, got %T and %T", buildDetails(msg), x, y)
 	}
 	if !compare(xv, yv) {
-		a.tb.Fatalf("%sexpected %v (%T) > %v (%T)", buildDetails(msg), x, x, y, y)
+		a.tb.Fatalf("%sexpected %v (%T) %s %v (%T)", buildDetails(msg), x, x, op, y, y)
 	}
 }
 
