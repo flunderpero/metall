@@ -114,6 +114,22 @@ fun main() void {
         sut.sort_in_place(Int.cmp)
         try test.eq([1, 2, 3, 4][..], sut)
     })
+    suite.test("sort_in_place with more than a few elements", fun() !void {
+        mut sut = [9, 2, 14, 5, 11, 0, 7, 15, 3, 12, 6, 1, 13, 8, 4, 10][..]
+        sut.sort_in_place(Int.cmp)
+        try test.eq([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15][..], sut)
+    })
+    suite.test("sort_in_place does not run out of stack if a long slice is already sorted", fun() !void {
+        let @local = Arena()
+        let sut = @local.slice.<Int>(200000, 0)
+        for i in 0..200000 {
+            sut[i] = i
+        }
+        sut.sort_in_place(Int.cmp)
+        for i in 0..200000 {
+            try test.eq(i, sut[i])
+        }
+    })
     suite.test("contains", fun() !void {
         try test.ok("test".as_bytes().contains(pattern.index("test".as_bytes())))
 

@@ -1210,32 +1210,40 @@ pub fun Slice.max<U HasCmp>(s []U) ?U {
     max
 }
 
+--- Sort the slice in place.
+
+    Elements that compare as equal can end up in a different order. ---
 pub fun Slice.sort_in_place(s []mut T, cmp fun(T, T) Ordering) void {
-    fun partition(s []mut T, lo Int, hi Int, cmp fun(T, T) Ordering) Int {
-        let pivot = s[hi]
-        mut i = lo
-        for j in lo..hi {
-            if cmp(s[j], pivot) == Ordering.less {
-                let swap = s[i]
-                s[i] = s[j]
-                s[j] = swap
+    mut rest = s
+    for rest.len > 1 {
+        let pivot = rest[rest.len / 2]
+        mut i = 0
+        mut j = rest.len - 1
+        for i <= j {
+            for cmp(rest[i], pivot) == Ordering.less {
                 i += 1
             }
+            for cmp(pivot, rest[j]) == Ordering.less {
+                j -= 1
+            }
+            if i <= j {
+                rest.swap(i, j)
+                i += 1
+                j -= 1
+            }
         }
-        let swap = s[i]
-        s[i] = s[hi]
-        s[hi] = swap
-        i
-    }
-    fun qs(s []mut T, lo Int, hi Int, cmp fun(T, T) Ordering) void {
-        if lo >= hi {
-            return void
+        -- Only the shorter part is sorted by a recursive call. It has at most
+        -- half of the elements, so the stack cannot overflow.
+        let left = rest[0..j + 1]
+        let right = rest[i..]
+        if left.len < right.len {
+            left.sort_in_place(cmp)
+            rest = right
+        } else {
+            right.sort_in_place(cmp)
+            rest = left
         }
-        let p = partition(s, lo, hi, cmp)
-        qs(s, lo, p - 1, cmp)
-        qs(s, p + 1, hi, cmp)
     }
-    qs(s, 0, s.len - 1, cmp)
 }
 
 pub fun Slice.cmp<U HasCmp>(s []U, other []U) Ordering {
