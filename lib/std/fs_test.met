@@ -387,9 +387,9 @@ fun main() void {
         try os.shell_checked(
             ["mkdir", Str.from_utf8_lossy(dir.join(fs.Path.from_str("dir"), @local).as_bytes(), @local),][..],
             @local)
-        let it = try fs.read_dir(dir, @local)
+        mut it = try fs.read_dir(dir, @local)
         defer {it.close()}
-        mut files = iter.pipe(it).map(
+        mut files = iter.pipe(&mut it).map(
             fun(a) fs.DirEntry { try a else {return fs.DirEntry(fs.Path.from_str(""), fs.FileType.unknown) }}).collect(16, @local)
         files.sort_in_place(fs.DirEntry.cmp)
         try test.eq(

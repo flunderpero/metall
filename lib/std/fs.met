@@ -458,29 +458,29 @@ pub fun DirEntry.cmp(d DirEntry, other DirEntry) Ordering {
     res
 }
 
-pub struct ReadDirIter {
+pub nocopy struct ReadDirIter {
     dir Ptr<void>
-    closed &mut Bool
+    closed Bool
     @a Arena
 }
 
-pub fun ReadDirIter.close(it ReadDirIter) void {
-    if it.closed.* {
+pub fun ReadDirIter.close(it &mut ReadDirIter) void {
+    if it.closed {
         return void
     } 
     _ = unsafe closedir(it.dir)
-    it.closed.* = true
+    it.closed = true
 }
 
 pub fun ReadDirIter.next(it &mut ReadDirIter) ?!DirEntry {
-    if it.closed.* {
+    if it.closed {
         return None()
     }
     posix.reset_errno()
     let entry_ptr = unsafe readdir(it.dir)
     if entry_ptr.is_null() {
-        it.*.close()        
         let errno = posix.errno()
+        it.close()
         if errno.value == 0 {
             return None()
         }
@@ -517,8 +517,7 @@ pub fun read_dir(path Path, @a Arena) !ReadDirIter {
     if dir.is_null() {
         return io.IOErr.from_errno(posix.errno())
     }
-    let closed = @a.new(false)
-    ReadDirIter(dir, closed, @a)
+    ReadDirIter(dir, false, @a)
 }
 
 -- On x86_64 macOS the plain symbols carry an older `dirent` whose inode is
