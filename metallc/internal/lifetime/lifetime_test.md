@@ -5626,42 +5626,6 @@ test.met:11:23: reference escaping its allocation scope (via mutation of outer v
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
-**a shape method used as a value cannot return a reference into an argument it takes by value**
-
-`view` takes a `Foo`, so a call of it copies `t`. `Foo.view` returns a reference
-into that copy, and the copy is gone when `view` returns. The direct call
-`t.view()` borrows `t` itself and is fine.
-
-```metall module
-shape View {
-    fun View.view(v View) &Int
-}
-
-struct Foo { n Int }
-
-fun Foo.view(f &Foo) &Int { &f.n }
-
-fun direct<T View>(t T) Int { t.view().* }
-
-fun by_value<T View>(t T) Int {
-    let view = T.view
-    view(t).*
-}
-
-fun main() void {
-    _ = direct(Foo(4))
-    _ = by_value(Foo(4))
-}
-```
-
-```error
-test.met:12:16: reference escaping its allocation scope (via block result)
-    fun by_value<T View>(t T) Int {
-        let view = T.view
-                   ^^^^^^
-        view(t).*
-```
-
 **a shape method taking `&mut self` need not store its argument into self**
 
 `Foo.do` reads `x.len` and writes an `Int`, so the block-local slice `a[..]`
@@ -24880,23 +24844,26 @@ test.met:7:40: `conn` cannot be moved: an earlier part of the same expression ma
 
 `conn` in `show(f"{&conn.id}", conn)` is reported. The f-string holds a
 reference to the `id` inside `conn`. `copied` reports nothing: its f-string
-holds a copy of the `Id`.
+holds a copy of the `Port`.
 
 ```metall module
 struct Id { v Int }
 pub fun Id.fmt(id &Id, sw &mut StrWriter) void {}
 
-nocopy struct Conn { id Id }
+struct Port { v Int }
+pub fun Port.fmt(p Port, sw &mut StrWriter) void {}
+
+nocopy struct Conn { id Id  port Port }
 
 fun show(message FStr, c Conn) void {}
 
 fun copied() void {
-    let conn = Conn(Id(1))
-    show(f"{conn.id}", conn)
+    let conn = Conn(Id(1), Port(80))
+    show(f"{conn.port}", conn)
 }
 
 fun borrowed() void {
-    let conn = Conn(Id(2))
+    let conn = Conn(Id(2), Port(80))
     show(f"{&conn.id}", conn)
 }
 
@@ -24904,12 +24871,12 @@ fun main() void {}
 ```
 
 ```error
-test.met:15:25: `conn` cannot be moved: an earlier part of the same expression may point at it
-        let conn = Conn(Id(2))
+test.met:18:25: `conn` cannot be moved: an earlier part of the same expression may point at it
+        let conn = Conn(Id(2), Port(80))
         show(f"{&conn.id}", conn)
                             ^^^^
     }
-    test.met:15:10: held here
+    test.met:18:10: held here
             show(f"{&conn.id}", conn)
                  ^^^^^^^^^^^^^
 ```
@@ -25181,9 +25148,12 @@ and `r` points at the `id` inside `conn`.
 struct Id { v Int }
 pub fun Id.fmt(id &Id, sw &mut StrWriter) void {}
 
+struct Port { v Int }
+pub fun Port.fmt(p Port, sw &mut StrWriter) void {}
+
 nocopy struct Conn { id Id }
 
-fun take(c Conn) Id { c.id }
+fun take(c Conn) Port { Port(80) }
 
 fun show(message FStr) void {}
 
@@ -25195,19 +25165,19 @@ fun main() void {
 ```
 
 ```error
-test.met:13:21: `conn` cannot be moved: `r` may point at it and is used earlier in the same expression
+test.met:16:21: `conn` cannot be moved: `r` may point at it and is used earlier in the same expression
         let r = &conn.id
         show(f"{r}{take(conn)}")
                         ^^^^
     }
-    test.met:13:13: used here
+    test.met:16:13: used here
             show(f"{r}{take(conn)}")
                     ^
     trace:
-      test.met:12:13: borrowed here
+      test.met:15:13: borrowed here
             let r = &conn.id
                     ^^^^^^^^
-      test.met:12:5: stored into `r` here
+      test.met:15:5: stored into `r` here
             let r = &conn.id
             ^^^^^^^^^^^^^^^^
 ```

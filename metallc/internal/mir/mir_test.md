@@ -3539,6 +3539,206 @@ Fun(name="test.call_show<&Foo>",return=Int)
               local=Local(name="r",type=&&Foo)
 ```
 
+**A shape call instantiated at a reference to a generic type finds the type arguments of the method**
+
+`r` is a `&&Box<Int>` in `call_show.<&Box<Int>>`. `Box.show` takes a `&Box<T>`, and
+its `T` is the `Int` of the inner reference.
+
+```metall module
+shape Show {
+    fun Show.show(s &Show) Int
+}
+
+struct Box<T> { x T }
+
+fun Box.show(b &Box) Int { 1 }
+
+fun call_show<T Show>(r &T) Int { r.show() }
+
+fun main() void {
+    let box = Box<Int>(7)
+    let r = &box
+    _ = call_show(&r)
+}
+```
+
+```mir
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="box",type=Box<Int>)
+  locals[1]=Local(index=1,name="r",type=&Box<Int>)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Box<Int>
+        local=Local(name="box",type=Box<Int>)
+      value=StructMake(): Box<Int>
+        fields[0]=IntConst(value=7): Int
+    exprs[1]=Store()
+      place=LocalPlace(): &Box<Int>
+        local=Local(index=1,name="r",type=&Box<Int>)
+      value=AddrOf(): &Box<Int>
+        place=LocalPlace(): Box<Int>
+          local=Local(name="box",type=Box<Int>)
+    exprs[2]=Block()
+      exprs[0]=Call(fun=test.call_show<&Box<Int>>): Int
+        args[0]=AddrOf(): &&Box<Int>
+          place=LocalPlace(): &Box<Int>
+            local=Local(index=1,name="r",type=&Box<Int>)
+
+Fun(name="test.call_show<&Box<Int>>",return=Int)
+  params[0]=Local(name="r",type=&&Box<Int>)
+  locals[0]=Local(name="r",type=&&Box<Int>)
+  body=Block(scope=true): Int
+    exprs[0]=Call(fun=test.Box.show<Int>): Int
+      args[0]=Load(): &Box<Int>
+        place=DerefPlace(): &Box<Int>
+          ptr=Load(): &&Box<Int>
+            place=LocalPlace(): &&Box<Int>
+              local=Local(name="r",type=&&Box<Int>)
+
+Fun(name="test.Box.show<Int>",return=Int)
+  params[0]=Local(name="b",type=&Box<Int>)
+  locals[0]=Local(name="b",type=&Box<Int>)
+  body=Block(scope=true): Int
+    exprs[0]=IntConst(value=1): Int
+```
+
+**A shape method used as a value passes the inner reference on when the type argument is a reference**
+
+`show` is called with a `&&Foo` in `call_show.<&Foo>`, and `Foo.show` takes a
+`&Foo`. So the value is not `Foo.show` itself but a function that loads the
+`&Foo` and calls `Foo.show`.
+
+```metall module
+shape Show {
+    fun Show.show(s &Show) Int
+}
+
+struct Foo { x Int }
+
+fun Foo.show(f &Foo) Int { 1 }
+
+fun call_show<T Show>(r &T) Int {
+    let show = T.show
+    show(r)
+}
+
+fun main() void {
+    let foo = Foo(7)
+    let r = &foo
+    _ = call_show(&r)
+}
+```
+
+```mir
+Fun(name="test.Foo.show",return=Int)
+  params[0]=Local(name="f",type=&Foo)
+  locals[0]=Local(name="f",type=&Foo)
+  body=Block(scope=true): Int
+    exprs[0]=IntConst(value=1): Int
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="foo",type=Foo)
+  locals[1]=Local(index=1,name="r",type=&Foo)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Foo
+        local=Local(name="foo",type=Foo)
+      value=StructMake(): Foo
+        fields[0]=IntConst(value=7): Int
+    exprs[1]=Store()
+      place=LocalPlace(): &Foo
+        local=Local(index=1,name="r",type=&Foo)
+      value=AddrOf(): &Foo
+        place=LocalPlace(): Foo
+          local=Local(name="foo",type=Foo)
+    exprs[2]=Block()
+      exprs[0]=Call(fun=test.call_show<&Foo>): Int
+        args[0]=AddrOf(): &&Foo
+          place=LocalPlace(): &Foo
+            local=Local(index=1,name="r",type=&Foo)
+
+Fun(name="test.call_show<&Foo>",return=Int)
+  params[0]=Local(name="r",type=&&Foo)
+  locals[0]=Local(name="r",type=&&Foo)
+  locals[1]=Local(index=1,name="show",type=fun(&&Foo) Int)
+  body=Block(scope=true): Int
+    exprs[0]=Store()
+      place=LocalPlace(): fun(&&Foo) Int
+        local=Local(index=1,name="show",type=fun(&&Foo) Int)
+      value=FunValue(fun=test.Foo.show as Show.show): fun(&&Foo) Int
+    exprs[1]=CallIndirect(): Int
+      callee=Load(): fun(&&Foo) Int
+        place=LocalPlace(): fun(&&Foo) Int
+          local=Local(index=1,name="show",type=fun(&&Foo) Int)
+      args[0]=Load(): &&Foo
+        place=LocalPlace(): &&Foo
+          local=Local(name="r",type=&&Foo)
+
+Fun(name="test.Foo.show as Show.show",return=Int)
+  params[0]=Local(name="f",type=&&Foo)
+  locals[0]=Local(name="f",type=&&Foo)
+  body=Block(scope=true): Int
+    exprs[0]=Call(fun=test.Foo.show): Int
+      args[0]=Load(): &Foo
+        place=DerefPlace(): &Foo
+          ptr=Load(): &&Foo
+            place=LocalPlace(): &&Foo
+              local=Local(name="f",type=&&Foo)
+```
+
+**A shape method of a generic type used as a value is the instance for the type argument**
+
+```metall module
+shape Show {
+    fun Show.show(s Show) Int
+}
+
+struct Box<T> { x T }
+
+fun Box.show(b Box) Int { 1 }
+
+fun call_show<T Show>(t T) Int {
+    let show = T.show
+    show(t)
+}
+
+fun main() void {
+    _ = call_show(Box<Int>(7))
+}
+```
+
+```mir
+Fun(name="test.main",return=void,main=true)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Call(fun=test.call_show<Box<Int>>): Int
+        args[0]=StructMake(): Box<Int>
+          fields[0]=IntConst(value=7): Int
+
+Fun(name="test.call_show<Box<Int>>",return=Int)
+  params[0]=Local(name="t",type=Box<Int>)
+  locals[0]=Local(name="t",type=Box<Int>)
+  locals[1]=Local(index=1,name="show",type=fun(Box<Int>) Int)
+  body=Block(scope=true): Int
+    exprs[0]=Store()
+      place=LocalPlace(): fun(Box<Int>) Int
+        local=Local(index=1,name="show",type=fun(Box<Int>) Int)
+      value=FunValue(fun=test.Box.show<Int>): fun(Box<Int>) Int
+    exprs[1]=CallIndirect(): Int
+      callee=Load(): fun(Box<Int>) Int
+        place=LocalPlace(): fun(Box<Int>) Int
+          local=Local(index=1,name="show",type=fun(Box<Int>) Int)
+      args[0]=Load(): Box<Int>
+        place=LocalPlace(): Box<Int>
+          local=Local(name="t",type=Box<Int>)
+
+Fun(name="test.Box.show<Int>",return=Int)
+  params[0]=Local(name="b",type=Box<Int>)
+  locals[0]=Local(name="b",type=Box<Int>)
+  body=Block(scope=true): Int
+    exprs[0]=IntConst(value=1): Int
+```
+
 ## Arenas
 
 `let @a = Arena()` is an `ArenaCreate` into a local, and its destroy is armed

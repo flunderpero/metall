@@ -410,9 +410,8 @@ func (c *Checker) resolveConcreteMemberType(member *hir.Fun, memberType *types.T
 // The two need not be identical. Every parameter the shape promises to pass
 // must be usable where the method's parameter stands, which is what lets
 // `fun Slice.eq(s []Int, other []Int) Bool` satisfy an eq demanded of
-// `[]mut Int`. A method may also take a parameter by reference where the
-// shape spelled a plain value, which is how a method declared on `&Sut`
-// satisfies `fun Sut.yes(s Sut) void`. The return type must match exactly:
+// `[]mut Int`. A method on `&Sut` does not satisfy `fun Sut.yes(s Sut) void`,
+// because a `Sut` is not a `&Sut`. The return type must match exactly:
 // the caller reads the result at the type the shape declares. `sync`, a
 // `noescape` parameter and a `nostore` parameter are directional like
 // everywhere else: a shape asking for one needs a method promising it, a
@@ -439,25 +438,11 @@ func (c *Checker) isShapeSignatureProviding(expected *types.Type, member *types.
 		if (want.IsNoescape(i) && !got.IsNoescape(i)) || (want.IsNostore(i) && !got.IsNostore(i)) {
 			return false
 		}
-		if !c.isParamProviding(got.Params[i], promised) {
+		if !c.isAssignable(got.Params[i], promised) {
 			return false
 		}
 	}
 	return true
-}
-
-// Check that a method can have a parameter of type `accepts` where the shape has
-// one of type `promised`.
-//
-// If the shape has a `Foo`, the method may take a `&Foo`, because the call can
-// borrow the value. The method may not take a `&mut Foo`. It could then change
-// a value that is immutable for the caller.
-func (c *Checker) isParamProviding(accepts *types.Type, promised *types.Type) bool {
-	if c.isAssignable(accepts, promised) {
-		return true
-	}
-	ref, isRef := accepts.Kind.(types.RefType)
-	return isRef && !ref.Mut && c.isAssignable(ref.Elem, promised)
 }
 
 // isGenericMemberProviding reports whether a generic member can stand in for a
@@ -486,11 +471,6 @@ func (c *Checker) isGenericMemberProviding(member *hir.Fun, expected *types.Type
 	// Binding is deliberately permissive about the ref and mut differences a
 	// call site smooths over, so the substituted signature still has to
 	// provide what the shape demands.
-	//
-	// todo: The receiver mode should probably match exactly instead: a shape
-	// fun spelled `(h Hash)` is satisfied by a `&Hash` and even a `&mut Hash`
-	// member today, so the contract stops saying what implementations do.
-	// See .tmp/findings/f110.
 	return c.isShapeSignatureProviding(expected, c.reg.Substitute(c.info.Funs[member], bindings))
 }
 
@@ -501,8 +481,7 @@ func (c *Checker) isGenericMemberProviding(member *hir.Fun, expected *types.Type
 // Every parameter is first coerced the way a call site would coerce an
 // argument to that parameter, because satisfaction tolerates the same
 // differences: `fun Slice.eq(s []U, other []U) Bool` must bind U to Int for
-// an eq demanded of `[]mut Int`, and a method taking `&Sut` must bind
-// against a shape fun spelled on a plain `Sut`.
+// an eq demanded of `[]mut Int`.
 func buildShapeMemberBindings(
 	reg *types.Registry,
 	member *types.Type,
@@ -515,7 +494,15 @@ func buildShapeMemberBindings(
 	}
 	bindings := map[*types.Type]*types.Type{}
 	for i, param := range got.Params {
-		if !unifyTypeArg(reg, param, coerceReceiver(reg, param, want.Params[i]), bindings) {
+		promised := want.Params[i]
+		// If `T` is a `&Box<Int>`, a `&T` in the shape is a `&&Box<Int>`. The call
+		// passes the inner reference on.
+		if outer, isRef := promised.Kind.(types.RefType); isRef {
+			if _, isNested := outer.Elem.Kind.(types.RefType); isNested {
+				promised = outer.Elem
+			}
+		}
+		if !unifyTypeArg(reg, param, coerceReceiver(reg, param, promised), bindings) {
 			return nil
 		}
 	}
@@ -776,8 +763,8 @@ func (c *Checker) areShapeFunsMatching(
 			pattern, against = reqSig, haveSig
 		}
 		for i := range pattern.Params {
-			// A receiver may be a `&` where `required` has a value.
-			if i == 0 && c.isParamProviding(haveSig.Params[0], reqSig.Params[0]) {
+			// A receiver may be a `&` where `required` has a `&mut`.
+			if i == 0 && c.isAssignable(haveSig.Params[0], reqSig.Params[0]) {
 				continue
 			}
 			if !unifyTypeArg(c.reg, pattern.Params[i], against.Params[i], bindings) {

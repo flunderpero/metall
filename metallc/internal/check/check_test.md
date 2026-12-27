@@ -20207,9 +20207,9 @@ test.met:11:37: type parameter T with constraint Reader does not satisfy shape t
 **a method satisfies a shape fun when a call can reach it**
 
 Satisfaction is whether the method can be CALLED the way the shape promises,
-not whether the two signatures are spelled alike. A method taking its receiver
-by reference serves a shape fun spelled on the plain self type, which is what
-lets a `&mut` method stand in for the value it was reached through.
+not whether the two signatures are spelled alike. `T` is a `&mut Bag` in both
+calls. `Bag.take` takes exactly that, and `Bag.eq` takes a `&Bag`, which a
+`&mut Bag` can always be passed for.
 
 ```metall module
 shape HasEq {
@@ -22057,6 +22057,32 @@ test.met:8:9: type &Foo does not satisfy shape S: method dup has signature fun(&
     }
 ```
 
+**A `Foo` does not satisfy a shape by value if `Foo` has the fun by `&`**
+
+The shape says that `show` takes a value, and `Foo.show` takes a reference. A
+`&Foo` satisfies the shape, because that is what `Foo.show` takes.
+
+```metall
+{
+    shape S { fun S.show(s S) Int }
+    struct Foo { x Int }
+    fun Foo.show(f &Foo) Int { f.x }
+    fun check<T S>(t T) Int { t.show() }
+
+    let f = Foo(1)
+    _ = check(&f)
+    _ = check(f)
+}
+```
+
+```error
+test.met:9:9: type Foo does not satisfy shape S: method show has signature fun(&Foo) Int, expected fun(Foo) Int
+        _ = check(&f)
+        _ = check(f)
+            ^^^^^^^^
+    }
+```
+
 **A `Foo` does not satisfy a shape by value if `Foo` has the fun by `&mut`**
 
 `t` is immutable in `check`, and `bump` would change it. A `&mut Foo` satisfies
@@ -22806,9 +22832,9 @@ test.met:5:40: type mismatch: expected ByRef, got ByValue
     }
 ```
 
-**A constraint whose fun takes `&` satisfies one whose fun takes a value**
+**A constraint whose fun takes `&` does not satisfy one whose fun takes a value**
 
-A method that takes a reference can borrow the value.
+The `get` of `T` takes a reference, and `by_value` passes a value.
 
 ```metall
 {
@@ -22816,6 +22842,25 @@ A method that takes a reference can borrow the value.
     shape ByValue { fun ByValue.get(b ByValue) Int }
     fun by_value<T ByValue>(t T) Int { t.get() }
     fun by_ref<T ByRef>(t T) Int { by_value(t) }
+}
+```
+
+```error
+test.met:5:36: type mismatch: expected ByValue, got ByRef
+        fun by_value<T ByValue>(t T) Int { t.get() }
+        fun by_ref<T ByRef>(t T) Int { by_value(t) }
+                                       ^^^^^^^^^^^
+    }
+```
+
+**A constraint whose fun takes `&` satisfies one whose fun takes `&mut`**
+
+```metall
+{
+    shape ByRef { fun ByRef.get(b &ByRef) Int }
+    shape ByMut { fun ByMut.get(b &mut ByMut) Int }
+    fun by_mut<T ByMut>(t &mut T) Int { t.get() }
+    fun by_ref<T ByRef>(t &mut T) Int { by_mut(t) }
 }
 ```
 

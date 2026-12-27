@@ -2540,14 +2540,13 @@ func (lw *mirLowerer) lowerFunValue(d *hir.Fun, e hir.Expr) Expr {
 
 // Lower a shape method that is used as a value (`T.show`).
 //
-// `d` is the method of the concrete type. It may take a `&Foo` where the shape
-// has a `Foo`. A caller of the value only knows the shape and passes a `Foo`. So
-// the value is a function with the signature of the shape, and that function
-// borrows the `Foo` for the method:
+// `d` is the method of the concrete type. If `T` is a `&Foo`, a `&T` is a `&&Foo`,
+// but the methods of `Foo` take a `&Foo`. So the value is a function with the
+// signature of the shape, and that function passes the inner `&Foo` on:
 //
-//	fun Show.show(s Show) Int      -- the shape
+//	fun Show.show(s &Show) Int     -- the shape
 //	fun Foo.show(f &Foo) Int       -- the method
-//	let g = T.show                 -- fun(f Foo) Int { Foo.show(&f) }
+//	let g = T.show                 -- fun(f &&Foo) Int { Foo.show(f.*) }
 func (lw *mirLowerer) lowerShapeFunValue(d *hir.Fun, typeArgs []*types.Type, e *hir.FieldAccess) Expr {
 	origin := e.Origin()
 	contract := base.Cast[types.FunType](lw.lookupType(e).Kind)
@@ -2580,17 +2579,11 @@ func (lw *mirLowerer) lowerShapeFunValue(d *hir.Fun, typeArgs []*types.Type, e *
 		local := &Local{Index: i, Name: d.Params[i].Name.Name, Type: paramT, Origin: origin, DeclaredIn: nil}
 		f.Params = append(f.Params, local)
 		f.Locals = append(f.Locals, local)
-		place := &LocalPlace{newNode(paramT, origin), local}
-		ref, takesRef := sig.Params[i].Kind.(types.RefType)
-		_, isRef := paramT.Kind.(types.RefType)
-		switch {
-		case !takesRef:
-			call.Args = append(call.Args, &Load{newNode(paramT, origin), place})
-		case !isRef:
-			call.Args = append(call.Args, &AddrOf{newNode(sig.Params[i], origin), place, ref.Mut})
-		default:
-			call.Args = append(call.Args, lw.loadInnerRef(&Load{newNode(paramT, origin), place}, ref))
+		var arg Expr = &Load{newNode(paramT, origin), &LocalPlace{newNode(paramT, origin), local}}
+		if ref, takesRef := sig.Params[i].Kind.(types.RefType); takesRef {
+			arg = lw.loadInnerRef(arg, ref)
 		}
+		call.Args = append(call.Args, arg)
 	}
 	lw.emit(f)
 	return &FunValue{newNode(lw.lookupType(e), origin), f}
