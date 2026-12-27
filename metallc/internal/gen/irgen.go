@@ -120,9 +120,7 @@ func GenIR(p *mir.Program, opts IROpts) []byte { //nolint:funlen // linear emiss
 			g.writeLinef("%s = type { %s }", token, strings.Join(fields, ", "))
 		case types.UnionType:
 			// LLVM has no native union type; a union is { i64 tag, padding,
-			// payload }. The padding puts the payload at the union's
-			// alignment: 8 bytes when a variant needs 16 (a 128-bit
-			// integer), none otherwise, so the payload is always field 2.
+			// payload }, so the payload is always field 2.
 			// The payload is a word array rather than the largest variant's
 			// own type because a variant like {ptr, i64} has internal padding
 			// on wasm32 (ptr=4, pad=4, i64=8); SROA would then split a store
@@ -133,9 +131,9 @@ func GenIR(p *mir.Program, opts IROpts) []byte { //nolint:funlen // linear emiss
 			// alignment.
 			wordIR, wordSize := g.buildUnionWordIR()
 			g.writeLinef(
-				"%s = type { i64, [%d x i8], [%d x %s] }",
+				"%s = type { i64, %s, [%d x %s] }",
 				token,
-				g.measureIRTypeAlign(t)-8,
+				g.buildUnionPaddingIR(t),
 				alignUp(g.measureUnionPayloadSize(k), 8)/wordSize,
 				wordIR,
 			)
@@ -546,12 +544,12 @@ func (g *IRGen) buildConstIR(e mir.Expr) string {
 			}
 			words[i] = fmt.Sprintf("i64 %d", int64(binary.LittleEndian.Uint64(buf[at:]))) //nolint:gosec
 		}
-		pad := g.measureIRTypeAlign(e.Type()) - 8
+		padIR := g.buildUnionPaddingIR(e.Type())
 		if len(words) == 0 {
-			return fmt.Sprintf("{ i64 %d, [%d x i8] zeroinitializer, [0 x %s] zeroinitializer }", e.Tag, pad, wordIR)
+			return fmt.Sprintf("{ i64 %d, %s zeroinitializer, [0 x %s] zeroinitializer }", e.Tag, padIR, wordIR)
 		}
-		return fmt.Sprintf("{ i64 %d, [%d x i8] zeroinitializer, [%d x %s] [ %s ] }",
-			e.Tag, pad, len(words), wordIR, strings.Join(words, ", "))
+		return fmt.Sprintf("{ i64 %d, %s zeroinitializer, [%d x %s] [ %s ] }",
+			e.Tag, padIR, len(words), wordIR, strings.Join(words, ", "))
 	default:
 		panic(base.Errorf("cannot render %T as a constant", e))
 	}
@@ -2606,6 +2604,20 @@ func (g *IRGen) buildUnionWordIR() (ir string, size int64) {
 		return "i32", 4
 	}
 	return "i64", 8
+}
+
+// buildUnionPaddingIR gives the LLVM type of the padding between the tag and
+// the payload of a union.
+//
+// The array has no elements and takes no space itself. LLVM still aligns it
+// like its element type. If a variant is a 128-bit integer, this puts the
+// payload at offset 16 and aligns the whole union to 16 bytes. Padding made of
+// bytes would leave the union at 8, and x86-64 crashes on such a value.
+func (g *IRGen) buildUnionPaddingIR(t *types.Type) string {
+	if g.measureIRTypeAlign(t) == 16 {
+		return "[0 x i128]"
+	}
+	return "[0 x i8]"
 }
 
 // measureUnionPayloadSize is the size of the largest variant, before rounding

@@ -4741,6 +4741,37 @@ true
 text
 ```
 
+**a union that holds a 128-bit value is aligned to 16 bytes**
+
+On x86-64 an optimized program crashes if it is not, because it reads and
+writes 128-bit values with instructions that need the alignment. `n` moves
+`wide` away from the start of `Row`, so with an alignment of 8 bytes one of the
+two rows is always wrong.
+
+```metall
+use std.ffi
+
+struct Row {
+    n Int
+    wide ?U128
+}
+
+fun is_aligned(value &?U128) Bool {
+    ffi.ref_ptr.<?U128>(value).as_u64() % U64(16) == U64(0)
+}
+
+fun main() void {
+    let rows = [Row(1, U128(2)), Row(3, U128(4))]
+    DebugIntern.print_bool(is_aligned(&rows[0].wide))
+    DebugIntern.print_bool(is_aligned(&rows[1].wide))
+}
+```
+
+```output
+true
+true
+```
+
 **add overflow panics**
 
 ```metall !fast
