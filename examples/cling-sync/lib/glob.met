@@ -104,7 +104,7 @@ fun walk_dir(root fs.Path, path fs.Path, is_dir Bool, visit fun(fs.Path, Bool) !
     -- Close the directory before descending, so a deep tree holds one open file descriptor and not
     -- one per level.
     {
-        let it = try fs.read_dir(root.join(path, @local), @local)
+        mut it = try fs.read_dir(root.join(path, @local), @local)
         defer { it.close() }
         for entry in it {
             entries.push(try entry)

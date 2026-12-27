@@ -614,7 +614,7 @@ fun find_proto_files(dir Str, @a Arena) !&mut List<Str> {
     for next < dirs.len {
         let parent = dirs.get(next)
         next += 1
-        let entries = try fs.read_dir(fs.Path.from_str(f"{dir}/{parent}".build(@a)), @a)
+        mut entries = try fs.read_dir(fs.Path.from_str(f"{dir}/{parent}".build(@a)), @a)
         defer { entries.close() }
         for item in entries {
             let entry = try item

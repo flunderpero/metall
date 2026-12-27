@@ -2319,7 +2319,8 @@ fun It.next(it &mut It) Res<T> {
 }
 
 fun go<T>(it It<T>) void {
-    for v in it {
+    mut i = it
+    for v in i {
     }
 }
 
@@ -2338,37 +2339,36 @@ Fun(name="test.main",return=void,main=true)
 Fun(name="test.go<Str>",return=void)
   params[0]=Local(name="it",type=It<Str>)
   locals[0]=Local(name="it",type=It<Str>)
-  locals[1]=Local(index=1,name="__f0",type=It<Str>)
+  locals[1]=Local(index=1,name="i",type=It<Str>)
   locals[2]=Local(index=2,name="v",type=Str)
-  locals[3]=Local(index=3,name="__f1",type=Res<Str>)
+  locals[3]=Local(index=3,name="__f0",type=Res<Str>)
   body=Block(scope=true)
-    exprs[0]=Block()
-      exprs[0]=Store()
+    exprs[0]=Store()
+      place=LocalPlace(): It<Str>
+        local=Local(index=1,name="i",type=It<Str>)
+      value=Load(): It<Str>
         place=LocalPlace(): It<Str>
-          local=Local(index=1,name="__f0",type=It<Str>)
-        value=Load(): It<Str>
-          place=LocalPlace(): It<Str>
-            local=Local(name="it",type=It<Str>)
-      exprs[1]=Loop()
-        body=Block()
-          exprs[0]=Store()
+          local=Local(name="it",type=It<Str>)
+    exprs[1]=Loop()
+      body=Block()
+        exprs[0]=Store()
+          place=LocalPlace(): Res<Str>
+            local=Local(index=3,name="__f0",type=Res<Str>)
+          value=Call(fun=test.It.next<Str>): Res<Str>
+            args[0]=AddrOf(mut=true): &mut It<Str>
+              place=LocalPlace(): It<Str>
+                local=Local(index=1,name="i",type=It<Str>)
+        exprs[1]=Switch()
+          subject=Load(): Res<Str>
             place=LocalPlace(): Res<Str>
-              local=Local(index=3,name="__f1",type=Res<Str>)
-            value=Call(fun=test.It.next<Str>): Res<Str>
-              args[0]=AddrOf(mut=true): &mut It<Str>
-                place=LocalPlace(): It<Str>
-                  local=Local(index=1,name="__f0",type=It<Str>)
-          exprs[1]=Switch()
-            subject=Load(): Res<Str>
-              place=LocalPlace(): Res<Str>
-                local=Local(index=3,name="__f1",type=Res<Str>)
-            cases[0]=SwitchCase(tags=[0])
-              candidates[0]=SwitchCandidate()
-                binding=Local(index=2,name="v",type=Str)
-                body=Block(scope=true)
-            else=SwitchElse()
-              body=Block()
-                exprs[0]=Break()
+              local=Local(index=3,name="__f0",type=Res<Str>)
+          cases[0]=SwitchCase(tags=[0])
+            candidates[0]=SwitchCandidate()
+              binding=Local(index=2,name="v",type=Str)
+              body=Block(scope=true)
+          else=SwitchElse()
+            body=Block()
+              exprs[0]=Break()
 
 Fun(name="test.It.next<Str>",return=Res<Str>)
   params[0]=Local(name="it",type=&mut It<Str>)
@@ -2501,13 +2501,10 @@ Fun(name="prelude.Range.next",return=Option<Int>)
           local=Local(index=1,name="ret",type=Int)
 ```
 
-**Iterating a variable iterates a copy of it**
+**A loop over a variable advances the variable itself**
 
-`for x in c` copies `c` into the loop's own local `__f0` and calls `next()` on
-that local's address, so the loop never touches `c`. `c` holds what it held
-before the loop and can be iterated again, and assigning to `c` in the body is
-an ordinary store into `c` that does not redirect the running loop, which
-keeps reading `__f0`.
+Every call of `next()` gets the address of `c`. So the loop goes on with the new
+counter after the body assigns one to `c`.
 
 ```metall module
 struct Counter { n Int }
@@ -2534,47 +2531,39 @@ Fun(name="test.Counter.next",return=Option<Int>)
 
 Fun(name="test.main",return=void,main=true)
   locals[0]=Local(name="c",type=Counter)
-  locals[1]=Local(index=1,name="__f0",type=Counter)
-  locals[2]=Local(index=2,name="x",type=Int)
-  locals[3]=Local(index=3,name="__f1",type=Option<Int>)
+  locals[1]=Local(index=1,name="x",type=Int)
+  locals[2]=Local(index=2,name="__f0",type=Option<Int>)
   body=Block(scope=true)
     exprs[0]=Store()
       place=LocalPlace(): Counter
         local=Local(name="c",type=Counter)
       value=StructMake(): Counter
         fields[0]=IntConst(value=0): Int
-    exprs[1]=Block()
-      exprs[0]=Store()
-        place=LocalPlace(): Counter
-          local=Local(index=1,name="__f0",type=Counter)
-        value=Load(): Counter
-          place=LocalPlace(): Counter
-            local=Local(name="c",type=Counter)
-      exprs[1]=Loop()
-        body=Block()
-          exprs[0]=Store()
+    exprs[1]=Loop()
+      body=Block()
+        exprs[0]=Store()
+          place=LocalPlace(): Option<Int>
+            local=Local(index=2,name="__f0",type=Option<Int>)
+          value=Call(fun=test.Counter.next): Option<Int>
+            args[0]=AddrOf(mut=true): &mut Counter
+              place=LocalPlace(): Counter
+                local=Local(name="c",type=Counter)
+        exprs[1]=Switch()
+          subject=Load(): Option<Int>
             place=LocalPlace(): Option<Int>
-              local=Local(index=3,name="__f1",type=Option<Int>)
-            value=Call(fun=test.Counter.next): Option<Int>
-              args[0]=AddrOf(mut=true): &mut Counter
-                place=LocalPlace(): Counter
-                  local=Local(index=1,name="__f0",type=Counter)
-          exprs[1]=Switch()
-            subject=Load(): Option<Int>
-              place=LocalPlace(): Option<Int>
-                local=Local(index=3,name="__f1",type=Option<Int>)
-            cases[0]=SwitchCase(tags=[0])
-              candidates[0]=SwitchCandidate()
-                binding=Local(index=2,name="x",type=Int)
-                body=Block(scope=true)
-                  exprs[0]=Store()
-                    place=LocalPlace(): Counter
-                      local=Local(name="c",type=Counter)
-                    value=StructMake(): Counter
-                      fields[0]=IntConst(value=9): Int
-            else=SwitchElse()
-              body=Block()
-                exprs[0]=Break()
+              local=Local(index=2,name="__f0",type=Option<Int>)
+          cases[0]=SwitchCase(tags=[0])
+            candidates[0]=SwitchCandidate()
+              binding=Local(index=1,name="x",type=Int)
+              body=Block(scope=true)
+                exprs[0]=Store()
+                  place=LocalPlace(): Counter
+                    local=Local(name="c",type=Counter)
+                  value=StructMake(): Counter
+                    fields[0]=IntConst(value=9): Int
+          else=SwitchElse()
+            body=Block()
+              exprs[0]=Break()
 ```
 
 **A next() that takes its iterator by value is called with a copy**
@@ -2639,6 +2628,338 @@ Fun(name="test.main",return=void,main=true)
                         local=Local(index=1,name="x",type=Int)
                     args[1]=IntConst(value=1): Int
                     args[2]=BoolConst(value=true): Bool
+            else=SwitchElse()
+              body=Block()
+                exprs[0]=Break()
+```
+
+**A loop over an element of an array evaluates the index once**
+
+The address of `cs[pick()]` is stored in `__f0` before the loop.
+
+```metall module
+struct Counter { n Int }
+
+fun Counter.next(c &mut Counter) ?Int { None() }
+
+fun pick() Int { 0 }
+
+fun main() void {
+    mut cs = [Counter(0)]
+    for x in cs[pick()] { }
+}
+```
+
+```mir
+Fun(name="test.Counter.next",return=Option<Int>)
+  params[0]=Local(name="c",type=&mut Counter)
+  locals[0]=Local(name="c",type=&mut Counter)
+  body=Block(scope=true): Option<Int>
+    exprs[0]=UnionMake(tag=1): Option<Int>
+      value=StructMake(): None
+
+Fun(name="test.pick",return=Int)
+  body=Block(scope=true): Int
+    exprs[0]=IntConst(value=0): Int
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="cs",type=[1]Counter)
+  locals[1]=Local(index=1,name="__f0",type=&mut Counter)
+  locals[2]=Local(index=2,name="x",type=Int)
+  locals[3]=Local(index=3,name="__f1",type=Option<Int>)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): [1]Counter
+        local=Local(name="cs",type=[1]Counter)
+      value=ArrayMake(const=true): [1]Counter
+        elems[0]=StructMake(): Counter
+          fields[0]=IntConst(value=0): Int
+    exprs[1]=Block()
+      exprs[0]=Store()
+        place=LocalPlace(): &mut Counter
+          local=Local(index=1,name="__f0",type=&mut Counter)
+        value=AddrOf(mut=true): &mut Counter
+          place=IndexPlace(): Counter
+            base=LocalPlace(): [1]Counter
+              local=Local(name="cs",type=[1]Counter)
+            index=Call(fun=test.pick): Int
+      exprs[1]=Loop()
+        body=Block()
+          exprs[0]=Store()
+            place=LocalPlace(): Option<Int>
+              local=Local(index=3,name="__f1",type=Option<Int>)
+            value=Call(fun=test.Counter.next): Option<Int>
+              args[0]=AddrOf(mut=true): &mut Counter
+                place=DerefPlace(): Counter
+                  ptr=Load(): &mut Counter
+                    place=LocalPlace(): &mut Counter
+                      local=Local(index=1,name="__f0",type=&mut Counter)
+          exprs[1]=Switch()
+            subject=Load(): Option<Int>
+              place=LocalPlace(): Option<Int>
+                local=Local(index=3,name="__f1",type=Option<Int>)
+            cases[0]=SwitchCase(tags=[0])
+              candidates[0]=SwitchCandidate()
+                binding=Local(index=2,name="x",type=Int)
+                body=Block(scope=true)
+            else=SwitchElse()
+              body=Block()
+                exprs[0]=Break()
+```
+
+**A loop over a type parameter that is a reference advances the iterator behind the reference**
+
+`i` is a `&mut Counter` in `walk.<&mut Counter>`, and `Counter.next` gets exactly
+that reference.
+
+```metall module
+shape Count {
+    fun Count.next(c &mut Count) ?Int
+}
+
+struct Counter { n Int }
+
+fun Counter.next(c &mut Counter) ?Int { None() }
+
+fun walk<C Count>(c C) void {
+    mut i = c
+    for x in i { }
+}
+
+fun main() void {
+    mut c = Counter(0)
+    walk(&mut c)
+}
+```
+
+```mir
+Fun(name="test.Counter.next",return=Option<Int>)
+  params[0]=Local(name="c",type=&mut Counter)
+  locals[0]=Local(name="c",type=&mut Counter)
+  body=Block(scope=true): Option<Int>
+    exprs[0]=UnionMake(tag=1): Option<Int>
+      value=StructMake(): None
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="c",type=Counter)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Counter
+        local=Local(name="c",type=Counter)
+      value=StructMake(): Counter
+        fields[0]=IntConst(value=0): Int
+    exprs[1]=Call(fun=test.walk<&mut Counter>)
+      args[0]=AddrOf(mut=true): &mut Counter
+        place=LocalPlace(): Counter
+          local=Local(name="c",type=Counter)
+
+Fun(name="test.walk<&mut Counter>",return=void)
+  params[0]=Local(name="c",type=&mut Counter)
+  locals[0]=Local(name="c",type=&mut Counter)
+  locals[1]=Local(index=1,name="i",type=&mut Counter)
+  locals[2]=Local(index=2,name="x",type=Int)
+  locals[3]=Local(index=3,name="__f0",type=Option<Int>)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): &mut Counter
+        local=Local(index=1,name="i",type=&mut Counter)
+      value=Load(): &mut Counter
+        place=LocalPlace(): &mut Counter
+          local=Local(name="c",type=&mut Counter)
+    exprs[1]=Loop()
+      body=Block()
+        exprs[0]=Store()
+          place=LocalPlace(): Option<Int>
+            local=Local(index=3,name="__f0",type=Option<Int>)
+          value=Call(fun=test.Counter.next): Option<Int>
+            args[0]=AddrOf(mut=true): &mut Counter
+              place=DerefPlace(): Counter
+                ptr=Load(): &mut Counter
+                  place=LocalPlace(): &mut Counter
+                    local=Local(index=1,name="i",type=&mut Counter)
+        exprs[1]=Switch()
+          subject=Load(): Option<Int>
+            place=LocalPlace(): Option<Int>
+              local=Local(index=3,name="__f0",type=Option<Int>)
+          cases[0]=SwitchCase(tags=[0])
+            candidates[0]=SwitchCandidate()
+              binding=Local(index=2,name="x",type=Int)
+              body=Block(scope=true)
+          else=SwitchElse()
+            body=Block()
+              exprs[0]=Break()
+```
+
+**A loop over a variable does not call next_slice()**
+
+The program can go on with `p` after a `break`. `next_slice()` would have taken
+elements out of `p` that the body never got.
+
+```metall module
+struct Pieces { rest []Int }
+
+fun Pieces.next(p &mut Pieces) ?Int { None() }
+
+fun Pieces.next_slice(p &mut Pieces) ?[]Int { None() }
+
+fun main() void {
+    mut p = Pieces([1, 2][..])
+    for x in p {
+        break
+    }
+}
+```
+
+```mir
+Fun(name="test.Pieces.next",return=Option<Int>)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  body=Block(scope=true): Option<Int>
+    exprs[0]=UnionMake(tag=1): Option<Int>
+      value=StructMake(): None
+
+Fun(name="test.Pieces.next_slice",return=Option<[]Int>)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  body=Block(scope=true): Option<[]Int>
+    exprs[0]=UnionMake(tag=1): Option<[]Int>
+      value=StructMake(): None
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="p",type=Pieces)
+  locals[1]=Local(index=1,name="x",type=Int)
+  locals[2]=Local(index=2,name="__f0",type=Option<Int>)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Pieces
+        local=Local(name="p",type=Pieces)
+      value=StructMake(): Pieces
+        fields[0]=SliceMake(): []Int
+          base=ArrayMake(const=true): [2]Int
+            elems[0]=IntConst(value=1): Int
+            elems[1]=IntConst(value=2): Int
+          lo=IntConst(value=0): Int
+          hi=IntConst(value=2): Int
+    exprs[1]=Loop()
+      body=Block()
+        exprs[0]=Store()
+          place=LocalPlace(): Option<Int>
+            local=Local(index=2,name="__f0",type=Option<Int>)
+          value=Call(fun=test.Pieces.next): Option<Int>
+            args[0]=AddrOf(mut=true): &mut Pieces
+              place=LocalPlace(): Pieces
+                local=Local(name="p",type=Pieces)
+        exprs[1]=Switch()
+          subject=Load(): Option<Int>
+            place=LocalPlace(): Option<Int>
+              local=Local(index=2,name="__f0",type=Option<Int>)
+          cases[0]=SwitchCase(tags=[0])
+            candidates[0]=SwitchCandidate()
+              binding=Local(index=1,name="x",type=Int)
+              body=Block(scope=true)
+                exprs[0]=Break()
+          else=SwitchElse()
+            body=Block()
+              exprs[0]=Break()
+```
+
+**A loop does not call next_slice() if the type parameter is a reference to an iterator**
+
+`{ p }` copies only the reference in `walk.<&mut Pieces>`. The caller can go on
+with its iterator after the loop.
+
+```metall module
+shape Chunked {
+    fun Chunked.next(c &mut Chunked) ?Int
+    fun Chunked.next_slice(c &mut Chunked) ?[]Int
+}
+
+struct Pieces { rest []Int }
+
+fun Pieces.next(p &mut Pieces) ?Int { None() }
+
+fun Pieces.next_slice(p &mut Pieces) ?[]Int { None() }
+
+fun walk<C Chunked>(p C) void {
+    for x in { p } {
+        break
+    }
+}
+
+fun main() void {
+    mut p = Pieces([1, 2][..])
+    walk(&mut p)
+}
+```
+
+```mir
+Fun(name="test.Pieces.next",return=Option<Int>)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  body=Block(scope=true): Option<Int>
+    exprs[0]=UnionMake(tag=1): Option<Int>
+      value=StructMake(): None
+
+Fun(name="test.Pieces.next_slice",return=Option<[]Int>)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  body=Block(scope=true): Option<[]Int>
+    exprs[0]=UnionMake(tag=1): Option<[]Int>
+      value=StructMake(): None
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="p",type=Pieces)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Pieces
+        local=Local(name="p",type=Pieces)
+      value=StructMake(): Pieces
+        fields[0]=SliceMake(): []Int
+          base=ArrayMake(const=true): [2]Int
+            elems[0]=IntConst(value=1): Int
+            elems[1]=IntConst(value=2): Int
+          lo=IntConst(value=0): Int
+          hi=IntConst(value=2): Int
+    exprs[1]=Call(fun=test.walk<&mut Pieces>)
+      args[0]=AddrOf(mut=true): &mut Pieces
+        place=LocalPlace(): Pieces
+          local=Local(name="p",type=Pieces)
+
+Fun(name="test.walk<&mut Pieces>",return=void)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  locals[1]=Local(index=1,name="__f0",type=&mut Pieces)
+  locals[2]=Local(index=2,name="x",type=Int)
+  locals[3]=Local(index=3,name="__f1",type=Option<Int>)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Store()
+        place=LocalPlace(): &mut Pieces
+          local=Local(index=1,name="__f0",type=&mut Pieces)
+        value=Block(scope=true): &mut Pieces
+          exprs[0]=Load(): &mut Pieces
+            place=LocalPlace(): &mut Pieces
+              local=Local(name="p",type=&mut Pieces)
+      exprs[1]=Loop()
+        body=Block()
+          exprs[0]=Store()
+            place=LocalPlace(): Option<Int>
+              local=Local(index=3,name="__f1",type=Option<Int>)
+            value=Call(fun=test.Pieces.next): Option<Int>
+              args[0]=AddrOf(mut=true): &mut Pieces
+                place=DerefPlace(): Pieces
+                  ptr=Load(): &mut Pieces
+                    place=LocalPlace(): &mut Pieces
+                      local=Local(index=1,name="__f0",type=&mut Pieces)
+          exprs[1]=Switch()
+            subject=Load(): Option<Int>
+              place=LocalPlace(): Option<Int>
+                local=Local(index=3,name="__f1",type=Option<Int>)
+            cases[0]=SwitchCase(tags=[0])
+              candidates[0]=SwitchCandidate()
+                binding=Local(index=2,name="x",type=Int)
+                body=Block(scope=true)
+                  exprs[0]=Break()
             else=SwitchElse()
               body=Block()
                 exprs[0]=Break()

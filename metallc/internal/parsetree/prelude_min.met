@@ -254,17 +254,21 @@ pub shape Iter<T> {
 
 --- An iterator that can hand out many elements at once, as a slice.
 
-    A `for` loop calls `next_slice()` instead of `next()` if there is one with
-    this signature. It still runs its body for every single element:
+    A `for` loop over a new iterator, such as the result of a call, calls
+    `next_slice()` instead of `next()` if there is one with this signature. It
+    still runs its body for every single element:
 
-        for x in it { ... }     -- This is what you write.
+        for x in list.iter() { ... }     -- This is what you write.
 
-        for s in slices {       -- This is what runs.
+        for s in slices {                -- This is what runs.
             for x in s { ... }
         }
 
     The inner loop is a plain loop over a slice, so the compiler can vectorize
     it. This makes loops such as a sum a lot faster.
+
+    A loop over an iterator that has a name calls `next()`. You can go on with
+    that iterator after a `break`, and no element may be missing then.
 
     Add `next_slice()` if the elements already lie next to each other in memory,
     but in several pieces. Examples are a list of segments and a ring buffer. It
@@ -283,8 +287,15 @@ pub shape Iter<T> {
 
     In a generic function, the shape decides which method the loop calls:
 
-        fun sum<I Iter<Int>>(it I) Int { ... }            -- next()
-        fun sum<I ChunkedIter<Int>>(it I) Int { ... }     -- next_slice()
+        fun sum<I Iter<Int>>(it I) Int {            -- next()
+            for x in { it } { ... }
+        }
+        fun sum<I ChunkedIter<Int>>(it I) Int {     -- next_slice()
+            for x in { it } { ... }
+        }
+
+    `{ it }` is a new iterator without a name. A loop over a reference to an
+    iterator always calls `next()`.
     ---
 pub shape ChunkedIter<T> {
     pub fun ChunkedIter.next(it &mut ChunkedIter) ?T

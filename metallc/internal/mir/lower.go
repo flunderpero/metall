@@ -2156,18 +2156,16 @@ func (lw *mirLowerer) lowerForIn(e *hir.ForIn) Expr { //nolint:funlen // one lin
 
 // lowerForInIter rewrites `for x, i in it` over an iterator into the canonical
 // next() loop; like the array form, ForIn does not survive into MIR. The
-// iterand is copied into a private slot first, so next() mutates only the
-// copy: the iterated place is observably unchanged afterwards, and
-// reassigning it inside the body does not redirect the loop. The optional
-// user index is a counter that increments at the top of the loop, so
-// `continue` still counts the iteration. The dispatch is an ordinary
+// loop advances the iterator itself, as if next() was called on it by hand.
+// Only an iterator without a place, like a call result, gets a slot of its
+// own. The optional user index is a counter that increments at the top of the
+// loop, so `continue` still counts the iteration. The dispatch is an ordinary
 // Switch on next()'s ?T result using the union's real tags:
 //
-//	__it = it
 //	i = -1
 //	for {
 //	    i = i + 1
-//	    __opt = next(&mut __it)    // a by-value receiver gets a copy
+//	    __opt = next(&mut it)    // a by-value receiver gets a copy
 //	    switch __opt {
 //	    case T: x = payload, <body>
 //	    else: break
@@ -2194,8 +2192,21 @@ func (lw *mirLowerer) lowerForIn(e *hir.ForIn) Expr { //nolint:funlen // one lin
 func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 	e *hir.ForIn, cf *check.CheckedForIn, iterT *types.Type,
 ) Expr {
+	bySlice := cf.BySlice
+	// A `&mut Up` is an iterator because `Up` is one. In a generic body, `iterT`
+	// can be a reference to a type parameter that is a reference itself.
+	for {
+		ref, isRef := iterT.Kind.(types.RefType)
+		if !isRef {
+			break
+		}
+		iterT = ref.Elem
+		// The iterator lives on after the loop. next_slice() would take elements
+		// out of it that the body does not get after a `break`.
+		bySlice = false
+	}
 	next, typeArgs, name := cf.Next, cf.NextTypeArgs, "next"
-	if cf.BySlice {
+	if bySlice {
 		next, typeArgs, name = cf.NextSlice, cf.NextSliceTypeArgs, "next_slice"
 	}
 	if next == nil {
@@ -2232,11 +2243,25 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 		}
 		sig = lw.buildSig(next)
 	}
-	stores := make([]Expr, 0, 2) // the private iterator copy and the counter init
-	iterPlace := lw.materialize(e.Iter, &stores)
 	intT, _ := lw.reg.Builtin("Int")
 	void := lw.reg.Void
 	origin := e.Origin()
+	self, takesRef := sig.Params[0].Kind.(types.RefType)
+	stores := make([]Expr, 0, 2) // the iterand's temporary and the counter init
+	iterPlace := lw.lowerPlace(e.Iter, &stores)
+	if _, isLocal := iterPlace.(*LocalPlace); !isLocal {
+		// The address is taken once, so an index or a call in the iterand runs once.
+		ref := lw.reg.Ref(iterPlace.Type(), self.Mut, origin)
+		addr := &LocalPlace{newNode(ref, origin), lw.declareTemp(ref, origin)}
+		stores = append(stores, &Store{
+			node: newNode(void, origin), Place: addr, Value: &AddrOf{newNode(ref, origin), iterPlace, self.Mut},
+		})
+		iterPlace = &DerefPlace{newNode(iterPlace.Type(), origin), &Load{newNode(ref, origin), addr}}
+	}
+	for iterPlace.Type() != iterT {
+		ref := base.Cast[types.RefType](iterPlace.Type().Kind)
+		iterPlace = &DerefPlace{newNode(ref.Elem, origin), &Load{newNode(iterPlace.Type(), origin), iterPlace}}
+	}
 	var idxLocal *Local
 	if cf.Index != nil {
 		idxLocal = lw.declareLocal(cf.Index.Name, cf.Index.Type, origin)
@@ -2250,7 +2275,7 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 	yieldT := base.Cast[types.UnionType](sig.Return.Kind).TypeArgs[0]
 	tag := lw.resolveTag(sig.Return, yieldT)
 	elemT := yieldT
-	if cf.BySlice {
+	if bySlice {
 		elemT = base.Cast[types.SliceType](yieldT.Kind).Elem
 	}
 	elemLocal := lw.declareLocal(cf.Elem.Name, elemT, origin)
@@ -2268,8 +2293,8 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 		})
 	}
 	var recv Expr
-	if ref, isRef := sig.Params[0].Kind.(types.RefType); isRef {
-		recv = &AddrOf{newNode(sig.Params[0], origin), iterPlace, ref.Mut}
+	if takesRef {
+		recv = &AddrOf{newNode(sig.Params[0], origin), iterPlace, self.Mut}
 	} else {
 		recv = &Load{newNode(iterT, origin), iterPlace}
 	}
@@ -2296,7 +2321,7 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 	// elements and the loop over it.
 	bound := elemLocal
 	loopExprs := slices.Concat(incr, []Expr{advance})
-	if cf.BySlice {
+	if bySlice {
 		bound = lw.declareTemp(yieldT, origin)
 		posLocal := lw.declareTemp(intT, origin)
 		posPlace := func() *LocalPlace { return &LocalPlace{newNode(intT, origin), posLocal} }

@@ -3707,7 +3707,7 @@ pub fun Pieces.next_slice(p &mut Pieces) ?[]Int {
 
 fun sum<I ChunkedIter<Int>>(it I) Int {
     mut result = 0
-    for x in it {
+    for x in { it } {
         result += x
     }
     result
@@ -3759,8 +3759,9 @@ pub fun Span.next(r &mut Span) ?Int {
 }
 
 fun count<A, I Iter<A>>(it I) Int {
+    mut i = it
     mut n = 0
-    for x in it {
+    for x in i {
         n += 1
     }
     n
@@ -3805,7 +3806,8 @@ fun main() void {
 **range as a value: stored, passed, inclusive, in an array**
 
 ```metall
-fun sum(r Range) Int {
+fun sum(range Range) Int {
+    mut r = range
     mut total = 0
     for x in r {
         total += x

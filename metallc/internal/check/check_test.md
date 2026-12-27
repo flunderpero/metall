@@ -2043,10 +2043,7 @@ test.met:4:14: unknown field: C.next
     }
 ```
 
-**A reference to an iterator is not itself iterable**
-
-A loop advances its own copy of what it walks. Copying `p` would advance the
-range `r` behind it, so a reference is not iterable. Iterate `r` itself.
+**A loop over a `&mut` to an iterator is allowed**
 
 ```metall
 {
@@ -2057,8 +2054,75 @@ range `r` behind it, so a reference is not iterable. Iterate `r` itself.
 ```
 
 ```error
-test.met:4:14: unknown field: &mut Range.next
-        let p = &mut r
+```
+
+**A loop over a `&` to an iterator is refused if `next` takes a `&mut`**
+
+```metall
+{
+    let r = 0..3
+    let p = &r
+    for x in p { }
+}
+```
+
+```error
+test.met:4:14: cannot iterate over immutable Range: its next() takes a &mut Range
+        let p = &r
+        for x in p { }
+                 ^
+    }
+```
+
+**A loop over an immutable iterator is refused if `next` takes a `&mut`**
+
+The loop calls `next()` on `r` itself, so the same rule applies as for `r.next()`.
+
+```metall
+{
+    let r = 0..3
+    for x in r { }
+}
+```
+
+```error
+test.met:3:14: cannot iterate over immutable Range: its next() takes a &mut Range
+        let r = 0..3
+        for x in r { }
+                 ^
+    }
+```
+
+**A loop over an immutable iterator is allowed if `next` takes a `&`**
+
+```metall
+{
+    struct Shared { n &mut Int }
+    fun Shared.next(s &Shared) ?Int { None() }
+    mut n = 0
+    let s = Shared(&mut n)
+    for x in s { }
+}
+```
+
+```error
+```
+
+**A loop over a reference to an iterator is refused if `next` takes the iterator by value**
+
+```metall
+{
+    struct Always { n Int }
+    fun Always.next(a Always) ?Int { a.n }
+    let a = Always(1)
+    let p = &a
+    for x in p { }
+}
+```
+
+```error
+test.met:6:14: type mismatch: expected Always, got &Always
+        let p = &a
         for x in p { }
                  ^
     }
@@ -2254,19 +2318,59 @@ test.met:4:5: for-in over an iterator cannot bind a reference; have next() yield
     }
 ```
 
-**A nocopy iterator cannot be walked**
+**A loop over a nocopy iterator does not move the iterator**
 
 ```metall
 {
     nocopy struct Counter { n Int }
     fun Counter.next(c &mut Counter) ?Int { None() }
+    mut c = Counter(0)
+    for x in c { }
+    for x in c { }
+}
+```
+
+```error
+```
+
+**A loop over a nocopy iterator that was moved is refused**
+
+```metall
+{
+    nocopy struct Counter { n Int }
+    fun Counter.next(c &mut Counter) ?Int { None() }
+    mut c = Counter(0)
+    let moved = c
+    for x in c { }
+}
+```
+
+```error
+test.met:6:14: `c` cannot be used: its value was moved
+        let moved = c
+        for x in c { }
+                 ^
+    }
+    test.met:5:17: moved here
+            let moved = c
+                        ^
+```
+
+**A loop over a nocopy iterator is refused if `next` takes the iterator by value**
+
+Every call of `next()` would get a copy of the iterator.
+
+```metall
+{
+    nocopy struct Counter { n Int }
+    fun Counter.next(c Counter) ?Int { None() }
     for x in Counter(0) { }
 }
 ```
 
 ```error
-test.met:4:14: cannot iterate over nocopy iterator Counter
-        fun Counter.next(c &mut Counter) ?Int { None() }
+test.met:4:14: cannot iterate over nocopy iterator Counter: its next() takes it by value
+        fun Counter.next(c Counter) ?Int { None() }
         for x in Counter(0) { }
                  ^^^^^^^^^^
     }
@@ -9711,8 +9815,9 @@ pub fun Ids.next(it &mut Ids) ?Int {
 }
 
 fun sum<I Iter<Int>>(it I) Int {
+    mut ids = it
     mut total = 0
-    for n in it {
+    for n in ids {
         total += n
     }
     total
@@ -9720,7 +9825,7 @@ fun sum<I Iter<Int>>(it I) Int {
 
 fun main() void {
     let rs = [Res(1), Res(2)]
-    let ids = Ids<Res>(rs[..], 0)
+    mut ids = Ids<Res>(rs[..], 0)
     for n in ids {
         DebugIntern.print_int(n)
     }
@@ -9729,13 +9834,13 @@ fun main() void {
 ```
 
 ```error
-test.met:30:14: cannot copy value of nocopy type test.Res: Ids.next copies its T at test.met:14:13
-        let ids = Ids<Res>(rs[..], 0)
+test.met:31:14: cannot copy value of nocopy type test.Res: Ids.next copies its T at test.met:14:13
+        mut ids = Ids<Res>(rs[..], 0)
         for n in ids {
                  ^^^
             DebugIntern.print_int(n)
 
-test.met:33:17: cannot copy value of nocopy type test.Res: Ids.next copies its T at test.met:14:13
+test.met:34:17: cannot copy value of nocopy type test.Res: Ids.next copies its T at test.met:14:13
         }
         let total = sum(ids)
                     ^^^^^^^^
@@ -9744,9 +9849,9 @@ test.met:33:17: cannot copy value of nocopy type test.Res: Ids.next copies its T
 
 **Every way a generic body copies a value of its type parameter counts**
 
-An array fill, a loop binding by value, a loop over an iterator by value and
-a capture by value each copy, exactly as they would for a nocopy type written
-out, and so does passing `v` on to an arena fill. A local fun belongs to the
+An array fill, a loop binding by value, a loop whose `next` takes the iterator
+by value and a capture by value each copy, exactly as they would for a nocopy
+type written out, and so does passing `v` on to an arena fill. A local fun belongs to the
 generic it is written in, so `local` copies what its `read` copies. In a
 function that is not generic, a local fun is a generic of its own where it
 declares a `U` like `twin` does, or where it belongs to a generic struct like
@@ -9762,12 +9867,12 @@ nocopy struct Countdown {
     n Int
 }
 
-pub fun Countdown.next(c &mut Countdown) ?Int {
-    if c.n == 0 {
-        return None()
-    }
-    c.n -= 1
-    c.n
+shape Ticks {
+    fun Ticks.next(t Ticks) ?Int
+}
+
+fun Countdown.next(c Countdown) ?Int {
+    None()
 }
 
 fun fill<T>(v T) [2]T {
@@ -9782,7 +9887,7 @@ fun count<T>(xs []T) Int {
     n
 }
 
-fun walk<I Iter<Int>>(it I) Int {
+fun walk<I Ticks>(it I) Int {
     mut sum = 0
     for x in it {
         sum += x

@@ -203,24 +203,72 @@ fun main() void {
 ```
 
 A range is a value, not just loop syntax: name it, pass it, return it, then iterate
-it whenever you like.
+it whenever you like. A loop uses up the range it walks, so a range with a name must
+be `mut`. After a `break`, the next loop goes on where the first one stopped.
 
 ```metall
 use std.io
 
 fun main() void {
-    let r = 1..4
+    mut r = 1..6
     for x in r {
-        io.println(x)
+        io.print(x)
+        if x == 3 {
+            break
+        }
     }
+    io.println("")
+    for x in r {
+        io.print(x)
+    }
+    io.println("")
 }
 ```
 
 ```output
-1
-2
-3
+123
+45
 ```
+
+### Iterators
+
+To loop over a `List`, call its `iter` method right in the loop:
+
+```metall
+use std.io
+use std.list.List
+
+fun main() void {
+    let @a = Arena()
+    let prices = List<Int>.from_slice([3, 5, 9][..], @a)
+    mut total = 0
+    for price in prices.iter() {
+        total += price
+    }
+    io.println(total)
+}
+```
+
+```output
+17
+```
+
+If possible, use
+
+```
+for price in prices.iter() { ... }
+```
+
+instead of
+
+```
+mut it = prices.iter()
+for price in it { ... }
+```
+
+The first loop is faster. A `List` stores its items in a few large blocks, and the
+first loop takes a whole block at a time. The second loop has to fetch every item on
+its own, because you could stop early and go on with `it` later.
 
 ### Slice Ranges
 

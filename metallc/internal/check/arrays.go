@@ -48,7 +48,7 @@ const (
 	ForInArray ForInForm = iota
 	// ForInSlice counts an index over a copy of the slice header.
 	ForInSlice
-	// ForInIterator advances a private iterator copy by calling next().
+	// ForInIterator advances the iterator by calling next().
 	ForInIterator
 )
 
@@ -356,19 +356,38 @@ func (c *Checker) checkForIn(e *hir.ForIn) (*types.Type, bool) { //nolint:funlen
 		elemMut = k.Mut
 	default:
 		info.Form = ForInIterator
+		iterT := t
+		isPlace, mut := c.isPlaceMutable(e.Iter)
+		ref, throughRef := t.Kind.(types.RefType)
+		if throughRef {
+			iterT, isPlace, mut = ref.Elem, true, ref.Mut
+		}
+		var self *types.Type
 		var found bool
-		elem, found = c.resolveForInNext(e, t, info)
-		if !found {
+		elem, self, found = c.resolveForInNext(e, iterT, info)
+		if !found || !c.checkNocopyTemporary(e.Iter) {
 			return c.checkForInBodyAlone(e)
 		}
-		// The loop advances the iterator in place, so it has to own it. A
-		// nocopy iterand would have to be copied out of wherever it lives.
-		if !c.info.IsCopyable(c.reg, t) {
-			c.errorf(e.Iter, "cannot iterate over nocopy iterator %s", c.qualify(t))
+		selfRef, takesRef := self.Kind.(types.RefType)
+		switch {
+		case !takesRef && throughRef:
+			c.reportTypeMismatch(e.Iter, "type mismatch", self, t)
 			return c.checkForInBodyAlone(e)
+		case !takesRef:
+			// Every call of next() gets a copy of the iterator.
+			if !c.info.IsCopyable(c.reg, t) {
+				c.errorf(e.Iter, "cannot iterate over nocopy iterator %s: its next() takes it by value", c.qualify(t))
+				return c.checkForInBodyAlone(e)
+			}
+			c.registerTypeParamCopies(c.funDecl, e.Iter.Span(), t)
+		case selfRef.Mut && isPlace && !mut:
+			c.errorf(e.Iter, "cannot iterate over immutable %s: its next() takes a %s", iterT, self)
 		}
-		c.registerTypeParamCopies(c.funDecl, e.Iter.Span(), t)
-		c.resolveForInNextSlice(e, t, elem, info)
+		// next_slice() takes elements out of the iterator before the body gets to
+		// them. Whoever can still use the iterator would miss them after a `break`.
+		if !isPlace {
+			c.resolveForInNextSlice(e, t, elem, info)
+		}
 	}
 	bindType := elem
 	if e.Ref {
@@ -431,12 +450,12 @@ func (c *Checker) checkForInBodyAlone(e *hir.ForIn) (*types.Type, bool) {
 // iterator and returning ?T. A concrete iterand resolves next through the
 // ordinary member table and records the declaration for lowering. A
 // type-parameter iterand resolves the signature through its shape
-// constraint, and lowering finds each instantiation's concrete next. The
-// loop iterates a private copy of the iterand, so next never needs a
-// mutable place. Returns the element type, the ?T union's payload.
+// constraint, and lowering finds each instantiation's concrete next. Returns
+// the element type, which is the ?T union's payload, and the type of the
+// parameter that takes the iterator.
 func (c *Checker) resolveForInNext( //nolint:funlen // one linear pass over the protocol
 	e *hir.ForIn, t *types.Type, info *CheckedForIn,
-) (*types.Type, bool) {
+) (elem *types.Type, self *types.Type, ok bool) {
 	var nextSig *types.Type
 	// next is the declaration a concrete iterand's method resolves to, and
 	// nil for a type-parameter iterand: which declaration runs follows from
@@ -446,17 +465,17 @@ func (c *Checker) resolveForInNext( //nolint:funlen // one linear pass over the 
 	if tp, isParam := t.Kind.(types.TypeParamType); isParam {
 		if tp.Shape == nil {
 			c.errorf(e.Iter, "unconstrained type parameter has no fields or methods: %s", t)
-			return nil, false
+			return nil, nil, false
 		}
 		if isError(tp.Shape) {
 			// The constraint could not be read where it was written, and it is
 			// the only thing that could state this param has a next().
-			return nil, false
+			return nil, nil, false
 		}
 		sig, found := c.resolveShapeFun(tp.Shape, t, "next")
 		if !found {
 			c.errorf(e.Iter, "unknown field: %s.next", t)
-			return nil, false
+			return nil, nil, false
 		}
 		nextSig = sig
 		c.shapeUses = append(c.shapeUses, ShapeUse{Self: t, Sig: sig, Name: "next", In: c.funDecl})
@@ -467,7 +486,7 @@ func (c *Checker) resolveForInNext( //nolint:funlen // one linear pass over the 
 		}
 		if next == nil {
 			c.errorf(e.Iter, "unknown field: %s.next", t)
-			return nil, false
+			return nil, nil, false
 		}
 		info.Next = next
 		nextSig = b.Type
@@ -480,7 +499,7 @@ func (c *Checker) resolveForInNext( //nolint:funlen // one linear pass over the 
 		if info.NextTypeArgs == nil {
 			c.errorf(e.Iter, "cannot iterate over %s: its next() is generic in more than the iterator",
 				c.qualify(t))
-			return nil, false
+			return nil, nil, false
 		}
 		m := make(map[*types.Type]*types.Type, len(params))
 		for i, p := range params {
@@ -509,16 +528,16 @@ func (c *Checker) resolveForInNext( //nolint:funlen // one linear pass over the 
 			// it is the only thing that states what this loop yields. A type
 			// that is unknown only in a corner of itself still reads: whether
 			// it is an optional at all comes off its outermost form.
-			return nil, false
+			return nil, nil, false
 		}
 		c.errorf(e.Iter, "cannot iterate over %s: its next() must return an optional ?T", t)
-		return nil, false
+		return nil, nil, false
 	}
 	if len(ft.Params) != 1 {
 		c.errorf(e.Iter, "cannot iterate over %s: its next() must take exactly one parameter, the iterator", t)
-		return nil, false
+		return nil, nil, false
 	}
-	return base.Cast[types.UnionType](ft.Return.Kind).TypeArgs[0], true
+	return base.Cast[types.UnionType](ft.Return.Kind).TypeArgs[0], ft.Params[0], true
 }
 
 // resolveForInNextSlice decides whether a for-in over the iterator t takes its

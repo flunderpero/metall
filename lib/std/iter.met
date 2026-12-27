@@ -345,8 +345,9 @@ pub fun Pipeline.collect_list(p Pipeline, initial_capacity Int, @a Arena) &mut L
 
 --- Count all elements in the iterator. ---
 pub fun count<I Iter>(it I) Int {
+    mut src = it
     mut res = 0
-    for _ in it {
+    for _ in src {
         res += 1
     }
     res
@@ -354,8 +355,9 @@ pub fun count<I Iter>(it I) Int {
 
 --- Count all elements in the iterator that match the given predicate. ---
 pub fun countf<A, I Iter<A>>(it I, pred fun(A) Bool) Int {
+    mut src = it
     mut res = 0
-    for x in it {
+    for x in src {
         if pred(x) { 
             res += 1
         }
@@ -365,7 +367,8 @@ pub fun countf<A, I Iter<A>>(it I, pred fun(A) Bool) Int {
 
 --- Find the first matching element in the iterator. ---
 pub fun find<A, I Iter<A>>(it I, pred fun(A) Bool) ?A {
-    for x in it {
+    mut src = it
+    for x in src {
         if pred(x) {
             return x
         }
@@ -375,7 +378,8 @@ pub fun find<A, I Iter<A>>(it I, pred fun(A) Bool) ?A {
 
 --- Test if any element in the iterator matches the predicate. ---
 pub fun any<A, I Iter<A>>(it I, pred fun(A) Bool) Bool {
-    for x in it {
+    mut src = it
+    for x in src {
         if pred(x) {
             return true
         }
