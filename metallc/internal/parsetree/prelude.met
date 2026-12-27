@@ -742,25 +742,22 @@ pub fun Str.rmatches<P RPattern<[]U8>>(s Str, pattern P) StrRMatchesIter<P> {
 pub struct StrLSplitIter<P LPattern<[]U8>> {
     data []U8
     pattern P
-    consumed_last Bool
     remaining Int
 }
 
 pub fun StrLSplitIter.next(it &mut StrLSplitIter) ?Str {
+    if it.remaining <= 0 {
+        return None()
+    }
+    it.remaining -= 1
+    if it.remaining == 0 {
+        return Str(it.data)
+    }
     match it.data.lfind(it.pattern) {
-    case None: 
-        if it.data.len > 0 or not it.consumed_last {
-            let s = Str(it.data)
-            it.data = []
-            it.consumed_last = true
-            s
-        } else { None() }
+    case None:
+        it.remaining = 0
+        Str(it.data)
     else range:
-        it.remaining -= 1
-        when {
-            case it.remaining == 0: return Str(it.data)
-            case it.remaining < 0: return None()
-        }
         if range.start == 0 and range.end == 0 {
             -- This is an empty pattern, yield the string rune by rune.
             if it.data.len == 0 {
@@ -784,32 +781,29 @@ pub fun StrLSplitIter.next(it &mut StrLSplitIter) ?Str {
     }
 }
 
-pub fun Str.lsplit<P LPattern<[]U8>>(s Str, pattern P, max_splits ?Int = None()) StrLSplitIter<P> {
-    StrLSplitIter(s.data, pattern, false, max_splits.or_default(Int.max_value))
+pub fun Str.lsplit<P LPattern<[]U8>>(s Str, pattern P, max_parts ?Int = None()) StrLSplitIter<P> {
+    StrLSplitIter(s.data, pattern, max_parts.or_default(Int.max_value))
 }
 
 pub struct StrRSplitIter<P RPattern<[]U8>> {
     data []U8
     pattern P
-    consumed_last Bool
     remaining Int
 }
 
 pub fun StrRSplitIter.next(it &mut StrRSplitIter) ?Str {
+    if it.remaining <= 0 {
+        return None()
+    }
+    it.remaining -= 1
+    if it.remaining == 0 {
+        return Str(it.data)
+    }
     match it.data.rfind(it.pattern) {
     case None:
-        if it.data.len > 0 or not it.consumed_last {
-            let s = Str(it.data)
-            it.data = []
-            it.consumed_last = true
-            s
-        } else { None() }
+        it.remaining = 0
+        Str(it.data)
     else range:
-        it.remaining -= 1
-        when {
-            case it.remaining == 0: return Str(it.data)
-            case it.remaining < 0: return None()
-        }
         if range.start == range.end {
             -- This is an empty pattern, yield the string rune by rune.
             if it.data.len == 0 {
@@ -833,8 +827,8 @@ pub fun StrRSplitIter.next(it &mut StrRSplitIter) ?Str {
     }
 }
 
-pub fun Str.rsplit<P RPattern<[]U8>>(s Str, pattern P, max_splits ?Int = None()) StrRSplitIter<P> {
-    StrRSplitIter(s.data, pattern, false, max_splits.or_default(Int.max_value))
+pub fun Str.rsplit<P RPattern<[]U8>>(s Str, pattern P, max_parts ?Int = None()) StrRSplitIter<P> {
+    StrRSplitIter(s.data, pattern, max_parts.or_default(Int.max_value))
 }
 
 pub fun Slice.copy(s []T, @a Arena) []mut T {
@@ -1021,25 +1015,22 @@ pub fun Slice.rmatches<P RPattern<[]T>>(s []T, pattern P) SliceRMatchesIter<T, P
 pub struct SliceLSplitIter<T, P LPattern<[]T>> {
     data []T
     pattern P
-    consumed_last Bool
     remaining Int
 }
 
 pub fun SliceLSplitIter.next(it &mut SliceLSplitIter) ?[]T {
+    if it.remaining <= 0 {
+        return None()
+    }
+    it.remaining -= 1
+    if it.remaining == 0 {
+        return it.data
+    }
     match it.data.lfind(it.pattern) {
-    case None: 
-        if it.data.len > 0 or not it.consumed_last {
-            let s = it.data
-            it.data = []
-            it.consumed_last = true
-            s
-        } else { None() }
+    case None:
+        it.remaining = 0
+        it.data
     else range:
-        it.remaining -= 1
-        when {
-            case it.remaining == 0: return it.data
-            case it.remaining < 0: return None()
-        }
         if range.start == 0 and range.end == 0 {
             -- This is an empty pattern, yield the slice element by element.
             if it.data.len == 0 {
@@ -1055,32 +1046,29 @@ pub fun SliceLSplitIter.next(it &mut SliceLSplitIter) ?[]T {
     }
 }
 
-pub fun Slice.lsplit<P LPattern<[]T>>(s []T, pattern P, max_splits ?Int = None()) SliceLSplitIter<T, P> {
-    SliceLSplitIter(s, pattern, false, max_splits.or_default(Int.max_value))
+pub fun Slice.lsplit<P LPattern<[]T>>(s []T, pattern P, max_parts ?Int = None()) SliceLSplitIter<T, P> {
+    SliceLSplitIter(s, pattern, max_parts.or_default(Int.max_value))
 }
 
 pub struct SliceRSplitIter<T, P RPattern<[]T>> {
     data []T
     pattern P
-    consumed_last Bool
     remaining Int
 }
 
 pub fun SliceRSplitIter.next(it &mut SliceRSplitIter) ?[]T {
+    if it.remaining <= 0 {
+        return None()
+    }
+    it.remaining -= 1
+    if it.remaining == 0 {
+        return it.data
+    }
     match it.data.rfind(it.pattern) {
     case None:
-        if it.data.len > 0 or not it.consumed_last {
-            let s = it.data
-            it.data = []
-            it.consumed_last = true
-            s
-        } else { None() }
+        it.remaining = 0
+        it.data
     else range:
-        it.remaining -= 1
-        when {
-            case it.remaining == 0: return it.data
-            case it.remaining < 0: return None()
-        }
         if range.start == range.end {
             -- This is an empty pattern, yield the slice element by element.
             if it.data.len == 0 {
@@ -1096,8 +1084,8 @@ pub fun SliceRSplitIter.next(it &mut SliceRSplitIter) ?[]T {
     }
 }
 
-pub fun Slice.rsplit<P RPattern<[]T>>(s []T, pattern P, max_splits ?Int = None()) SliceRSplitIter<T, P> {
-    SliceRSplitIter(s, pattern, false, max_splits.or_default(Int.max_value))
+pub fun Slice.rsplit<P RPattern<[]T>>(s []T, pattern P, max_parts ?Int = None()) SliceRSplitIter<T, P> {
+    SliceRSplitIter(s, pattern, max_parts.or_default(Int.max_value))
 }
 
 pub fun Slice.starts_with<U HasEq>(s []U, other []U) Bool {
