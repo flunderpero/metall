@@ -66,6 +66,26 @@ func e2eMatrix(t *testing.T, tags []string) (gen.Target, OptLevel) {
 	return target, optLevel
 }
 
+// e2eSanitizers returns the sanitizers a case is compiled with.
+//
+// Every case runs instrumented, so the suites double as a memory-safety
+// check. The alignment check is emitted code and works everywhere. The
+// address sanitizer is native-only, and METALL_E2E_TEST_ASAN=off leaves it
+// out. An instrumented program takes about 50 ms to start on macOS, which is
+// half the time of a case. Under qemu the address sanitizer aborts inside its
+// own allocator, whatever the program does. Rosetta runs it fine.
+func e2eSanitizers(t *testing.T, target gen.Target) []Sanitizer {
+	t.Helper()
+	asan := os.Getenv("METALL_E2E_TEST_ASAN")
+	if asan != "" && asan != "on" && asan != "off" {
+		t.Fatalf("METALL_E2E_TEST_ASAN is invalid: %s", asan)
+	}
+	if target.IsWasm() || asan == "off" {
+		return []Sanitizer{SanitizerAlignment}
+	}
+	return []Sanitizer{SanitizerAlignment, SanitizerAddress}
+}
+
 // e2eRunner compiles and runs one case with a fresh project directory
 // holding the suite's shared modules, so `use local.x` resolves.
 type e2eRunner struct {
@@ -135,20 +155,7 @@ func (r *e2eRunner) Run(t *testing.T, assert base.Assert, tc mdtest.TestCase) ma
 		}
 	}
 	opts.Target, opts.OptLevel = e2eMatrix(t, tc.Tags)
-	// Every case runs instrumented, so the suite doubles as a memory-safety
-	// check over a few hundred programs. The address sanitizer is native-only;
-	// the alignment check is emitted code and works everywhere. Under qemu the
-	// address sanitizer aborts inside its own allocator whatever the program
-	// does, so an emulated container sets METALL_E2E_TEST_SANITIZERS=none and
-	// gets the cases without either, which still says whether they compile and
-	// run. Rosetta runs the sanitizer fine and needs no such thing.
-	opts.Sanitizers = nil
-	if os.Getenv("METALL_E2E_TEST_SANITIZERS") != "none" {
-		opts.Sanitizers = []Sanitizer{SanitizerAlignment}
-		if !opts.Target.IsWasm() {
-			opts.Sanitizers = append(opts.Sanitizers, SanitizerAddress)
-		}
-	}
+	opts.Sanitizers = e2eSanitizers(t, opts.Target)
 	opts.LLVMPasses = DefaultLLVMPasses
 	if r.unoptimized {
 		opts.OptLevel = OptLevelNone

@@ -44,5 +44,5 @@ _run target filter:
     #!/usr/bin/env bash
     set -euo pipefail
     just llvm genflags
-    METALL_E2E_TEST_TARGET={{target}} METALL_E2E_TEST_OPTLEVEL=none METALL_E2E_TEST_SANITIZERS=none \
+    METALL_E2E_TEST_TARGET={{target}} METALL_E2E_TEST_OPTLEVEL=none METALL_E2E_TEST_ASAN=off \
         go test ./metallc/internal/compiler -run "TestE2EMD/.*/.*/.*{{filter}}.*" -count 1

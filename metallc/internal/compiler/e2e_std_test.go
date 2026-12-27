@@ -73,12 +73,7 @@ func (r *stdRunner) Run(t *testing.T, assert base.Assert, tc mdtest.TestCase) ma
 			opts.Tags = append(opts.Tags, compileTag)
 		}
 	}
-	// Instrumented like the rest of the e2e suites: the alignment check is
-	// emitted code and works everywhere, the address sanitizer is native-only.
-	opts.Sanitizers = []Sanitizer{SanitizerAlignment}
-	if !opts.Target.IsWasm() {
-		opts.Sanitizers = append(opts.Sanitizers, SanitizerAddress)
-	}
+	opts.Sanitizers = e2eSanitizers(t, opts.Target)
 	// We deliberately use small stack buf sizes and small page sizes
 	// to force more allocations and stress test the allocator.
 	opts.ArenaStackBufSize = 32

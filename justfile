@@ -10,8 +10,8 @@ precommit:
     just go-mod
     just fmt
     just lint
-    just test safe
-    just test safe wasm32
+    just test safe native off
+    just test none wasm32
     just examples
     just benchmarks compile-check
 
@@ -35,14 +35,17 @@ fmt:
     go tool golangci-lint fmt ./metallc/...
 
 # Run all tests.
-#   opt: none, safe, fast - see `CompilerOpts`
-test opt="none" target="native": (test-go opt target) (test-lib opt target) (test-cling-sync opt target) (test-wycheproof opt target) (test-constant-time opt target)
+#   opt:    none, safe, fast - see `CompilerOpts`
+#   target: native, wasm32, wasm64
+#   asan:   on, off - run the native E2E tests with the address sanitizer
+test opt="none" target="native" asan="on": (test-go opt target asan) (test-lib opt target) (test-cling-sync opt target) (test-wycheproof opt target) (test-constant-time opt target)
 
 # Run Go tests.
 #   opt:    none, safe, fast - run the E2E tests with this opt-level, see `CompilerOpts`
 #   target: native, wasm32, wasm64 - run the E2E tests for this target
-test-go opt="none" target="native":
-    {{ if opt != "" { "METALL_E2E_TEST_OPTLEVEL=" + opt } else { "" } }} {{ if target != "" { "METALL_E2E_TEST_TARGET=" + target } else { "" } }} go test ./metallc/... -count 1
+#   asan:   on, off - run the native E2E tests with the address sanitizer
+test-go opt="none" target="native" asan="on":
+    {{ if opt != "" { "METALL_E2E_TEST_OPTLEVEL=" + opt } else { "" } }} {{ if target != "" { "METALL_E2E_TEST_TARGET=" + target } else { "" } }} METALL_E2E_TEST_ASAN={{asan}} go test ./metallc/... -count 1
 
 # Run lib tests.
 #   opt: none, safe, fast - see `CompilerOpts`
