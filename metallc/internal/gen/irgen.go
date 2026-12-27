@@ -1828,7 +1828,8 @@ func (f *funGen) genEnumFromTag(e *mir.EnumFromTag) string {
 // genEnumRowPtr maps the discriminant in tagReg to a pointer into the owning
 // family's table via a switch + phi (discriminants may be sparse or
 // negative, so the row index is not the value). The switch lists only the
-// static type's variants; for an open root every row of the pool.
+// static type's variants; for an open root every row of the pool. A constant
+// discriminant, as in `Color.red.tag`, needs no switch.
 func (f *funGen) genEnumRowPtr(tagReg string, enumType *types.Type) string {
 	et := base.Cast[types.EnumType](enumType.Kind)
 	family := enumType
@@ -1843,6 +1844,11 @@ func (f *funGen) genEnumRowPtr(tagReg string, enumType *types.Type) string {
 	ordOf := map[string]int{}
 	for i, row := range tbl.Rows {
 		ordOf[row.Tag.String()] = i
+	}
+	if row, ok := ordOf[tagReg]; ok {
+		reg := f.allocReg()
+		f.writeLinef("%s = getelementptr %s, ptr @enum.%d, i32 0, i32 %d", reg, tableIR, tbl.Enum.ID, row)
+		return reg
 	}
 	tags := make([]string, 0, len(et.Variants))
 	for _, v := range et.Variants {

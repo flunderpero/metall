@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -64,6 +66,7 @@ func ParseOptLevel(s string) (OptLevel, error) {
 }
 
 // LLVM optimization passes (https://llvm.org/docs/Passes.html):
+//   - globaldce: Remove functions that are never called, so no later step spends time on them.
 //   - mem2reg: Promote alloca'd scalars to SSA registers.
 //   - sroa: Scalar Replacement of Aggregates, decomposes struct/array allocas into individual scalars.
 //   - early-cse: Eliminate redundant loads. A slice header lives in memory, so repeated indexing
@@ -75,7 +78,7 @@ func ParseOptLevel(s string) (OptLevel, error) {
 // legitimately leaves trivially-dead code (e.g. allocas that only become dead once it
 // constant-folds their loads) for a later DCE pass; the fixpoint verifier, a debug aid
 // that bare `instcombine` enables but the -O pipelines do not, flags that as an error.
-const DefaultLLVMPasses = "mem2reg,sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg"
+const DefaultLLVMPasses = "globaldce,function(mem2reg,sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg)"
 
 // Sanitizer names an LLVM sanitizer the driver enables.
 type Sanitizer string
@@ -392,30 +395,21 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 		}
 	}
 
-	// At -O none the passes are a bare function pipeline; at -O3 the full
-	// `default<O3>` module pipeline, run twice. A single O3 pipeline is not a
+	// At -O3 the full `default<O3>` pipeline runs twice. A single O3 pipeline is not a
 	// fixpoint here: a second run inlines and vectorizes further, ~25% faster on
 	// tight loops. The old out-of-process path got this for free by piping
 	// `opt -O3` into `clang -O3` (clang re-optimizes the already-optimized IR).
-	// asan is a module pass that runs last, so a function pipeline must be
-	// wrapped before appending it.
 	passes := opts.LLVMPasses
-	moduleLevel := false
 	codegen := backend.CodeGenNone
 	if opts.OptLevel != OptLevelNone {
 		passes = "default<O3>,default<O3>"
-		moduleLevel = true
 		codegen = backend.CodeGenAggressive
 	}
 	if slices.Contains(opts.Sanitizers, SanitizerAddress) {
-		switch {
-		case passes == "":
-			passes = "asan"
-		case moduleLevel:
-			passes += ",asan"
-		default:
-			passes = "function(" + passes + "),asan"
+		if passes != "" {
+			passes += ","
 		}
+		passes += "asan"
 	}
 	objectPath := output
 	if !opts.EmitObject {
@@ -859,7 +853,7 @@ func linkExecutable(
 	}
 	switch runtime.GOOS {
 	case "darwin":
-		return linkMachO(ctx, opts, triple, objectPath, output)
+		return linkMachO(opts, triple, objectPath, output)
 	case "linux":
 		return linkELF(ctx, opts, triple, objectPath, output)
 	default:
@@ -960,8 +954,8 @@ func linkELF(ctx context.Context, opts CompileOpts, triple, objectPath, output s
 // linkMachO builds the ld64.lld command line clang's driver would have produced
 // for a macOS executable and runs it in-process. macOS forbids static linking
 // of libSystem, so it is always dynamic, reached via the SDK's -syslibroot.
-func linkMachO(ctx context.Context, opts CompileOpts, triple, objectPath, output string) error {
-	sdk, sdkVersion, err := findMacOSSDK(ctx)
+func linkMachO(opts CompileOpts, triple, objectPath, output string) error {
+	sdk, err := findMacOSSDK()
 	if err != nil {
 		return err
 	}
@@ -974,8 +968,8 @@ func linkMachO(ctx context.Context, opts CompileOpts, triple, objectPath, output
 	args := []string{
 		"ld64.lld",
 		"-arch", arch,
-		"-platform_version", "macos", buildMacOSDeploymentTarget(triple), sdkVersion,
-		"-syslibroot", sdk,
+		"-platform_version", "macos", buildMacOSDeploymentTarget(triple), sdk.version,
+		"-syslibroot", sdk.path,
 		"-lSystem",
 		"-o", output, objectPath,
 	}
@@ -1140,20 +1134,30 @@ func buildMacOSDeploymentTarget(triple string) string {
 	return parts[0]
 }
 
-// findMacOSSDK returns the active SDK path and its version, used for -syslibroot
-// and -platform_version. These come from the host toolchain, the irreducible
-// dependency for native macOS linking.
-func findMacOSSDK(ctx context.Context) (path, version string, err error) {
-	out, err := exec.CommandContext(ctx, "xcrun", "--show-sdk-path").Output()
-	if err != nil {
-		return "", "", base.WrapErrorf(err, "failed to locate macOS SDK via xcrun")
-	}
-	path = strings.TrimSpace(string(out))
-	verOut, err := exec.CommandContext( //nolint:gosec // fixed argv, path from xcrun
-		ctx, "plutil", "-extract", "Version", "raw", filepath.Join(path, "SDKSettings.plist"),
-	).Output()
-	if err != nil {
-		return "", "", base.WrapErrorf(err, "failed to read SDK version")
-	}
-	return path, strings.TrimSpace(string(verOut)), nil
+type macOSSDK struct {
+	path    string
+	version string
 }
+
+// findMacOSSDK returns the active SDK, used for -syslibroot and
+// -platform_version. It comes from the host toolchain, the irreducible
+// dependency for native macOS linking. Asking xcrun starts a process, so the
+// answer is kept.
+//
+//nolint:gochecknoglobals
+var findMacOSSDK = sync.OnceValues(func() (macOSSDK, error) {
+	out, err := exec.CommandContext(context.Background(), "xcrun", "--show-sdk-path").Output()
+	if err != nil {
+		return macOSSDK{}, base.WrapErrorf(err, "failed to locate macOS SDK via xcrun")
+	}
+	path := strings.TrimSpace(string(out))
+	content, err := os.ReadFile(filepath.Join(path, "SDKSettings.json"))
+	if err != nil {
+		return macOSSDK{}, base.WrapErrorf(err, "failed to read SDK version")
+	}
+	var settings struct{ Version string }
+	if err := json.Unmarshal(content, &settings); err != nil {
+		return macOSSDK{}, base.WrapErrorf(err, "failed to read SDK version")
+	}
+	return macOSSDK{path, settings.Version}, nil
+})

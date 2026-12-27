@@ -587,15 +587,15 @@ func lexString(source *base.Source, start, modLen, sigils int) Token {
 // lexChunk lexes the next unit: an f-string expands into several tokens, anything
 // else into one. The top loop and interpolation lexing both call it, so a nested
 // f-string inside an interpolation just works.
-func lexChunk(source *base.Source, idx int) []Token {
+func lexChunk(tokens []Token, source *base.Source, idx int) []Token {
 	if modLen, sigils, ok := stringPrefix(source, idx); ok {
 		for i := idx; i < idx+modLen; i++ {
 			if source.Content[i] == 'f' {
-				return lexFString(source, idx, modLen, sigils)
+				return append(tokens, lexFString(source, idx, modLen, sigils)...)
 			}
 		}
 	}
-	return []Token{lexToken(source, idx)}
+	return append(tokens, lexToken(source, idx))
 }
 
 // lexFString lexes an f-string into structured tokens: FStringStart, alternating
@@ -649,17 +649,17 @@ func lexFString(source *base.Source, start, modLen, sigils int) []Token { //noli
 			// balancing braces from blocks or struct literals in the expression.
 			depth := 0
 			for idx < len(content) && (content[idx] != '}' || depth != 0) {
-				chunk := lexChunk(source, idx)
-				for i := range chunk {
-					switch chunk[i].Kind { //nolint:exhaustive
+				first := len(toks)
+				toks = lexChunk(toks, source, idx)
+				for i := first; i < len(toks); i++ {
+					switch toks[i].Kind { //nolint:exhaustive
 					case LCurly:
 						depth++
 					case RCurly:
 						depth--
 					}
 				}
-				toks = append(toks, chunk...)
-				idx = chunk[len(chunk)-1].Span.End + 1
+				idx = toks[len(toks)-1].Span.End + 1
 			}
 			if idx >= len(content) {
 				break
@@ -959,9 +959,8 @@ func Lex(source *base.Source) []Token {
 	tokens := []Token{}
 	idx := 0
 	for idx < len(source.Content) {
-		chunk := lexChunk(source, idx)
-		tokens = append(tokens, chunk...)
-		idx = chunk[len(chunk)-1].Span.End + 1
+		tokens = lexChunk(tokens, source, idx)
+		idx = tokens[len(tokens)-1].Span.End + 1
 	}
 	end := len(source.Content)
 	if end > 0 {

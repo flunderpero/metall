@@ -625,7 +625,75 @@ func (p *Parser) ParseBlock() (NodeID, bool) {
 	return p.NewBlock(exprs, span.Combine(p.span())), true
 }
 
-func (p *Parser) ParseExpr(minPrecedence int) (NodeID, bool) { //nolint:funlen
+var binaryOps = map[token.TokenKind]BinaryOp{ //nolint:gochecknoglobals
+	token.Plus:         BinaryOpAdd,
+	token.Minus:        BinaryOpSub,
+	token.Star:         BinaryOpMul,
+	token.Slash:        BinaryOpDiv,
+	token.Percent:      BinaryOpMod,
+	token.PlusPercent:  BinaryOpWrapAdd,
+	token.MinusPercent: BinaryOpWrapSub,
+	token.StarPercent:  BinaryOpWrapMul,
+
+	token.EqEq: BinaryOpEq,
+	token.Neq:  BinaryOpNeq,
+	token.Lt:   BinaryOpLt,
+	token.Lte:  BinaryOpLte,
+	token.Gt:   BinaryOpGt,
+	token.Gte:  BinaryOpGte,
+	token.And:  BinaryOpAnd,
+	token.Or:   BinaryOpOr,
+
+	token.Amp:   BinaryOpBitAnd,
+	token.Pipe:  BinaryOpBitOr,
+	token.Caret: BinaryOpBitXor,
+	token.LtLt:  BinaryOpShl,
+	token.GtGt:  BinaryOpShr,
+}
+
+var binaryPrecedences = map[BinaryOp]int{ //nolint:gochecknoglobals
+	// Bitwise & ^ | bind tighter than comparison (Rust/Zig order), not
+	// looser as in C. `x & 1 == 0` is `(x & 1) == 0`.
+	BinaryOpOr:      0,
+	BinaryOpAnd:     1,
+	BinaryOpEq:      2,
+	BinaryOpNeq:     2,
+	BinaryOpLt:      2,
+	BinaryOpLte:     2,
+	BinaryOpGt:      2,
+	BinaryOpGte:     2,
+	BinaryOpBitOr:   3,
+	BinaryOpBitXor:  4,
+	BinaryOpBitAnd:  5,
+	BinaryOpShl:     6,
+	BinaryOpShr:     6,
+	BinaryOpAdd:     7,
+	BinaryOpSub:     7,
+	BinaryOpWrapAdd: 7,
+	BinaryOpWrapSub: 7,
+	BinaryOpMul:     8,
+	BinaryOpDiv:     8,
+	BinaryOpMod:     8,
+	BinaryOpWrapMul: 8,
+}
+
+var compoundAssignOps = map[token.TokenKind]BinaryOp{ //nolint:gochecknoglobals
+	token.PlusEq:         BinaryOpAdd,
+	token.MinusEq:        BinaryOpSub,
+	token.StarEq:         BinaryOpMul,
+	token.SlashEq:        BinaryOpDiv,
+	token.PercentEq:      BinaryOpMod,
+	token.PlusPercentEq:  BinaryOpWrapAdd,
+	token.MinusPercentEq: BinaryOpWrapSub,
+	token.StarPercentEq:  BinaryOpWrapMul,
+	token.AmpEq:          BinaryOpBitAnd,
+	token.PipeEq:         BinaryOpBitOr,
+	token.CaretEq:        BinaryOpBitXor,
+	token.LtLtEq:         BinaryOpShl,
+	token.GtGtEq:         BinaryOpShr,
+}
+
+func (p *Parser) ParseExpr(minPrecedence int) (NodeID, bool) {
 	t, ok := p.mustPeek()
 	if !ok {
 		return ParseFailed, false
@@ -671,31 +739,7 @@ func (p *Parser) ParseExpr(minPrecedence int) (NodeID, bool) { //nolint:funlen
 		if !ok {
 			return lhs, true
 		}
-		op, ok := map[token.TokenKind]BinaryOp{
-			token.Plus:         BinaryOpAdd,
-			token.Minus:        BinaryOpSub,
-			token.Star:         BinaryOpMul,
-			token.Slash:        BinaryOpDiv,
-			token.Percent:      BinaryOpMod,
-			token.PlusPercent:  BinaryOpWrapAdd,
-			token.MinusPercent: BinaryOpWrapSub,
-			token.StarPercent:  BinaryOpWrapMul,
-
-			token.EqEq: BinaryOpEq,
-			token.Neq:  BinaryOpNeq,
-			token.Lt:   BinaryOpLt,
-			token.Lte:  BinaryOpLte,
-			token.Gt:   BinaryOpGt,
-			token.Gte:  BinaryOpGte,
-			token.And:  BinaryOpAnd,
-			token.Or:   BinaryOpOr,
-
-			token.Amp:   BinaryOpBitAnd,
-			token.Pipe:  BinaryOpBitOr,
-			token.Caret: BinaryOpBitXor,
-			token.LtLt:  BinaryOpShl,
-			token.GtGt:  BinaryOpShr,
-		}[t.Kind]
+		op, ok := binaryOps[t.Kind]
 		if !ok {
 			// `..`/`..=` is the lowest-precedence operator and builds a Range value.
 			// Handled only at the outermost level (minPrecedence 0) so it binds looser
@@ -705,31 +749,7 @@ func (p *Parser) ParseExpr(minPrecedence int) (NodeID, bool) { //nolint:funlen
 			}
 			return lhs, true
 		}
-		precedence := map[BinaryOp]int{
-			// Bitwise & ^ | bind tighter than comparison (Rust/Zig order), not
-			// looser as in C. `x & 1 == 0` is `(x & 1) == 0`.
-			BinaryOpOr:      0,
-			BinaryOpAnd:     1,
-			BinaryOpEq:      2,
-			BinaryOpNeq:     2,
-			BinaryOpLt:      2,
-			BinaryOpLte:     2,
-			BinaryOpGt:      2,
-			BinaryOpGte:     2,
-			BinaryOpBitOr:   3,
-			BinaryOpBitXor:  4,
-			BinaryOpBitAnd:  5,
-			BinaryOpShl:     6,
-			BinaryOpShr:     6,
-			BinaryOpAdd:     7,
-			BinaryOpSub:     7,
-			BinaryOpWrapAdd: 7,
-			BinaryOpWrapSub: 7,
-			BinaryOpMul:     8,
-			BinaryOpDiv:     8,
-			BinaryOpMod:     8,
-			BinaryOpWrapMul: 8,
-		}[op]
+		precedence := binaryPrecedences[op]
 		if precedence < minPrecedence {
 			return lhs, true
 		}
@@ -2537,21 +2557,7 @@ func (p *Parser) parseAssignTail(lhs NodeID) (NodeID, bool) {
 		}
 		return p.NewAssign(lhs, rhs, span.Combine(p.span())), true
 	}
-	if op, ok := map[token.TokenKind]BinaryOp{
-		token.PlusEq:         BinaryOpAdd,
-		token.MinusEq:        BinaryOpSub,
-		token.StarEq:         BinaryOpMul,
-		token.SlashEq:        BinaryOpDiv,
-		token.PercentEq:      BinaryOpMod,
-		token.PlusPercentEq:  BinaryOpWrapAdd,
-		token.MinusPercentEq: BinaryOpWrapSub,
-		token.StarPercentEq:  BinaryOpWrapMul,
-		token.AmpEq:          BinaryOpBitAnd,
-		token.PipeEq:         BinaryOpBitOr,
-		token.CaretEq:        BinaryOpBitXor,
-		token.LtLtEq:         BinaryOpShl,
-		token.GtGtEq:         BinaryOpShr,
-	}[t.Kind]; ok {
+	if op, ok := compoundAssignOps[t.Kind]; ok {
 		p.next()
 		rhs, ok := p.ParseExpr(0)
 		if !ok {
