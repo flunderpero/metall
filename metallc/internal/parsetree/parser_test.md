@@ -924,6 +924,18 @@ test.met:1:1: invalid unicode escape sequence
     ^^^^^^^^
 ```
 
+**A unicode escape cannot be a surrogate**
+
+```metall
+"\u{D800}"
+```
+
+```error
+test.met:1:1: invalid unicode escape sequence
+    "\u{D800}"
+    ^^^^^^^^^^
+```
+
 **A single-line string cannot span lines**
 
 ```metall

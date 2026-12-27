@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/flunderpero/metall/metallc/internal/base"
 )
@@ -452,6 +453,7 @@ func parseHexEscape(content []rune, idx int) (rune, int, bool) {
 }
 
 // parseUnicodeEscape parses \u{NNNNNN} unicode escapes. idx points to the '{' after \u.
+// The surrogates U+D800 to U+DFFF are refused, because UTF-8 cannot encode them.
 func parseUnicodeEscape(content []rune, idx int) (rune, int, bool) {
 	if idx >= len(content) || content[idx] != '{' {
 		return 0, idx, false
@@ -471,7 +473,7 @@ func parseUnicodeEscape(content []rune, idx int) (rune, int, bool) {
 		val = val*16 + d
 		idx++
 	}
-	if idx >= len(content) || digits == 0 || val > 0x10FFFF {
+	if idx >= len(content) || digits == 0 || !utf8.ValidRune(val) {
 		return 0, idx, false
 	}
 	idx++ // skip }

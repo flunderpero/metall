@@ -328,6 +328,7 @@ func TestLexer(t *testing.T) {
 		{"rune unknown escape", `'\a'`, []want{{Error, `unknown escape sequence '\a'`, "1:1-1:4"}}},
 		{"rune invalid hex escape", `'\xGG'`, []want{{Error, "invalid byte escape sequence", "1:1-1:6"}}},
 		{"rune invalid unicode escape", `'\u{ZZZZ}'`, []want{{Error, "invalid unicode escape sequence", "1:1-1:10"}}},
+		{"rune surrogate escape", `'\u{D800}'`, []want{{Error, "invalid unicode escape sequence", "1:1-1:10"}}},
 		{"rune unicode", `'é'`, []want{{Rune, "é", "1:1-1:3"}}},
 		{"rune unclosed", `'a`, []want{{Unknown, "'", "1:1"}, {Ident, "a", "1:2"}}},
 		{"rune empty", `''`, []want{{Unknown, "'", "1:1"}, {Unknown, "'", "1:2"}}},
