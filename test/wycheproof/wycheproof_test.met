@@ -10,7 +10,7 @@
     `testvectors_v1` holds files of https://github.com/C2SP/wycheproof at
     commit c0cfeee0654850a5f407628a00381e6e685227cd, unchanged. They are
     read relative to the working directory, so the test must run from the
-    root of the repository. `just test-wycheproof` runs it there.
+    root of the repository. `just test-lib` runs it there.
 
     A vector is `valid`, `invalid` or `acceptable`. The last kind is input
     that an implementation may take or refuse, and each test says what the

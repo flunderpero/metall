@@ -11,9 +11,8 @@ encodings, and inputs that only a careless check takes.
 `aesgcm`, `chacha20poly1305`, `hmac`, `hkdf`, `x25519`, `ed25519`, `p256`,
 `p384`, `rsa` and `mlkem`.
 
-`just test-wycheproof` runs that test, and `just test safe` and
-`just test fast` include it. It is skipped at opt `none`, where it takes
-over half a minute, and on wasm, which cannot read the files.
+`just test-lib` runs that test. It is skipped on wasm, which cannot read
+the files.
 
 ## Revision
 

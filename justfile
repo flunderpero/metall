@@ -38,7 +38,7 @@ fmt:
 #   opt:    none, safe, fast - see `CompilerOpts`
 #   target: native, wasm32, wasm64
 #   asan:   on, off - run the native E2E tests with the address sanitizer
-test opt="none" target="native" asan="on": (test-go opt target asan) (test-lib opt target) (test-cling-sync opt target) (test-wycheproof opt target) (test-constant-time opt target)
+test opt="none" target="native" asan="on": (test-go opt target asan) (test-lib opt target) (test-constant-time opt target)
 
 # Run Go tests.
 #   opt:    none, safe, fast - run the E2E tests with this opt-level, see `CompilerOpts`
@@ -53,7 +53,7 @@ _build-metallc:
     mkdir -p .tmp
     go build -buildvcs=false -o .tmp/metallc ./metallc
 
-# Run lib tests.
+# Run every *_test.met in lib, test and examples.
 #   opt: none, safe, fast - see `CompilerOpts`
 test-lib opt="none" target="native": _build-metallc
     #!/usr/bin/env bash
@@ -62,9 +62,11 @@ test-lib opt="none" target="native": _build-metallc
     failed=0
     out=$(mktemp)
     trap 'rm -f "$out"' EXIT
-    for file in lib/*/*_test.met; do
+    for file in $(find lib test examples -name '*_test.met' | sort); do
         case "{{target}}:$(basename "$file")" in
-            wasm*:os_test.met|wasm*:thread_test.met)
+            # These run under valgrind, see `test-constant-time`.
+            *:constant_time*) continue ;;
+            wasm*:os_test.met|wasm*:thread_test.met|wasm*:wycheproof_test.met)
                 echo ">>> $file (skipped on {{target}})"
                 echo ""
                 continue
@@ -88,37 +90,6 @@ test-lib opt="none" target="native": _build-metallc
     else
         echo "All tests passed"
     fi
-
-# Run the tests of examples/cling-sync.
-#   opt:    none, safe, fast - see `CompilerOpts`
-#   target: native, wasm32, wasm64
-test-cling-sync opt="none" target="native":
-    just -f examples/cling-sync/justfile test {{opt}} {{target}}
-
-# Run the Wycheproof test vectors against the crypto modules of lib/std.
-# They are skipped at opt none, where they take over half a minute. They are
-# also skipped on wasm, which cannot read the vector files.
-#   opt:    safe, fast - see `CompilerOpts`
-#   target: native
-test-wycheproof opt="safe" target="native":
-    #!/usr/bin/env bash
-    set -uo pipefail
-
-    file=test/wycheproof/wycheproof_test.met
-    if [ "{{opt}}" = "none" ] || [ "{{target}}" != "native" ]; then
-        echo ">>> $file (skipped at opt {{opt}} on {{target}})"
-        exit 0
-    fi
-    out=$(mktemp)
-    trap 'rm -f "$out"' EXIT
-    echo ">>> $file"
-    # Capture to a file, see `test-lib`.
-    go run ./metallc/... run --opt {{opt}} "$file" 2>&1 | tee "$out"
-    if [ "${PIPESTATUS[0]}" -ne 0 ] || grep -q "FAILED" "$out"; then
-        echo "At least one test FAILED"
-        exit 1
-    fi
-    echo "All tests passed"
 
 # Check that the crypto modules of lib/std do not jump on a secret or use one
 # as a memory address. Only the native architecture is checked. Valgrind
