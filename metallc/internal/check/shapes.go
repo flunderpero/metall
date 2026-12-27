@@ -295,12 +295,12 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		}
 	}
 	maps.Copy(associated, inferred)
-	// The full expected signature: self bound to arg, params bound to the
+	// The full expected signature: self bound to `arg`, params bound to the
 	// instance arguments (or to what the members so far inferred for an
 	// unbound one). Types are interned, so a match is pointer equality.
 	//
-	// The generic body handles values of type arg, so a `&Foo` argument needs
-	// methods that take and return a `&Foo` where the contract names itself.
+	// If `arg` is a `&Foo`, every `Show` in the contract of `Show` stands for a
+	// `&Foo`. A method that takes or returns a `Foo` there does not fit.
 	m := c.buildShapeSubst(baseType, args, arg)
 	for _, p := range params {
 		if _, mapped := m[p]; !mapped {
@@ -311,9 +311,9 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 	}
 	expected := c.reg.Substitute(declared, m)
 	if argRef, argIsRef := arg.Kind.(types.RefType); argIsRef {
-		// A `&Self` parameter reaches the method as a `&Foo` and not as a
-		// `&&Foo`. A `&mut Self` parameter is a `&mut Foo` only if the argument
-		// is one, because nothing may write to a `Foo` through a `&Foo`.
+		// If `arg` is a `&Foo`, a `&Show` in the contract is a `&Foo` too and
+		// not a `&&Foo`. A `&mut Show` is a `&mut Foo` only if `arg` is one,
+		// because nothing may change a `Foo` through a `&Foo`.
 		sig := base.Cast[types.FunType](expected.Kind)
 		sig.Params = slices.Clone(sig.Params)
 		for i, p := range base.Cast[types.FunType](declared.Kind).Params {
@@ -329,9 +329,6 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		// never mentions that param is unaffected and is still compared.
 		return false, true
 	}
-	// todo: An immutable value binding of a plain `T` still dispatches to a
-	// `&mut` member when the shape fun is spelled by value, so a generic
-	// function mutates a parameter it holds immutably. See .tmp/findings/f109.
 	if !c.isShapeSignatureProviding(expected, memberType) && !c.isGenericMemberProviding(memberFun, expected) {
 		// Both sides are shown as they apply to THIS type, so the only thing
 		// that differs between them is the thing that is wrong. Rendering the
@@ -442,16 +439,25 @@ func (c *Checker) isShapeSignatureProviding(expected *types.Type, member *types.
 		if (want.IsNoescape(i) && !got.IsNoescape(i)) || (want.IsNostore(i) && !got.IsNostore(i)) {
 			return false
 		}
-		accepts := got.Params[i]
-		if c.isAssignable(accepts, promised) {
-			continue
+		if !c.isParamProviding(got.Params[i], promised) {
+			return false
 		}
-		if ref, isRef := accepts.Kind.(types.RefType); isRef && c.isAssignable(ref.Elem, promised) {
-			continue
-		}
-		return false
 	}
 	return true
+}
+
+// Check that a method can have a parameter of type `accepts` where the shape has
+// one of type `promised`.
+//
+// If the shape has a `Foo`, the method may take a `&Foo`, because the call can
+// borrow the value. The method may not take a `&mut Foo`. It could then change
+// a value that is immutable for the caller.
+func (c *Checker) isParamProviding(accepts *types.Type, promised *types.Type) bool {
+	if c.isAssignable(accepts, promised) {
+		return true
+	}
+	ref, isRef := accepts.Kind.(types.RefType)
+	return isRef && !ref.Mut && c.isAssignable(ref.Elem, promised)
 }
 
 // isGenericMemberProviding reports whether a generic member can stand in for a
@@ -732,8 +738,8 @@ func (c *Checker) areShapeFunsMatching(
 		if !present || haveFun.Pub != reqFun.Pub {
 			return false, false
 		}
-		// Both selves map to have's base type so only the contract's own
-		// types matter. The receiver params are skipped, they are the selves.
+		// Both selves map to the base type of `have`, so only the types of the
+		// contracts matter.
 		reqType := c.reg.Substitute(
 			buildShapeFunType(reqBaseType, reqFun.Name.Name), c.buildShapeSubst(reqBaseType, reqArgs, haveBaseType))
 		haveType := c.reg.Substitute(
@@ -769,7 +775,11 @@ func (c *Checker) areShapeFunsMatching(
 		if reqLeads {
 			pattern, against = reqSig, haveSig
 		}
-		for i := 1; i < len(pattern.Params); i++ {
+		for i := range pattern.Params {
+			// A receiver may be a `&` where `required` has a value.
+			if i == 0 && c.isParamProviding(haveSig.Params[0], reqSig.Params[0]) {
+				continue
+			}
 			if !unifyTypeArg(c.reg, pattern.Params[i], against.Params[i], bindings) {
 				return false, false
 			}

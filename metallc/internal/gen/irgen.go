@@ -1344,9 +1344,11 @@ func (f *funGen) genArenaGrow(e *mir.ArenaGrow) string {
 	return f.genSliceHeader(data, newLen)
 }
 
-// genSliceLenCheck panics when length is negative or the size in bytes does not
-// fit into an Int. Every bounds check trusts the length of a slice, so the check
-// is there at every opt level.
+// Emit a panic for a `length` that is negative or that needs more bytes than fit
+// into an `Int`.
+//
+// Every bounds check trusts the length of a slice. So this check stays on at
+// every opt level.
 func (f *funGen) genSliceLenCheck(length string, elemSize int64, span base.Span) {
 	outOfRange := f.allocReg()
 	// The comparison is unsigned, so a negative length is a very large one.

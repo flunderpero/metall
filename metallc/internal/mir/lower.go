@@ -2538,15 +2538,14 @@ func (lw *mirLowerer) lowerFunValue(d *hir.Fun, e hir.Expr) Expr {
 	return &FunValue{newNode(lw.lookupType(e), e.Origin()), target}
 }
 
-// lowerShapeFunValue lowers a method that is named through a shape and used as a
-// value. d is the method that the current instance reaches.
+// Lower a shape method that is used as a value (`T.show`).
 //
-// Whoever calls the value passes what the contract says, and the method may take
-// a parameter by reference where the contract has a plain value. A direct call
-// borrows its argument then. The value cannot do that, so it is a function that
-// has the signature of the contract and makes the direct call:
+// `d` is the method of the concrete type. It may take a `&Foo` where the shape
+// has a `Foo`. A caller of the value only knows the shape and passes a `Foo`. So
+// the value is a function with the signature of the shape, and that function
+// borrows the `Foo` for the method:
 //
-//	fun Show.show(s Show) Int      -- the contract
+//	fun Show.show(s Show) Int      -- the shape
 //	fun Foo.show(f &Foo) Int       -- the method
 //	let g = T.show                 -- fun(f Foo) Int { Foo.show(&f) }
 func (lw *mirLowerer) lowerShapeFunValue(d *hir.Fun, typeArgs []*types.Type, e *hir.FieldAccess) Expr {
@@ -2564,7 +2563,7 @@ func (lw *mirLowerer) lowerShapeFunValue(d *hir.Fun, typeArgs []*types.Type, e *
 	if slices.Equal(contract.Params, sig.Params) {
 		return &FunValue{newNode(lw.lookupType(e), origin), target}
 	}
-	// The name shows up in error traces: `test.Foo.show as Show.show`.
+	// Error traces show this name, for example `test.Foo.show as Show.show`.
 	promised := base.Cast[*hir.Fun](lw.info.FieldMembers[e].Decl)
 	name := fmt.Sprintf("%s as %s.%s", target.Name, promised.Owner.Name, promised.Name.Name)
 	f := &Fun{
@@ -2966,11 +2965,11 @@ func (lw *mirLowerer) lowerArg(arg hir.Expr, param *types.Type) Expr {
 	return wrapStores(stores, &AddrOf{newNode(param, arg.Origin()), place, ref.Mut})
 }
 
-// loadInnerRef makes the reference value fit the parameter type param.
+// Load the `&Foo` behind `value` if `value` is a `&&Foo` and `param` is a `&Foo`.
 //
-// The body of a generic function passes a `&T` where the shape asks for one.
-// That is a `&&Foo` when T is a `&Foo`, and the methods of `Foo` take the `&Foo`
-// inside. Every other reference fits as it is.
+// A generic function can pass a `&T` to a shape method. If `T` is a `&Foo`, that
+// is a `&&Foo`, but the methods of `Foo` take a `&Foo`. Any other `value` is
+// returned as it is.
 func (lw *mirLowerer) loadInnerRef(value Expr, param types.RefType) Expr {
 	inner := base.Cast[types.RefType](value.Type().Kind).Elem
 	_, isNested := inner.Kind.(types.RefType)

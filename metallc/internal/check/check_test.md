@@ -22057,6 +22057,32 @@ test.met:8:9: type &Foo does not satisfy shape S: method dup has signature fun(&
     }
 ```
 
+**A `Foo` does not satisfy a shape by value if `Foo` has the fun by `&mut`**
+
+`t` is immutable in `check`, and `bump` would change it. A `&mut Foo` satisfies
+the shape, because the caller lets `check` change `f` then.
+
+```metall
+{
+    shape S { fun S.bump(s S) void }
+    struct Foo { x Int }
+    fun Foo.bump(f &mut Foo) void { f.x += 1 }
+    fun check<T S>(t T) void { t.bump() }
+
+    mut f = Foo(1)
+    check(&mut f)
+    check(f)
+}
+```
+
+```error
+test.met:9:5: type Foo does not satisfy shape S: method bump has signature fun(&mut Foo) void, expected fun(Foo) void
+        check(&mut f)
+        check(f)
+        ^^^^^^^^
+    }
+```
+
 **A `&Foo` does not satisfy a shape by value if `Foo` has the fun by `&mut`**
 
 `f` cannot be changed through `&f`, and `bump` would change it.
@@ -22735,6 +22761,84 @@ test.met:7:24: type parameter U without a constraint does not satisfy shape test
     
     fun pass<U>(v U) Int { call_it(v) }
                            ^^^^^^^^^^
+```
+
+**A constraint whose fun takes `&mut` does not satisfy one whose fun takes a value**
+
+The `bump` of `T` may change its receiver, and `t` is immutable in `by_value`.
+
+```metall
+{
+    shape ByMut { fun ByMut.bump(b &mut ByMut) void }
+    shape ByValue { fun ByValue.bump(b ByValue) void }
+    fun by_value<T ByValue>(t T) void { t.bump() }
+    fun by_mut<T ByMut>(t T) void { by_value(t) }
+}
+```
+
+```error
+test.met:5:37: type mismatch: expected ByValue, got ByMut
+        fun by_value<T ByValue>(t T) void { t.bump() }
+        fun by_mut<T ByMut>(t T) void { by_value(t) }
+                                        ^^^^^^^^^^^
+    }
+```
+
+**A constraint whose fun takes a value does not satisfy one whose fun takes `&`**
+
+The `get` of `T` may take its receiver by value, and `by_ref` only has a
+reference to pass.
+
+```metall
+{
+    shape ByValue { fun ByValue.get(b ByValue) Int }
+    shape ByRef { fun ByRef.get(b &ByRef) Int }
+    fun by_ref<T ByRef>(t &T) Int { t.get() }
+    fun by_value<T ByValue>(t T) Int { by_ref(&t) }
+}
+```
+
+```error
+test.met:5:40: type mismatch: expected ByRef, got ByValue
+        fun by_ref<T ByRef>(t &T) Int { t.get() }
+        fun by_value<T ByValue>(t T) Int { by_ref(&t) }
+                                           ^^^^^^^^^^
+    }
+```
+
+**A constraint whose fun takes `&` satisfies one whose fun takes a value**
+
+A method that takes a reference can borrow the value.
+
+```metall
+{
+    shape ByRef { fun ByRef.get(b &ByRef) Int }
+    shape ByValue { fun ByValue.get(b ByValue) Int }
+    fun by_value<T ByValue>(t T) Int { t.get() }
+    fun by_ref<T ByRef>(t T) Int { by_value(t) }
+}
+```
+
+```error
+```
+
+**A constraint does not satisfy another whose fun has a different first parameter without a receiver**
+
+```metall
+{
+    shape FromInt { fun FromInt.make(n Int) FromInt }
+    shape FromStr { fun FromStr.make(s Str) FromStr }
+    fun from_str<T FromStr>(t T) T { T.make("x") }
+    fun from_int<T FromInt>(t T) T { from_str(t) }
+}
+```
+
+```error
+test.met:5:38: type mismatch: expected FromStr, got FromInt
+        fun from_str<T FromStr>(t T) T { T.make("x") }
+        fun from_int<T FromInt>(t T) T { from_str(t) }
+                                         ^^^^^^^^^^^
+    }
 ```
 
 **A constraint demanding a private fun does not satisfy one demanding a pub fun**
