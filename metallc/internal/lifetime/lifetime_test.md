@@ -4541,6 +4541,64 @@ test.met:8:21: reference escaping its allocation scope (via block result)
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
+**an element that a `for` loop took from `next_slice` still points at what the iterator holds**
+
+`Pieces` holds a slice of the function-local array `arr`. The elements are
+references into that array, so the loop cannot return one of them. It does not
+matter that they come out of a slice instead of out of `next`.
+
+```metall
+{
+    struct Pieces { all []&Int }
+    fun Pieces.next(p &mut Pieces) ?&Int { None() }
+    fun Pieces.next_slice(p &mut Pieces) ?[]&Int { p.all }
+    fun base(safe &Int) &Int {
+        let n = 1
+        let arr = [&n]
+        for x in Pieces(arr[..]) {
+            return x
+        }
+        safe
+    }
+}
+```
+
+```error
+test.met:7:20: reference escaping its allocation scope (via return)
+            let n = 1
+            let arr = [&n]
+                       ^^
+            for x in Pieces(arr[..]) {
+    trace:
+      test.met:7:20: borrowed here
+                let arr = [&n]
+                           ^^
+      test.met:7:9: stored into `arr` here
+                let arr = [&n]
+                ^^^^^^^^^^^^^^
+      test.met:8:9: returned from `test.__stmt.Pieces.next_slice` here
+                for x in Pieces(arr[..]) {
+                ^
+                    return x
+                }
+                ^
+      test.met:8:9: bound to `__f2` here
+                for x in Pieces(arr[..]) {
+                ^
+                    return x
+                }
+                ^
+      test.met:8:9: stored into `x` here
+                for x in Pieces(arr[..]) {
+                ^
+                    return x
+                }
+                ^
+      test.met:9:20: escapes here
+                    return x
+                           ^
+```
+
 **what `next` returns wrapped in a struct still points at what the iterator holds**
 
 `next` wraps the slice in a `Chunk` and names it `c` before handing it back. The

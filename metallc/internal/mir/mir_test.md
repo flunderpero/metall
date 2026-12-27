@@ -2644,6 +2644,210 @@ Fun(name="test.main",return=void,main=true)
                 exprs[0]=Break()
 ```
 
+**An iterator with a next_slice() gets a loop over slices and one over the elements**
+
+`Pieces.next_slice` returns the elements in pieces, so the loop never calls
+`next()`. The inner loop counts `__f3` through the slice `__f2`. A `break` in the
+body leaves the inner loop while `__f3` is still inside of the slice. The check
+after the inner loop finds that out and leaves the outer loop too.
+
+```metall module
+struct Pieces { rest []Int }
+
+fun Pieces.next(p &mut Pieces) ?Int { None() }
+
+fun Pieces.next_slice(p &mut Pieces) ?[]Int { None() }
+
+fun main() void {
+    for x, i in Pieces([1, 2][..]) {
+        break
+    }
+}
+```
+
+```mir
+Fun(name="test.Pieces.next",return=Option<Int>)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  body=Block(scope=true): Option<Int>
+    exprs[0]=UnionMake(tag=1): Option<Int>
+      value=StructMake(): None
+
+Fun(name="test.Pieces.next_slice",return=Option<[]Int>)
+  params[0]=Local(name="p",type=&mut Pieces)
+  locals[0]=Local(name="p",type=&mut Pieces)
+  body=Block(scope=true): Option<[]Int>
+    exprs[0]=UnionMake(tag=1): Option<[]Int>
+      value=StructMake(): None
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="__f0",type=Pieces)
+  locals[1]=Local(index=1,name="i",type=Int)
+  locals[2]=Local(index=2,name="x",type=Int)
+  locals[3]=Local(index=3,name="__f1",type=Option<[]Int>)
+  locals[4]=Local(index=4,name="__f2",type=[]Int)
+  locals[5]=Local(index=5,name="__f3",type=Int)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Store()
+        place=LocalPlace(): Pieces
+          local=Local(name="__f0",type=Pieces)
+        value=StructMake(): Pieces
+          fields[0]=SliceMake(): []Int
+            base=ArrayMake(const=true): [2]Int
+              elems[0]=IntConst(value=1): Int
+              elems[1]=IntConst(value=2): Int
+            lo=IntConst(value=0): Int
+            hi=IntConst(value=2): Int
+      exprs[1]=Store()
+        place=LocalPlace(): Int
+          local=Local(index=1,name="i",type=Int)
+        value=IntConst(value=-1): Int
+      exprs[2]=Loop()
+        body=Block()
+          exprs[0]=Store()
+            place=LocalPlace(): Option<[]Int>
+              local=Local(index=3,name="__f1",type=Option<[]Int>)
+            value=Call(fun=test.Pieces.next_slice): Option<[]Int>
+              args[0]=AddrOf(mut=true): &mut Pieces
+                place=LocalPlace(): Pieces
+                  local=Local(name="__f0",type=Pieces)
+          exprs[1]=Switch()
+            subject=Load(): Option<[]Int>
+              place=LocalPlace(): Option<[]Int>
+                local=Local(index=3,name="__f1",type=Option<[]Int>)
+            cases[0]=SwitchCase(tags=[0])
+              candidates[0]=SwitchCandidate()
+                binding=Local(index=4,name="__f2",type=[]Int)
+                body=Block()
+                  exprs[0]=Store()
+                    place=LocalPlace(): Int
+                      local=Local(index=5,name="__f3",type=Int)
+                    value=IntConst(value=-1): Int
+                  exprs[1]=Loop()
+                    body=Block()
+                      exprs[0]=Store()
+                        place=LocalPlace(): Int
+                          local=Local(index=5,name="__f3",type=Int)
+                        value=Binary(op="+"): Int
+                          lhs=Load(): Int
+                            place=LocalPlace(): Int
+                              local=Local(index=5,name="__f3",type=Int)
+                          rhs=IntConst(value=1): Int
+                      exprs[1]=If()
+                        cond=Binary(op="<"): Bool
+                          lhs=Load(): Int
+                            place=LocalPlace(): Int
+                              local=Local(index=5,name="__f3",type=Int)
+                          rhs=Len(): Int
+                            value=Load(): []Int
+                              place=LocalPlace(): []Int
+                                local=Local(index=4,name="__f2",type=[]Int)
+                        then=Block(scope=true)
+                          exprs[0]=Store()
+                            place=LocalPlace(): Int
+                              local=Local(index=1,name="i",type=Int)
+                            value=Binary(op="+"): Int
+                              lhs=Load(): Int
+                                place=LocalPlace(): Int
+                                  local=Local(index=1,name="i",type=Int)
+                              rhs=IntConst(value=1): Int
+                          exprs[1]=Store()
+                            place=LocalPlace(): Int
+                              local=Local(index=2,name="x",type=Int)
+                            value=Load(): Int
+                              place=IndexPlace(unchecked=true): Int
+                                base=LocalPlace(): []Int
+                                  local=Local(index=4,name="__f2",type=[]Int)
+                                index=Load(): Int
+                                  place=LocalPlace(): Int
+                                    local=Local(index=5,name="__f3",type=Int)
+                          exprs[2]=Break()
+                        else=Block()
+                          exprs[0]=Break()
+                  exprs[2]=If()
+                    cond=Binary(op="<"): Bool
+                      lhs=Load(): Int
+                        place=LocalPlace(): Int
+                          local=Local(index=5,name="__f3",type=Int)
+                      rhs=Len(): Int
+                        value=Load(): []Int
+                          place=LocalPlace(): []Int
+                            local=Local(index=4,name="__f2",type=[]Int)
+                    then=Block()
+                      exprs[0]=Break()
+                    else=Block()
+            else=SwitchElse()
+              body=Block()
+                exprs[0]=Break()
+```
+
+**A next_slice() with another signature is a method like any other**
+
+`Words.next_slice` returns slices, but `next` does not return the elements of
+these slices. The loop calls `next()`.
+
+```metall module
+struct Words { n Int }
+
+fun Words.next(w &mut Words) ?Bool { None() }
+
+fun Words.next_slice(w &mut Words) ?[]Int { None() }
+
+fun main() void {
+    for x in Words(1) {
+    }
+}
+```
+
+```mir
+Fun(name="test.Words.next",return=Option<Bool>)
+  params[0]=Local(name="w",type=&mut Words)
+  locals[0]=Local(name="w",type=&mut Words)
+  body=Block(scope=true): Option<Bool>
+    exprs[0]=UnionMake(tag=1): Option<Bool>
+      value=StructMake(): None
+
+Fun(name="test.Words.next_slice",return=Option<[]Int>)
+  params[0]=Local(name="w",type=&mut Words)
+  locals[0]=Local(name="w",type=&mut Words)
+  body=Block(scope=true): Option<[]Int>
+    exprs[0]=UnionMake(tag=1): Option<[]Int>
+      value=StructMake(): None
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="__f0",type=Words)
+  locals[1]=Local(index=1,name="x",type=Bool)
+  locals[2]=Local(index=2,name="__f1",type=Option<Bool>)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Store()
+        place=LocalPlace(): Words
+          local=Local(name="__f0",type=Words)
+        value=StructMake(): Words
+          fields[0]=IntConst(value=1): Int
+      exprs[1]=Loop()
+        body=Block()
+          exprs[0]=Store()
+            place=LocalPlace(): Option<Bool>
+              local=Local(index=2,name="__f1",type=Option<Bool>)
+            value=Call(fun=test.Words.next): Option<Bool>
+              args[0]=AddrOf(mut=true): &mut Words
+                place=LocalPlace(): Words
+                  local=Local(name="__f0",type=Words)
+          exprs[1]=Switch()
+            subject=Load(): Option<Bool>
+              place=LocalPlace(): Option<Bool>
+                local=Local(index=2,name="__f1",type=Option<Bool>)
+            cases[0]=SwitchCase(tags=[0])
+              candidates[0]=SwitchCandidate()
+                binding=Local(index=1,name="x",type=Bool)
+                body=Block(scope=true)
+            else=SwitchElse()
+              body=Block()
+                exprs[0]=Break()
+```
+
 **A generic iterand's loop calls that instance's next()**
 
 `next` is declared once on the generic struct `Bin` and emitted per instance.

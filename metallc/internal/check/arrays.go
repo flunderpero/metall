@@ -32,6 +32,12 @@ type CheckedForIn struct {
 	// declaration (`fun SliceIter.next(it &mut SliceIter) ?T` iterating a
 	// `SliceIter<Int>` instantiates it with Int). Empty for a plain next.
 	NextTypeArgs []*types.Type
+	// BySlice is whether the loop takes its elements from next_slice()
+	// instead of next(). NextSlice and NextSliceTypeArgs then say which
+	// declaration that is, in the same way as Next and NextTypeArgs do.
+	BySlice           bool
+	NextSlice         *hir.Fun
+	NextSliceTypeArgs []*types.Type
 }
 
 // ForInForm is which loop a for-in lowers to.
@@ -330,7 +336,10 @@ func (c *Checker) checkForIn(e *hir.ForIn) (*types.Type, bool) { //nolint:funlen
 		c.errorf(e.Iter, "cannot iterate over %s: control leaves before there is anything to iterate", t)
 		return c.checkForInBodyAlone(e)
 	}
-	info := &CheckedForIn{Form: ForInArray, Elem: nil, Index: nil, Next: nil, NextTypeArgs: nil}
+	info := &CheckedForIn{
+		Form: ForInArray, Elem: nil, Index: nil, Next: nil, NextTypeArgs: nil,
+		BySlice: false, NextSlice: nil, NextSliceTypeArgs: nil,
+	}
 	var elem *types.Type
 	var elemMut bool
 	switch k := t.Kind.(type) {
@@ -359,6 +368,7 @@ func (c *Checker) checkForIn(e *hir.ForIn) (*types.Type, bool) { //nolint:funlen
 			return c.checkForInBodyAlone(e)
 		}
 		c.registerTypeParamCopies(c.funDecl, e.Iter.Span(), t)
+		c.resolveForInNextSlice(e, t, elem, info)
 	}
 	bindType := elem
 	if e.Ref {
@@ -509,6 +519,75 @@ func (c *Checker) resolveForInNext( //nolint:funlen // one linear pass over the 
 		return nil, false
 	}
 	return base.Cast[types.UnionType](ft.Return.Kind).TypeArgs[0], true
+}
+
+// resolveForInNextSlice decides whether a for-in over the iterator t takes its
+// elements from next_slice(), see the shape ChunkedIter in the prelude.
+//
+// This is an optimization, so it has no diagnostics. A method that has the
+// name but not the signature is a method like any other, and the loop calls
+// next(). The method is looked up like next(): on a concrete iterand by its
+// name, on a type parameter in the shape that constrains it.
+func (c *Checker) resolveForInNextSlice(e *hir.ForIn, t *types.Type, elem *types.Type, info *CheckedForIn) {
+	const name = "next_slice"
+	var sig *types.Type
+	var fun *hir.Fun
+	var typeArgs []*types.Type
+	tp, isParam := t.Kind.(types.TypeParamType)
+	if isParam {
+		shapeSig, found := c.resolveShapeFun(tp.Shape, t, name)
+		if !found {
+			return
+		}
+		sig = shapeSig
+	} else {
+		b, found := c.info.FindMember(c.reg, t, name)
+		if !found {
+			return
+		}
+		method, isFun := b.Decl.(*hir.Fun)
+		if !isFun {
+			return
+		}
+		fun, sig = method, b.Type
+		if params := c.info.FunTypeParams[fun]; len(params) > 0 {
+			typeArgs = c.info.BuildMemberTypeArgs(c.reg, fun, t)
+			if typeArgs == nil {
+				return
+			}
+			m := make(map[*types.Type]*types.Type, len(params))
+			for i, p := range params {
+				m[p] = typeArgs[i]
+			}
+			sig = c.reg.Substitute(sig, m)
+		}
+	}
+	ft, isFunType := sig.Kind.(types.FunType)
+	if !isFunType || ft.Unsafe || len(ft.Params) != 1 {
+		return
+	}
+	recv, isRef := ft.Params[0].Kind.(types.RefType)
+	if !isRef || !recv.Mut || recv.Elem != t {
+		return
+	}
+	union, isUnion := ft.Return.Kind.(types.UnionType)
+	if !isUnion || len(union.TypeArgs) == 0 || !slices.Contains(union.Variants, union.TypeArgs[0]) {
+		return
+	}
+	if slice, isSlice := union.TypeArgs[0].Kind.(types.SliceType); !isSlice || slice.Elem != elem {
+		return
+	}
+	info.BySlice = true
+	if isParam {
+		c.shapeUses = append(c.shapeUses, ShapeUse{Self: t, Sig: sig, Name: name, In: c.funDecl})
+		return
+	}
+	info.NextSlice = fun
+	info.NextSliceTypeArgs = typeArgs
+	if len(typeArgs) > 0 {
+		c.genericUses = append(c.genericUses, GenericUse{Fun: fun, Args: typeArgs, At: e.Iter, In: c.funDecl})
+	}
+	c.demandPreludeBody(fun)
 }
 
 // constness is whether an expression means the same thing at every place it is

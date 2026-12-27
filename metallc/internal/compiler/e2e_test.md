@@ -3635,6 +3635,63 @@ grid
 3
 ```
 
+**for-in over an iterator with next_slice(): index, empty slice, break/continue, type parameter**
+
+`Pieces` hands out `[1, 2, 3]`, an empty slice and `[4, 5]`. The loops must treat
+this like the five elements in a row, although each slice gets an inner loop of
+its own. `next()` panics, so this also proves that no loop calls it.
+
+```metall
+struct Pieces { step Int }
+
+pub fun Pieces.next(p &mut Pieces) ?Int { panic("next() must not run") }
+
+pub fun Pieces.next_slice(p &mut Pieces) ?[]Int {
+    p.step += 1
+    when p.step {
+    case 1: [1, 2, 3][..]
+    case 2: [1][0..0]
+    case 3: [4, 5][..]
+    else: None()
+    }
+}
+
+fun sum<I ChunkedIter<Int>>(it I) Int {
+    mut result = 0
+    for x in it {
+        result += x
+    }
+    result
+}
+
+fun main() void {
+    for x, i in Pieces(0) {
+        if x == 2 {
+            continue
+        }
+        if x == 5 {
+            break
+        }
+        DebugIntern.print_int(i * 10 + x)
+    }
+    for x in Pieces(0) {
+        if x == 2 {
+            break
+        }
+        DebugIntern.print_int(x)
+    }
+    DebugIntern.print_int(sum(Pieces(0)))
+}
+```
+
+```output
+1
+23
+34
+1
+15
+```
+
 **for-in over iterators: concrete, index, type parameter, break/continue**
 
 ```metall

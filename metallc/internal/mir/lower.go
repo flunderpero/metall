@@ -2173,18 +2173,38 @@ func (lw *mirLowerer) lowerForIn(e *hir.ForIn) Expr { //nolint:funlen // one lin
 //	    else: break
 //	    }
 //	}
+//
+// An iterator with a next_slice() gets two loops, so that LLVM can vectorize
+// the inner one. The body sits in the inner loop, so a `continue` needs no
+// care, and a `break` is told apart by the position it leaves behind:
+//
+//	for {
+//	    __opt = next_slice(&mut __it)
+//	    switch __opt {
+//	    case []T:
+//	        pos = -1
+//	        for {
+//	            pos = pos + 1
+//	            if pos < slice.len { i = i + 1, x = slice[pos], <body> } else { break }
+//	        }
+//	        if pos < slice.len { break }
+//	    else: break
+//	    }
+//	}
 func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 	e *hir.ForIn, cf *check.CheckedForIn, iterT *types.Type,
 ) Expr {
-	next := cf.Next
-	typeArgs := cf.NextTypeArgs
+	next, typeArgs, name := cf.Next, cf.NextTypeArgs, "next"
+	if cf.BySlice {
+		next, typeArgs, name = cf.NextSlice, cf.NextSliceTypeArgs, "next_slice"
+	}
 	if next == nil {
 		// The iterand was a type parameter: its next() dispatches through
 		// the shape constraint, so the concrete method resolves here, per
 		// instance, from the same member table the checker used.
-		b, ok := lw.info.FindMember(lw.reg, iterT, "next")
+		b, ok := lw.info.FindMember(lw.reg, iterT, name)
 		if !ok {
-			panic(base.Errorf("no next() on %s (checker/lowering out of sync)", iterT))
+			panic(base.Errorf("no %s() on %s (checker/lowering out of sync)", name, iterT))
 		}
 		next = base.Cast[*hir.Fun](b.Decl)
 		typeArgs = lw.info.BuildMemberTypeArgs(lw.reg, next, iterT)
@@ -2227,18 +2247,22 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 	// method: under a bare shape constraint (`fun count<I Iter>`) nothing
 	// binds the shape's own element param, and an instance can leave fewer
 	// variants than the declaration wrote, when two of them become one type.
-	elemT := base.Cast[types.UnionType](sig.Return.Kind).TypeArgs[0]
-	tag := lw.resolveTag(sig.Return, elemT)
+	yieldT := base.Cast[types.UnionType](sig.Return.Kind).TypeArgs[0]
+	tag := lw.resolveTag(sig.Return, yieldT)
+	elemT := yieldT
+	if cf.BySlice {
+		elemT = base.Cast[types.SliceType](yieldT.Kind).Elem
+	}
 	elemLocal := lw.declareLocal(cf.Elem.Name, elemT, origin)
 	lw.localOf[cf.Elem.Decl] = elemLocal
-	var loopExprs []Expr
+	var incr []Expr
 	if idxLocal != nil {
 		idxPlace := func() *LocalPlace { return &LocalPlace{newNode(intT, origin), idxLocal} }
 		stores = append(stores, &Store{
 			node: newNode(void, origin), Place: idxPlace(), Value: &IntConst{newNode(intT, origin), big.NewInt(-1)},
 		})
 		one := &IntConst{newNode(intT, origin), big.NewInt(1)}
-		loopExprs = append(loopExprs, &Store{
+		incr = append(incr, &Store{
 			node: newNode(void, origin), Place: idxPlace(),
 			Value: &Binary{newNode(intT, origin), BinOpAdd, &Load{newNode(intT, origin), idxPlace()}, one},
 		})
@@ -2251,11 +2275,11 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 	}
 	optLocal := lw.declareTemp(sig.Return, origin)
 	optPlace := &LocalPlace{newNode(sig.Return, origin), optLocal}
-	loopExprs = append(loopExprs, &Store{
+	advance := &Store{
 		node:  newNode(void, origin),
 		Place: optPlace,
 		Value: &Call{node: newNode(sig.Return, origin), Fun: target, Args: []Expr{recv}},
-	})
+	}
 	lw.loopBases = append(lw.loopBases, len(lw.deferScopes))
 	body := lw.lowerBlock(e.Body)
 	lw.loopBases = lw.loopBases[:len(lw.loopBases)-1]
@@ -2265,19 +2289,59 @@ func (lw *mirLowerer) lowerForInIter( //nolint:funlen // one linear rewrite
 		idxLocal.DeclaredIn = body
 	}
 	never := lw.reg.Never
+	breakBlock := func() *Block {
+		return &Block{node: newNode(never, origin), Exprs: []Expr{&Break{newNode(never, origin)}}, Scope: false}
+	}
+	// What the switch binds and runs: the element and the body, or one slice of
+	// elements and the loop over it.
+	bound := elemLocal
+	loopExprs := slices.Concat(incr, []Expr{advance})
+	if cf.BySlice {
+		bound = lw.declareTemp(yieldT, origin)
+		posLocal := lw.declareTemp(intT, origin)
+		posPlace := func() *LocalPlace { return &LocalPlace{newNode(intT, origin), posLocal} }
+		loadPos := func() Expr { return &Load{newNode(intT, origin), posPlace()} }
+		slicePlace := &LocalPlace{newNode(yieldT, origin), bound}
+		inSlice := func() Expr {
+			length := &Len{node: newNode(intT, origin), Value: &Load{newNode(yieldT, origin), slicePlace}}
+			return &Binary{newNode(lw.reg.Bool, origin), BinOpLt, loadPos(), length}
+		}
+		bind := &Store{
+			node: newNode(void, origin), Place: &LocalPlace{newNode(elemT, origin), elemLocal},
+			Value: &Load{newNode(elemT, origin), &IndexPlace{
+				node: newNode(elemT, origin), Base: slicePlace, Index: loadPos(), Unchecked: true,
+			}},
+		}
+		body.Exprs = slices.Concat(incr, []Expr{bind}, body.Exprs)
+		one := &IntConst{newNode(intT, origin), big.NewInt(1)}
+		step := &Store{
+			node: newNode(void, origin), Place: posPlace(),
+			Value: &Binary{newNode(intT, origin), BinOpAdd, loadPos(), one},
+		}
+		walk := &If{node: newNode(void, origin), Cond: inSlice(), Then: body, Else: breakBlock()}
+		start := &Store{
+			node: newNode(void, origin), Place: posPlace(), Value: &IntConst{newNode(intT, origin), big.NewInt(-1)},
+		}
+		inner := &Loop{
+			newNode(void, origin),
+			&Block{node: newNode(void, origin), Exprs: []Expr{step, walk}, Scope: false},
+		}
+		empty := &Block{node: newNode(void, origin), Exprs: nil, Scope: false}
+		// A `break` in the body leaves the inner loop before the end of the slice.
+		leave := &If{node: newNode(void, origin), Cond: inSlice(), Then: breakBlock(), Else: empty}
+		body = &Block{node: newNode(void, origin), Exprs: []Expr{start, inner, leave}, Scope: false}
+		loopExprs = []Expr{advance}
+	}
 	loopExprs = append(loopExprs, &Switch{
 		node:    newNode(void, origin),
 		Subject: &Load{newNode(sig.Return, origin), optPlace},
 		Cases: []*SwitchCase{{
 			Tags: []int{tag},
 			Candidates: []*SwitchCandidate{
-				{Binding: elemLocal, BindRef: false, BindSubject: false, Guard: nil, Body: body},
+				{Binding: bound, BindRef: false, BindSubject: false, Guard: nil, Body: body},
 			},
 		}},
-		Else: &SwitchElse{
-			Binding: nil, BindRef: false, BindSubject: false,
-			Body: &Block{node: newNode(never, origin), Exprs: []Expr{&Break{newNode(never, origin)}}, Scope: false},
-		},
+		Else: &SwitchElse{Binding: nil, BindRef: false, BindSubject: false, Body: breakBlock()},
 	})
 	loop := &Loop{newNode(void, origin), &Block{node: newNode(void, origin), Exprs: loopExprs, Scope: false}}
 	return wrapStores(stores, loop)
