@@ -2330,18 +2330,19 @@ func (g *graph) meet(site mir.Expr, callee *graph, args []Reach, envs []*Regions
 // next one stops there.
 func (g *graph) leadsToFun(from *Regions) bool {
 	seen := g.none()
-	todo := slices.Collect(from.each())
+	seen.add(from)
+	todo := slices.Collect(from.without(g.noFun))
 	for len(todo) > 0 {
 		r := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		if g.noFun.has(r) || !seen.put(r, nil) {
-			continue
-		}
 		if r.fun != nil {
 			return true
 		}
 		for x := range r.reach.without(seen) {
-			todo = append(todo, x)
+			seen.put(x, nil)
+			if !g.noFun.has(x) {
+				todo = append(todo, x)
+			}
 		}
 	}
 	g.noFun.add(seen)
