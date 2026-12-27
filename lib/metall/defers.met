@@ -1,0 +1,298 @@
+--- Make core without `defer`, in which every arena is destroyed.
+
+    Every exit of a block gets a copy of the deferred bodies of the block, with the last one first. Behind them
+    the arenas of the block end, also with the last one first. So a deferred body can read what is in any of
+    them. An exit is the end of the block, a `break`, a `continue` or a `return`. A `break` can leave several
+    blocks, and a `return` leaves all of them. Then the inner ones come first.
+
+    This is a block with an arena, one deferred body and two exits:
+
+        {
+            let @a = Arena()
+            defer { p(1) }
+            let x = @a.new(5)
+            if c {
+                return 7
+            }
+            x.*
+        }
+
+    It becomes this:
+
+        {
+            let @a = Arena()
+            let x = @a.new(5)
+            if c {
+                let result Int = 7
+                { p(1) }
+                destroy @a
+                return result
+            }
+            let result Int = x.*
+            { p(1) }
+            destroy @a
+            result
+        }
+
+    A value that leaves goes into a local first, because a deferred body can change what it was read from, and
+    it can come from the arena. ---
+use std.list.List
+use std.map.Map
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Return the program with every deferred body and the end of every arena at the exits of its block.
+
+    A function that has neither stays the same. ---
+pub fun defers(program &cor.Program, @a Arena) &cor.Program {
+    let @local = Arena()
+    let funs = List<&cor.Fun>.new(64, @local)
+    for f in program.funs {
+        let new = match f.body {
+            case cor.Code c if has_closers(c.body): with_exits(program.types, f, c.body, @a)
+            case cor.Code or cor.Runtime or cor.Extern: f
+        }
+        funs.push(new)
+    }
+    let statics = program.statics
+    @a.new(cor.Program(program.types, statics, funs.to_slice(@a), program.entry, program.panic_, program.arena_funs))
+}
+
+--- Report whether something in the expression has a `Closer`. ---
+fun has_closers(e &cor.Expr) Bool {
+    match e.kind {
+        case cor.Defer or cor.NewArena: true
+        else: e.any_child(has_closers)
+    }
+}
+
+--- What has to run when control leaves a block. It is a deferred body, or the new local of an arena that ends. ---
+union Closer = &cor.Expr | typ.LocalId
+
+--- The function that is written. Its locals, loops and expressions are numbered anew. ---
+struct Writer {
+    types typ.Types
+    old_locals []cor.Local
+    locals &mut List<cor.Local>
+    --- The new local for the index of an old one. A copy of a deferred body replaces the ones of the last copy. ---
+    new_locals &mut Map<Int, typ.LocalId>
+    --- The new loop for the index of an old one, in the same way. ---
+    new_loops &mut Map<Int, OpenLoop>
+    --- What runs if control returns now. The last one runs first.
+
+        The ones of an inner block are behind the ones of an outer block. In each block the arenas come first. ---
+    closers &mut List<Closer>
+    next_loop Int
+    next_expr Int
+    @a Arena
+}
+
+struct OpenLoop {
+    id cor.LoopId
+    --- How many of the `closers` belong to the blocks around the loop. ---
+    closers_outside Int
+}
+
+fun with_exits(types typ.Types, f &cor.Fun, body &cor.Expr, @a Arena) &cor.Fun {
+    let @local = Arena()
+    let locals = List<cor.Local>.new(16, @local)
+    let new_locals = Map<Int, typ.LocalId>.new(16, @local)
+    let new_loops = Map<Int, OpenLoop>.new(8, @local)
+    let closers = List<Closer>.new(8, @local)
+    for l in f.locals[..f.param_count] {
+        locals.push(l)
+        new_locals.set(l.id.index, l.id)
+    }
+    mut w = Writer(types, f.locals, locals, new_locals, new_loops, closers, 0, 0, @a)
+    let new_body = w.copy(body)
+    let code = cor.Code(new_body)
+    let all_locals = locals.to_slice(@a)
+    @a.new(cor.Fun(
+        f.id, f.origin, f.name, all_locals, f.param_count, f.result, f.marks, f.takes_captures, code, f.export_,
+        f.params, f.requirements,
+    ))
+}
+
+fun Writer.new_expr(
+    w &mut Writer, origin src.Origin, type_ &typ.Type, kind cor.ExprKind, blame ?&typ.Blame,
+) &cor.Expr {
+    let id = w.next_expr
+    w.next_expr += 1
+    w.@a.new(cor.Expr(id, origin, type_, kind, blame))
+}
+
+--- Return a copy of an expression in which every `Closer` stands at the exits of its block. ---
+pub fun Writer.copy(w &mut Writer, e &cor.Expr) &cor.Expr {
+    let kind cor.ExprKind = match e.kind {
+        case cor.Block b: cor.Block(w.block(e, b))
+        case cor.Break or cor.Continue or cor.Return:
+            let @local = Arena()
+            let exprs = List<&cor.Expr>.new(8, @local)
+            w.exit(e, exprs)
+            if exprs.len == 1 {
+                return exprs.get(0)
+            }
+            cor.Steps(exprs.to_slice(w.@a))
+        case cor.Let l:
+            let value = w.copy(l.value)
+            cor.Let(w.declare(l.local), value)
+        case cor.LocalRef l:
+            cor.LocalRef(try w.new_locals.get(l.local.index) else { panic("a local is used in front of its `let`") })
+        case cor.Match m:
+            let subject = w.copy(m.subject)
+            let cases = m.cases.copy(w.@a)
+            for c, i in m.cases {
+                let binding ?cor.Binding = match c.binding {
+                    case cor.Binding b: cor.Binding(w.declare(b.local), b.variant, b.is_subset)
+                    case None: None()
+                }
+                let guard ?&cor.Expr = match c.guard {
+                    case &cor.Expr g: w.copy(g)
+                    case None: None()
+                }
+                cases[i] = cor.Case(c.patterns, binding, guard, w.copy(c.body))
+            }
+            cor.Match(subject, cases)
+        case cor.Loop l:
+            let id = cor.LoopId(w.next_loop)
+            w.next_loop += 1
+            w.new_loops.set(l.id.index, OpenLoop(id, w.closers.len))
+            cor.Loop(id, w.copy(l.body))
+        case cor.Defer: panic("a `defer` does not stand in a block")
+        case cor.DestroyArena: panic("an arena is destroyed already")
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.FunName or cor.StaticRef or cor.FieldRef or cor.Index or cor.Len or cor.Deref or cor.Borrow or
+            cor.Struct or cor.Array or cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or
+            cor.Cast or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.NullPtr or cor.SizeOf or
+            cor.AlignOf or cor.Asm or cor.Wrap or cor.Negate or cor.Binary or cor.Call or cor.FunValue or
+            cor.CallValue or cor.Steps or cor.Assign or cor.Discard or cor.If or cor.NewArena or cor.SubArena or
+            cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.ParamValue:
+            e.kind.copy(w, w.@a)
+    }
+    w.new_expr(e.origin, e.type_, kind, e.blame)
+}
+
+--- Return the new expressions of the block `e`. ---
+fun Writer.block(w &mut Writer, e &cor.Expr, b cor.Block) []&cor.Expr {
+    let closers_outside = w.closers.len
+    let @local = Arena()
+    let exprs = List<&cor.Expr>.new(16, @local)
+    for child in b.exprs {
+        match child.kind {
+            case cor.Defer d: w.closers.push(d.body)
+            case cor.Break or cor.Continue or cor.Return: w.exit(child, exprs)
+            case cor.Let l:
+                exprs.push(w.copy(child))
+                match l.value.kind {
+                    case cor.NewArena: w.open_arena(l.local, closers_outside)
+                    else: {}
+                }
+            else: exprs.push(w.copy(child))
+        }
+    }
+    when {
+        case w.closers.len == closers_outside or e.type_.is_never(): {}
+        case e.type_.has_result():
+            let value = try exprs.pop() else { panic("a block with a value is empty") }
+            match w.keep(value, closers_outside, exprs) {
+                case &cor.Expr result: exprs.push(result)
+                case None: {}
+            }
+        else: _ = w.close(closers_outside, exprs)
+    }
+    w.closers.len = closers_outside
+    exprs.to_slice(w.@a)
+}
+
+--- Add the end of an arena to the closers of its block, which start at the index `from`.
+
+    It goes in front of the deferred bodies, because they run while the arena still exists. ---
+fun Writer.open_arena(w &mut Writer, old typ.LocalId, from Int) void {
+    let arena = try w.new_locals.get(old.index) else { panic("the `let` of an arena is copied first") }
+    w.closers.push(arena)
+    mut i = w.closers.len - 1
+    for i > from {
+        _ = try w.closers.get(i - 1) is &cor.Expr else { break }
+        w.closers.swap(i - 1, i)
+        i -= 1
+    }
+}
+
+--- Add a `break`, a `continue` or a `return` behind the closers of the blocks that it leaves. ---
+fun Writer.exit(w &mut Writer, e &cor.Expr, exprs &mut List<&cor.Expr>) void {
+    match e.kind {
+        case cor.Break b:
+            let loop_ = w.open_loop(b.loop_)
+            if w.close(loop_.closers_outside, exprs) {
+                exprs.push(w.new_expr(e.origin, e.type_, cor.Break(loop_.id), None()))
+            }
+        case cor.Continue c:
+            let loop_ = w.open_loop(c.loop_)
+            if w.close(loop_.closers_outside, exprs) {
+                exprs.push(w.new_expr(e.origin, e.type_, cor.Continue(loop_.id), None()))
+            }
+        case cor.Return r:
+            let value = w.copy(r.value)
+            if value.type_.is_never() {
+                exprs.push(value)
+                return void
+            }
+            let result = if w.closers.len == 0 {
+                value
+            } else {
+                try w.keep(value, 0, exprs) else { return void }
+            }
+            exprs.push(w.new_expr(e.origin, e.type_, cor.Return(result), None()))
+        else: panic("this is no exit")
+    }
+}
+
+--- Add the code of each closer behind the first `outside` ones, and report whether control gets to the end.
+
+    If a deferred body never ends, nothing can run after it. So it is the last one. ---
+fun Writer.close(w &mut Writer, outside Int, exprs &mut List<&cor.Expr>) Bool {
+    for i in 1..=w.closers.len - outside {
+        match w.closers.get(w.closers.len - i) {
+            case &cor.Expr body:
+                let copy = w.copy(body)
+                exprs.push(copy)
+                if copy.type_.is_never() {
+                    return false
+                }
+            case typ.LocalId arena:
+                let made = src.Made("the end of the arena", "control leaves its block")
+                let origin = src.Origin(w.locals.get(arena.index).origin.span, made)
+                exprs.push(w.new_expr(origin, w.types.void(), cor.DestroyArena(arena), None()))
+        }
+    }
+    true
+}
+
+--- Store a value in a new local, do the same as `close`, and return the expression that reads the local.
+
+    It is `None` if control does not get behind the deferred bodies. ---
+fun Writer.keep(w &mut Writer, value &cor.Expr, outside Int, exprs &mut List<&cor.Expr>) ?&cor.Expr {
+    let origin = src.Origin(value.origin.span, src.Made("the value that leaves", "a `defer` runs or an arena ends before it is used"))
+    let id = typ.LocalId(w.locals.len)
+    w.locals.push(cor.Local(id, origin, "result", value.type_, false))
+    exprs.push(w.new_expr(origin, w.types.void(), cor.Let(id, value), None()))
+    if not w.close(outside, exprs) {
+        return None()
+    }
+    w.new_expr(origin, value.type_, cor.LocalRef(id), value.blame)
+}
+
+--- Add a local of the old function to the new one. ---
+fun Writer.declare(w &mut Writer, old typ.LocalId) typ.LocalId {
+    let local = w.old_locals[old.index]
+    let id = typ.LocalId(w.locals.len)
+    w.locals.push(cor.Local(id, local.origin, local.name, local.type_, local.is_mut))
+    w.new_locals.set(old.index, id)
+    id
+}
+
+--- Return the new loop for one around the current expression. ---
+fun Writer.open_loop(w &Writer, old cor.LoopId) OpenLoop {
+    try w.new_loops.get(old.index) else { panic("a `break` or a `continue` without its loop") }
+}

@@ -1,0 +1,102 @@
+use std.test
+use tgt = metall.target
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("target", @local)
+    suite.test("An opt level is read by its name, and any other text is none", fun() {
+        try test.ok(tgt.OptLevel.from_str("none").or_default(tgt.OptLevel.fast) == tgt.OptLevel.none)
+        try test.ok(tgt.OptLevel.from_str("safe").or_default(tgt.OptLevel.fast) == tgt.OptLevel.safe)
+        try test.ok(tgt.OptLevel.from_str("fast").or_default(tgt.OptLevel.none) == tgt.OptLevel.fast)
+        try test.ok(tgt.OptLevel.from_str("Fast").is_none())
+        try test.ok(tgt.OptLevel.from_str("").is_none())
+    })
+    suite.test("The triple of wasm and linux starts with the name of the architecture", fun() {
+        let @a = Arena()
+        try test.eq("wasm32-unknown-unknown", try tgt.build_triple(tgt.OS.wasm, tgt.Arch.wasm32, "", @a))
+        try test.eq("wasm64-unknown-unknown", try tgt.build_triple(tgt.OS.wasm, tgt.Arch.wasm64, "", @a))
+        try test.eq("aarch64-unknown-linux-gnu", try tgt.build_triple(tgt.OS.linux, tgt.Arch.aarch64, "", @a))
+        try test.eq("x86_64-unknown-linux-gnu", try tgt.build_triple(tgt.OS.linux, tgt.Arch.x86_64, "", @a))
+    })
+    suite.test("The triple of macOS ends with the version, or with 11.0.0 without one", fun() {
+        let @a = Arena()
+        try test.eq("arm64-apple-macosx11.0.0", try tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "", @a))
+        try test.eq("x86_64-apple-macosx11.0.0", try tgt.build_triple(tgt.OS.darwin, tgt.Arch.x86_64, "", @a))
+        try test.eq("arm64-apple-macosx14.2", try tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "14.2", @a))
+        try test.eq("x86_64-apple-macosx10.15", try tgt.build_triple(tgt.OS.darwin, tgt.Arch.x86_64, "10.15", @a))
+    })
+    suite.test("A macOS before 11 is raised to 11.0.0 on ARM", fun() {
+        let @a = Arena()
+        try test.eq("arm64-apple-macosx11.0.0", try tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "10.15", @a))
+        try test.eq("arm64-apple-macosx11", try tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "11", @a))
+    })
+    suite.test("A macOS version that is no row of numbers is an error", fun() {
+        let @a = Arena()
+        try test.err(
+            tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "sonoma", @a),
+            tgt.TargetErr.invalid_macos_version,
+        )
+        try test.err(tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "14.x", @a), tgt.TargetErr.invalid_macos_version)
+        try test.err(tgt.build_triple(tgt.OS.darwin, tgt.Arch.aarch64, "14.", @a), tgt.TargetErr.invalid_macos_version)
+    })
+    suite.test("The default CPU depends on the architecture, and wasm has none", fun() {
+        try test.eq("apple-m1", tgt.default_cpu(tgt.OS.darwin, tgt.Arch.aarch64))
+        try test.eq("neoverse-n1", tgt.default_cpu(tgt.OS.linux, tgt.Arch.aarch64))
+        try test.eq("x86-64-v3", tgt.default_cpu(tgt.OS.darwin, tgt.Arch.x86_64))
+        try test.eq("x86-64-v3", tgt.default_cpu(tgt.OS.linux, tgt.Arch.x86_64))
+        try test.eq("", tgt.default_cpu(tgt.OS.wasm, tgt.Arch.wasm32))
+        try test.eq("", tgt.default_cpu(tgt.OS.wasm, tgt.Arch.wasm64))
+    })
+    suite.test("The names of `#if` are true for the target of the compile", fun() {
+        let @a = Arena()
+        let env = tgt.Env.new(&tgt.Target(tgt.OS.darwin, tgt.Arch.aarch64, "", "", ""), [], false, @a)
+        try test.eq.<?Bool>(true, env.get("os", "darwin"))
+        try test.eq.<?Bool>(false, env.get("os", "linux"))
+        try test.eq.<?Bool>(false, env.get("os", "windows"))
+        try test.eq.<?Bool>(false, env.get("os", "wasm"))
+        try test.eq.<?Bool>(true, env.get("arch", "aarch64"))
+        try test.eq.<?Bool>(false, env.get("arch", "x86_64"))
+        try test.eq.<?Bool>(false, env.get("arch", "wasm32"))
+        try test.eq.<?Bool>(false, env.get("arch", "wasm64"))
+        try test.eq.<?Bool>(true, env.get("endian", "little"))
+        try test.eq.<?Bool>(false, env.get("endian", "big"))
+        try test.eq.<?Bool>(false, env.get("flags", "errtrace"))
+    })
+    suite.test("The names of `#if` follow another target and error tracing", fun() {
+        let @a = Arena()
+        let wasm = tgt.Env.new(&tgt.Target(tgt.OS.wasm, tgt.Arch.wasm32, "", "", ""), [], true, @a)
+        try test.eq.<?Bool>(true, wasm.get("os", "wasm"))
+        try test.eq.<?Bool>(false, wasm.get("os", "darwin"))
+        try test.eq.<?Bool>(true, wasm.get("arch", "wasm32"))
+        try test.eq.<?Bool>(false, wasm.get("arch", "wasm64"))
+        try test.eq.<?Bool>(true, wasm.get("flags", "errtrace"))
+        let linux = tgt.Env.new(&tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", ""), [], false, @a)
+        try test.eq.<?Bool>(true, linux.get("os", "linux"))
+        try test.eq.<?Bool>(true, linux.get("arch", "x86_64"))
+    })
+    suite.test("A tag is true if it is set, and false otherwise", fun() {
+        let @a = Arena()
+        let env = tgt.Env.new(&tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", ""), ["slow", "gui"][..], false, @a)
+        try test.eq.<?Bool>(true, env.get("tag", "slow"))
+        try test.eq.<?Bool>(true, env.get("tag", "gui"))
+        try test.eq.<?Bool>(false, env.get("tag", "fast"))
+    })
+    suite.test("A name or a group that `#if` does not know is none", fun() {
+        let @a = Arena()
+        let env = tgt.Env.new(&tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", ""), [], false, @a)
+        try test.ok(env.get("os", "plan9").is_none())
+        try test.ok(env.get("cpu", "x86_64").is_none())
+    })
+    suite.test("The names of `#if` stay in the order they are made", fun() {
+        let @a = Arena()
+        let env = tgt.Env.new(&tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", ""), ["b", "a"][..], false, @a)
+        try test.eq(13, env.names.len)
+        try test.eq("darwin", env.names[0].name)
+        try test.eq("aarch64", env.names[4].name)
+        try test.eq("little", env.names[8].name)
+        try test.eq("errtrace", env.names[10].name)
+        try test.eq("b", env.names[11].name)
+        try test.eq("a", env.names[12].name)
+    })
+    _ = suite.run()
+}

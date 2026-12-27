@@ -1,0 +1,716 @@
+--- The harness for the test suites that are written in Markdown.
+
+    A suite is read by a line scanner and not as CommonMark. A line that starts with `#` opens a
+    section, a line in `**` names the next case, and a `metall` fence is the input of a case. All
+    other fences below it are the blocks of the case, which say what is expected.
+
+    What a case is run with is up to the runner of the suite. The runner says what happened, and
+    this module compares, counts and prints. ---
+use std.fs
+use std.fs.Path
+use std.io
+use std.list.List
+use metall.driver
+
+let own_suffix = ":self-host"
+
+--- These are the characters that Go removes when it trims a text. ---
+let go_spaces = [
+    ' ', '\t', '\n', '\r', '\x0B', '\x0C', '\x85', '\xA0', '\u{1680}', '\u{2000}', '\u{2001}',
+    '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}',
+    '\u{200A}', '\u{2028}', '\u{2029}', '\u{202F}', '\u{205F}', '\u{3000}',
+][..]
+
+--- A named text that belongs to a case, for example the expected `output`. ---
+pub struct Block {
+    --- The text behind the backticks, without `:self-host`. ---
+    pub name Str
+    pub text Str
+    --- The line of the opening fence, or 0 if the text comes from a runner. ---
+    pub line Int
+    --- Whether the block was written for the compiler in Metall alone. ---
+    pub own Bool
+}
+
+--- Return whether the block is given to the runner and not expected from it. ---
+pub fun Block.is_input(b Block) Bool {
+    when {
+        case b.name.starts_with("module."): true
+        case b.name.eq("c") or b.name.eq("ts"): true
+        else: false
+    }
+}
+
+pub struct Case {
+    --- The number of the case in its section and the name in `**`, if there is one. ---
+    pub name Str
+    --- The titles of the sections around the case, joined with `/`. ---
+    pub section Str
+    pub full_name Str
+    pub tags []Str
+    pub input Str
+    --- The line of the `metall` fence. ---
+    pub line Int
+    pub blocks []Block
+    --- Whether the case is marked, so that the cases without a mark do not run. ---
+    pub only Bool
+}
+
+--- Return whether the case only carries modules for the others.
+
+    Such a case has no program and expects nothing. ---
+pub fun Case.is_setup(c &Case) Bool {
+    if not c.input.is_empty() {
+        return false
+    }
+    for b in c.blocks {
+        if not b.is_input() {
+            return false
+        }
+    }
+    true
+}
+
+pub fun Case.has_tag(c &Case, tag Str) Bool {
+    for t in c.tags {
+        if t.eq(tag) {
+            return true
+        }
+    }
+    false
+}
+
+pub fun Case.block(c &Case, name Str) ?Block {
+    for b in c.blocks {
+        if b.name.eq(name) {
+            return b
+        }
+    }
+    None()
+}
+
+--- Return the text of the error that the case expects, or `None` if the program must be accepted.
+
+    An `error` block that was not written for the compiler in Metall can hold several errors. Only
+    the first one is expected, because the compiler in Metall stops there. ---
+pub fun Case.wanted_error(c &Case) ?Str {
+    let block = try c.block("error") else { return None() }
+    let text = if block.own { block.text } else { first_diagnostic(block.text) }
+    let trimmed = text.trim(go_spaces)
+    if trimmed.is_empty() {
+        return None()
+    }
+    trimmed
+}
+
+--- Return the error that the case expects, or else the first other text that it expects.
+
+    The result is empty if the program must only be accepted. ---
+pub fun Case.wanted_text(c &Case) Str {
+    match c.wanted_error() {
+        case Str error: return error
+        case None: {}
+    }
+    for b in c.blocks {
+        if not b.is_input() and not b.name.eq("error") {
+            return b.text
+        }
+    }
+    ""
+}
+
+--- Return the cases of a suite in the order of the file. ---
+pub fun parse(content Str, @a Arena) []Case {
+    let @local = Arena()
+    let line_list = List<Str>.new(1024, @local)
+    for line in content.lsplit("\n") {
+        line_list.push(line)
+    }
+    let lines = line_list.to_slice(@local)
+    let cases = List<Case>.new(256, @local)
+    let sections = List<Str>.new(8, @local)
+    mut section_only = false
+    mut section_num = 0
+    mut pending_name = ""
+    mut i = 0
+    for i < lines.len {
+        let trimmed = lines[i].trim(go_spaces)
+        if trimmed.starts_with("#") {
+            let without_level = trimmed.ltrim(['#'][..])
+            let level = trimmed.bytes_len() - without_level.bytes_len()
+            let title = without_level.trim(go_spaces)
+            section_only = title.starts_with("!only ")
+            if level - 1 < sections.len {
+                sections.len = level - 1
+            }
+            sections.push(if section_only { title.substr(6) } else { title })
+            section_num = 0
+            pending_name = ""
+            i += 1
+            continue
+        }
+        if is_bold(trimmed) {
+            pending_name = trimmed.substr(2)
+            pending_name = unsafe pending_name.as_bytes()[..pending_name.bytes_len() - 2].as_str()
+            i += 1
+            continue
+        }
+        if not trimmed.starts_with("```metall") {
+            i += 1
+            continue
+        }
+        section_num += 1
+        mut only = section_only
+        let tags = List<Str>.new(4, @local)
+        for word, word_index in words(trimmed, @local) {
+            when {
+                case word_index == 0: {}
+                case word.eq("!only"): only = true
+                else: tags.push(word)
+            }
+        }
+        let case_line = i + 1
+        let input_end = find_fence_end(lines, i + 1)
+        let input = join(lines[i + 1..input_end], "\n", @a)
+        i = input_end + 1
+        let blocks = List<Block>.new(4, @local)
+        for i < lines.len {
+            let next = lines[i].trim(go_spaces)
+            if next.starts_with("#") or is_bold(next) or next.starts_with("```metall") {
+                break
+            }
+            if not next.starts_with("```") or next.eq("```") {
+                i += 1
+                continue
+            }
+            let fence = next.substr(3).trim(go_spaces)
+            let own = fence.ends_with(own_suffix)
+            let name = if own {
+                unsafe fence.as_bytes()[..fence.bytes_len() - own_suffix.bytes_len()].as_str()
+            } else {
+                fence
+            }
+            let end = find_fence_end(lines, i + 1)
+            let text = join(lines[i + 1..end], "\n", @a)
+            blocks.push(Block(name.copy(@a), text, i + 1, own))
+            i = end + 1
+        }
+        let section = join(sections.to_slice(@local), "/", @a)
+        let name = if pending_name.is_empty() {
+            f"{section_num}".build(@a)
+        } else {
+            f"{section_num} {pending_name}".build(@a)
+        }
+        let full_name = if section.is_empty() { name } else { f"{section}/{name}".build(@a) }
+        let copied_tags = @a.slice.<Str>(tags.len, "")
+        for tag, tag_index in tags.iter() {
+            copied_tags[tag_index] = tag.copy(@a)
+        }
+        let case_blocks = effective_blocks(blocks.to_slice(@local), @a)
+        cases.push(Case(name, section, full_name, copied_tags, input, case_line, case_blocks, only))
+        pending_name = ""
+    }
+    cases.to_slice(@a)
+}
+
+fun is_bold(trimmed Str) Bool {
+    trimmed.starts_with("**") and trimmed.ends_with("**") and trimmed.bytes_len() > 4
+}
+
+--- Return the index of the line that closes a fence, or the number of lines if none does. ---
+fun find_fence_end(lines []Str, start Int) Int {
+    mut i = start
+    for i < lines.len and not lines[i].trim(go_spaces).eq("```") {
+        i += 1
+    }
+    i
+}
+
+fun words(line Str, @a Arena) []Str {
+    let @local = Arena()
+    let list = List<Str>.new(4, @local)
+    mut rest = line.trim(go_spaces)
+    for not rest.is_empty() {
+        mut end = rest.bytes_len()
+        for r in rest.iter_index() {
+            if go_spaces.contains([r.rune][..]) {
+                end = r.index
+                break
+            }
+        }
+        let word = unsafe rest.as_bytes()[..end].as_str()
+        list.push(word)
+        rest = rest.substr(end).trim(go_spaces)
+    }
+    list.to_slice(@a)
+}
+
+fun join(parts []Str, separator Str, @a Arena) Str {
+    let sw = StrWriter.new(256, @a)
+    for part, i in parts {
+        if i > 0 {
+            sw.write(separator)
+        }
+        sw.write(part)
+    }
+    sw.as_str()
+}
+
+--- Return the blocks that count for the compiler in Metall.
+
+    A block that was written for it replaces the block of the same name. A case has one outcome,
+    so an own `error`, `output` or `panic` block replaces the other two as well. If two blocks have
+    the same rank, the last one counts. ---
+fun effective_blocks(blocks []Block, @a Arena) []Block {
+    let @local = Arena()
+    let kept = List<Block>.new(4, @local)
+    for b, i in blocks {
+        mut is_replaced = false
+        for other, other_index in blocks {
+            let is_same = b.name.eq(other.name)
+            if is_same and other.own == b.own and other_index > i {
+                is_replaced = true
+            }
+            if other.own and not b.own and (is_same or (is_outcome(b.name) and is_outcome(other.name))) {
+                is_replaced = true
+            }
+        }
+        if not is_replaced {
+            kept.push(b)
+        }
+    }
+    kept.to_slice(@a)
+}
+
+fun is_outcome(name Str) Bool {
+    name.eq("error") or name.eq("output") or name.eq("panic")
+}
+
+--- Return the modules that all cases of a suite can import, named without `module.`.
+
+    If two cases carry the same module, the last one counts. ---
+pub fun modules(cases []Case, @a Arena) []Block {
+    let @local = Arena()
+    let found = List<Block>.new(16, @local)
+    for c in cases {
+        for b in c.blocks {
+            if b.name.starts_with("module.") {
+                found.push(Block(b.name.substr(7), b.text, b.line, b.own))
+            }
+        }
+    }
+    effective_blocks(found.to_slice(@local), @a)
+}
+
+--- Return whether the line starts a diagnostic, like `test.met:3:9: type mismatch`. ---
+pub fun is_diagnostic_start(line Str) Bool {
+    let bytes = line.as_bytes()
+    if bytes.len == 0 or bytes[0] == ' ' {
+        return false
+    }
+    for i in 0..bytes.len {
+        if bytes[i] != ':' {
+            continue
+        }
+        let row_end = skip_digits(bytes, i + 1)
+        if row_end == i + 1 or row_end == bytes.len or bytes[row_end] != ':' {
+            continue
+        }
+        let column_end = skip_digits(bytes, row_end + 1)
+        if column_end > row_end + 1 and bytes[column_end..].starts_with(b": ") {
+            return true
+        }
+    }
+    false
+}
+
+--- Return the index of the first byte from `start` on that is not a digit. ---
+pub fun skip_digits(bytes []U8, start Int) Int {
+    mut i = start
+    for i < bytes.len and bytes[i].is_digit() {
+        i += 1
+    }
+    i
+}
+
+--- Return the text up to the second diagnostic.
+
+    The excerpt, the notes and the trace of a diagnostic are indented, so the next line that starts
+    a diagnostic belongs to the next one. ---
+pub fun first_diagnostic(text Str) Str {
+    mut pos = 0
+    for line, i in text.lsplit("\n") {
+        if i > 0 and is_diagnostic_start(line) {
+            return unsafe text.as_bytes()[..pos].as_str()
+        }
+        pos += line.bytes_len() + 1
+    }
+    text
+}
+
+--- The program was accepted. ---
+pub struct Accepted {
+    --- What the runner produced, under the names of the blocks that expect it. ---
+    pub texts []Block
+}
+
+--- The program was refused as a program that is wrong. ---
+pub struct Refused {
+    --- The stage that refused it, or `None` if the runner cannot know. ---
+    pub stage ?driver.Stage
+    pub text Str
+}
+
+--- The compiler cannot do yet what the program needs. This is never a refusal. ---
+pub struct NotSupported {
+    pub text Str
+}
+
+--- The compiler ended in a way that says nothing about the program. This is never a refusal. ---
+pub struct Crashed {
+    pub text Str
+}
+
+--- The case could not be brought to an end, for example because of a wrong exit code. ---
+pub struct Failed {
+    pub reason Str
+    pub text Str
+}
+
+--- The case does not apply to what the runner was asked to test. ---
+pub struct Skipped {
+    pub reason Str
+}
+
+--- This is what happened when a runner ran a case. ---
+pub union Outcome = Accepted | Refused | NotSupported | Crashed | Failed | Skipped
+
+--- This is how far a case got. Every level includes the ones before it. ---
+pub enum Level U8 =
+    --- The outcome is not the expected one. ---
+    | nothing = 1
+    --- The program is accepted or refused as expected. ---
+    | verdict = 2
+    --- The first line of the text is the expected one. ---
+    | first_line = 3
+    --- The whole text is the expected one, so the case passes. ---
+    | whole = 4
+
+pub struct Judgement {
+    pub level Level
+    pub reason Str
+    pub want Str
+    pub got Str
+    --- The line of the block that does not match, or the line of the case. ---
+    pub line Int
+}
+
+pub fun Judgement.passes(j &Judgement) Bool {
+    j.level == Level.whole
+}
+
+--- Return how far `got` agrees with `want`. Space around the texts does not count. ---
+pub fun compare(want Str, got Str) Level {
+    let trimmed_want = want.trim(go_spaces)
+    let trimmed_got = got.trim(go_spaces)
+    when {
+        case trimmed_want.eq(trimmed_got): Level.whole
+        case first_line(trimmed_want).eq(first_line(trimmed_got)): Level.first_line
+        else: Level.verdict
+    }
+}
+
+fun first_line(text Str) Str {
+    for line in text.lsplit("\n") {
+        return line
+    }
+    text
+}
+
+--- Compare what happened with what the case expects. The outcome must not be `Skipped`. ---
+pub fun judge(c &Case, outcome Outcome, @a Arena) Judgement {
+    let wanted_error = c.wanted_error()
+    let wanted = c.wanted_text()
+    let accepted = match outcome {
+        case Skipped: panic("a skipped case has no judgement")
+        case NotSupported n: return Judgement(Level.nothing, "not supported yet", wanted, n.text, c.line)
+        case Crashed x: return Judgement(Level.nothing, "the compiler crashed", wanted, x.text, c.line)
+        case Failed x: return Judgement(Level.nothing, x.reason, wanted, x.text, c.line)
+        case Refused r:
+            let want = try wanted_error else {
+                return Judgement(Level.nothing, "the program is refused", wanted, r.text, c.line)
+            }
+            let level = compare(want, r.text)
+            let line = match c.block("error") {
+                case None: c.line
+                case Block b: b.line
+            }
+            return Judgement(level, level_reason(level), want, r.text, line)
+        case Accepted x: x
+    }
+    match wanted_error {
+        case None: {}
+        case Str want:
+            let reason = "the program is accepted, but the case expects an error"
+            return Judgement(Level.nothing, reason, want, "", c.line)
+    }
+    mut worst = Judgement(Level.whole, "", "", "", c.line)
+    for b in c.blocks {
+        if b.is_input() or b.name.eq("error") {
+            continue
+        }
+        let judgement = match find_text(accepted.texts, b.name) {
+            case None: Judgement(Level.verdict, f"the runner has nothing to compare with the block `{b.name}`".build(@a), b.text, "", b.line)
+            case Str got:
+                let level = compare(b.text, got)
+                Judgement(level, level_reason(level), b.text, got, b.line)
+        }
+        if judgement.level.tag < worst.level.tag {
+            worst = judgement
+        }
+    }
+    worst
+}
+
+fun find_text(texts []Block, name Str) ?Str {
+    for t in texts {
+        if t.name.eq(name) {
+            return t.text
+        }
+    }
+    None()
+}
+
+fun level_reason(level Level) Str {
+    match level {
+        case Level.nothing: "the outcome is not the expected one"
+        case Level.verdict: "the first line differs"
+        case Level.first_line: "the text differs below the first line"
+        case Level.whole: ""
+    }
+}
+
+--- Write the first line that differs, with the lines around it, as expected and as produced. ---
+pub fun write_difference(want Str, got Str, sw &mut StrWriter) void {
+    let @local = Arena()
+    let want_lines = List<Str>.new(32, @local)
+    for line in want.trim(go_spaces).lsplit("\n") {
+        want_lines.push(line)
+    }
+    let got_lines = List<Str>.new(32, @local)
+    for line in got.trim(go_spaces).lsplit("\n") {
+        got_lines.push(line)
+    }
+    mut at = 0
+    for at < want_lines.len and at < got_lines.len and want_lines.get(at).eq(got_lines.get(at)) {
+        at += 1
+    }
+    write_excerpt("expected", want_lines, at, sw)
+    write_excerpt("got", got_lines, at, sw)
+}
+
+fun write_excerpt(title Str, lines &List<Str>, at Int, sw &mut StrWriter) void {
+    sw.write(f"    {title}:\n")
+    for line, i in lines.iter() {
+        if i < at - 2 or i > at + 3 {
+            continue
+        }
+        let mark = if i == at { ">" } else { " " }
+        sw.write(f"    {mark} {i + 1:width=4} | {line}\n")
+    }
+    if at >= lines.len {
+        sw.write("    >  end | \n")
+    }
+}
+
+pub enum MdTestErr Err =
+    --- The file has no case, so it is the wrong file or the scanner does not understand it. ---
+    | no_cases
+
+--- The stages of the compiler that a suite is about. ---
+pub struct StageRange {
+    pub first driver.Stage
+    pub last driver.Stage
+}
+
+pub struct Suite {
+    pub name Str
+    pub path Str
+    --- `None` for a suite that is about the whole compiler. ---
+    pub stages ?StageRange
+    pub cases []Case
+}
+
+--- Read all cases of the file. ---
+pub fun Suite.load(name Str, path Str, stages ?StageRange, @a Arena) !Suite {
+    let raw = try fs.read_file(Path.from_str(path), @a)
+    let content = try Str.from_utf8_checked(raw, @a)
+    let cases = parse(content, @a)
+    if cases.len == 0 {
+        return MdTestErr.no_cases
+    }
+    Suite(name, path, stages, cases)
+}
+
+--- Return `Failed` for a refusal by a stage that the suite is not about, and any other outcome as it is.
+
+    A program that is refused for the wrong reason would count as a right verdict. An earlier stage
+    is right if its whole text is the expected one, because that proves the reason. ---
+fun Suite.check_stage(s &Suite, c &Case, outcome Outcome, @a Arena) Outcome {
+    let refused = try outcome is Refused else { return outcome }
+    let stages = try s.stages else { return outcome }
+    let stage = try refused.stage else { return outcome }
+    if stage.tag >= stages.first.tag and stage.tag <= stages.last.tag {
+        return outcome
+    }
+    match c.wanted_error() {
+        case Str want if stage.tag < stages.first.tag and compare(want, refused.text) == Level.whole:
+            return outcome
+        else: {}
+    }
+    let range = if stages.first == stages.last {
+        f"`{stages.last.debug_name}`".build(@a)
+    } else {
+        f"`{stages.first.debug_name}` to `{stages.last.debug_name}`".build(@a)
+    }
+    Failed(f"`{stage.debug_name}` refuses the program, but the suite is about {range}".build(@a), refused.text)
+}
+
+--- The numbers of a section, a suite or a whole run. ---
+pub struct Counts {
+    pub name Str
+    --- All cases that expect something, also the skipped ones. ---
+    pub cases Int
+    --- The cases that only carry modules. They are not part of `cases`. ---
+    pub setup Int
+    pub skipped Int
+    pub verdict Int
+    pub first_line Int
+    pub whole Int
+}
+
+pub fun Counts.new(name Str) Counts {
+    Counts(name, 0, 0, 0, 0, 0, 0)
+}
+
+pub fun Counts.add(c &mut Counts, other Counts) void {
+    c.cases += other.cases
+    c.setup += other.setup
+    c.skipped += other.skipped
+    c.verdict += other.verdict
+    c.first_line += other.first_line
+    c.whole += other.whole
+}
+
+pub fun Counts.failed(c &Counts) Int {
+    c.cases - c.skipped - c.whole
+}
+
+--- What to run and what to print about it. ---
+pub struct Options {
+    --- Only the cases that have this text in their full name run. ---
+    pub filter Str
+    --- Print one line for every case that fails. ---
+    pub list_failures Bool
+    --- Print the first difference of every case that fails. ---
+    pub show_differences Bool
+}
+
+pub struct SuiteResult {
+    pub total Counts
+    pub sections []Counts
+}
+
+--- Run the cases of a suite, print what `options` asks for, and return the numbers.
+
+    If a case is marked, only the marked cases run. A case with the tag `!self-host` never runs,
+    because it is about something that only the Go compiler has. ---
+pub fun Suite.run(s &Suite, runner fun(&Case, Arena) Outcome, options Options, @a Arena) SuiteResult {
+    let @local = Arena()
+    let sections = List<Counts>.new(64, @local)
+    mut total = Counts.new(s.name)
+    mut has_only = false
+    for c in s.cases {
+        has_only = has_only or c.only
+    }
+    for c in s.cases {
+        if sections.len == 0 or not sections.get(sections.len - 1).name.eq(c.section) {
+            sections.push(Counts.new(c.section))
+        }
+        let counts = sections.get_ref_mut(sections.len - 1)
+        if c.is_setup() {
+            counts.setup += 1
+            continue
+        }
+        counts.cases += 1
+        let is_wanted = (c.only or not has_only) and c.full_name.contains(options.filter)
+        if not is_wanted or c.has_tag("!self-host") {
+            counts.skipped += 1
+            continue
+        }
+        let @case = Arena()
+        let produced = runner(&c, @case)
+        let outcome = s.check_stage(&c, produced, @case)
+        match outcome {
+            case Skipped:
+                counts.skipped += 1
+                continue
+            else: {}
+        }
+        let judgement = judge(&c, outcome, @case)
+        if judgement.level.tag >= Level.verdict.tag {
+            counts.verdict += 1
+        }
+        if judgement.level.tag >= Level.first_line.tag {
+            counts.first_line += 1
+        }
+        if judgement.passes() {
+            counts.whole += 1
+            continue
+        }
+        if options.list_failures or options.show_differences {
+            io.println(f"{s.path}:{judgement.line}: {c.full_name}: {judgement.reason}")
+        }
+        if options.show_differences {
+            let sw = StrWriter.new(1024, @case)
+            write_difference(judgement.want, judgement.got, sw)
+            io.print(sw.as_str())
+        }
+    }
+    for counts in sections.iter() {
+        total.add(counts)
+    }
+    SuiteResult(total, sections.to_slice(@a))
+}
+
+--- Print one line for each entry of `rows` that ran at least one case, and one for `total`. ---
+pub fun print_table(title Str, rows []Counts, total Counts) void {
+    let @local = Arena()
+    mut width = total.name.runes_len()
+    if title.runes_len() > width {
+        width = title.runes_len()
+    }
+    for row in rows {
+        let len = row.name.runes_len()
+        if len > width and row.cases > row.skipped {
+            width = len
+        }
+    }
+    let head = title.rpad(width, @local)
+    io.println(f"{head}  cases  skipped  verdict  first line  whole text  failed")
+    for row in rows {
+        if row.cases > row.skipped {
+            print_row(row, width)
+        }
+    }
+    print_row(total, width)
+}
+
+fun print_row(row Counts, width Int) void {
+    let @local = Arena()
+    let name = row.name.rpad(width, @local)
+    let sw = StrWriter.new(256, @local)
+    sw.write(f"{name}  {row.cases:width=5}  {row.skipped:width=7}  {row.verdict:width=7}")
+    sw.write(f"  {row.first_line:width=10}  {row.whole:width=10}  {row.failed():width=6}")
+    io.println(sw.as_str())
+}

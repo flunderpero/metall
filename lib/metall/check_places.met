@@ -1,0 +1,198 @@
+--- What can be done with a place, which is an expression that names storage. ---
+use metall.check_fits
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Make the node of `subject.field`. The type `stored` is the one in the declaration of the field.
+
+    A field looks through one reference, so `r.x` becomes `r.*.x`. ---
+pub fun field(
+    s &mut chk.State, b &mut chk.Body, subject &cor.Expr, index Int, stored &typ.Type, span src.Span,
+) &cor.Expr {
+    let struct_ = look_through(s, b, subject, src.Made("the struct behind the reference", "a field looks through one"))
+    new_place(s, b, cor.FieldRef(struct_, index), stored, src.Origin(span, None()))
+}
+
+--- Make the node of `subject[index]`.
+
+    The subject is an array or a slice of `elem`, or a reference to one. ---
+pub fun index(
+    s &mut chk.State, b &mut chk.Body, subject &cor.Expr, index &cor.Expr, elem &typ.Type, span src.Span,
+) &cor.Expr {
+    let list = look_through(s, b, subject, src.Made("the elements behind the reference", "an index looks through one"))
+    new_place(s, b, cor.Index(list, index), elem, src.Origin(span, None()))
+}
+
+--- Make the node of `subject.len`. The subject is an array, a slice, or a reference to one of them. ---
+pub fun len(s &mut chk.State, b &mut chk.Body, subject &cor.Expr, span src.Span) &cor.Expr {
+    let list = look_through(s, b, subject, src.Made("the elements behind the reference", "a length looks through one"))
+    b.new_expr(src.Origin(span, None()), s.types.int(64, true), cor.Len(list), s.@a)
+}
+
+--- Make the node of a sub-slice. The subject of `part` is an array or a slice of `elem`, or a reference to one.
+
+    The slice can write to its elements if the program can write to them through the subject. A new array
+    has no name, so only `is_owned` says that the program can write to it. ---
+pub fun sub_slice(
+    s &mut chk.State, b &mut chk.Body, part cor.SubSlice, elem &typ.Type, is_owned Bool, span src.Span,
+) &cor.Expr {
+    let made = src.Made("the elements behind the reference", "a slice looks through one")
+    let list = look_through(s, b, part.subject, made)
+    let is_mut = when {
+        case list.type_.is_slice(): list.type_.is_mut()
+        case list.is_place(): is_writable(b, list)
+        else: is_owned
+    }
+    let slice = cor.SubSlice(list, part.lo, part.hi)
+    b.new_expr(src.Origin(span, None()), s.types.slice(elem, is_mut), slice, s.@a)
+}
+
+--- Return the place behind a reference. Any other value is returned as it is. ---
+fun look_through(s &mut chk.State, b &mut chk.Body, value &cor.Expr, made src.Made) &cor.Expr {
+    match value.type_.kind {
+        case typ.RefType r: new_place(s, b, cor.Deref(value), r.elem, src.Origin(value.origin.span, made))
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or
+            typ.EnumType or typ.UnionType or typ.ArrayType or typ.SliceType or typ.PtrType or typ.FunType or
+            typ.ArenaType or typ.ParamType or typ.ValueType: value
+    }
+}
+
+--- Make the node of `value.*`. ---
+pub fun deref(s &mut chk.State, b &mut chk.Body, value &cor.Expr, span src.Span) !&cor.Expr {
+    let ref = try value.type_.kind is typ.RefType else {
+        return s.report.reject(span, f"cannot dereference {s.shown(value.type_)}")
+    }
+    new_place(s, b, cor.Deref(value), ref.elem, src.Origin(span, None()))
+}
+
+--- Make the node of a function literal that stands where a place can stand.
+
+    The name of a function gives the same `cor.FunValue`. `&mut` can borrow a literal, but not a name. ---
+pub fun literal(s &chk.State, b &mut chk.Body, value &cor.Expr) &cor.Expr {
+    b.new_expr(value.origin, value.type_, cor.Steps([value][..].copy(s.@a)), s.@a)
+}
+
+--- Make a place that holds a value of the type `stored`. ---
+fun new_place(s &chk.State, b &mut chk.Body, kind cor.ExprKind, stored &typ.Type, origin src.Origin) &cor.Expr {
+    let type_ = if kind.is_behind_shared() { s.types.weaker(stored) } else { stored }
+    b.new_expr(origin, type_, kind, s.@a)
+}
+
+--- Report whether the program can write to the storage that an expression names.
+
+    A value that is no place gets storage of its own, so nothing protects it. ---
+pub fun is_writable(b &chk.Body, e &cor.Expr) Bool {
+    mut place = e
+    for {
+        match place.kind {
+            case cor.LocalRef l: return b.locals.get(l.local.index).is_mut
+            case cor.StaticRef or cor.ParamValue: return false
+            -- The program writes `void`, a variant or a function as a name, and nothing can change what it means.
+            case cor.VoidConst or cor.EnumConst or cor.FunValue: return false
+            -- The captures can be written to, because a `&mut` in them has to stay one.
+            case cor.FieldRef if b.is_captured(place): return false
+            case cor.FieldRef f: place = f.subject
+            case cor.Index x if x.subject.type_.is_slice(): return x.subject.type_.is_mut()
+            case cor.Index x: place = x.subject
+            case cor.Deref d: return d.ref.type_.is_mut()
+            case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.NullPtr or cor.SizeOf or
+                cor.AlignOf or cor.Asm or cor.Borrow or cor.Cast or cor.Struct or cor.Array or cor.ArrayFill or
+                cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.SlicePtr or cor.PtrSlice or
+                cor.PtrOffset or cor.PtrToInt or cor.Len or cor.Wrap or cor.Negate or cor.Binary or cor.Call or
+                cor.Block or cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or
+                cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or cor.NewArena or
+                cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or
+                cor.FunName or cor.CallValue: return true
+        }
+    }
+}
+
+--- Check that an assignment can write to an expression. ---
+pub fun check_writable(s &mut chk.State, b &chk.Body, place &cor.Expr) !void {
+    let span = place.origin.span
+    let is_writable = is_writable(b, place)
+    match place.kind {
+        case cor.LocalRef l:
+            if not is_writable {
+                return s.report.reject(span, f"cannot assign to immutable {b.locals.get(l.local.index).name}")
+            }
+        case cor.StaticRef or cor.ParamValue or cor.VoidConst or cor.FunValue:
+            return s.report.reject(span, f"cannot assign to immutable {span.text()}")
+        case cor.FieldRef if b.is_captured(place):
+            return s.report.reject(span, f"cannot assign to immutable {span.text()}")
+        case cor.FieldRef:
+            if not place.is_place() {
+                return s.report.reject(span, "cannot assign to this expression")
+            }
+            if not is_writable {
+                return s.report.reject(span, "cannot assign to field of immutable value")
+            }
+        case cor.Index:
+            if not place.is_place() or not is_writable {
+                return s.report.reject(span, "cannot assign to element of immutable array or slice")
+            }
+        case cor.Deref d:
+            if not is_writable {
+                let message = f"cannot assign through dereference: expected mutable reference, got {s.shown(d.ref.type_)}"
+                return s.report.reject(span, message)
+            }
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.EnumConst or cor.NullPtr or
+            cor.SizeOf or cor.AlignOf or cor.Asm or cor.Borrow or cor.Cast or cor.Struct or cor.Array or
+            cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.SlicePtr or cor.PtrSlice or
+            cor.PtrOffset or cor.PtrToInt or cor.Len or cor.Wrap or cor.Negate or cor.Binary or cor.Call or
+            cor.Block or cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or
+            cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or cor.NewArena or
+            cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or cor.FunName or
+            cor.CallValue:
+            return s.report.reject(span, "cannot assign to this expression")
+    }
+}
+
+--- Check that `&mut` can borrow an expression. ---
+pub fun check_borrowable(s &mut chk.State, b &chk.Body, subject &cor.Expr) !void {
+    if is_writable(b, subject) {
+        return void
+    }
+    let span = subject.origin.span
+    match subject.kind {
+        case cor.LocalRef l:
+            let name = b.locals.get(l.local.index).name
+            s.report.reject(span, f"cannot borrow {name} mutably: it is immutable")
+        case cor.StaticRef or cor.ParamValue or cor.VoidConst or cor.FunValue:
+            s.report.reject(span, f"cannot borrow {span.text()} mutably: it is immutable")
+        case cor.FieldRef if b.is_captured(subject):
+            s.report.reject(span, f"cannot borrow {span.text()} mutably: it is immutable")
+        case cor.FieldRef or cor.Index or cor.Deref or cor.EnumConst:
+            s.report.reject(span, "cannot take mutable reference to immutable value")
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.NullPtr or cor.SizeOf or
+            cor.AlignOf or cor.Asm or cor.Borrow or cor.Cast or cor.Struct or cor.Array or cor.ArrayFill or
+            cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or
+            cor.PtrToInt or cor.Len or cor.Wrap or cor.Negate or cor.Binary or cor.Call or cor.Block or cor.Steps or
+            cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or
+            cor.Continue or cor.Return or cor.Defer or cor.NewArena or cor.SubArena or cor.ArenaNew or
+            cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or cor.FunName or cor.CallValue:
+            panic("a value that is no place can always be borrowed")
+    }
+}
+
+--- Turn the value in front of a method, like `x` in `x.abs()`, into the first argument.
+
+    `want` is the type of the first parameter. If it is a reference and the value is none, the
+    method borrows the value. ---
+pub fun receiver(s &mut chk.State, b &mut chk.Body, subject &cor.Expr, want &typ.Type) !&cor.Expr {
+    let span = subject.origin.span
+    let got = subject.type_
+    let ref = try want.kind is typ.RefType else { return check_fits.fits(s, b, subject, want, span) }
+    -- A method that writes needs storage of exactly its type.
+    let is_borrowed = if ref.is_mut { got.id == ref.elem.id } else { ref.elem.takes(got) }
+    if got.is_ref() or not is_borrowed {
+        return check_fits.fits(s, b, subject, want, span)
+    }
+    if ref.is_mut and not is_writable(b, subject) {
+        return s.report.reject(span, "cannot call a method requiring a mutable receiver on an immutable value")
+    }
+    let origin = src.Origin(span, src.Made("a reference to the value", "the method takes one"))
+    b.new_expr(origin, s.types.ref(got, ref.is_mut), cor.Borrow(subject), s.@a)
+}

@@ -1,0 +1,1247 @@
+--- The typed tree of a program.
+
+    Every step that Metall takes on its own is written out, and every sugar is
+    translated. ---
+use src = metall.source
+use typ = metall.types
+pub use metall.types.AlignOf
+pub use metall.types.ArenaFuns
+pub use metall.types.AsmPart
+pub use metall.types.AsmText
+pub use metall.types.AsmValue
+pub use metall.types.BinaryOp
+pub use metall.types.BoolConst
+pub use metall.types.EmptySlice
+pub use metall.types.Extern
+pub use metall.types.FloatConst
+pub use metall.types.IntConst
+pub use metall.types.NullPtr
+pub use metall.types.SizeOf
+pub use metall.types.StrConst
+pub use metall.types.VoidConst
+
+pub struct Program {
+    pub types typ.Types
+    --- A `typ.StaticId` is an index into this list. ---
+    pub statics []&Static
+    --- A `typ.FunId` is an index into this list. ---
+    pub funs []&Fun
+    --- The function that the operating system starts, or `None` for a program without `main`. ---
+    pub entry ?typ.FunId
+    --- The runtime function `panic`. Its parameters are the message and the position. ---
+    pub panic_ typ.FunId
+    pub arena_funs ArenaFuns
+}
+
+--- The storage of a constant. It exists once, and nothing changes it.
+
+    The value has only constants, functions, new structs, unions and arrays, and references to and slices of
+    statics that stand in front of this one. So a compiler can write it into the binary. ---
+pub struct Static {
+    pub id typ.StaticId
+    pub origin src.Origin
+    pub name typ.DeclName
+    pub type_ &typ.Type
+    pub value &Expr
+    --- The type parameters of the function around it, or none if the value does not depend on them.
+
+        Every instance of that function has its own static if there are any. This is empty after the stage `mono`. ---
+    pub params []&typ.TypeParam
+}
+
+pub struct Fun {
+    pub id typ.FunId
+    pub origin src.Origin
+    pub name typ.DeclName
+    --- A `typ.LocalId` is an index into this list. The parameters come first. ---
+    pub locals []Local
+    pub param_count Int
+    pub result &typ.Type
+    --- The marks that the program wrote. The captures of a function literal are a parameter without marks. ---
+    pub marks typ.FunMarks
+    --- Whether the first parameter has the captures. This is so for every function that a `FunValue` names. ---
+    pub takes_captures Bool
+    pub body FunBody
+    --- The C symbol under which the function is visible outside the program. ---
+    pub export_ ?Str
+    --- The type parameters. This is empty after the stage `mono`. ---
+    pub params []&typ.TypeParam
+    --- What the constraints of the type parameters ask for, in the order of the type parameters.
+
+        The functions of one shape have the order of its declaration. This is empty after the stage `mono`. ---
+    pub requirements []RequiredFun
+}
+
+--- A function of a shape, written for one type parameter.
+
+    For `<T Show>` and `fun Show.show(s &Show) Str` this is `fun T.show(s &T) Str`. ---
+pub struct RequiredFun {
+    pub param &typ.TypeParam
+    pub name Str
+    pub params []&typ.Type
+    pub result &typ.Type
+    pub marks typ.FunMarks
+}
+
+--- The code of a function, or where the code is if core does not have it. ---
+pub union FunBody = Code | Runtime | Extern
+
+pub struct Code {
+    --- This is always a `Block`. ---
+    pub body &Expr
+}
+
+--- The body is in the builtin IR of the compiler. ---
+pub struct Runtime {}
+
+--- A parameter or a local. The compiler adds locals of its own, like the subject of a `when`. ---
+pub struct Local {
+    pub id typ.LocalId
+    pub origin src.Origin
+    pub name Str
+    pub type_ &typ.Type
+    --- Whether an assignment can give it a new value. ---
+    pub is_mut Bool
+}
+
+--- This is unique in the function and counts from 0. ---
+pub struct LoopId {
+    pub index Int
+}
+
+--- A node of the tree. The program holds each one only once. ---
+pub struct Expr {
+    --- This is unique in the function and counts from 0. In a static it is only unique. ---
+    pub id Int
+    pub origin src.Origin
+    pub type_ &typ.Type
+    pub kind ExprKind
+    --- The type argument that keeps the value from being copied, if one does. The stage `mono` finds it. ---
+    pub blame ?&typ.Blame
+}
+
+pub union ExprKind =
+    | IntConst
+    | FloatConst
+    | BoolConst
+    | StrConst
+    | VoidConst
+    | EnumConst
+    | FunName
+    | ParamValue
+    | LocalRef
+    | StaticRef
+    | FieldRef
+    | Index
+    | Len
+    | Deref
+    | Borrow
+    | Struct
+    | Array
+    | ArrayFill
+    | ArrayUninit
+    | EmptySlice
+    | SubSlice
+    | Cast
+    | SlicePtr
+    | PtrSlice
+    | PtrOffset
+    | PtrToInt
+    | NullPtr
+    | SizeOf
+    | AlignOf
+    | Asm
+    | Wrap
+    | Negate
+    | Binary
+    | Call
+    | FunValue
+    | CallValue
+    | Block
+    | Steps
+    | Let
+    | Assign
+    | Discard
+    | If
+    | Match
+    | Loop
+    | Break
+    | Continue
+    | Return
+    | Defer
+    | NewArena
+    | SubArena
+    | ArenaNew
+    | ArenaSlice
+    | ArenaGrow
+    | DestroyArena
+
+--- Report whether the expression names storage, which can be read and written. ---
+pub fun Expr.is_place(e &Expr) Bool {
+    match e.kind {
+        case LocalRef or StaticRef or Deref: true
+        case FieldRef f: f.subject.is_place()
+        case Index x: x.subject.type_.is_slice() or x.subject.is_place()
+        case IntConst or FloatConst or BoolConst or StrConst or VoidConst or EnumConst or FunName or ParamValue or
+            Len or Borrow or Struct or Array or ArrayFill or ArrayUninit or EmptySlice or SubSlice or Cast or SlicePtr or
+            PtrSlice or PtrOffset or PtrToInt or NullPtr or SizeOf or AlignOf or Asm or Wrap or Negate or Binary or
+            Call or FunValue or CallValue or Block or Steps or Let or Assign or Discard or If or Match or Loop or Break or
+            Continue or Return or Defer or NewArena or SubArena or ArenaNew or ArenaSlice or ArenaGrow or
+            DestroyArena: false
+    }
+}
+
+--- Report whether the expression is a place that is reached through a `&` or a `[]T`.
+
+    A reference or a slice that is read from such a place is immutable too: a `&mut Int` in it is read
+    as a `&Int`. So one look is enough. A raw pointer keeps its type: a `PtrMut<Int>` in such a place is
+    read as a `PtrMut<Int>`.
+
+    A `Ptr` makes nothing immutable. A `&mut Int` that it points at is read as a `&mut Int`. ---
+pub fun ExprKind.is_behind_shared(k ExprKind) Bool {
+    mut kind = k
+    for {
+        match kind {
+            case FieldRef f: kind = f.subject.kind
+            case Index x if x.subject.type_.is_slice(): return not x.subject.type_.is_mut()
+            case Index x: kind = x.subject.kind
+            case Deref d: return d.ref.type_.is_ref() and not d.ref.type_.is_mut()
+            case IntConst or FloatConst or BoolConst or StrConst or VoidConst or EnumConst or FunName or ParamValue or
+                LocalRef or StaticRef or Len or Borrow or Struct or Array or ArrayFill or ArrayUninit or EmptySlice or
+                SubSlice or Cast or SlicePtr or PtrSlice or PtrOffset or PtrToInt or NullPtr or SizeOf or AlignOf or
+                Asm or Wrap or Negate or Binary or Call or FunValue or CallValue or Block or Steps or Let or Assign or
+                Discard or If or Match or Loop or Break or Continue or Return or Defer or NewArena or SubArena or
+                ArenaNew or ArenaSlice or ArenaGrow or DestroyArena: return false
+        }
+    }
+}
+
+--- Something that copies a tree and changes it on the way. ---
+pub shape Copier {
+    --- Return the copy of an expression. ---
+    pub fun Copier.copy(c &mut Copier, e &Expr) &Expr
+}
+
+--- Return the same kind of node with copies of its children.
+
+    The copier gets the children in the order in which the program evaluates them. It gives the locals and
+    the loops of the copy their ids, so they stay the same here. The types in it stay the same too. ---
+pub fun ExprKind.copy<C Copier>(k ExprKind, copier &mut C, @a Arena) ExprKind {
+    match k {
+        case IntConst or FloatConst or BoolConst or StrConst or VoidConst or EnumConst or FunName or ParamValue or
+            LocalRef or StaticRef or ArrayUninit or EmptySlice or NullPtr or SizeOf or AlignOf or Break or Continue or
+            NewArena or DestroyArena: k
+        case FieldRef f: FieldRef(copier.copy(f.subject), f.field)
+        case Index x: Index(copier.copy(x.subject), copier.copy(x.index))
+        case Len l: Len(copier.copy(l.subject))
+        case Deref d: Deref(copier.copy(d.ref))
+        case Borrow r: Borrow(copier.copy(r.subject))
+        case Struct s: Struct(copy_all(s.fields, copier, @a))
+        case Array x: Array(copy_all(x.elems, copier, @a))
+        case ArrayFill f: ArrayFill(copier.copy(f.value))
+        case SubSlice s: SubSlice(copier.copy(s.subject), copy_optional(s.lo, copier), copy_optional(s.hi, copier))
+        case Cast c: Cast(copier.copy(c.value))
+        case SlicePtr s: SlicePtr(copier.copy(s.slice))
+        case PtrSlice s: PtrSlice(copier.copy(s.ptr), copier.copy(s.len))
+        case PtrOffset o: PtrOffset(copier.copy(o.ptr), copier.copy(o.count))
+        case PtrToInt i: PtrToInt(copier.copy(i.ptr), i.is_handed_out)
+        case Asm a: Asm(a.code, copier.copy(a.values), a.scratch)
+        case Wrap w: Wrap(w.variant, copier.copy(w.value))
+        case Negate n: Negate(copier.copy(n.value))
+        case Binary o: Binary(o.op, copier.copy(o.lhs), copier.copy(o.rhs))
+        case Call c: Call(c.fun_, copy_all(c.args, copier, @a))
+        case FunValue f: FunValue(f.fun_, copier.copy(f.captures))
+        case CallValue c: CallValue(copier.copy(c.callee), copy_all(c.args, copier, @a))
+        case Block b: Block(copy_all(b.exprs, copier, @a))
+        case Steps s: Steps(copy_all(s.exprs, copier, @a))
+        case Let l: Let(l.local, copier.copy(l.value))
+        case Assign x: Assign(copier.copy(x.place), copier.copy(x.value))
+        case Discard d: Discard(copier.copy(d.value))
+        case If i: If(copier.copy(i.cond), copier.copy(i.then), copier.copy(i.else_))
+        case Match m:
+            let subject = copier.copy(m.subject)
+            let cases = m.cases.copy(@a)
+            for c, i in m.cases {
+                let guard = copy_optional(c.guard, copier)
+                cases[i] = Case(c.patterns, c.binding, guard, copier.copy(c.body))
+            }
+            Match(subject, cases)
+        case Loop l: Loop(l.id, copier.copy(l.body))
+        case Return r: Return(copier.copy(r.value))
+        case Defer d: Defer(copier.copy(d.body))
+        case SubArena a: SubArena(copier.copy(a.parent))
+        case ArenaNew n: ArenaNew(copier.copy(n.arena), copier.copy(n.value))
+        case ArenaSlice s: ArenaSlice(copier.copy(s.arena), copier.copy(s.len), copy_optional(s.fill, copier))
+        case ArenaGrow g:
+            ArenaGrow(copier.copy(g.arena), copier.copy(g.slice), copier.copy(g.len), copy_optional(g.fill, copier))
+    }
+}
+
+fun copy_all<C Copier>(exprs []&Expr, copier &mut C, @a Arena) []&Expr {
+    let copies = exprs.copy(@a)
+    for e, i in exprs {
+        copies[i] = copier.copy(e)
+    }
+    copies
+}
+
+fun copy_optional<C Copier>(e ?&Expr, copier &mut C) ?&Expr {
+    copier.copy(try e else { return None() })
+}
+
+--- Report whether `test` is true for a child of the expression. ---
+pub fun Expr.any_child(e &Expr, test fun(&Expr) Bool) Bool {
+    match e.kind {
+        case IntConst or FloatConst or BoolConst or StrConst or VoidConst or EnumConst or FunName or ParamValue or
+            LocalRef or StaticRef or ArrayUninit or EmptySlice or NullPtr or SizeOf or AlignOf or Break or Continue or
+            NewArena or DestroyArena: false
+        case FieldRef f: test(f.subject)
+        case Index x: test(x.subject) or test(x.index)
+        case Len l: test(l.subject)
+        case Deref d: test(d.ref)
+        case Borrow r: test(r.subject)
+        case Struct s: any(s.fields, test)
+        case Array a: any(a.elems, test)
+        case ArrayFill f: test(f.value)
+        case SubSlice s: test(s.subject) or is_there(s.lo, test) or is_there(s.hi, test)
+        case Cast c: test(c.value)
+        case SlicePtr s: test(s.slice)
+        case PtrSlice s: test(s.ptr) or test(s.len)
+        case PtrOffset o: test(o.ptr) or test(o.count)
+        case PtrToInt i: test(i.ptr)
+        case Asm a: test(a.values)
+        case Wrap w: test(w.value)
+        case Negate n: test(n.value)
+        case Binary o: test(o.lhs) or test(o.rhs)
+        case Call c: any(c.args, test)
+        case FunValue f: test(f.captures)
+        case CallValue c: test(c.callee) or any(c.args, test)
+        case Block b: any(b.exprs, test)
+        case Steps s: any(s.exprs, test)
+        case Let l: test(l.value)
+        case Assign a: test(a.place) or test(a.value)
+        case Discard d: test(d.value)
+        case If i: test(i.cond) or test(i.then) or test(i.else_)
+        case Match m:
+            for c in m.cases {
+                if is_there(c.guard, test) or test(c.body) {
+                    return true
+                }
+            }
+            test(m.subject)
+        case Loop l: test(l.body)
+        case Return r: test(r.value)
+        case Defer d: test(d.body)
+        case SubArena a: test(a.parent)
+        case ArenaNew n: test(n.arena) or test(n.value)
+        case ArenaSlice s: test(s.arena) or test(s.len) or is_there(s.fill, test)
+        case ArenaGrow g: test(g.arena) or test(g.slice) or test(g.len) or is_there(g.fill, test)
+    }
+}
+
+fun any(exprs []&Expr, test fun(&Expr) Bool) Bool {
+    for e in exprs {
+        if test(e) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether there is an expression, and `test` is true for it. ---
+fun is_there(e ?&Expr, test fun(&Expr) Bool) Bool {
+    test(try e else { return false })
+}
+
+--- A variant of an enum. The type of the expression is the enum. ---
+pub struct EnumConst {
+    --- The position in the declaration. ---
+    pub variant Int
+}
+
+--- The name of the function around it, as the trace of an error shows it. The type of the expression is `Str`.
+
+    Every instance of a generic function has a name of its own, so the checker cannot write a `StrConst`. ---
+pub struct FunName {}
+
+--- The number that a value parameter stands for, like the `size` in a body of `struct Digest<size Int>`.
+
+    It is a value and no place. The type of the expression is the integer type of the parameter. The stage `mono`
+    puts an `IntConst` in its place. ---
+pub struct ParamValue {
+    pub param &typ.TypeParam
+}
+
+--- The place of a parameter or a local. ---
+pub struct LocalRef {
+    pub local typ.LocalId
+}
+
+--- The place of a static. ---
+pub struct StaticRef {
+    pub static_ typ.StaticId
+}
+
+--- A field of a struct, and never of a reference to one. It is a place if the subject is one. ---
+pub struct FieldRef {
+    pub subject &Expr
+    --- The index of the field in the declaration. ---
+    pub field Int
+}
+
+--- An element of an array or a slice, and never of a reference to one.
+
+    An element of a slice is always a place. An element of an array is one if the array is one.
+
+    The subject is evaluated first, and then the index. An index outside of the elements panics. A constant one
+    is always inside of an array. ---
+pub struct Index {
+    pub subject &Expr
+    pub index &Expr
+}
+
+--- Report whether the index can be right for `len` elements. One that is no constant always can. ---
+pub fun Index.is_inside(x Index, len Int) Bool {
+    let index = try x.index.kind is IntConst else { return true }
+    not index.is_negative and index.magnitude < len.to_u128_wrapping()
+}
+
+--- How many elements an array or a slice has. It is a value and no place. ---
+pub struct Len {
+    --- It is evaluated, although the type of an array says the length. ---
+    pub subject &Expr
+}
+
+--- The place that a reference or a raw pointer points at. ---
+pub struct Deref {
+    pub ref &Expr
+}
+
+--- A reference to the subject. The type of the expression says whether it is a `&` or a `&mut`.
+
+    A subject that is no place gets storage of its own, which dies with the innermost scope around it. A scope
+    is a `Block` or a `Case`. ---
+pub struct Borrow {
+    pub subject &Expr
+}
+
+--- A new struct, with one value per field in the order of the declaration. ---
+pub struct Struct {
+    pub fields []&Expr
+}
+
+--- A new array with these elements. ---
+pub struct Array {
+    pub elems []&Expr
+}
+
+--- A new array. Every element is a copy of one value, which is evaluated once. ---
+pub struct ArrayFill {
+    pub value &Expr
+}
+
+--- A new array that nobody has written yet. ---
+pub struct ArrayUninit {}
+
+--- A part of an array or a slice, and never of a reference to one. The elements are not copied.
+
+    The subject is evaluated first, and then the bounds. Bounds outside of the elements panic, and so does an
+    `lo` above `hi`. Constant ones are always right for an array. An array that is no place gets storage of
+    its own, like the subject of a `Borrow`. ---
+pub struct SubSlice {
+    pub subject &Expr
+    --- The first element of the part. `None` is the start. ---
+    pub lo ?&Expr
+    --- The first element behind the part. `None` is the end. ---
+    pub hi ?&Expr
+}
+
+--- Report whether the bounds can be right for `len` elements. A bound that is no constant always can. ---
+pub fun SubSlice.is_inside(s SubSlice, len Int) Bool {
+    let all = IntConst(false, len.to_u128_wrapping())
+    let lo = constant_or(s.lo, IntConst(false, 0))
+    let hi = constant_or(s.hi, all)
+    not lo.is_negative and not hi.is_less(lo) and not all.is_less(hi)
+}
+
+--- Return the number of a bound that is a constant, and `other` for any other bound. ---
+fun constant_or(bound ?&Expr, other IntConst) IntConst {
+    let e = try bound else { return other }
+    match e.kind {
+        case IntConst c: c
+        else: other
+    }
+}
+
+--- The same address with another type.
+
+    One type is a raw pointer, and the other one is a raw pointer or a reference. The result is mutable
+    only if the value is. ---
+pub struct Cast {
+    pub value &Expr
+}
+
+--- The raw pointer to the first element of a slice. ---
+pub struct SlicePtr {
+    pub slice &Expr
+}
+
+--- The slice that starts at a raw pointer. The pointer is evaluated first. Nobody checks the length. ---
+pub struct PtrSlice {
+    pub ptr &Expr
+    pub len &Expr
+}
+
+--- The raw pointer that is `count` elements further. The pointer is evaluated first. ---
+pub struct PtrOffset {
+    pub ptr &Expr
+    pub count &Expr
+}
+
+--- The address in a raw pointer, as a `U64`. ---
+pub struct PtrToInt {
+    pub ptr &Expr
+    --- Whether the program gets the number. It can make a pointer of it again, so nobody can follow the pointer from
+        then on. ---
+    pub is_handed_out Bool
+}
+
+--- Instructions of the CPU. The result is what the registers of the values hold at the end.
+
+    The type of the expression is the one of the values. ---
+pub struct Asm {
+    --- One instruction per line, with its comment. ---
+    pub code []AsmPart
+    --- An array of `U64`. Each element is in a register of its own when the code starts. ---
+    pub values &Expr
+    --- The names of the registers that the code overwrites. ---
+    pub scratch []Str
+}
+
+--- A union that holds a value. The type of the expression is the union.
+
+    The program can leave it out, like in `let x Foo = 42`. ---
+pub struct Wrap {
+    --- The position in the declaration of the union. ---
+    pub variant Int
+    pub value &Expr
+}
+
+--- A float with the other sign, also if it is zero or a NaN.
+
+    The negation of an integer is `0 - x`, because that can overflow. ---
+pub struct Negate {
+    pub value &Expr
+}
+
+--- One operation on two scalars of the same type. ---
+pub struct Binary {
+    pub op BinaryOp
+    pub lhs &Expr
+    pub rhs &Expr
+}
+
+--- A call of a function that is known. The arguments are in the order of the parameters. ---
+pub struct Call {
+    pub fun_ Callee
+    pub args []&Expr
+}
+
+--- A function that is a value.
+
+    A call of the value passes the captures to the function in front of the arguments. So the first parameter of
+    the function is no part of the type of the expression. ---
+pub struct FunValue {
+    pub fun_ Callee
+    --- A `&mut` to the struct with the captures. It is a null pointer for a function that captures nothing. ---
+    pub captures &Expr
+}
+
+--- A call of a function that is a value. The arguments are in the order of the parameters.
+
+    The function is evaluated first, and then the arguments. ---
+pub struct CallValue {
+    pub callee &Expr
+    pub args []&Expr
+}
+
+--- What a `Call` calls, or the function of a `FunValue`. After the stage `mono` this is always a `typ.FunId`. ---
+pub union Callee = typ.FunId | FunUse | Requirement
+
+--- A generic function with its type arguments. ---
+pub struct FunUse {
+    pub fun_ typ.FunId
+    --- One for each type parameter of the function, the associated types included. ---
+    pub args []&typ.Type
+    --- The function that satisfies each requirement of the function.
+
+        A function can need itself for one of them, so this can lead back to the same `FunUse`. ---
+    pub funs []Callee
+}
+
+--- What satisfies a requirement of the function around it, like the `T.show` of a function with a `<T Show>`. ---
+pub struct Requirement {
+    pub param &typ.TypeParam
+    pub name Str
+}
+
+--- A scope, with expressions that run in order.
+
+    The locals and the temporaries in it live until it ends. A block of the program is one. The checker adds
+    one around each iteration of a loop that has a condition or an `in`, and one for a function whose body is no
+    block of the program. The only other scope is a `Case` of a `Match`, and that is no block of the program.
+
+    The value is the value of the last expression. The others have no result. An empty
+    block has the type `void`.
+
+    After the stage `defers`, a block of any type can end with a `Block` of the type `never`, and then it has
+    no value. That inner block is a deferred body that never ends. ---
+pub struct Block {
+    pub exprs []&Expr
+}
+
+--- Expressions that run in order and are no scope.
+
+    They stand where one expression of the program takes several steps. The locals and the temporaries in it
+    live as long as the innermost scope around it.
+
+    The value is the value of the last expression. The others have no result. ---
+pub struct Steps {
+    pub exprs []&Expr
+}
+
+--- The declaration of a local with its first value. The expression has the type `void`.
+
+    The captures of a function literal are a local too, see `typ.StructDef.captures`. They live longer than the
+    scope around them, because the value of the literal can leave it. They end with the current turn of the innermost
+    `Loop`, or with the function if no loop is around. With `@a.closure` they are no local, but the value of an
+    `ArenaNew`. ---
+pub struct Let {
+    pub local typ.LocalId
+    pub value &Expr
+}
+
+--- Give a place a new value. The expression has the type `void`.
+
+    The place is evaluated first, then the value, and then the value is stored. ---
+pub struct Assign {
+    pub place &Expr
+    pub value &Expr
+}
+
+--- Evaluate the value and drop it. The expression has the type `void`. ---
+pub struct Discard {
+    pub value &Expr
+}
+
+--- Evaluate one of two sides, which is the value of the expression.
+
+    A side that the program wrote is a `Block`. A side of the type `never` leaves the `if`, and the
+    other side has the type of the expression. ---
+pub struct If {
+    pub cond &Expr
+    pub then &Expr
+    pub else_ &Expr
+}
+
+--- Run the first case that takes the subject. The value of its body is the value of the expression.
+
+    Every variant has a case without a guard that takes it. A `match` on an enum that others extend has a
+    case for everything that is left. A body of the type `never` leaves the `match`, and the others
+    have the type of the expression. ---
+pub struct Match {
+    --- An enum, a union, or a reference to one of them. It is evaluated once, so a guard cannot change it. ---
+    pub subject &Expr
+    pub cases []Case
+}
+
+--- What a `match` does for some of the variants.
+
+    It is a scope. The binding, and the temporaries of the guard, live until the case ends. But it is no block of the
+    program. Only the body is one. ---
+pub struct Case {
+    --- An empty list takes everything that is left. Only the last case has one.
+
+        No earlier case without a guard has one of these variants. ---
+    pub patterns []Pattern
+    --- The local that gets what the case takes. ---
+    pub binding ?Binding
+    --- The case runs only if this is true. Otherwise the ones behind it get their turn. ---
+    pub guard ?&Expr
+    pub body &Expr
+}
+
+--- A local that a case declares, and what the local holds. ---
+pub struct Binding {
+    --- If the subject is a reference, the local is one too.
+
+        A local that the checker makes for a guard is always a reference, so that the case takes nothing out of the
+        subject. ---
+    pub local typ.LocalId
+    --- The position of the variant whose value the local holds. It is `None` if the local holds the whole subject.
+
+        The case takes only this variant of the union. ---
+    pub variant ?Int
+    --- Whether the type of the local is a subset of the enum, like `IOErr` for an `AppErr`.
+
+        The patterns of a `match` on an enum tell that the value is in the subset. For an enum in a union the
+        pattern names only the whole enum. So the guard starts with a `match` on the local. That `match` is
+        true for variants of the subset and false for everything else. ---
+    pub is_subset Bool
+}
+
+--- Report whether the local refers to the value in the subject, and is no copy of it.
+
+    `subject` is the type of the subject, and `local` is the type of the local. ---
+pub fun Binding.is_by_ref(b Binding, subject &typ.Type, local &typ.Type, types typ.Types) Bool {
+    let bound = match b.variant {
+        case Int variant: types.variants(subject.behind_ref())[variant]
+        case None: subject.behind_ref()
+    }
+    -- A local of the type `&Int` can also be a copy of a `&Int` in the union.
+    subject.is_ref() or (local.is_ref() and not bound.is_ref())
+}
+
+--- One variant of the enum or the union that a `match` is on. ---
+pub union Pattern = UnionPattern | EnumPattern
+
+pub struct UnionPattern {
+    --- The position in the declaration. ---
+    pub variant Int
+}
+
+pub struct EnumPattern {
+    --- The enum that lists the variant. It is a subset if the subject is an enum that others extend. ---
+    pub enum_ typ.EnumId
+    --- The position in the declaration. ---
+    pub variant Int
+}
+
+--- Evaluate a block again and again, until something in it leaves the loop.
+
+    The body is always a `Block` without a value. The expression has the type `never` if no `break`
+    leaves the loop, and `void` otherwise.
+
+    After the stage `defers`, a loop of the type `void` can be without a `break`. A deferred body that never
+    ends stands in its place. ---
+pub struct Loop {
+    pub id LoopId
+    pub body &Expr
+}
+
+--- Leave a loop around the expression. The expression has the type `never`. ---
+pub struct Break {
+    pub loop_ LoopId
+}
+
+--- Start the next iteration of a loop around the expression. The expression has the type `never`. ---
+pub struct Continue {
+    pub loop_ LoopId
+}
+
+--- Leave the function with a result. The expression has the type `never`. ---
+pub struct Return {
+    pub value &Expr
+}
+
+--- Run the body when control leaves the block around it. The expression has the type `void`.
+
+    It stands directly in a `Block`, and an exit in front of it does not run the body. If a block has
+    several, the last one runs first.
+
+    The body is always a `Block` without a value. It has no `Return`, and no `Break` or `Continue` of a loop
+    outside. The stage `defers` puts a copy of it at every exit, so no `Defer` is left after that. ---
+pub struct Defer {
+    pub body &Expr
+}
+
+--- A new arena. It ends with the block that its `let` stands in.
+
+    The expression is always the value of a `Let`, which stands directly in a `Block`. The arena ends behind
+    the deferred bodies of that block, so each of them can read what is in it. ---
+pub struct NewArena {}
+
+--- A new arena inside of another one. It ends with that one, so nothing destroys it. ---
+pub struct SubArena {
+    pub parent &Expr
+}
+
+--- Put a value into an arena. The result is a `&mut` to it. The arena is evaluated first. ---
+pub struct ArenaNew {
+    pub arena &Expr
+    pub value &Expr
+}
+
+--- A new slice in an arena. The type of the expression is a `[]mut T`.
+
+    The arena is evaluated first, then the length, and then the value that every element gets. A length below 0,
+    or one that needs more bytes than an `Int` can count, panics after that. ---
+pub struct ArenaSlice {
+    pub arena &Expr
+    pub len &Expr
+    --- Every element is a copy of this value. If it is `None`, nobody has written the elements yet. ---
+    pub fill ?&Expr
+}
+
+--- A longer slice in an arena that starts with the elements of another one. The type of both is the same `[]mut T`.
+
+    The elements stay where they are if there is room behind them, and otherwise they are copied. So a
+    write to one of them can show in both slices.
+
+    The arena is evaluated first, then the slice, the length, and the value that every new element gets. A
+    length that is wrong for an `ArenaSlice`, or that is not above the one of the slice, panics after that. ---
+pub struct ArenaGrow {
+    pub arena &Expr
+    pub slice &Expr
+    pub len &Expr
+    --- Every new element is a copy of this value. If it is `None`, nobody has written the new elements yet. ---
+    pub fill ?&Expr
+}
+
+--- Free what is in an arena. Only the stage `defers` makes this. The expression has the type `void`. ---
+pub struct DestroyArena {
+    --- The local that a `Let` gave a `NewArena`. ---
+    pub arena typ.LocalId
+}
+
+--- Write the program as Metall source where that is possible. ---
+pub fun Program.fmt(p Program, sw &mut StrWriter) void {
+    for s in p.statics {
+        s.print(&p, sw)
+    }
+    for f, i in p.funs {
+        if i > 0 or p.statics.len > 0 {
+            sw.write("\n")
+        }
+        f.print(&p, sw)
+    }
+}
+
+pub fun Static.print(s &Static, program &Program, sw &mut StrWriter) void {
+    mut p = Printer(program, s.name, [], sw)
+    sw.write(f"static {s.name}")
+    for param, i in s.params {
+        sw.write(if i == 0 { "<" } else { ", " })
+        sw.write(param.name)
+    }
+    sw.write(if s.params.len > 0 { "> " } else { " " })
+    sw.write(f"{program.types.name(s.type_)} = ")
+    p.expr(s.value, 0)
+    sw.write("\n")
+}
+
+pub fun Fun.print(f &Fun, program &Program, sw &mut StrWriter) void {
+    mut p = Printer(program, f.name, f.locals, sw)
+    if program.entry.eq(f.id) {
+        sw.write("entry\n")
+    }
+    match f.export_ {
+        case Str symbol: sw.write(f"export {symbol}\n")
+        case None: {}
+    }
+    mut variadic ?Int = None()
+    match f.body {
+        case Code: {}
+        case Runtime: sw.write("runtime ")
+        case Extern x:
+            sw.write(f#"extern("#{x.symbol}") "#)
+            variadic = x.variadic
+    }
+    sw.write(f"fun {f.name}")
+    for param, i in f.params {
+        sw.write(if i == 0 { "<" } else { ", " })
+        sw.write(param.name)
+        match param.constraint {
+            case typ.Constraint c:
+                sw.write(f" {c.name}")
+                for arg, n in c.args {
+                    sw.write(if n == 0 { "<" } else { ", " })
+                    sw.write(program.types.name(arg))
+                }
+                if c.args.len > 0 {
+                    sw.write(">")
+                }
+            case None: {}
+        }
+        match param.number {
+            case &typ.Type int: sw.write(f" {program.types.name(int)}")
+            case None: {}
+        }
+    }
+    sw.write(if f.params.len > 0 { ">(" } else { "(" })
+    for l, i in f.locals[..f.param_count] {
+        if i > 0 {
+            sw.write(", ")
+        }
+        if variadic.eq(i) {
+            sw.write("... ")
+        }
+        p.local(l.id)
+        let marks = f.marks.params[i]
+        sw.write(if marks.is_noescape { " noescape" } else { "" })
+        sw.write(if marks.is_nostore { " nostore" } else { "" })
+        sw.write(f" {program.types.name(l.type_)}")
+    }
+    sw.write(if f.marks.is_result_noescape { ") noescape " } else { ") " })
+    sw.write(program.types.name(f.result))
+    match f.body {
+        case Code c:
+            sw.write(" ")
+            p.expr(c.body, 0)
+        case Runtime or Extern: {}
+    }
+    sw.write("\n")
+}
+
+struct Printer {
+    program &Program
+    --- The name of the function or the static. ---
+    name typ.DeclName
+    --- The locals of the function. ---
+    locals []Local
+    sw &mut StrWriter
+}
+
+--- Write an expression. The lines of a block are one step deeper than `depth`. ---
+fun Printer.expr(p &mut Printer, e &Expr, depth Int) void {
+    let sw = p.sw
+    match e.kind {
+        case IntConst c: sw.write(c)
+        case FloatConst c: sw.write(c.literal(e.type_))
+        case BoolConst c: sw.write(c)
+        case StrConst c: sw.write(c.literal(e.type_))
+        case VoidConst c: sw.write(c)
+        case EnumConst c:
+            sw.write(f"{p.program.types.name(e.type_)}.{p.program.types.variant(e.type_, c.variant).name}")
+        case FunName:
+            let @local = Arena()
+            sw.write(typ.StrLiteral(p.name.text(@local).as_bytes(), false))
+        case ParamValue x: sw.write(x.param.name)
+        case Block b: p.braces(b.exprs, depth)
+        case Steps s:
+            sw.write("steps ")
+            p.braces(s.exprs, depth)
+        case Let l:
+            let local = p.locals[l.local.index]
+            sw.write(if local.is_mut { "mut " } else { "let " })
+            p.local(l.local)
+            sw.write(f" {p.program.types.name(local.type_)} = ")
+            p.expr(l.value, depth)
+        case Assign a:
+            p.expr(a.place, depth)
+            sw.write(" = ")
+            p.expr(a.value, depth)
+        case Discard d:
+            sw.write("_ = ")
+            p.expr(d.value, depth)
+        case LocalRef l: p.local(l.local)
+        case StaticRef r: sw.write(p.program.statics[r.static_.index].name)
+        case FieldRef r:
+            p.side(r.subject, depth)
+            sw.write(f".{p.program.types.fields(r.subject.type_)[r.field].name}")
+        case Index x:
+            p.side(x.subject, depth)
+            sw.write("[")
+            p.expr(x.index, depth)
+            sw.write("]")
+        case Len l:
+            p.side(l.subject, depth)
+            sw.write(".len")
+        case Deref d:
+            p.side(d.ref, depth)
+            sw.write(".*")
+        case Borrow r:
+            let ref = try e.type_.kind is typ.RefType else { panic("a borrow makes a reference") }
+            sw.write(if ref.is_mut { "&mut " } else { "&" })
+            p.side(r.subject, depth)
+        case Struct s:
+            let fields = p.program.types.fields(e.type_)
+            sw.write(f"{p.program.types.name(e.type_)}(")
+            for value, i in s.fields {
+                if i > 0 {
+                    sw.write(", ")
+                }
+                sw.write(f"{fields[i].name} = ")
+                p.expr(value, depth)
+            }
+            sw.write(")")
+        case Array a:
+            sw.write("[")
+            for value, i in a.elems {
+                if i > 0 {
+                    sw.write(", ")
+                }
+                p.expr(value, depth)
+            }
+            sw.write("]")
+        case ArrayFill f:
+            let array = try e.type_.kind is typ.ArrayType else { panic("a new array has the type of an array") }
+            sw.write(f"[{p.program.types.name(array.len)} of ")
+            p.expr(f.value, depth)
+            sw.write("]")
+        case ArrayUninit:
+            let array = try e.type_.kind is typ.ArrayType else { panic("a new array has the type of an array") }
+            sw.write(f"unsafe [{p.program.types.name(array.len)} uninit {p.program.types.name(array.elem)}]")
+        case EmptySlice x: sw.write(x)
+        case Cast c:
+            sw.write(f"ffi.cast.<{p.program.types.name(e.type_)}>(")
+            p.expr(c.value, depth)
+            sw.write(")")
+        case SlicePtr s:
+            sw.write("ffi.slice_ptr(")
+            p.expr(s.slice, depth)
+            sw.write(")")
+        case PtrSlice s:
+            p.side(s.ptr, depth)
+            sw.write(".as_slice(")
+            p.expr(s.len, depth)
+            sw.write(")")
+        case PtrOffset o:
+            p.side(o.ptr, depth)
+            sw.write(".offset(")
+            p.expr(o.count, depth)
+            sw.write(")")
+        case PtrToInt i:
+            p.side(i.ptr, depth)
+            sw.write(if i.is_handed_out { ".as_u64(handed out)" } else { ".as_u64()" })
+        case NullPtr: sw.write(f"{p.program.types.name(e.type_)}.null()")
+        case SizeOf s: sw.write(f"ffi.sizeof.<{p.program.types.name(s.type_)}>()")
+        case AlignOf a: sw.write(f"ffi.alignof.<{p.program.types.name(a.type_)}>()")
+        case Asm a:
+            let @local = Arena()
+            let code = StrWriter.new(256, @local)
+            for part in a.code {
+                code.write(part)
+            }
+            sw.write(f"asm({typ.StrLiteral(code.as_str().as_bytes(), false)}, ")
+            p.expr(a.values, depth)
+            sw.write(", [")
+            for name, i in a.scratch {
+                sw.write(if i > 0 { ", " } else { "" })
+                sw.write(name)
+            }
+            sw.write("])")
+        case SubSlice s:
+            p.side(s.subject, depth)
+            sw.write("[")
+            match s.lo {
+                case &Expr lo: p.side(lo, depth)
+                case None: {}
+            }
+            sw.write("..")
+            match s.hi {
+                case &Expr hi: p.side(hi, depth)
+                case None: {}
+            }
+            sw.write("]")
+        case Wrap w:
+            sw.write(f"{p.program.types.name(e.type_)}(")
+            p.expr(w.value, depth)
+            sw.write(")")
+        case Negate n:
+            -- `-1.5` is a number of its own, and `--1.5` starts a comment.
+            let is_number = match n.value.kind {
+                case FloatConst: true
+                else: false
+            }
+            if is_number {
+                sw.write("-(")
+                p.expr(n.value, depth)
+                sw.write(")")
+            } else {
+                sw.write("-")
+                p.side(n.value, depth)
+            }
+        case Binary o:
+            p.side(o.lhs, depth)
+            sw.write(f" {o.op.text} ")
+            p.side(o.rhs, depth)
+        case If i:
+            sw.write("if ")
+            p.expr(i.cond, depth)
+            -- Without a brace nothing shows where the condition ends.
+            let is_block = match i.then.kind {
+                case Block: true
+                else: false
+            }
+            sw.write(if is_block { " " } else { " then " })
+            p.expr(i.then, depth)
+            sw.write(" else ")
+            p.expr(i.else_, depth)
+        case Match m:
+            sw.write("match ")
+            p.expr(m.subject, depth)
+            sw.write(" {\n")
+            for c in m.cases {
+                for _ in 0..=depth {
+                    sw.write("    ")
+                }
+                sw.write(if c.patterns.len == 0 { "else" } else { "case " })
+                for pattern, i in c.patterns {
+                    sw.write(if i > 0 { " or " } else { "" })
+                    match pattern {
+                        case EnumPattern x:
+                            let def = p.program.types.enum_def(x.enum_)
+                            sw.write(f"{def.name}.{def.variants[x.variant].name}")
+                        case UnionPattern u:
+                            let variants = p.program.types.variants(m.subject.type_.behind_ref())
+                            sw.write(p.program.types.name(variants[u.variant]))
+                    }
+                }
+                match c.binding {
+                    case Binding b:
+                        let local = p.locals[b.local.index]
+                        sw.write(when {
+                            case not b.is_by_ref(m.subject.type_, local.type_, p.program.types): " "
+                            case local.type_.is_mut(): " &mut "
+                            else: " &"
+                        })
+                        p.local(b.local)
+                    case None: {}
+                }
+                match c.guard {
+                    case &Expr guard:
+                        sw.write(" if ")
+                        p.expr(guard, depth + 1)
+                    case None: {}
+                }
+                sw.write(": ")
+                p.expr(c.body, depth + 1)
+                sw.write("\n")
+            }
+            for _ in 0..depth {
+                sw.write("    ")
+            }
+            sw.write("}")
+        case Loop l:
+            sw.write(f"loop#{l.id.index} ")
+            p.expr(l.body, depth)
+        case Break b: sw.write(f"break#{b.loop_.index}")
+        case Continue c: sw.write(f"continue#{c.loop_.index}")
+        case Return r:
+            sw.write("return ")
+            p.expr(r.value, depth)
+        case Defer d:
+            sw.write("defer ")
+            p.expr(d.body, depth)
+        case NewArena: sw.write("Arena()")
+        case SubArena a:
+            p.side(a.parent, depth)
+            sw.write(".arena()")
+        case ArenaNew n:
+            p.side(n.arena, depth)
+            sw.write(".new(")
+            p.expr(n.value, depth)
+            sw.write(")")
+        case ArenaSlice s:
+            p.side(s.arena, depth)
+            sw.write(if s.fill.is_some() { ".slice(" } else { ".slice_uninit(" })
+            p.expr(s.len, depth)
+            p.fill(s.fill, depth)
+        case ArenaGrow g:
+            p.side(g.arena, depth)
+            sw.write(if g.fill.is_some() { ".grow(" } else { ".grow_uninit(" })
+            p.expr(g.slice, depth)
+            sw.write(", ")
+            p.expr(g.len, depth)
+            p.fill(g.fill, depth)
+        case DestroyArena d:
+            sw.write("destroy ")
+            p.local(d.arena)
+        case Call c:
+            p.callee(c.fun_)
+            p.args(c.args, depth)
+        case FunValue f:
+            sw.write("(")
+            p.callee(f.fun_)
+            sw.write(", ")
+            p.expr(f.captures, depth)
+            sw.write(")")
+        case CallValue c:
+            p.side(c.callee, depth)
+            p.args(c.args, depth)
+    }
+}
+
+fun Printer.callee(p &mut Printer, callee Callee) void {
+    let sw = p.sw
+    match callee {
+        case typ.FunId id: sw.write(p.program.funs[id.index].name)
+        case FunUse use_:
+            sw.write(f"{p.program.funs[use_.fun_.index].name}.")
+            for type_, i in use_.args {
+                sw.write(if i == 0 { "<" } else { ", " })
+                sw.write(p.program.types.name(type_))
+            }
+            sw.write(">")
+        case Requirement r: sw.write(f"{r.param.name}.{r.name}")
+    }
+}
+
+--- Write the arguments of a call in parentheses. ---
+fun Printer.args(p &mut Printer, args []&Expr, depth Int) void {
+    p.sw.write("(")
+    for arg, i in args {
+        if i > 0 {
+            p.sw.write(", ")
+        }
+        p.expr(arg, depth)
+    }
+    p.sw.write(")")
+}
+
+--- Write the value for the new elements of a slice, which is the last argument, and close the call. ---
+fun Printer.fill(p &mut Printer, fill ?&Expr, depth Int) void {
+    match fill {
+        case &Expr value:
+            p.sw.write(", ")
+            p.expr(value, depth)
+        case None: {}
+    }
+    p.sw.write(")")
+}
+
+--- Write expressions in braces, one on each line. ---
+fun Printer.braces(p &mut Printer, exprs []&Expr, depth Int) void {
+    let sw = p.sw
+    sw.write("{\n")
+    for e in exprs {
+        for _ in 0..=depth {
+            sw.write("    ")
+        }
+        p.expr(e, depth + 1)
+        sw.write("\n")
+    }
+    for _ in 0..depth {
+        sw.write("    ")
+    }
+    sw.write("}")
+}
+
+--- Write an expression inside another one, in parentheses if it has parts of its own. ---
+fun Printer.side(p &mut Printer, e &Expr, depth Int) void {
+    match e.kind {
+        case IntConst or FloatConst or BoolConst or StrConst or VoidConst or EnumConst or FunName or ParamValue or
+            LocalRef or StaticRef or FieldRef or Index or Len or Deref or Struct or Array or ArrayFill or EmptySlice or
+            SubSlice or Cast or SlicePtr or PtrSlice or PtrOffset or PtrToInt or NullPtr or SizeOf or AlignOf or Asm or
+            Wrap or Call or FunValue or CallValue or Block or Steps or NewArena or SubArena or ArenaNew or ArenaSlice or
+            ArenaGrow: p.expr(e, depth)
+        case ArrayUninit or Borrow or Negate or Binary or Let or Assign or Discard or If or Match or Loop or Break or
+            Continue or Return or Defer or DestroyArena:
+            p.sw.write("(")
+            p.expr(e, depth)
+            p.sw.write(")")
+    }
+}
+
+--- Write the name of a local, and its id if another local has the same name. ---
+fun Printer.local(p &mut Printer, id typ.LocalId) void {
+    let name = p.locals[id.index].name
+    p.sw.write(name)
+    for other in p.locals {
+        if other.id.index != id.index and other.name == name {
+            p.sw.write(f"#{id.index}")
+            return void
+        }
+    }
+}

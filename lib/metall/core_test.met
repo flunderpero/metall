@@ -1,0 +1,30 @@
+use std.test
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("core", @local)
+    suite.test("A runtime function prints without a body, and an empty line follows it", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let void_ = types.void()
+        let origin = src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+        let marks = typ.FunMarks([], false)
+        let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin, typ.DeclName.new("test", None(), "f"), [], 0, void_, marks, false, cor.Runtime(), None(), [], []))
+        let body = @a.new(cor.Expr(0, origin, void_, cor.Block([]), None()))
+        let g &cor.Fun = @a.new(cor.Fun(typ.FunId(1), origin, typ.DeclName.new("test", None(), "g"), [], 0, void_, marks, false, cor.Code(body), None(), [], []))
+        let arena_funs = cor.ArenaFuns(typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0))
+        let program = cor.Program(types, [], [f, g][..], None(), typ.FunId(0), arena_funs)
+        let want = m"
+            runtime fun test.f() void
+
+            fun test.g() void {
+            }
+
+            "
+        try test.eq(want, f"{program}".build(@a))
+    })
+    _ = suite.run()
+}

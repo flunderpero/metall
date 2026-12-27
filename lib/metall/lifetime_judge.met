@@ -1,0 +1,380 @@
+--- Find the first mistake of a program.
+
+    That is a pointer that outlives what it points at, a union that changes while a `match` reads it, a function that
+    breaks a promise about a parameter, or a move of a value that something still points at. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.lifetime_call
+use metall.lifetime_facts
+use metall.lifetime_moves
+use metall.lifetime_solve
+use metall.lifetime_storage
+use metall.lifetime_walk
+use metall.mir
+use src = metall.source
+use typ = metall.types
+
+--- How a pointer gets to a place where it lives too long. ---
+pub enum Channel(text Str) U8 =
+    --- A `return` of the program. ---
+    | returned("via return") = 1
+    --- The value of a block, or of the body of the function. ---
+    | block_result("via block result") = 2
+    --- A write to what a pointer points at. ---
+    | deref("via deref assignment") = 3
+    --- Every other write. ---
+    | variable("via mutation of outer variable") = 4
+    --- What new memory in an arena holds from the start. ---
+    | arena("via arena allocation") = 5
+
+--- A pointer that outlives what it points at. ---
+pub struct Escape {
+    --- What brings it there. It is a `lifetime_facts.Put`, an `Allocate`, a `CallFact` or a `Give`. ---
+    pub fact &lifetime_facts.Fact
+    --- The solver has left it out, so its holder does not hold it. ---
+    pub pointer lifetime_storage.Pointer
+    pub channel Channel
+}
+
+--- A union that can get another variant while a `match` reads its payload. ---
+pub struct Reassigned {
+    --- What writes the union. It is a `lifetime_facts.Retag` or a `CallFact`. ---
+    pub fact &lifetime_facts.Fact
+    --- The name of the reference into the payload. It is `None` if only a later `case` reads the payload. ---
+    pub binding ?Str
+}
+
+--- Something that came in through a `noescape` parameter gets out of the function. ---
+pub struct Leaked {
+    pub param Int
+    --- Whether it gets out in the result. Otherwise it is stored into something that another parameter leads to. ---
+    pub is_returned Bool
+}
+
+--- Something that came in through one parameter is stored into what a `nostore` parameter leads to. ---
+pub struct Kept {
+    pub from Int
+    pub into Int
+    pub pointer lifetime_storage.Pointer
+}
+
+pub union Mistake = Escape | Reassigned | Leaked | Kept | lifetime_moves.Dangling
+
+--- A mistake, and how the functions got there that lead to it. ---
+pub struct Found {
+    pub mistake Mistake
+    pub frame lifetime_call.FrameId
+    --- The calls that handed functions on until this frame got them, the last one first. ---
+    pub hand_overs []HandOver
+}
+
+pub struct HandOver {
+    --- The frame of the function that is called. ---
+    pub to lifetime_call.FrameId
+    pub call &mir.Stmt
+    --- The functions that the call hands on. ---
+    pub handed []lifetime_call.Handed
+}
+
+--- A frame that the program runs. ---
+struct Reached {
+    frame lifetime_call.FrameId
+    --- The first call that gets there. It is `None` for a frame that needs no call. ---
+    by ?ReachedBy
+}
+
+struct ReachedBy {
+    --- The place of the calling frame in the list of all that are reached. ---
+    from Int
+    hand_over HandOver
+}
+
+--- Return the first mistake in the functions, or in what their calls do with the functions that they hand on.
+
+    `frames` is solved. Some of its frames have only a part of the functions that a call hands on. The solver needed
+    them on its way, and no call gets there in the end. ---
+pub fun first_mistake(frames &mut lifetime_solve.Frames, @a Arena) ?Found {
+    let @local = Arena()
+    let reached = List<Reached>.new(64, @local)
+    let known = Set<Int>.new(64, @local)
+    for frame in frames.all.iter() {
+        if frame.came_in.len == 0 {
+            _ = known.add(frame.id.index)
+            reached.push(Reached(frame.id, None()))
+        }
+    }
+    mut i = 0
+    for i < reached.len {
+        let id = reached.get(i).frame
+        let calls = List<HandOver>.new(16, @local)
+        match judge(frames, frames.get(id), calls, @a) {
+            case Mistake mistake:
+                let hand_overs = List<HandOver>.new(4, @local)
+                mut last = reached.get(i)
+                for frames.get(last.frame).came_in.len > 0 {
+                    let by = try last.by else { panic("only a call hands something to a function") }
+                    hand_overs.push(by.hand_over)
+                    last = reached.get(by.from)
+                }
+                return Found(mistake, id, hand_overs.to_slice(@a))
+            case None: {}
+        }
+        for c in calls.iter() {
+            if known.add(c.to.index) {
+                reached.push(Reached(c.to, ReachedBy(i, c)))
+            }
+        }
+        i += 1
+    }
+    None()
+}
+
+--- Return the first mistake of a frame in the order of the statements, and add the calls in front of it to `out`.
+
+    A statement can let several pointers escape. Then the mistake names the first target in the order of the storages.
+
+    A pointer can escape only through a fact for which the solver has left out a pointer. That alone is no mistake, see
+    `lifetime_storage.Storages.left_out`.
+
+    The moves come behind everything else. ---
+fun judge(
+    frames &mut lifetime_solve.Frames, frame &mut lifetime_solve.Frame, out &mut List<HandOver>, @a Arena,
+) ?Mistake {
+    let s = frame.storages
+    let facts = s.facts
+    let @frame = Arena()
+    -- A function writes few types, but some of them very often.
+    let reads = Map<Int, []&lifetime_facts.Fact>.new(8, @frame)
+    for &fact, i in facts.facts {
+        let @local = Arena()
+        s.fact = i
+        match fact.kind {
+            case lifetime_facts.CallFact c:
+                let calls = frames.calls(frame, c, @local)
+                for fun_ in calls.known {
+                    mut call = frames.call(frame, fact, c, fun_, @local)
+                    out.push(HandOver(call.frame, fact.stmt, call.handed.copy(@a)))
+                    let stores []lifetime_call.Store = if s.refused[i] { call.stores(s) } else { [] }
+                    for store in stores {
+                        for place in store.into.iter() {
+                            let target = try s.left_out(place, store.targets) else { continue }
+                            let pointer = lifetime_storage.Pointer(place, target)
+                            return Mistake(Escape(fact, pointer, Channel.variable))
+                        }
+                    }
+                    if c.is_literal {
+                        continue
+                    }
+                    for rewrite in call.rewrites(s) {
+                        return Mistake(try reassigned(s, fact, rewrite, reads, @frame) else { continue })
+                    }
+                }
+            case lifetime_facts.Put p if s.refused[i]:
+                let value = try s.value(fact.stmt.id) else { continue }
+                let places = s.at(p.place)
+                for way in s.leaves(fact.stmt.type_, @local) {
+                    let targets = s.held(s.part(value, fact.stmt.type_, way))
+                    for place in places.iter() {
+                        let to = s.part(place, fact.stmt.type_, way)
+                        let target = try s.left_out(to, targets) else { continue }
+                        let to_ = try fact.stmt.to else { panic("only a statement with a target puts something") }
+                        let channel = put_channel(s, to_, target)
+                        return Mistake(Escape(fact, lifetime_storage.Pointer(to, target), channel))
+                    }
+                }
+            case lifetime_facts.Give g if s.refused[i]:
+                let value = try s.value(g.value) else { continue }
+                let type_ = s.type_of(value)
+                for way in s.leaves(type_, @local) {
+                    let to = s.part(s.result, type_, way)
+                    let targets = s.held(s.part(value, type_, way))
+                    let target = try s.left_out(to, targets) else { continue }
+                    let is_end = fact.stmt.origin.made.is_some()
+                    let channel = if is_end { Channel.block_result } else { Channel.returned }
+                    return Mistake(Escape(fact, lifetime_storage.Pointer(to, target), channel))
+                }
+            case lifetime_facts.Allocate a if s.refused[i]:
+                let arena = try a.arena else { continue }
+                let type_ = try lifetime_storage.pointee(fact.stmt.type_) else { continue }
+                for memory in s.new_memory(fact.stmt, arena, type_).iter() {
+                    for way in s.leaves(type_, @local) {
+                        let to = s.part(memory, type_, way)
+                        let target = try s.left_out(to, s.first_held(a, type_, way)) else { continue }
+                        return Mistake(Escape(fact, lifetime_storage.Pointer(to, target), Channel.arena))
+                    }
+                }
+            case lifetime_facts.Retag r:
+                for place in s.at(r.place).iter() {
+                    let rewrite = lifetime_call.Rewrite(place, r.type_)
+                    return Mistake(try reassigned(s, fact, rewrite, reads, @frame) else { continue })
+                }
+            case lifetime_facts.Point or lifetime_facts.Load or lifetime_facts.Join or lifetime_facts.Put or
+                lifetime_facts.Fill or lifetime_facts.Within or lifetime_facts.Allocate or lifetime_facts.Function or
+                lifetime_facts.Give or lifetime_facts.HandOut or lifetime_facts.Confine or lifetime_facts.OnePiece or
+                lifetime_facts.Hold or lifetime_facts.Moved: {}
+        }
+    }
+    match broken_promise(s, &frame.effects) {
+        case Mistake mistake: return mistake
+        case None: {}
+    }
+    -- A value that points into itself often also leaves its block. That is one mistake, and the escape says more.
+    for fact in facts.facts {
+        let moved = try fact.kind is lifetime_facts.Moved else { continue }
+        return Mistake(try lifetime_moves.dangling(s, fact.stmt, moved.place) else { continue })
+    }
+    None()
+}
+
+--- Return the first store or result that breaks a `noescape` or a `nostore` of a parameter.
+
+    New memory that nobody can find after the call is not in the effects, so a store there breaks no promise. ---
+fun broken_promise(s &lifetime_storage.Storages, effects &lifetime_call.Effects) ?Mistake {
+    let marks = s.facts.fun_.marks.params
+    mut has_promise = false
+    for param in marks {
+        has_promise = has_promise or param.is_noescape or param.is_nostore
+    }
+    if not has_promise {
+        return None()
+    }
+    for leaf in effects.result {
+        for target in leaf.targets.iter() {
+            let from = try s.param_before(target) else { continue }
+            if marks[from].is_noescape {
+                return Mistake(Leaked(from, true))
+            }
+        }
+    }
+    for store in effects.stores {
+        for holder in store.into.iter() {
+            let into = try s.param_before(holder) else { continue }
+            for target in store.targets.iter() {
+                let from = try s.param_before(target) else { continue }
+                when {
+                    -- What a parameter leads to may change inside of itself.
+                    case from == into: {}
+                    case marks[from].is_noescape: return Mistake(Leaked(from, false))
+                    case marks[into].is_nostore:
+                        return Mistake(Kept(from, into, lifetime_storage.Pointer(holder, target)))
+                    else: {}
+                }
+            }
+        }
+    }
+    None()
+}
+
+--- Return the mistake if a `match` still reads the payload of a union that `fact` writes. ---
+fun reassigned(
+    s &mut lifetime_storage.Storages, fact &lifetime_facts.Fact, rewrite lifetime_call.Rewrite,
+    known &mut Map<Int, []&lifetime_facts.Fact>, @a Arena,
+) ?Reassigned {
+    let fun_ = s.facts.fun_
+    let code = try fun_.body is mir.Code else { panic("only a function with code has facts") }
+    for read in reads_of_type(s, rewrite.type_, known, @a) {
+        let hold = try read.kind is lifetime_facts.Hold else { panic("these facts are all of this kind") }
+        let @local = Arena()
+        mut is_hit = false
+        for place in s.at(hold.place).iter() {
+            is_hit = is_hit or s.overlap(place, rewrite.into)
+        }
+        if not is_hit {
+            continue
+        }
+        match read.stmt.kind {
+            -- A reference into the payload can be read until the end of its `case`.
+            case mir.Address if s.is_inside(fact.block, read.block):
+                let to = try read.stmt.to else { panic("a `case` gives the reference to a local") }
+                let local = try to.place.root is typ.LocalId else { panic("a `case` gives the reference to a local") }
+                return Reassigned(fact, fun_.locals[local.index].name)
+            else: {}
+        }
+        let write = fact.stmt.id
+        -- The walk goes through the whole function, and few writes are between these two.
+        let is_between = hold.since.index < write.index and write.index < read.stmt.id.index
+        if not is_between {
+            continue
+        }
+        let ends = Set<Int>.new(1, @local)
+        _ = ends.add(hold.since.index)
+        for stmt in lifetime_walk.behind(code.block, write, ends, @local) {
+            if stmt.id.index == read.stmt.id.index {
+                return Reassigned(fact, None())
+            }
+        }
+    }
+    None()
+}
+
+--- Return each `Hold` that reads a union which a value of the type can replace.
+
+    `known` has the answers so far, by the id of the type. ---
+fun reads_of_type(
+    s &lifetime_storage.Storages, type_ &typ.Type, known &mut Map<Int, []&lifetime_facts.Fact>, @a Arena,
+) []&lifetime_facts.Fact {
+    match known.get(type_.id) {
+        case []&lifetime_facts.Fact all: return all
+        case None: {}
+    }
+    let @local = Arena()
+    let reads = List<&lifetime_facts.Fact>.new(8, @local)
+    for &fact in s.facts.facts {
+        let hold = try fact.kind is lifetime_facts.Hold else { continue }
+        -- A value that replaces only something inside of the payload does not change the variant.
+        if s.types.has_part(type_, hold.type_) {
+            reads.push(fact)
+        }
+    }
+    let all = reads.to_slice(@a)
+    known.set(type_.id, all)
+    all
+}
+
+--- Return the channel of a store. `target` is the storage that dies too early. ---
+fun put_channel(s &lifetime_storage.Storages, to mir.Target, target lifetime_storage.StorageId) Channel {
+    let dies = try s.dies(target) else { panic("what escapes dies with a block") }
+    for nested in s.facts.blocks {
+        if nested.block.id.index == dies.index and is_inside(nested.origin.span, to.origin.span) {
+            return Channel.block_result
+        }
+    }
+    let steps = written_place(s.facts, to.place).steps
+    mut is_deref = false
+    for step, i in steps {
+        match step {
+            case mir.DerefStep: is_deref = true
+            case mir.FieldStep if is_deref:
+                -- `p.*.x` counts as a field of `p`, and `p.*[0].x` does not.
+                _ = try steps[i - 1] is mir.DerefStep else { continue }
+                is_deref = false
+            case mir.FieldStep or mir.IndexStep or mir.VariantStep or mir.SubsetStep or mir.LenStep or mir.PtrStep or
+                mir.TagStep: {}
+        }
+    }
+    if is_deref { Channel.deref } else { Channel.variable }
+}
+
+pub fun is_inside(span src.Span, outer src.Span) Bool {
+    outer.start <= span.start and span.end <= outer.end
+}
+
+--- Return the place of an assignment as the program names it.
+
+    The compiler can put the address of the place into a local of its own first, and then write through that. ---
+pub fun written_place(facts &lifetime_facts.Facts, place mir.Place) mir.Place {
+    let root = try place.root is typ.LocalId else { return place }
+    if place.steps.len == 0 or facts.fun_.locals[root.index].origin.made.is_none() {
+        return place
+    }
+    for fact in facts.facts {
+        let to = try fact.stmt.to else { continue }
+        let local = try to.place.root is typ.LocalId else { continue }
+        if local.index == root.index and to.place.steps.len == 0 {
+            let address = try fact.stmt.kind is mir.Address else { continue }
+            return address.place
+        }
+    }
+    place
+}

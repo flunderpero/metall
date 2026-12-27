@@ -100,6 +100,13 @@ error trace:
   test.met:15:13 in test.main
 ```
 
+```panic:self-host
+failed: test.AppErr.boom
+error trace:
+  test.met:10:17 in test.consume
+  test.met:15:13 in test.main
+```
+
 ## Printing the trace yourself
 
 **errors.dump() prints a caught error's trace without main failing**

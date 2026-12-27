@@ -46,8 +46,7 @@
 
     ## Syntax
 
-    Write one instruction per line. Comments start with `//`, and a `;` outside of a
-    comment is an error.
+    Write one instruction per line. Comments start with `//`.
 
     x86_64 has two syntaxes, and the code is always in Intel syntax. The other
     architectures have only one. Do not use `$` on x86_64, it is lost on the way to
@@ -153,7 +152,7 @@ pub enum Reg U8 = none
 
 --- Run `code` with the values of `inout` and return what they are at the end.
 
-    `code` and `scratch_regs` must be literals or module-level constants. ---
+    `code` and `scratch_regs` must be constants. ---
 pub unsafe fun asm<n Int>(code Str, inout [n]U64, scratch_regs []Reg) [n]U64 {
     panic("Implemented by the compiler")
 }

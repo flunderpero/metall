@@ -1,4 +1,11 @@
-metallc := "go run ../../metallc"
+# go.justfile names itself here, and then the Go compiler builds the program:
+#   METALL_JUSTFILE=go.justfile just build
+main := env("METALL_JUSTFILE", "justfile")
+bin := env("METALL_BIN", if os() == "macos" { ".tmp" } else { ".tmp/" + os() + "-" + arch() })
+metallc := if main == "go.justfile" { "go run ../../metallc" } else { "../../" + bin + "/metallc" }
+
+# The Go compiler cannot read the files in `override`, so they are not in `lib`.
+includes := if main == "go.justfile" { "-I ../../lib" } else { "-I ../../lib/metall/override -I ../../lib" }
 
 sdl_lib := "-Lvendor/sdl3/lib -lSDL3"
 
@@ -11,27 +18,31 @@ link := sdl_lib + if os() == "macos" { " " + mac_link } else { " " + linux_link 
 # requires macOS 14 and the linker does not warn about a newer SDL3.
 macos_target := if os() == "macos" { " --macos-version 14.0" } else { "" }
 
-flags := "-I src -I ../../lib --opt fast" + macos_target + " --link '" + link + "'"
+flags := "-I src " + includes + " --opt fast" + macos_target + " --link '" + link + "'"
 
 default: run
+
+# Build the compiler if it is missing.
+_compiler:
+    @just -f ../../{{main}} _build-if-missing
 
 # Vendor SDL3 if it is not already staged (the recipe exits early when it is).
 sdl3:
     just -f sdl3.justfile
 
 # Run the game. Extra arguments go to the game, e.g. `just run --demo 5`.
-run *args: sdl3
+run *args: sdl3 _compiler
     {{metallc}} run {{flags}} --timing src/main.met {{args}}
 
 # Show every sprite, click one to hear its sound.
-assets-demo: sdl3
+assets-demo: sdl3 _compiler
     {{metallc}} run {{flags}} src/main.met --assets-demo
 
 # Play a song file in a loop, e.g. `just play slow_dance`. `--wav out.wav` writes it to a file instead.
-play song="soundtrack" *args: sdl3
+play song="soundtrack" *args: sdl3 _compiler
     {{metallc}} run {{flags}} src/music.met --song src/{{song}}.md {{args}}
 
-build: sdl3
+build: sdl3 _compiler
     {{metallc}} build {{flags}} -o main src/main.met
 
 # Play headless (dummy video/audio) and quit after `seconds`. Used by CI.

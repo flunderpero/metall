@@ -1,0 +1,47 @@
+--- Which parts of a value the cases of a `match` take, and which are left.
+
+    A part is something that a case can take without taking anything else, like one variant of an
+    enum. The parts count from 0. ---
+use std.list.List
+
+pub struct Coverage {
+    --- True for a part that a case without a guard takes. ---
+    is_taken []mut Bool
+}
+
+--- Start with no case, so all parts are left. ---
+pub fun Coverage.new(part_count Int, @a Arena) Coverage {
+    Coverage(@a.slice(part_count, false))
+}
+
+--- Add the parts of a case, and return the ones that no case in front of it takes.
+
+    Without such a part the case can never run. A guard can be false, so a case with a guard takes nothing
+    away from the cases behind it. ---
+pub fun Coverage.add(c Coverage, parts []Int, has_guard Bool, @a Arena) []Int {
+    let @local = Arena()
+    let new = List<Int>.new(8, @local)
+    for part in parts {
+        if not c.is_taken[part] {
+            new.push(part)
+        }
+    }
+    if not has_guard {
+        for part in parts {
+            c.is_taken[part] = true
+        }
+    }
+    new.to_slice(@a)
+}
+
+--- Return the parts that are left. ---
+pub fun Coverage.left(c Coverage, @a Arena) []Int {
+    let @local = Arena()
+    let left = List<Int>.new(8, @local)
+    for is_taken, part in c.is_taken {
+        if not is_taken {
+            left.push(part)
+        }
+    }
+    left.to_slice(@a)
+}

@@ -1,0 +1,873 @@
+--- Phase 1 of the checker: find out what every name stands for that a module or a block declares. ---
+use std.list.List
+use std.map.Map
+use metall.check_known
+use cor = metall.core
+use dia = metall.diag
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Everything that the program declares.
+
+    The declarations of the modules come first. The ones of a block follow when the checker gets
+    to the block. ---
+pub struct Names {
+    --- All types, also the structs that only stand for a type of the language. ---
+    pub types &mut List<&DeclaredType>
+    --- All shapes. A `typ.ShapeId` is an index into this list. ---
+    pub shapes &mut List<&DeclaredShape>
+    --- All functions, in the order of the modules and in source order. ---
+    pub funs &mut List<&DeclaredFun>
+    --- All functions that the library only declares. ---
+    pub stubs &mut List<&DeclaredStub>
+    --- Everything with values that phase 5 finds, in the order of the modules and in source order. ---
+    pub values &mut List<WithValues>
+    --- What the names stand for that blocks declare. ---
+    pub bindings &mut List<Binding>
+    --- The methods and the constants of all types in `types`. ---
+    pub members &mut Map<MemberKey, DeclaredValue>
+    --- The struct `Ptr` of `std.ffi`, or `None` if the program does not load it. ---
+    pub ptr ?&DeclaredType
+    --- The struct `PtrMut` of `std.ffi`, or `None` if the program does not load it. ---
+    pub ptr_mut ?&DeclaredType
+    --- The struct `Slice` of the prelude. ---
+    pub slice ?&DeclaredType
+    --- Every `export` of the program, in source order. All of them are in the entry module. ---
+    pub exports &mut List<DeclaredExport>
+    --- How many declarations have the same name so far. ---
+    counts &mut Map<Str, Int>
+    const_count Int
+    --- The id of the next function. The function 0 is `str_equal` and 1 is `Rune.from_u32`. Nothing declares them. ---
+    next_fun Int
+    @a Arena
+}
+
+--- The declarations of the program that the checker itself uses. ---
+pub struct KnownDecls {
+    --- The struct `Str` of the prelude. ---
+    pub str_ &DeclaredType
+    --- The function `panic` of the prelude.
+
+        Its body is in the builtin IR. But there it has a second parameter for the
+        position of the call. ---
+    pub panic_ &DeclaredFun
+    --- The struct `None` of the prelude. ---
+    pub none &DeclaredType
+    --- The enum `Err` of the prelude. ---
+    pub err &DeclaredType
+    --- The generic union `Option` of the prelude, which gives `?T` its types. ---
+    pub option &DeclaredType
+    --- The generic union `Result` of the prelude, which gives `!T` its types. ---
+    pub result &DeclaredType
+    --- The struct `Range` of the prelude, which `1..4` makes. ---
+    pub range &DeclaredType
+    --- The shape `Enum` of the prelude. The compiler writes its functions for each enum. ---
+    pub enum_ &DeclaredShape
+    --- The shape `Iter` of the prelude, which everything satisfies that a `for` can go through. ---
+    pub iter &DeclaredShape
+    --- The shape `ChunkedIter` of the prelude. Its functions are `next` and `next_slice`. ---
+    pub chunked_iter &DeclaredShape
+    --- The struct `FStr` of the prelude, which is the type of `f"..."`. ---
+    pub fstr &DeclaredType
+    --- The struct `FBStr` of the prelude, which is the type of `fb"..."`. ---
+    pub fbstr &DeclaredType
+    --- The method `StrWriter.write` of the prelude, which writes a part of an f-string. ---
+    pub write &DeclaredFun
+    --- The function `DebugIntern.print_str` of the prelude, which prints the error of `main`. ---
+    pub print_str &DeclaredFun
+    pub arena_funs typ.ArenaFuns
+    --- The function `start` of `runtime.entry`, which runs before `main`. ---
+    pub start &DeclaredFun
+    --- The function `init` of `std.cpu`, which finds out what the CPU can do. It runs before `main` too.
+
+        It is `None` if the program does not use the module, and on wasm. ---
+    pub cpu_init ?&DeclaredFun
+    --- The functions that write the trace of an error, or `None` if the program has no trace. ---
+    pub trace ?TraceFuns
+    --- The function `main` of the entry module. ---
+    pub main ?&DeclaredFun
+}
+
+--- The functions of `std.errors` that a traced program calls. ---
+pub struct TraceFuns {
+    --- Add a frame to the trace. ---
+    pub record_frame typ.FunId
+    --- Start the trace again with this frame. ---
+    pub restart_trace typ.FunId
+    --- Print the trace. ---
+    pub dump typ.FunId
+}
+
+--- One file and the names in it. All files of the prelude together are one module. ---
+pub struct Module {
+    --- The index in the program. The prelude is one module and has the index 0. ---
+    pub index Int
+    --- The full name, or an empty string for the prelude. ---
+    pub name Str
+    --- What the file itself declares and imports. ---
+    pub names &mut Map<Str, Binding>
+    --- `None` for the prelude itself. ---
+    prelude ?&Module
+    --- The module `a` for its test `a_test`, which can use all names of `a`. ---
+    subject ?&Module
+}
+
+--- What a name of a module or a block stands for, and who can use the name. ---
+pub struct Binding {
+    pub meaning Meaning
+    pub is_pub Bool
+    --- True for a name of the minimal prelude, which nothing else can have. ---
+    pub is_reserved Bool
+}
+
+--- What a declared name can stand for. A parameter or a local is no declaration, so it is not in here. ---
+pub union Meaning =
+    | &Module
+    | &DeclaredType
+    | &DeclaredShape
+    | &DeclaredFun
+    | &DeclaredStub
+    | &DeclaredConst
+    --- A type parameter is only known inside of its function or type, and in the methods of the type. ---
+    | &typ.TypeParam
+    | UnreadableParam
+
+--- A type parameter of a generic type in a method whose header does not name it.
+
+    A call of the method finds no type argument for it. Everything that is declared inside of the method has this
+    meaning for the name too. ---
+pub struct UnreadableParam {
+    pub param &typ.TypeParam
+    --- The type that the method belongs to. ---
+    pub owner &DeclaredType
+}
+
+--- Where a declaration stands, which is a module or a block. ---
+pub struct Scope {
+    pub module &Module
+    --- The function with the block, or `None` outside of a function. ---
+    pub inside ?typ.DeclName
+    --- What the block and the blocks around it declare. The last entry with a name counts. ---
+    pub visible []Visible
+    --- Where the names of the block itself start in `visible`. ---
+    pub block_start Int
+    --- The type parameters of the function that this is in.
+
+        A declaration in a block has them in front of its own. Nobody writes arguments for them, because each one
+        stands for itself in the whole function. The list is empty in a module and in a shape. ---
+    pub params []&typ.TypeParam
+}
+
+--- Report whether the block itself declares a name, and no block or module around it. ---
+fun Scope.is_in_block(scope &Scope, name Str) Bool {
+    for v in scope.visible[scope.block_start..] {
+        if v.name == name {
+            return true
+        }
+    }
+    false
+}
+
+--- A name that a function or one of its blocks declares. ---
+pub struct Visible {
+    pub name Str
+    pub meaning VisibleMeaning
+}
+
+--- What the name of a function or one of its blocks stands for. ---
+pub union VisibleMeaning =
+    --- A parameter or a local. ---
+    | typ.LocalId
+    --- Something that a block declares. ---
+    | BindingId
+    | CapturedField
+    --- A `let` or a capture with a known value. ---
+    | typ.StaticId
+
+--- What a function literal captures. ---
+pub struct CapturedField {
+    --- The index of the field in the struct with the captures. ---
+    pub index Int
+}
+
+--- The index of a declaration of a block in `Names.bindings`. ---
+pub struct BindingId {
+    pub index Int
+}
+
+--- Return the declaration that a name stands for here. A local or a capture is none. ---
+pub fun Names.find(n &Names, scope &Scope, name Str) ?Binding {
+    for i in 1..=scope.visible.len {
+        let v = scope.visible[scope.visible.len - i]
+        if v.name == name {
+            return match v.meaning {
+                case BindingId id: n.bindings.get(id.index)
+                case typ.LocalId or CapturedField or typ.StaticId: None()
+            }
+        }
+    }
+    scope.module.find(name)
+}
+
+--- A name that a declaration adds to its module or its block. ---
+pub struct NewName {
+    pub name syn.Name
+    pub binding Binding
+}
+
+--- A struct, an enum or a union of the source.
+
+    The prelude also declares a struct for a type of the language like `Int`. ---
+pub struct DeclaredType {
+    --- The index in `Names.types`. ---
+    pub index Int
+    pub scope &Scope
+    pub decl &syn.Decl
+    pub name typ.DeclName
+    pub kind DeclaredKind
+}
+
+pub union DeclaredKind =
+    --- The declaration stands for this type of the language. ---
+    | check_known.BuiltinType
+    | check_known.RawPtr
+    | check_known.SliceMethods
+    | &syn.StructDecl
+    | &syn.EnumDecl
+    | &syn.UnionDecl
+
+--- A shape, which is what a type parameter can ask of its types. ---
+pub struct DeclaredShape {
+    --- The index in `Names.shapes`. ---
+    pub index Int
+    pub scope &Scope
+    pub decl &syn.Decl
+    pub shape_ &syn.ShapeDecl
+    pub name typ.DeclName
+    --- The functions in the order of the declaration. ---
+    pub funs []&ShapeFun
+}
+
+--- A function that a shape asks for. ---
+pub struct ShapeFun {
+    --- The position in the shape. ---
+    pub index Int
+    pub decl &syn.Decl
+    pub fun_ &syn.FunDecl
+}
+
+--- A type and the name of a method or a constant that belongs to it. ---
+pub struct MemberKey {
+    --- The index in `Names.types`. ---
+    pub type_ Int
+    pub name Str
+}
+
+pub fun MemberKey.eq(k MemberKey, other MemberKey) Bool {
+    k.type_ == other.type_ and k.name == other.name
+}
+
+pub fun MemberKey.hash(k MemberKey) U64 {
+    k.name.hash() ^ k.type_.hash()
+}
+
+--- A function or a constant. ---
+pub union DeclaredValue = &DeclaredFun | &DeclaredStub | &DeclaredConst
+
+--- A function with its defaults, a constant, or an enum with the data of its variants. ---
+pub union WithValues = &DeclaredFun | &DeclaredConst | &DeclaredType
+
+--- A function of a module or a block, or a method. ---
+pub struct DeclaredFun {
+    --- The index in `Names.funs`. ---
+    pub index Int
+    --- The id of the function in core. ---
+    pub id typ.FunId
+    pub scope &Scope
+    pub decl &syn.Decl
+    pub fun_ &syn.FunDecl
+    --- The type that a method belongs to. ---
+    pub owner ?&DeclaredType
+    pub name typ.DeclName
+    --- Whether the code is in the builtin IR of the compiler and not in the source. ---
+    pub is_runtime Bool
+}
+
+--- A function that is none in core, because the compiler puts a node there where the program calls it. ---
+pub struct DeclaredStub {
+    --- The index in `Names.stubs`. ---
+    pub index Int
+    pub scope &Scope
+    pub decl &syn.Decl
+    pub fun_ &syn.FunDecl
+    --- The type that a method belongs to. ---
+    pub owner ?&DeclaredType
+    pub known check_known.Stub
+}
+
+--- A constant of a module, or one that has its name in a type. ---
+pub struct DeclaredConst {
+    --- Counts the constants of the program from 0. ---
+    pub index Int
+    pub scope &Scope
+    pub decl &syn.Decl
+    pub let_ &syn.LetDecl
+    pub name typ.DeclName
+}
+
+--- An `export`, which gives a function a name for other languages. ---
+pub struct DeclaredExport {
+    pub scope &Scope
+    pub decl &syn.Decl
+    pub export_ &syn.ExportDecl
+}
+
+pub fun Module.is_prelude(m &Module) Bool {
+    m.index == 0
+}
+
+--- Return what a name stands for in this module.
+
+    A name of the module hides a name of the prelude. ---
+pub fun Module.find(m &Module, name Str) ?Binding {
+    match m.names.get(name) {
+        case Binding b: b
+        case None:
+            let prelude = try m.prelude else { return None() }
+            prelude.names.get(name)
+    }
+}
+
+--- Report whether this module can use the names in `other` that are not `pub`. ---
+pub fun Module.sees_private(m &Module, other &Module) Bool {
+    match m.subject {
+        case &Module subject if subject.index == other.index: true
+        case &Module or None: m.index == other.index
+    }
+}
+
+--- Make the names of a program that declares nothing yet.
+
+    The lists are in `@lists`, and what core refers to is in `@a`. ---
+pub fun Names.new(@lists Arena, @a Arena) Names {
+    Names(
+        List<&DeclaredType>.new(64, @lists), List<&DeclaredShape>.new(16, @lists),
+        List<&DeclaredFun>.new(256, @lists),
+        List<&DeclaredStub>.new(64, @lists), List<WithValues>.new(256, @lists), List<Binding>.new(16, @lists),
+        Map<MemberKey, DeclaredValue>.new(256, @lists), None(), None(), None(), List<DeclaredExport>.new(4, @lists),
+        Map<Str, Int>.new(256, @lists), 0, 2, @a,
+    )
+}
+
+--- Return the id of a function that is new in core. ---
+pub fun Names.new_fun_id(n &mut Names) typ.FunId {
+    let id = typ.FunId(n.next_fun)
+    n.next_fun += 1
+    id
+}
+
+--- Return the full name of a declaration, which no other one has. ---
+pub fun Names.full_name(n &mut Names, scope &Scope, owner ?Str, name Str) typ.DeclName {
+    let inside ?Str = match scope.inside {
+        case typ.DeclName f: f.path(n.@a)
+        case None: None()
+    }
+    let first = typ.DeclName(scope.module.name, inside, owner, name, 1, [])
+    let text = f"{first}".build(n.@a)
+    let count = n.counts.get(text).or_default(0) + 1
+    n.counts.set(text, count)
+    typ.DeclName(scope.module.name, inside, owner, name, count, [])
+}
+
+--- Add a declared type, and return its name. The result is `None` if the declaration is no type. ---
+pub fun Names.declare_type(n &mut Names, d &syn.Decl, scope &Scope, file check_known.KnownFile) ?NewName {
+    match d.kind {
+        case &syn.StructDecl or &syn.UnionDecl or &syn.EnumDecl or &syn.ShapeDecl: {}
+        case &syn.FunDecl or &syn.LetDecl or &syn.ExportDecl: return None()
+        case &syn.UseDecl: panic("`load` leaves no such declaration in a program")
+    }
+    let is_reserved = file == check_known.KnownFile.prelude
+    let known = check_known.find(file, d)
+    match known {
+        case check_known.Known k:
+            match k.meaning {
+                case check_known.RawPtr p:
+                    let declared = n.new_type(d, scope, k.name, p)
+                    if p.is_mut {
+                        n.ptr_mut = declared
+                    } else {
+                        n.ptr = declared
+                    }
+                    return NewName(syn.Name(k.name, d.span), Binding(declared, d.is_pub, false))
+                case check_known.SliceMethods m:
+                    let declared = n.new_type(d, scope, k.name, m)
+                    n.slice = declared
+                    return NewName(syn.Name(k.name, d.span), Binding(declared, true, is_reserved))
+                case check_known.BuiltinType or check_known.FfiStub or check_known.ArenaStub or check_known.SliceStub or
+                    check_known.AsmStub or check_known.LocationStub or check_known.UsedDecl: {}
+            }
+        case None: {}
+    }
+    match d.kind {
+        case &syn.StructDecl s:
+            let kind DeclaredKind = match known {
+                case check_known.Known k:
+                    match k.meaning {
+                        case check_known.BuiltinType t: t
+                        case check_known.RawPtr or check_known.SliceMethods or check_known.FfiStub or
+                            check_known.ArenaStub or check_known.SliceStub or check_known.AsmStub or
+                            check_known.LocationStub or check_known.UsedDecl: s
+                    }
+                case None: s
+            }
+            let name = match known {
+                case check_known.Known k: k.name
+                case None: s.name.text
+            }
+            let declared = n.new_type(d, scope, name, kind)
+            NewName(syn.Name(name, s.name.span), Binding(declared, d.is_pub, is_reserved))
+        case &syn.UnionDecl u:
+            let name = match known {
+                case check_known.Known k: k.name
+                case None: u.name.text
+            }
+            let declared = n.new_type(d, scope, name, u)
+            NewName(syn.Name(name, u.name.span), Binding(declared, d.is_pub, is_reserved))
+        case &syn.EnumDecl e:
+            let declared = n.new_type(d, scope, e.name.text, e)
+            NewName(e.name, Binding(declared, d.is_pub, is_reserved))
+        case &syn.ShapeDecl s:
+            let @local = Arena()
+            let funs = List<&ShapeFun>.new(8, @local)
+            for decl, i in s.funs {
+                let f = try decl.kind is &syn.FunDecl else { panic("a shape has only functions") }
+                funs.push(n.@a.new(ShapeFun(i, decl, f)))
+            }
+            let name = n.full_name(scope, None(), s.name.text)
+            let declared = n.@a.new(DeclaredShape(n.shapes.len, scope, d, s, name, funs.to_slice(n.@a)))
+            n.shapes.push(declared)
+            NewName(s.name, Binding(declared, d.is_pub, is_reserved))
+        case &syn.FunDecl or &syn.LetDecl or &syn.ExportDecl or &syn.UseDecl: panic("this declares no type")
+    }
+}
+
+--- Add a struct, an enum or a union to the list of the types. ---
+fun Names.new_type(n &mut Names, d &syn.Decl, scope &Scope, name Str, kind DeclaredKind) &DeclaredType {
+    let full_name = n.full_name(scope, None(), name)
+    let declared = n.@a.new(DeclaredType(n.types.len, scope, d, full_name, kind))
+    n.types.push(declared)
+    declared
+}
+
+--- A member of a type, and what a message says about it. ---
+enum MemberKind(noun Str, missing Str) U8 =
+    | method("method", "method receiver type not found") = 1
+    | constant("constant", "constant owner type not found") = 2
+
+struct NamedValue {
+    kind MemberKind
+    --- The type in front of the name. ---
+    owner ?syn.Name
+    name syn.Name
+}
+
+--- Add a declared function or constant, and return its name.
+
+    The result is `None` for a type, and for a method or a constant that has its name in a type. That
+    type is looked up in `scope`, so the types have to be in there. ---
+pub fun Names.declare_value(
+    n &mut Names, d &syn.Decl, scope &Scope, file check_known.KnownFile, report &mut dia.Report,
+) !?NewName {
+    let value = match d.kind {
+        case &syn.FunDecl f: NamedValue(MemberKind.method, f.owner, f.name)
+        case &syn.LetDecl l: NamedValue(MemberKind.constant, l.owner, l.name)
+        case &syn.ExportDecl e:
+            n.exports.push(DeclaredExport(scope, d, e))
+            return Option<NewName>(None())
+        case &syn.EnumDecl e:
+            let declared = try n.find(scope, e.name.text) else { panic("all types are declared already") }
+            let enum_ = try declared.meaning is &DeclaredType else { panic("the name of an enum stands for a type") }
+            n.values.push(enum_)
+            return Option<NewName>(None())
+        case &syn.StructDecl or &syn.UnionDecl or &syn.ShapeDecl: return Option<NewName>(None())
+        case &syn.UseDecl: panic("`load` leaves no such declaration in a program")
+    }
+    let known = check_known.find(file, d)
+    let name = match known {
+        case check_known.Known k: syn.Name(k.name, value.name.span)
+        case None: value.name
+    }
+    let owner = try value.owner else {
+        let meaning Meaning = match n.new_value(d, scope, None(), name.text, file) {
+            case &DeclaredFun f: f
+            case &DeclaredStub x: x
+            case &DeclaredConst c: c
+        }
+        return Option<NewName>(NewName(name, Binding(meaning, d.is_pub, file == check_known.KnownFile.prelude)))
+    }
+    let span = owner.span.to(name.span)
+    let binding = try n.find(scope, owner.text) else {
+        return report.reject(span, f"{value.kind.missing}: {owner.text}")
+    }
+    -- A member stands in the same scope as its type. Then everybody who sees the type sees the member.
+    let module = match binding.meaning {
+        case &DeclaredType t: t.scope.module
+        case &DeclaredShape t: t.scope.module
+        case &Module or &DeclaredFun or &DeclaredStub or &DeclaredConst or &typ.TypeParam or UnreadableParam:
+            scope.module
+    }
+    let @local = Arena()
+    let elsewhere = when {
+        case (binding.is_reserved or module.is_prelude()) and not scope.module.is_prelude(): "the prelude declares it"
+        case module.index != scope.module.index: f"module {module.name} declares it".build(@local)
+        case scope.inside.is_some() and not scope.is_in_block(owner.text):
+            f"`{owner.text}` is not declared in this block".build(@local)
+        else: ""
+    }
+    if not elsewhere.is_empty() {
+        return report.reject(span, f"cannot declare a {value.kind.noun} on `{owner.text}`: {elsewhere}")
+    }
+    let type_ = match binding.meaning {
+        case &DeclaredType t: t
+        case &DeclaredShape:
+            return report.reject(span, f"cannot declare {owner.text}.{name.text} outside of the shape {owner.text}")
+        case &Module or &DeclaredFun or &DeclaredStub or &DeclaredConst or &typ.TypeParam or UnreadableParam:
+            return report.reject(span, f"{value.kind.missing}: {owner.text}")
+    }
+    let key = MemberKey(type_.index, name.text)
+    if n.members.has(key) {
+        return report.reject(span, f"symbol already defined: {typ.ShownName(type_.name)}.{name.text}")
+    }
+    match type_.kind {
+        case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods: {}
+        case &syn.StructDecl s:
+            for field in s.fields {
+                if field.name.text == name.text {
+                    return report.reject(span, f"{value.kind.noun} name conflicts with field: {typ.ShownName(type_.name)}.{name.text}")
+                }
+            }
+        case &syn.EnumDecl e:
+            if name.text == "eq" {
+                return report.reject(span, f"cannot declare `eq` on `{owner.text}`: every enum has an `eq`, and it is the same as `==`")
+            }
+            if name.text == "variants" or name.text == "from_tag" {
+                return report.reject(span, f"cannot declare `{name.text}` on `{owner.text}`: every enum has a `{name.text}`")
+            }
+            for variant in e.variants.or_default([]) {
+                if variant.name.text == name.text {
+                    return report.reject(span, f"symbol already defined: {typ.ShownName(type_.name)}.{name.text}")
+                }
+            }
+            -- Every value of an enum has the first two.
+            mut is_field = name.text == "debug_name" or name.text == "tag"
+            for param in e.params {
+                is_field = is_field or param.name.text == name.text
+            }
+            if is_field {
+                return report.reject(span, f"{value.kind.noun} name conflicts with field: {typ.ShownName(type_.name)}.{name.text}")
+            }
+        case &syn.UnionDecl: {}
+    }
+    let member = n.new_value(d, scope, type_, name.text, file)
+    n.members.set(key, member)
+    Option<NewName>(None())
+}
+
+--- Add a function or a constant to the lists of the program. ---
+fun Names.new_value(
+    n &mut Names, d &syn.Decl, scope &Scope, owner ?&DeclaredType, name Str, file check_known.KnownFile,
+) DeclaredValue {
+    let owner_name ?Str = match owner {
+        case &DeclaredType t: t.name.name
+        case None: None()
+    }
+    match d.kind {
+        case &syn.FunDecl f:
+            match check_known.find(file, d) {
+                case check_known.Known k:
+                    match k.meaning {
+                        case check_known.FfiStub stub: return n.new_stub(scope, d, f, owner, stub)
+                        case check_known.ArenaStub stub: return n.new_stub(scope, d, f, owner, stub)
+                        case check_known.SliceStub stub: return n.new_stub(scope, d, f, owner, stub)
+                        case check_known.AsmStub stub: return n.new_stub(scope, d, f, owner, stub)
+                        case check_known.LocationStub stub: return n.new_stub(scope, d, f, owner, stub)
+                        case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods or
+                            check_known.UsedDecl: {}
+                    }
+                case None: {}
+            }
+            let full_name = n.full_name(scope, owner_name, name)
+            let is_os_args = scope.module.name == check_known.os_module and owner.is_none() and name == check_known.os_args
+            let is_runtime = is_os_args or (file == check_known.KnownFile.prelude and has_empty_body(f))
+            let id = n.new_fun_id()
+            let declared = n.@a.new(DeclaredFun(n.funs.len, id, scope, d, f, owner, full_name, is_runtime))
+            n.funs.push(declared)
+            n.values.push(declared)
+            declared
+        case &syn.LetDecl l:
+            let full_name = n.full_name(scope, owner_name, name)
+            let declared = n.@a.new(DeclaredConst(n.const_count, scope, d, l, full_name))
+            n.const_count += 1
+            n.values.push(declared)
+            declared
+        case &syn.StructDecl or &syn.UnionDecl or &syn.EnumDecl or &syn.ShapeDecl or
+            &syn.ExportDecl or &syn.UseDecl: panic("this declares no value")
+    }
+}
+
+--- Add a function that the library only declares to the list of them. ---
+fun Names.new_stub(
+    n &mut Names, scope &Scope, d &syn.Decl, f &syn.FunDecl, owner ?&DeclaredType, known check_known.Stub,
+) &DeclaredStub {
+    let declared = n.@a.new(DeclaredStub(n.stubs.len, scope, d, f, owner, known))
+    n.stubs.push(declared)
+    declared
+}
+
+struct Finder {
+    modules &mut List<&Module>
+    report &mut dia.Report
+    @a Arena
+}
+
+--- Declare everything that the modules of a program declare. ---
+pub fun find_names(
+    names &mut Names, program &syn.Program, is_traced Bool, report &mut dia.Report, @a Arena,
+) !KnownDecls {
+    let @local = Arena()
+    mut f = Finder(List<&Module>.new(64, @local), report, @a)
+    let prelude = @a.new(Module(0, "", Map<Str, Binding>.new(256, @a), None(), None()))
+    f.modules.push(prelude)
+    for file, i in program.prelude {
+        let known_file = if i == 0 { check_known.KnownFile.prelude } else { check_known.KnownFile.none }
+        try f.declare(names, prelude, [], file, known_file)
+    }
+    try f.check_prelude(names, prelude, program.prelude[0])
+    for m, i in program.modules {
+        -- The IR names a function `module.name`, and LLVM takes every name behind `llvm.` for its own.
+        if m.name == "llvm" {
+            return report.reject(src.Span(m.file.source, 0, 0), "reserved module name: llvm (used by LLVM)")
+        }
+        let test_of = m.name.rfind("_test", anchored = true)
+        let subject = match test_of {
+            case Range suffix: f.find_module(unsafe m.name.as_bytes()[..suffix.start].as_str())
+            case None: Option<&Module>(None())
+        }
+        let module = @a.new(Module(i + 1, m.name, Map<Str, Binding>.new(64, @a), prelude, subject))
+        f.modules.push(module)
+        let known_file = when {
+            case m.name == check_known.ffi_module: check_known.KnownFile.ffi
+            case m.name == check_known.asm_module: check_known.KnownFile.asm
+            case m.name == check_known.debug_module: check_known.KnownFile.debug
+            else: check_known.KnownFile.none
+        }
+        try f.declare(names, module, m.imports, m.file, known_file)
+    }
+    for d in program.modules[program.entry].file.decls {
+        let main = try d.kind is &syn.FunDecl else { continue }
+        if main.owner.is_none() and main.name.text == "main" and main.type_params.len > 0 {
+            let span = main.type_params[0].name.span.to(main.type_params[main.type_params.len - 1].name.span)
+            return report.reject(span, "main function cannot be generic")
+        }
+    }
+    for e in names.exports.iter() {
+        if e.scope.module.index != program.entry + 1 {
+            return report.reject(e.export_.name.span, "export is only allowed in the main module")
+        }
+    }
+    -- The prelude is in front of the modules of the program.
+    let main ?&DeclaredFun = match f.modules.get(program.entry + 1).names.get("main") {
+        case Binding b:
+            match b.meaning {
+                -- A program starts with code of its own, and an `extern` function has none.
+                case &DeclaredFun main if main.fun_.extern_.is_none(): main
+                case &Module or &DeclaredType or &DeclaredShape or &DeclaredFun or &DeclaredStub or &DeclaredConst or
+                    &typ.TypeParam or UnreadableParam: None()
+            }
+        case None: None()
+    }
+    let panic_binding = try prelude.names.get("panic") else { panic("the list of known names has no `panic`") }
+    let panic_ = try panic_binding.meaning is &DeclaredFun else { panic("the prelude has no function `panic`") }
+    let write = known_method(names, prelude, "StrWriter", "write")
+    let print_str = known_method(names, prelude, "DebugIntern", "print_str")
+    let create = try f.runtime_fun(program, check_known.arena_module, check_known.arena_create)
+    let sub = try f.runtime_fun(program, check_known.arena_module, check_known.arena_sub)
+    let alloc = try f.runtime_fun(program, check_known.arena_module, check_known.arena_alloc)
+    let realloc = try f.runtime_fun(program, check_known.arena_module, check_known.arena_realloc)
+    let destroy = try f.runtime_fun(program, check_known.arena_module, check_known.arena_destroy)
+    let start = try f.runtime_fun(program, check_known.entry_module, check_known.entry_start)
+    let trace ?TraceFuns = if is_traced {
+        let record_frame = try f.runtime_fun(program, check_known.errors_module, check_known.errors_record_frame)
+        let restart_trace = try f.runtime_fun(program, check_known.errors_module, check_known.errors_restart_trace)
+        let dump = try f.runtime_fun(program, check_known.errors_module, check_known.errors_dump)
+        TraceFuns(record_frame.id, restart_trace.id, dump.id)
+    } else {
+        None()
+    }
+    KnownDecls(
+        known_type(prelude, "Str"), panic_, known_type(prelude, "None"), known_type(prelude, "Err"),
+        known_type(prelude, "Option"), known_type(prelude, "Result"), known_type(prelude, "Range"),
+        known_shape(prelude, "Enum"), known_shape(prelude, "Iter"), known_shape(prelude, "ChunkedIter"),
+        known_type(prelude, "FStr"), known_type(prelude, "FBStr"), write, print_str,
+        typ.ArenaFuns(create.id, sub.id, alloc.id, realloc.id, destroy.id), start,
+        f.find_fun(check_known.cpu_module, check_known.cpu_init), trace, main,
+    )
+}
+
+--- Return a function of the library that the compiler calls. ---
+fun Finder.runtime_fun(f &mut Finder, program &syn.Program, module Str, name Str) !&DeclaredFun {
+    try f.find_fun(module, name) else {
+        let m = try f.find_module(module) else { panic("`load` adds the modules that the compiler needs") }
+        let file = program.modules[m.index - 1].file
+        return f.report.reject(src.Span(file.source, 0, 0), f"the library is broken: this file has to declare `{name}`")
+    }
+}
+
+--- Return a function of a module, or `None` if the program lacks the module or the module lacks the function. ---
+fun Finder.find_fun(f &Finder, module Str, name Str) ?&DeclaredFun {
+    let m = try f.find_module(module) else { return None() }
+    let binding = try m.names.get(name) else { return None() }
+    match binding.meaning {
+        case &DeclaredFun d: d
+        case &Module or &DeclaredType or &DeclaredShape or &DeclaredStub or &DeclaredConst or &typ.TypeParam or
+            UnreadableParam: None()
+    }
+}
+
+fun Finder.find_module(f &Finder, name Str) ?&Module {
+    for m in f.modules.iter() {
+        if m.name == name {
+            return m
+        }
+    }
+    None()
+}
+
+--- Declare what one file imports and declares. ---
+fun Finder.declare(
+    f &mut Finder, names &mut Names, module &mut Module, imports []syn.Import, file &syn.File,
+    known_file check_known.KnownFile,
+) !void {
+    for i in imports {
+        -- The prelude is in front of the modules of the program.
+        let other = f.modules.get(i.module + 1)
+        let name = syn.Name(i.name, i.span)
+        let symbol = try i.symbol else {
+            try f.bind(module, NewName(name, Binding(other, i.is_pub, false)))
+            continue
+        }
+        let binding = try other.names.get(symbol.text) else {
+            return f.report.reject(i.span, f"symbol not defined in {other.name}: {symbol.text}")
+        }
+        -- The test of a module sees its private names, but it cannot make them public.
+        if not binding.is_pub and (i.is_pub or not module.sees_private(other)) {
+            return f.report.reject(i.span, f"{other.name}.{symbol.text} is not public")
+        }
+        let is_capitalized = i.name.as_bytes()[0].is_upper()
+        let is_type = match binding.meaning {
+            case &DeclaredType or &DeclaredShape or &typ.TypeParam or UnreadableParam: true
+            case &DeclaredFun or &DeclaredStub or &DeclaredConst or &Module: false
+        }
+        if is_type and not is_capitalized {
+            return f.report.reject(i.span, f"a type imported as `{i.name}` must be capitalized")
+        }
+        if is_capitalized and not is_type {
+            return f.report.reject(i.span, f"a value imported as `{i.name}` must not be capitalized")
+        }
+        try f.bind(module, NewName(name, Binding(binding.meaning, i.is_pub, false)))
+    }
+    let scope = f.@a.new(Scope(module, None(), [], 0, []))
+    for d in file.decls {
+        let new = try names.declare_type(d, scope, known_file) else { continue }
+        try f.bind(module, new)
+    }
+    for d in file.decls {
+        match try names.declare_value(d, scope, known_file, f.report) {
+            case NewName new: try f.bind(module, new)
+            case None: {}
+        }
+    }
+}
+
+--- Report whether the body of a function is `{}`. In the minimal prelude it is in the builtin IR then. ---
+fun has_empty_body(f &syn.FunDecl) Bool {
+    let body = try f.body else { return false }
+    let block = try body.kind is syn.Block else { return false }
+    block.stmts.len == 0
+}
+
+--- Give a name of the module a meaning. The name must not have one yet. ---
+fun Finder.bind(f &mut Finder, module &mut Module, new NewName) !void {
+    let name = new.name
+    match module.prelude {
+        case &Module prelude:
+            match prelude.names.get(name.text) {
+                case Binding b if b.is_reserved:
+                    return f.report.reject(name.span, f"reserved symbol: {name.text} (defined in prelude)")
+                case Binding: {}
+                case None: {}
+            }
+        case None: {}
+    }
+    -- Nothing can use the name `_`, so several declarations can have it.
+    if module.names.has(name.text) and name.text != "_" {
+        return f.report.reject(name.span, f"symbol already defined: {name.text}")
+    }
+    module.names.set(name.text, new.binding)
+}
+
+--- Check that the prelude has every name that the compiler knows. ---
+fun Finder.check_prelude(f &mut Finder, names &Names, prelude &Module, file &syn.File) !void {
+    for known in check_known.prelude {
+        let is_declared = match known.meaning {
+            case check_known.BuiltinType or check_known.SliceMethods or check_known.UsedDecl:
+                prelude.names.has(known.name)
+            -- The list has the type in front of the method.
+            case check_known.ArenaStub: names.members.has(MemberKey(known_type(prelude, "Arena").index, known.name))
+            case check_known.SliceStub: names.members.has(MemberKey(known_type(prelude, "Slice").index, known.name))
+            case check_known.RawPtr or check_known.FfiStub or check_known.AsmStub or check_known.LocationStub:
+                panic("the prelude has nothing of `std.ffi`, `std.asm` and `std.debug`")
+        }
+        if not is_declared {
+            return f.report.reject(src.Span(file.source, 0, 0), f"the library is broken: this file has to declare `{known.declared}`")
+        }
+    }
+    for method in [MethodName("StrWriter", "write"), MethodName("DebugIntern", "print_str")] {
+        if not names.members.has(MemberKey(known_type(prelude, method.type_).index, method.name)) {
+            let problem = f"the library is broken: this file has to declare `{method.type_}.{method.name}`"
+            return f.report.reject(src.Span(file.source, 0, 0), problem)
+        }
+    }
+}
+
+--- A method of the prelude that the checker itself uses. ---
+struct MethodName {
+    type_ Str
+    name Str
+}
+
+--- Return a method of the prelude that `Finder.check_prelude` has found. ---
+fun known_method(names &Names, prelude &Module, type_ Str, name Str) &DeclaredFun {
+    let member = try names.members.get(MemberKey(known_type(prelude, type_).index, name)) else {
+        panic("the prelude lacks a method that the checker uses")
+    }
+    try member is &DeclaredFun else { panic("a method that the checker uses is no function") }
+}
+
+--- Return a type of the prelude that the list of known names has. ---
+fun known_type(prelude &Module, name Str) &DeclaredType {
+    let b = try prelude.names.get(name) else { panic("the list of known names lacks a type") }
+    match b.meaning {
+        case &DeclaredType t: t
+        case &Module or &DeclaredShape or &DeclaredFun or &DeclaredStub or &DeclaredConst or &typ.TypeParam or
+            UnreadableParam:
+            panic("a type of the prelude is something else")
+    }
+}
+
+--- Return a shape of the prelude that the list of known names has. ---
+fun known_shape(prelude &Module, name Str) &DeclaredShape {
+    let b = try prelude.names.get(name) else { panic("the list of known names lacks a shape") }
+    try b.meaning is &DeclaredShape else { panic("a shape of the prelude is something else") }
+}

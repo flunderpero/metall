@@ -1,0 +1,1515 @@
+--- Check what the stages promise about core. A broken promise is a panic. ---
+use std.ffi
+use std.list.List
+use std.map.Map
+use std.set.Set
+use cor = metall.core
+use typ = metall.types
+
+--- The stage that made the program. ---
+pub enum CoreStage U8 =
+    | check = 1
+    | mono = 2
+    | defers = 3
+
+struct Verifier {
+    program &cor.Program
+    after CoreStage
+    --- The name of the function or the static. ---
+    name typ.DeclName
+    --- What a `return` gives, or the type of the static. ---
+    result &typ.Type
+    locals []cor.Local
+    param_count Int
+    --- The type parameters of the function. ---
+    type_params []&typ.TypeParam
+    --- What the constraints of these type parameters ask for. It is `None` in a static, which does not say it. ---
+    requirements ?[]cor.RequiredFun
+    --- The addresses of the expressions of all functions so far. ---
+    nodes &mut Set<U64>
+    expr_ids &mut Set<Int>
+    --- The types that the function reaches so far. ---
+    type_ids &mut Set<Int>
+    --- The parameters, and the locals that a `cor.Let` or a `cor.Case` declares so far. ---
+    declared &mut Set<Int>
+    --- The parameters, and the locals that are declared in the scopes around the current expression. ---
+    visible &mut List<typ.LocalId>
+    --- The local of the last arena that is open at the current expression. ---
+    last_arena ?Int
+    --- For each local that a `cor.Let` gave a `cor.NewArena` so far, the `last_arena` in front of that `cor.Let`.
+
+        So the open arenas are a chain, which starts at `last_arena`. ---
+    arenas &mut Map<Int, ?Int>
+    --- The parent of each local that a `cor.Let` gave a `cor.SubArena` so far. It ends with that one. ---
+    parents &mut Map<Int, Int>
+    loop_ids &mut Set<Int>
+    --- The loops around the current expression. ---
+    loops &mut List<OpenLoop>
+    --- The loops that have a `break` so far. ---
+    broken_loops &mut Set<Int>
+    --- The id of the last `match` that finds out whether a local holds a variant of the subset in its type.
+
+        Until then the local can hold any other variant of the enum, so this `match` needs a case for them. ---
+    subset_test ?Int
+}
+
+struct OpenLoop {
+    id cor.LoopId
+    --- The `last_arena` in front of the loop. ---
+    last_arena ?Int
+}
+
+pub fun verify(program &cor.Program, after CoreStage) void {
+    let @local = Arena()
+    -- The IR defines a type for each of them.
+    let type_names = Set<Str>.new(64, @local)
+    for def in program.types.structs.iter() {
+        let name = f"{def.name}".build(@local)
+        if not type_names.add(name) {
+            fail(after, f"two structs have the name `{name}`")
+        }
+    }
+    for def in program.types.unions.iter() {
+        let name = f"{def.name}".build(@local)
+        if not type_names.add(name) {
+            fail(after, f"two structs or unions have the name `{name}`")
+        }
+    }
+    -- A static and a function are both symbols of the binary.
+    let symbols = Set<Str>.new(256, @local)
+    for s in program.statics {
+        let name = f"{s.name}".build(@local)
+        if not symbols.add(name) {
+            fail(after, f"two statics have the name `{name}`")
+        }
+    }
+    let exports = Set<Str>.new(16, @local)
+    for f in program.funs {
+        let name = f"{f.name}".build(@local)
+        if not symbols.add(name) {
+            fail(after, f"two functions or statics have the name `{name}`")
+        }
+        match f.export_ {
+            case Str symbol:
+                if not exports.add(symbol) {
+                    fail(after, f"two functions are exported as `{symbol}`")
+                }
+            case None: {}
+        }
+    }
+    match program.entry {
+        case typ.FunId id:
+            if id.index < 0 or id.index >= program.funs.len {
+                fail(after, f"the entry is function {id.index}, which does not exist")
+            }
+            let entry = program.funs[id.index]
+            match entry.body {
+                case cor.Code: {}
+                case cor.Runtime or cor.Extern: fail(after, f"the entry `{entry.name}` has no code")
+            }
+        case None: {}
+    }
+    if program.panic_.index < 0 or program.panic_.index >= program.funs.len {
+        fail(after, f"`panic` is function {program.panic_.index}, which does not exist")
+    }
+    let arena_funs = program.arena_funs
+    for id in [arena_funs.create, arena_funs.sub, arena_funs.alloc, arena_funs.realloc, arena_funs.destroy] {
+        if id.index < 0 or id.index >= program.funs.len {
+            fail(after, f"a function of the arenas is function {id.index}, which does not exist")
+        }
+    }
+    let nodes = Set<U64>.new(1024, @local)
+    for s, i in program.statics {
+        let @local = Arena()
+        let expr_ids = Set<Int>.new(64, @local)
+        let type_ids = Set<Int>.new(16, @local)
+        let declared = Set<Int>.new(1, @local)
+        let visible = List<typ.LocalId>.new(1, @local)
+        let arenas = Map<Int, ?Int>.new(1, @local)
+        let parents = Map<Int, Int>.new(1, @local)
+        let loop_ids = Set<Int>.new(1, @local)
+        let loops = List<OpenLoop>.new(1, @local)
+        let broken_loops = Set<Int>.new(1, @local)
+        mut v = Verifier(program, after, s.name, s.type_, [], 0, s.params, None(), nodes, expr_ids, type_ids, declared, visible, None(), arenas, parents, loop_ids, loops, broken_loops, None())
+        if s.id.index != i {
+            v.fail(f"the static has the id {s.id.index} and the index {i}")
+        }
+        if s.params.len > 0 and after != CoreStage.check {
+            v.fail("the static has type parameters")
+        }
+        v.type_(s.type_)
+        v.check_data(s.value, s.id)
+        v.expr(s.value)
+        if not s.type_.takes(s.value.type_) {
+            v.fail(f"the value has the type `{program.types.name(s.value.type_)}`, but the static is `{program.types.name(s.type_)}`")
+        }
+    }
+    for f, i in program.funs {
+        let @local = Arena()
+        let expr_ids = Set<Int>.new(64, @local)
+        let type_ids = Set<Int>.new(16, @local)
+        let declared = Set<Int>.new(16, @local)
+        let visible = List<typ.LocalId>.new(16, @local)
+        let arenas = Map<Int, ?Int>.new(4, @local)
+        let parents = Map<Int, Int>.new(4, @local)
+        let loop_ids = Set<Int>.new(16, @local)
+        let loops = List<OpenLoop>.new(8, @local)
+        let broken_loops = Set<Int>.new(16, @local)
+        mut v = Verifier(program, after, f.name, f.result, f.locals, f.param_count, f.params, f.requirements, nodes, expr_ids, type_ids, declared, visible, None(), arenas, parents, loop_ids, loops, broken_loops, None())
+        if f.id.index != i {
+            v.fail(f"the function has the id {f.id.index} and the index {i}")
+        }
+        if f.params.len > 0 and after != CoreStage.check {
+            v.fail("the function has type parameters")
+        }
+        if f.requirements.len > 0 and after != CoreStage.check {
+            v.fail("the function has requirements")
+        }
+        if f.marks.params.len != f.param_count {
+            v.fail(f"the function has marks for {f.marks.params.len} parameters, but it has {f.param_count}")
+        }
+        if f.takes_captures and not (f.param_count > 0 and program.types.can_be_captures(f.locals[0].type_)) {
+            v.fail("the function takes captures, but its first parameter cannot have them")
+        }
+        for l, n in f.locals {
+            if l.id.index != n {
+                v.fail(f"local {n} has the id {l.id.index}")
+            }
+            v.type_(l.type_)
+        }
+        v.type_(f.result)
+        for l in f.locals[..f.param_count] {
+            v.visible.push(l.id)
+            _ = v.declared.add(l.id.index)
+        }
+        match f.body {
+            case cor.Code c:
+                _ = try c.body.kind is cor.Block else { v.fail("the body is not a block") }
+                v.expr(c.body)
+                for id in 0..v.loop_ids.len() {
+                    if not v.loop_ids.has(id) {
+                        v.fail(f"no loop has the id {id}, but there are {v.loop_ids.len()}")
+                    }
+                }
+                for id in 0..v.expr_ids.len() {
+                    if not v.expr_ids.has(id) {
+                        v.fail(f"no expression has the id {id}, but there are {v.expr_ids.len()}")
+                    }
+                }
+                let types = program.types
+                if not f.result.takes(c.body.type_) and not c.body.type_.is_never() {
+                    v.fail(f"the body has the type `{types.name(c.body.type_)}`, but the result is `{types.name(f.result)}`")
+                }
+            case cor.Runtime:
+                if f.export_.is_some() {
+                    v.fail("a function without code is exported")
+                }
+            case cor.Extern x:
+                if f.export_.is_some() {
+                    v.fail("a function without code is exported")
+                }
+                let first = x.variadic.or_default(0)
+                if first < 0 or first > f.param_count {
+                    v.fail(f"the `...` stands in front of parameter {first}, but there are {f.param_count}")
+                }
+        }
+        for l in f.locals {
+            if not v.declared.has(l.id.index) {
+                v.fail(f"local {l.id.index} has no `let`")
+            }
+        }
+    }
+}
+
+--- Check that an expression in the static `id` is data, and that it refers only to statics in front of it. ---
+fun Verifier.check_data(v &Verifier, e &cor.Expr, id typ.StaticId) void {
+    match e.kind {
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.EnumConst or cor.EmptySlice: {}
+        case cor.Struct s:
+            for field in s.fields {
+                v.check_data(field, id)
+            }
+        case cor.Array a:
+            for elem in a.elems {
+                v.check_data(elem, id)
+            }
+        case cor.ArrayFill f: v.check_data(f.value, id)
+        case cor.Wrap w: v.check_data(w.value, id)
+        case cor.Borrow r: v.check_static_place(e, r.subject, id)
+        case cor.SubSlice s:
+            v.check_static_place(e, s.subject, id)
+            if not s.subject.type_.is_array() {
+                let subject = v.program.types.name(s.subject.type_)
+                v.fail(f"expression {e.id} is a slice of a `{subject}`, which does not have its elements in the static")
+            }
+            for bound in [s.lo, s.hi] {
+                let number = try bound else { v.fail(f"expression {e.id} is a slice without a bound") }
+                v.check_data(number, id)
+            }
+        case cor.FunValue f:
+            match f.captures.kind {
+                case cor.NullPtr: {}
+                else: v.fail(f"expression {e.id} is a function in a static that captures something")
+            }
+        case cor.VoidConst or cor.FunName or cor.LocalRef or cor.StaticRef or cor.FieldRef or cor.Index or cor.Len or
+            cor.Deref or cor.ArrayUninit or cor.Cast or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or
+            cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.Negate or cor.Binary or cor.Call or
+            cor.CallValue or cor.Block or cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or
+            cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or cor.NewArena or cor.SubArena or
+            cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or cor.ParamValue:
+            v.fail(f"expression {e.id} is no data")
+    }
+}
+
+--- Check that `e`, which is in the static `id`, refers to a place in a static in front of it. ---
+fun Verifier.check_static_place(v &Verifier, e &cor.Expr, place &cor.Expr, id typ.StaticId) void {
+    mut root = place
+    for {
+        match root.kind {
+            case cor.FieldRef f: root = f.subject
+            case cor.Index x if x.subject.type_.is_array():
+                v.check_data(x.index, id)
+                root = x.subject
+            else: break
+        }
+    }
+    let to = try root.kind is cor.StaticRef else { v.fail(f"expression {e.id} refers to something that is no static") }
+    if to.static_.index >= id.index {
+        v.fail(f"expression {e.id} refers to static {to.static_.index}, which does not stand in front")
+    }
+}
+
+--- Stop because of a promise about the whole program. ---
+fun fail<M HasFmt>(after CoreStage, message M) never {
+    let @local = Arena()
+    panic(f"core is broken after `{after.debug_name}`: {message}".build(@local))
+}
+
+fun Verifier.fail<M HasFmt>(v &Verifier, message M) never {
+    let @local = Arena()
+    panic(f"core is broken after `{v.after.debug_name}`, in `{v.name}`: {message}".build(@local))
+}
+
+--- Check a type that the function uses, and every type that is part of it. ---
+fun Verifier.type_(v &mut Verifier, type_ &typ.Type) void {
+    if not v.type_ids.add(type_.id) {
+        return void
+    }
+    match type_.kind {
+        case typ.VoidType: {}
+        case typ.NeverType: {}
+        case typ.BoolType: {}
+        case typ.IntType: {}
+        case typ.FloatType: {}
+        case typ.StructType s:
+            let def = v.program.types.struct_def(s.struct_)
+            if not def.has_fields {
+                v.fail(f"the fields of the struct `{def.name}` are not set")
+            }
+            if s.args.len != def.params.len {
+                v.fail(f"the struct `{def.name}` has {def.params.len} type parameters and {s.args.len} arguments")
+            }
+            v.check_numbers(def.params, s.args)
+        case typ.EnumType x:
+            let def = v.program.types.enum_def(x.enum_)
+            if not def.backing.is_int() {
+                v.fail(f"the variants of the enum `{def.name}` are not set")
+            }
+        case typ.UnionType u:
+            let def = v.program.types.union_def(u.union_)
+            if def.variants.len == 0 {
+                v.fail(f"the variants of the union `{def.name}` are not set")
+            }
+            if u.args.len != def.params.len {
+                v.fail(f"the union `{def.name}` has {def.params.len} type parameters and {u.args.len} arguments")
+            }
+            v.check_numbers(def.params, u.args)
+            -- `mono` is the last stage that refuses such a union.
+            if v.after != CoreStage.check {
+                let variants = v.program.types.variants(type_)
+                for variant, i in variants {
+                    for other in variants[..i] {
+                        if variant.id == other.id {
+                            let types = v.program.types
+                            v.fail(f"the union `{types.name(type_)}` has the variant `{types.name(variant)}` twice")
+                        }
+                    }
+                }
+            }
+        case typ.ArrayType a:
+            if not a.len.is_number() {
+                v.fail(f"the length of a `{v.program.types.name(type_)}` is no number")
+            }
+        case typ.SliceType: {}
+        case typ.RefType: {}
+        case typ.PtrType: {}
+        case typ.FunType: {}
+        case typ.ArenaType: {}
+        case typ.ParamType:
+            if type_.has_param(v.type_params) {
+                v.fail(f"`{v.program.types.name(type_)}` is no type parameter of the function")
+            }
+        case typ.ValueType: {}
+    }
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        v.type_(inner)
+    }
+    for part in v.program.types.parts(type_, @local) {
+        v.type_(part)
+    }
+}
+
+--- Check that a number stands for each value parameter, and a type for every other type parameter. ---
+fun Verifier.check_numbers(v &Verifier, params []&typ.TypeParam, args []&typ.Type) void {
+    for param, i in params {
+        if param.number.is_some() != args[i].is_number() {
+            v.fail(f"`{v.program.types.name(args[i])}` cannot stand for the type parameter `{param.name}`")
+        }
+    }
+}
+
+--- Check what every kind of node promises. ---
+fun Verifier.node(v &mut Verifier, e &cor.Expr) void {
+    if not v.expr_ids.add(e.id) {
+        v.fail(f"expression {e.id} occurs twice")
+    }
+    let address = ffi.ref_ptr(e).as_u64()
+    if not v.nodes.add(address) {
+        v.fail(f"expression {e.id} is part of another function too")
+    }
+    v.type_(e.type_)
+    if e.type_.is_number() {
+        v.fail(f"expression {e.id} has the number `{v.program.types.name(e.type_)}` as its type")
+    }
+}
+
+fun Verifier.expr(v &mut Verifier, e &cor.Expr) void {
+    let types = v.program.types
+    v.node(e)
+    match e.kind {
+        case cor.IntConst c:
+            let int = try e.type_.kind is typ.IntType else {
+                v.fail(f"expression {e.id} is an integer of type `{types.name(e.type_)}`")
+            }
+            if c.is_negative and c.magnitude == 0 {
+                v.fail(f"expression {e.id} is a negative zero")
+            }
+            if not int.holds(c) {
+                v.fail(f"expression {e.id} is {c}, which does not fit a `{types.name(e.type_)}`")
+            }
+        case cor.FloatConst c:
+            let float = try e.type_.kind is typ.FloatType else {
+                v.fail(f"expression {e.id} is a float of type `{types.name(e.type_)}`")
+            }
+            if not float.holds(c) {
+                v.fail(f"expression {e.id} is {c.value}, which is no `{types.name(e.type_)}`")
+            }
+        case cor.BoolConst:
+            _ = try e.type_.kind is typ.BoolType else {
+                v.fail(f"expression {e.id} is a `Bool` of type `{types.name(e.type_)}`")
+            }
+        case cor.StrConst:
+            if not types.is_string(e.type_) and not e.type_.is_bytes() {
+                v.fail(f"expression {e.id} is a string of type `{types.name(e.type_)}`")
+            }
+        case cor.VoidConst: v.check_no_result(e)
+        case cor.FunName:
+            if not types.is_string(e.type_) {
+                v.fail(f"expression {e.id} is a name of type `{types.name(e.type_)}`")
+            }
+        case cor.ParamValue x:
+            if not x.param.is_one_of(v.type_params) {
+                v.fail(f"expression {e.id} reads `{x.param.name}`, which is no type parameter of the function")
+            }
+            let number = try x.param.number else {
+                v.fail(f"expression {e.id} reads `{x.param.name}`, which stands for a type")
+            }
+            if e.type_.id != number.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but `{x.param.name}` is a `{types.name(number)}`")
+            }
+        case cor.EnumConst c:
+            let enum_ = try e.type_.kind is typ.EnumType else {
+                v.fail(f"expression {e.id} is a variant of type `{types.name(e.type_)}`")
+            }
+            let variants = types.enum_def(enum_.enum_).variants
+            if c.variant < 0 or c.variant >= variants.len {
+                v.fail(f"expression {e.id} is variant {c.variant} of a `{types.name(e.type_)}`, which has {variants.len}")
+            }
+        case cor.Block b:
+            let visible_before = v.visible.len
+            v.row(e, b.exprs)
+            v.visible.len = visible_before
+        case cor.Steps s: v.row(e, s.exprs)
+        case cor.Let l:
+            let local = v.new_local(e, l.local)
+            v.expr(l.value)
+            if not local.type_.takes(l.value.type_) {
+                v.fail(f"expression {e.id} gives a `{types.name(l.value.type_)}` to local {l.local.index} of type `{types.name(local.type_)}`")
+            }
+            v.check_no_result(e)
+            _ = v.declared.add(l.local.index)
+            v.visible.push(l.local)
+            match l.value.kind {
+                case cor.SubArena a:
+                    match a.parent.kind {
+                        case cor.LocalRef r: v.parents.set(l.local.index, r.local.index)
+                        else: {}
+                    }
+                else: {}
+            }
+        case cor.Assign a:
+            v.expr(a.place)
+            v.expr(a.value)
+            if not a.place.is_place() {
+                v.fail(f"expression {e.id} assigns to something that is no place")
+            }
+            if a.place.kind.is_behind_shared() {
+                v.fail(f"expression {e.id} assigns through a `&` or a `[]`")
+            }
+            if not a.place.type_.takes(a.value.type_) {
+                v.fail(f"expression {e.id} assigns a `{types.name(a.value.type_)}` to a place of type `{types.name(a.place.type_)}`")
+            }
+            v.check_mut(e, a.place)
+            v.check_no_result(e)
+        case cor.Discard d:
+            v.expr(d.value)
+            v.check_no_result(e)
+        case cor.LocalRef l:
+            v.check_visible(e, l.local)
+            v.check_open(e, l.local)
+            let local = v.locals[l.local.index]
+            if e.type_.id != local.type_.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but local {l.local.index} is `{types.name(local.type_)}`")
+            }
+        case cor.StaticRef r:
+            if r.static_.index < 0 or r.static_.index >= v.program.statics.len {
+                v.fail(f"expression {e.id} uses static {r.static_.index}, which does not exist")
+            }
+            let static_ = v.program.statics[r.static_.index]
+            if e.type_.id != static_.type_.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but `{static_.name}` is `{types.name(static_.type_)}`")
+            }
+            for param in static_.params {
+                if not param.is_one_of(v.type_params) {
+                    v.fail(f"expression {e.id} uses `{static_.name}`, but `{param.name}` is no type parameter here")
+                }
+            }
+        case cor.FieldRef r:
+            v.expr(r.subject)
+            if not r.subject.type_.is_struct() {
+                v.fail(f"expression {e.id} reads a field of a `{types.name(r.subject.type_)}`")
+            }
+            let fields = types.fields(r.subject.type_)
+            if r.field < 0 or r.field >= fields.len {
+                v.fail(f"expression {e.id} reads field {r.field} of a `{types.name(r.subject.type_)}`, which has {fields.len}")
+            }
+            v.check_read(e, fields[r.field].type_)
+        case cor.Index x:
+            v.expr(x.subject)
+            v.expr(x.index)
+            if not x.index.type_.is_index() {
+                v.fail(f"expression {e.id} has an index of type `{types.name(x.index.type_)}`")
+            }
+            let elem = match x.subject.type_.kind {
+                case typ.ArrayType array:
+                    match x.index.kind {
+                        case cor.IntConst c if not x.is_inside(array.min_count()):
+                            v.fail(f"expression {e.id} reads element {c} of a `{types.name(x.subject.type_)}`")
+                        else: {}
+                    }
+                    array.elem
+                case typ.SliceType slice: slice.elem
+                case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or
+                    typ.EnumType or typ.UnionType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or
+                    typ.ParamType or typ.ValueType:
+                    v.fail(f"expression {e.id} reads an element of a `{types.name(x.subject.type_)}`")
+            }
+            v.check_read(e, elem)
+        case cor.Len l:
+            v.expr(l.subject)
+            if not l.subject.type_.is_array() and not l.subject.type_.is_slice() {
+                v.fail(f"expression {e.id} is the length of a `{types.name(l.subject.type_)}`")
+            }
+            if not e.type_.is_index() {
+                v.fail(f"expression {e.id} is a length of type `{types.name(e.type_)}`")
+            }
+        case cor.Struct s:
+            if not e.type_.is_struct() {
+                v.fail(f"expression {e.id} is a new struct of type `{types.name(e.type_)}`")
+            }
+            let fields = types.fields(e.type_)
+            if s.fields.len != fields.len {
+                v.fail(f"expression {e.id} is a `{types.name(e.type_)}` with {s.fields.len} values, but it has {fields.len} fields")
+            }
+            for value, i in s.fields {
+                v.expr(value)
+                if not fields[i].type_.takes(value.type_) {
+                    v.fail(f"expression {e.id} gives a `{types.name(value.type_)}` to the field `{fields[i].name}` of type `{types.name(fields[i].type_)}`")
+                }
+            }
+        case cor.Array a:
+            let array = try e.type_.kind is typ.ArrayType else {
+                v.fail(f"expression {e.id} is a new array of type `{types.name(e.type_)}`")
+            }
+            if array.len.is_param() or a.elems.len != array.count() {
+                v.fail(f"expression {e.id} is a `{types.name(e.type_)}` with {a.elems.len} values")
+            }
+            for value in a.elems {
+                v.expr(value)
+                if not array.elem.takes(value.type_) {
+                    v.fail(f"expression {e.id} gives a `{types.name(value.type_)}` to an element of type `{types.name(array.elem)}`")
+                }
+            }
+        case cor.ArrayFill f:
+            v.expr(f.value)
+            let array = try e.type_.kind is typ.ArrayType else {
+                v.fail(f"expression {e.id} is a filled array of type `{types.name(e.type_)}`")
+            }
+            if not array.elem.takes(f.value.type_) {
+                v.fail(f"expression {e.id} gives a `{types.name(f.value.type_)}` to elements of type `{types.name(array.elem)}`")
+            }
+        case cor.ArrayUninit:
+            if not e.type_.is_array() {
+                v.fail(f"expression {e.id} is an array without values of type `{types.name(e.type_)}`")
+            }
+        case cor.EmptySlice:
+            if not e.type_.is_slice() {
+                v.fail(f"expression {e.id} is an empty slice of type `{types.name(e.type_)}`")
+            }
+        case cor.SubSlice s:
+            let subject = s.subject.type_
+            v.expr(s.subject)
+            for given in [s.lo, s.hi] {
+                let bound = try given else { continue }
+                v.expr(bound)
+                if not bound.type_.is_index() {
+                    v.fail(f"expression {e.id} has a bound of type `{types.name(bound.type_)}`")
+                }
+            }
+            let slice = try e.type_.kind is typ.SliceType else {
+                v.fail(f"expression {e.id} is a slice of type `{types.name(e.type_)}`")
+            }
+            let elem = match subject.kind {
+                case typ.ArrayType array:
+                    if not s.is_inside(array.min_count()) {
+                        v.fail(f"expression {e.id} has bounds that are outside of a `{types.name(subject)}`")
+                    }
+                    if slice.is_mut and s.subject.kind.is_behind_shared() {
+                        v.fail(f"expression {e.id} is a `[]mut` of something behind a `&` or a `[]`")
+                    }
+                    if slice.is_mut {
+                        v.check_mut(e, s.subject)
+                    }
+                    array.elem
+                case typ.SliceType whole:
+                    if slice.is_mut and not whole.is_mut {
+                        v.fail(f"expression {e.id} is a `[]mut` of a `{types.name(subject)}`")
+                    }
+                    whole.elem
+                case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or
+                    typ.EnumType or typ.UnionType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or
+                    typ.ParamType or typ.ValueType:
+                    v.fail(f"expression {e.id} is a slice of a `{types.name(subject)}`")
+            }
+            if slice.elem.id != elem.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but it is a slice of a `{types.name(subject)}`")
+            }
+        case cor.Cast c:
+            v.expr(c.value)
+            let from = c.value.type_
+            let is_possible = if from.is_ref() { e.type_.is_ptr() } else { from.is_ptr() and (e.type_.is_ref() or e.type_.is_ptr()) }
+            if not is_possible {
+                v.fail(f"expression {e.id} casts a `{types.name(from)}` to a `{types.name(e.type_)}`")
+            }
+            if e.type_.is_mut() and not from.is_mut() {
+                v.fail(f"expression {e.id} casts a `{types.name(from)}`, which is immutable, to a `{types.name(e.type_)}`")
+            }
+        case cor.SlicePtr s:
+            v.expr(s.slice)
+            let slice = try s.slice.type_.kind is typ.SliceType else {
+                v.fail(f"expression {e.id} is the pointer of a `{types.name(s.slice.type_)}`")
+            }
+            let ptr = try e.type_.kind is typ.PtrType else {
+                v.fail(f"expression {e.id} is the pointer of a slice, but it has the type `{types.name(e.type_)}`")
+            }
+            if ptr.elem.id != slice.elem.id or (ptr.is_mut and not slice.is_mut) {
+                v.fail(f"expression {e.id} is a `{types.name(e.type_)}` from a `{types.name(s.slice.type_)}`")
+            }
+        case cor.PtrSlice s:
+            v.expr(s.ptr)
+            v.expr(s.len)
+            let ptr = try s.ptr.type_.kind is typ.PtrType else {
+                v.fail(f"expression {e.id} is a slice at a `{types.name(s.ptr.type_)}`")
+            }
+            let slice = try e.type_.kind is typ.SliceType else {
+                v.fail(f"expression {e.id} is a slice of type `{types.name(e.type_)}`")
+            }
+            if slice.elem.id != ptr.elem.id or (slice.is_mut and not ptr.is_mut) {
+                v.fail(f"expression {e.id} is a `{types.name(e.type_)}` from a `{types.name(s.ptr.type_)}`")
+            }
+            if not s.len.type_.is_index() {
+                v.fail(f"expression {e.id} has a length of type `{types.name(s.len.type_)}`")
+            }
+        case cor.PtrOffset o:
+            v.expr(o.ptr)
+            v.expr(o.count)
+            if not o.ptr.type_.is_ptr() {
+                v.fail(f"expression {e.id} moves a `{types.name(o.ptr.type_)}`")
+            }
+            if e.type_.id != o.ptr.type_.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but it moves a `{types.name(o.ptr.type_)}`")
+            }
+            if not o.count.type_.is_index() {
+                v.fail(f"expression {e.id} has a count of type `{types.name(o.count.type_)}`")
+            }
+        case cor.PtrToInt i:
+            v.expr(i.ptr)
+            if not i.ptr.type_.is_ptr() {
+                v.fail(f"expression {e.id} is the address of a `{types.name(i.ptr.type_)}`")
+            }
+            if not e.type_.is_address() {
+                v.fail(f"expression {e.id} is an address of type `{types.name(e.type_)}`")
+            }
+        case cor.NullPtr:
+            if not e.type_.is_ptr() {
+                v.fail(f"expression {e.id} is a null pointer of type `{types.name(e.type_)}`")
+            }
+        case cor.SizeOf s: v.check_size(e, s.type_)
+        case cor.AlignOf a: v.check_size(e, a.type_)
+        case cor.Asm a:
+            v.expr(a.values)
+            let count = match a.values.type_.kind {
+                case typ.ArrayType array if array.elem.is_address(): array.max_count()
+                else: v.fail(f"expression {e.id} is assembly with a `{types.name(a.values.type_)}`")
+            }
+            if e.type_.id != a.values.type_.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but its values are a `{types.name(a.values.type_)}`")
+            }
+            for part in a.code {
+                match part {
+                    case cor.AsmText: {}
+                    case cor.AsmValue x:
+                        if x.index < 0 or x.index >= count {
+                            v.fail(f"expression {e.id} is assembly that uses value {x.index} of {count}")
+                        }
+                }
+            }
+        case cor.Wrap w:
+            v.expr(w.value)
+            if not e.type_.is_union() {
+                v.fail(f"expression {e.id} is a new union of type `{types.name(e.type_)}`")
+            }
+            let variants = types.variants(e.type_)
+            if w.variant < 0 or w.variant >= variants.len {
+                v.fail(f"expression {e.id} is variant {w.variant} of a `{types.name(e.type_)}`, which has {variants.len}")
+            }
+            if not variants[w.variant].takes(w.value.type_) {
+                v.fail(f"expression {e.id} gives a `{types.name(w.value.type_)}` to the variant `{types.name(variants[w.variant])}`")
+            }
+        case cor.Deref d:
+            v.expr(d.ref)
+            let target = match d.ref.type_.kind {
+                case typ.RefType r: r.elem
+                case typ.PtrType p: p.elem
+                else: v.fail(f"expression {e.id} dereferences a `{types.name(d.ref.type_)}`")
+            }
+            v.check_read(e, target)
+        case cor.Borrow r:
+            v.expr(r.subject)
+            let ref = try e.type_.kind is typ.RefType else {
+                v.fail(f"expression {e.id} is a borrow of type `{types.name(e.type_)}`")
+            }
+            if ref.is_mut and r.subject.kind.is_behind_shared() {
+                v.fail(f"expression {e.id} is a `&mut` to something behind a `&` or a `[]`")
+            }
+            if ref.is_mut {
+                v.check_mut(e, r.subject)
+            }
+            if r.subject.type_.id != ref.elem.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but it borrows a `{types.name(r.subject.type_)}`")
+            }
+        case cor.Negate n:
+            v.expr(n.value)
+            _ = try n.value.type_.kind is typ.FloatType else {
+                v.fail(f"expression {e.id} negates a `{types.name(n.value.type_)}`")
+            }
+            if e.type_.id != n.value.type_.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but it negates a `{types.name(n.value.type_)}`")
+            }
+        case cor.Binary o:
+            v.expr(o.lhs)
+            v.expr(o.rhs)
+            let operand = o.lhs.type_
+            if o.rhs.type_.id != operand.id and not o.rhs.type_.shares_root(operand) {
+                v.fail(f"expression {e.id} has a `{types.name(operand)}` on the left and a `{types.name(o.rhs.type_)}` on the right")
+            }
+            let is_possible = match operand.kind {
+                case typ.IntType: true
+                case typ.FloatType: o.op.is_for_floats()
+                case typ.BoolType or typ.EnumType: o.op == cor.BinaryOp.equal or o.op == cor.BinaryOp.not_equal
+                case typ.VoidType or typ.NeverType or typ.StructType or typ.UnionType or typ.ArrayType or
+                    typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or typ.ParamType or
+                    typ.ValueType: false
+            }
+            if not is_possible {
+                v.fail(f"expression {e.id} is `{o.op.debug_name}` with a `{types.name(operand)}`")
+            }
+            let is_result = if o.op.is_comparison() { e.type_.is_bool() } else { e.type_.id == operand.id }
+            if not is_result {
+                v.fail(f"expression {e.id} is `{o.op.debug_name}` of type `{types.name(e.type_)}`")
+            }
+        case cor.If i:
+            v.expr(i.cond)
+            _ = try i.cond.type_.kind is typ.BoolType else {
+                v.fail(f"expression {e.id} has a condition of type `{types.name(i.cond.type_)}`")
+            }
+            for side in [i.then, i.else_] {
+                v.expr(side)
+                if not e.type_.takes(side.type_) and not side.type_.is_never() {
+                    v.fail(f"expression {e.id} is an `if` of type `{types.name(e.type_)}`, but one side is `{types.name(side.type_)}`")
+                }
+            }
+            if i.then.type_.is_never() and i.else_.type_.is_never() {
+                v.check_never(e)
+            }
+        case cor.Match m:
+            v.expr(m.subject)
+            let matched = m.subject.type_.behind_ref()
+            let @local = Arena()
+            let names = List<Str>.new(16, @local)
+            -- The enums that list the variants. The names have them in this order.
+            mut listing []&typ.EnumDef = []
+            mut needs_else = false
+            match matched.kind {
+                case typ.EnumType x:
+                    listing = types.listing(x.enum_, @local)
+                    needs_else = types.enum_def(x.enum_).is_open() or v.subset_test.eq(e.id)
+                    for def in listing {
+                        for variant in def.variants {
+                            names.push(variant.name)
+                        }
+                    }
+                case typ.UnionType:
+                    for variant in types.variants(matched) {
+                        names.push(f"{types.name(variant)}".build(@local))
+                    }
+                case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or typ.ArrayType or typ.SliceType or
+                    typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or typ.ParamType or typ.ValueType:
+                    v.fail(f"expression {e.id} is a `match` on a `{types.name(m.subject.type_)}`")
+            }
+            let is_taken = @local.slice(names.len, false)
+            -- The index of the last case so far that names the variant.
+            let named_by = @local.slice(names.len, -1)
+            mut has_else = false
+            mut arrives = false
+            for c, n in m.cases {
+                if has_else {
+                    v.fail(f"expression {e.id} has a case behind the one that takes everything")
+                }
+                has_else = c.patterns.len == 0
+                if has_else and c.guard.is_some() {
+                    v.fail(f"expression {e.id} has a guard on the case that takes everything")
+                }
+                if has_else {
+                    mut is_left = needs_else
+                    for taken in is_taken {
+                        is_left = is_left or not taken
+                    }
+                    if not is_left {
+                        v.fail(f"expression {e.id} has a case for everything that is left, but nothing is")
+                    }
+                }
+                for p in c.patterns {
+                    let variant = match p {
+                        case cor.EnumPattern x:
+                            mut position = -1
+                            mut start = 0
+                            for def in listing {
+                                if def.kind.enum_.index == x.enum_.index and x.variant >= 0 and x.variant < def.variants.len {
+                                    position = start + x.variant
+                                }
+                                start += def.variants.len
+                            }
+                            position
+                        case cor.UnionPattern u: if matched.is_union() { u.variant } else { -1 }
+                    }
+                    if variant < 0 or variant >= names.len {
+                        v.fail(f"expression {e.id} has a pattern that is no variant of `{types.name(matched)}`")
+                    }
+                    if named_by[variant] == n {
+                        v.fail(f"expression {e.id} has a case that names `{names.get(variant)}` twice")
+                    }
+                    if is_taken[variant] {
+                        v.fail(f"expression {e.id} has a second case for `{names.get(variant)}`")
+                    }
+                    named_by[variant] = n
+                    is_taken[variant] = c.guard.is_none()
+                }
+                let visible_before = v.visible.len
+                match c.binding {
+                    case cor.Binding b:
+                        let local = v.new_local(e, b.local)
+                        let from = m.subject.type_
+                        let bound = match b.variant {
+                            case Int variant:
+                                let is_taken_alone = c.patterns.len == 1 and match c.patterns[0] {
+                                    case cor.UnionPattern u: u.variant == variant
+                                    case cor.EnumPattern: false
+                                }
+                                if not is_taken_alone {
+                                    v.fail(f"expression {e.id} binds the value of variant {variant}, but the case does not take that variant alone")
+                                }
+                                types.variants(matched)[variant]
+                            case None: matched
+                        }
+                        let is_by_ref = b.is_by_ref(from, local.type_, types)
+                        let held = if is_by_ref { local.type_.behind_ref() } else { local.type_ }
+                        let is_right = when {
+                            case is_by_ref and not local.type_.is_ref(): false
+                            case b.is_subset: held.is_subset_of(bound) and (from.is_mut() or not local.type_.is_mut())
+                            case from.is_mut(): held.id == bound.id
+                            case is_by_ref: v.can_read_shared(held, bound) and not local.type_.is_mut()
+                            case m.subject.kind.is_behind_shared(): v.can_read_shared(held, bound)
+                            else: held.id == bound.id
+                        }
+                        if not is_right {
+                            v.fail(f"expression {e.id} binds a `{types.name(bound)}` to local {b.local.index} of type `{types.name(local.type_)}`")
+                        }
+                        if b.is_subset {
+                            v.check_subset(e, c, b)
+                        }
+                        _ = v.declared.add(b.local.index)
+                        v.visible.push(b.local)
+                    case None: {}
+                }
+                match c.guard {
+                    case &cor.Expr guard:
+                        v.expr(guard)
+                        _ = try guard.type_.kind is typ.BoolType else {
+                            v.fail(f"expression {e.id} has a guard of type `{types.name(guard.type_)}`")
+                        }
+                    case None: {}
+                }
+                v.expr(c.body)
+                v.visible.len = visible_before
+                if not e.type_.takes(c.body.type_) and not c.body.type_.is_never() {
+                    v.fail(f"expression {e.id} is a `match` of type `{types.name(e.type_)}`, but one case is `{types.name(c.body.type_)}`")
+                }
+                arrives = arrives or not c.body.type_.is_never()
+            }
+            for name, i in names.iter() {
+                if not is_taken[i] and not has_else {
+                    v.fail(f"expression {e.id} has no case for `{name}`")
+                }
+            }
+            if needs_else and not has_else {
+                v.fail(f"expression {e.id} has no case for what else a `{types.name(matched)}` can be")
+            }
+            if not arrives {
+                v.check_never(e)
+            }
+        case cor.Loop l:
+            if not v.loop_ids.add(l.id.index) {
+                v.fail(f"loop {l.id.index} occurs twice")
+            }
+            _ = try l.body.kind is cor.Block else { v.fail(f"loop {l.id.index} has a body that is no block") }
+            v.loops.push(OpenLoop(l.id, v.last_arena))
+            v.expr(l.body)
+            v.loops.len -= 1
+            if l.body.type_.has_result() {
+                v.fail(f"loop {l.id.index} has a body of type `{types.name(l.body.type_)}`")
+            }
+            let has_break = v.broken_loops.has(l.id.index)
+            if e.type_.is_never() {
+                if has_break {
+                    v.fail(f"loop {l.id.index} has the type `never`, but a `break` leaves it")
+                }
+            } else {
+                v.check_no_result(e)
+                if not has_break and v.after != CoreStage.defers {
+                    v.fail(f"loop {l.id.index} has the type `void`, but no `break` leaves it")
+                }
+            }
+        case cor.Break b:
+            v.check_jump(e, b.loop_)
+            _ = v.broken_loops.add(b.loop_.index)
+        case cor.Continue c: v.check_jump(e, c.loop_)
+        case cor.Return r:
+            v.expr(r.value)
+            let result = v.result
+            if not result.takes(r.value.type_) {
+                v.fail(f"expression {e.id} returns a `{types.name(r.value.type_)}`, but the result is `{types.name(result)}`")
+            }
+            v.check_ended(e, None())
+            v.check_never(e)
+        case cor.Defer: v.fail(f"expression {e.id} is a `defer`, but it does not stand in a block")
+        case cor.NewArena: v.fail(f"expression {e.id} is a new arena, but no `let` of a block has it as its value")
+        case cor.SubArena a:
+            v.arena(e, a.parent)
+            if not e.type_.is_arena() {
+                v.fail(f"expression {e.id} is a new arena of type `{types.name(e.type_)}`")
+            }
+        case cor.ArenaSlice s:
+            v.arena(e, s.arena)
+            v.new_slice(e, s.len, s.fill)
+        case cor.ArenaGrow g:
+            v.arena(e, g.arena)
+            v.expr(g.slice)
+            if e.type_.id != g.slice.type_.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but it grows a `{types.name(g.slice.type_)}`")
+            }
+            v.new_slice(e, g.len, g.fill)
+        case cor.ArenaNew n:
+            v.arena(e, n.arena)
+            v.expr(n.value)
+            let ref = try e.type_.kind is typ.RefType else {
+                v.fail(f"expression {e.id} is a new value in an arena, but it has the type `{types.name(e.type_)}`")
+            }
+            if not ref.is_mut or not ref.elem.takes(n.value.type_) {
+                v.fail(f"expression {e.id} is a `{types.name(e.type_)}` to a new `{types.name(n.value.type_)}`")
+            }
+        case cor.DestroyArena d:
+            if v.after != CoreStage.defers {
+                v.fail(f"expression {e.id} destroys an arena")
+            }
+            v.check_visible(e, d.arena)
+            let before = try v.arenas.get(d.arena.index) else {
+                v.fail(f"expression {e.id} destroys local {d.arena.index}, which is no new arena")
+            }
+            if not v.last_arena.eq(d.arena.index) {
+                v.fail(f"expression {e.id} destroys local {d.arena.index}, which is not the last open arena")
+            }
+            v.last_arena = before
+            v.check_no_result(e)
+        case cor.Call c:
+            match c.fun_ {
+                case cor.Requirement r: return v.required_call(e, r, c.args)
+                case typ.FunId or cor.FunUse: {}
+            }
+            let @local = Arena()
+            let callee = v.named_fun(e, c.fun_)
+            let known = type_args(callee, c.fun_, @local)
+            if c.args.len != callee.param_count {
+                v.fail(f"expression {e.id} calls `{callee.name}` with {c.args.len} arguments, but it has {callee.param_count} parameters")
+            }
+            for arg, i in c.args {
+                v.expr(arg)
+                let param = callee.locals[i]
+                if not takes(param.type_, known, arg.type_, false) {
+                    v.fail(f"expression {e.id} gives a `{types.name(arg.type_)}` to the parameter `{param.name}` of type `{types.name(param.type_)}`")
+                }
+            }
+            if not takes(callee.result, known, e.type_, true) {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but the result of `{callee.name}` is `{types.name(callee.result)}`")
+            }
+        case cor.FunValue f:
+            let fun_type = try e.type_.kind is typ.FunType else {
+                v.fail(f"expression {e.id} is a function of type `{types.name(e.type_)}`")
+            }
+            let named = v.named_fun(e, f.fun_)
+            match named.body {
+                case cor.Code: {}
+                case cor.Runtime or cor.Extern: v.fail(f"expression {e.id} is the function `{named.name}`, which has no code")
+            }
+            if named.param_count != fun_type.params.len + 1 {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but `{named.name}` has {named.param_count} parameters")
+            }
+            if not named.takes_captures {
+                v.fail(f"expression {e.id} is the function `{named.name}`, which takes no captures")
+            }
+            v.expr(f.captures)
+            let @local = Arena()
+            let known = type_args(named, f.fun_, @local)
+            let captures = named.locals[0]
+            if not takes(captures.type_, known, f.captures.type_, true) {
+                v.fail(f"expression {e.id} captures a `{types.name(f.captures.type_)}`, but the parameter `{captures.name}` has the type `{types.name(captures.type_)}`")
+            }
+            for type_, i in fun_type.params {
+                let param = named.locals[i + 1]
+                if not takes(param.type_, known, type_, true) {
+                    v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but the parameter `{param.name}` has the type `{types.name(param.type_)}`")
+                }
+            }
+            if not takes(named.result, known, fun_type.result, true) {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but the result of `{named.name}` is `{types.name(named.result)}`")
+            }
+        case cor.CallValue c:
+            v.expr(c.callee)
+            let callee = c.callee.type_
+            let fun_type = try callee.kind is typ.FunType else {
+                v.fail(f"expression {e.id} calls a `{types.name(callee)}`")
+            }
+            if c.args.len != fun_type.params.len {
+                v.fail(f"expression {e.id} calls a `{types.name(callee)}` with {c.args.len} arguments")
+            }
+            for arg, i in c.args {
+                v.expr(arg)
+                let param = fun_type.params[i]
+                if not param.takes(arg.type_) {
+                    v.fail(f"expression {e.id} gives a `{types.name(arg.type_)}` to a parameter of type `{types.name(param)}`")
+                }
+            }
+            if e.type_.id != fun_type.result.id {
+                v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but the result is `{types.name(fun_type.result)}`")
+            }
+    }
+}
+
+--- Return the function that `callee` names, and check what it says about the type parameters of the function. ---
+fun Verifier.named_fun(v &mut Verifier, e &cor.Expr, callee cor.Callee) &cor.Fun {
+    let id = match callee {
+        case typ.FunId known: known
+        case cor.FunUse use_: use_.fun_
+        case cor.Requirement r: v.fail(f"expression {e.id} is the function `{r.param.name}.{r.name}`, which has no code")
+    }
+    if id.index < 0 or id.index >= v.program.funs.len {
+        v.fail(f"expression {e.id} names function {id.index}, which does not exist")
+    }
+    let named = v.program.funs[id.index]
+    let use_ = try callee is cor.FunUse else {
+        if named.params.len > 0 {
+            v.fail(f"expression {e.id} names `{named.name}` without type arguments")
+        }
+        return named
+    }
+    if v.after != CoreStage.check {
+        v.fail(f"expression {e.id} names `{named.name}` with type arguments")
+    }
+    if use_.args.len != named.params.len or use_.args.len == 0 {
+        v.fail(f"expression {e.id} names `{named.name}` with {use_.args.len} type arguments, but it has {named.params.len} type parameters")
+    }
+    for type_ in use_.args {
+        v.type_(type_)
+    }
+    v.check_numbers(named.params, use_.args)
+    if use_.funs.len != named.requirements.len {
+        v.fail(f"expression {e.id} names `{named.name}` with {use_.funs.len} functions, but it has {named.requirements.len} requirements")
+    }
+    for f in use_.funs {
+        match f {
+            case cor.Requirement r if v.requirements.is_none() and r.param.is_one_of(v.type_params): {}
+            case cor.Requirement r: _ = v.requirement(e, r)
+            -- The function can need itself, so this looks no further.
+            case typ.FunId or cor.FunUse: {}
+        }
+    }
+    named
+}
+
+--- Return what the type parameters of `named` stand for where `callee` names it. ---
+fun type_args(named &cor.Fun, callee cor.Callee, @a Arena) []typ.TypeArg {
+    let use_ = try callee is cor.FunUse else { return [] }
+    let @local = Arena()
+    let args = List<typ.TypeArg>.new(4, @local)
+    for type_, i in use_.args {
+        args.push(typ.TypeArg(named.params[i], type_))
+    }
+    args.to_slice(@a)
+}
+
+--- Check a call of what satisfies a requirement of the function. ---
+fun Verifier.required_call(v &mut Verifier, e &cor.Expr, r cor.Requirement, args []&cor.Expr) void {
+    let types = v.program.types
+    let callee = v.requirement(e, r)
+    if args.len != callee.params.len {
+        v.fail(f"expression {e.id} calls `{r.param.name}.{r.name}` with {args.len} arguments, but it has {callee.params.len} parameters")
+    }
+    for arg, i in args {
+        v.expr(arg)
+        let param = callee.params[i]
+        if not param.takes(arg.type_) {
+            v.fail(f"expression {e.id} gives a `{types.name(arg.type_)}` to a parameter of `{r.param.name}.{r.name}` of type `{types.name(param)}`")
+        }
+    }
+    if e.type_.id != callee.result.id {
+        v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but the result of `{r.param.name}.{r.name}` is `{types.name(callee.result)}`")
+    }
+}
+
+--- Return the requirement of the function that `r` names, and check that it is there. ---
+fun Verifier.requirement(v &Verifier, e &cor.Expr, r cor.Requirement) cor.RequiredFun {
+    for required in v.requirements.or_default([]) {
+        if required.param.id.eq(r.param.id) and required.name == r.name {
+            return required
+        }
+    }
+    v.fail(f"expression {e.id} needs `{r.param.name}.{r.name}`, which is no requirement of the function")
+}
+
+--- Report whether a place of the type `want` takes a value of the type `got`, if the type parameters stand for `args`.
+
+    With `is_exact` it takes only its own type. This compares the types inside of the two types, and it does not
+    replace the parameters. So a verifier makes no type that the program does not have. ---
+fun takes(want &typ.Type, args []typ.TypeArg, got &typ.Type, is_exact Bool) Bool {
+    match want.kind {
+        case typ.ParamType p:
+            for arg in args {
+                let type_ = try arg.type_ else { continue }
+                if arg.param.id.eq(p.param.id) {
+                    return if is_exact { type_.id == got.id } else { type_.takes(got) }
+                }
+            }
+            false
+        case typ.RefType to:
+            let from = try got.kind is typ.RefType else { return false }
+            let is_strict = is_exact or to.is_mut
+            (to.is_mut == from.is_mut or not is_strict) and takes(to.elem, args, from.elem, is_strict)
+        case typ.SliceType to:
+            let from = try got.kind is typ.SliceType else { return false }
+            let is_strict = is_exact or to.is_mut
+            (to.is_mut == from.is_mut or not is_strict) and takes(to.elem, args, from.elem, is_strict)
+        case typ.ArrayType to:
+            let from = try got.kind is typ.ArrayType else { return false }
+            takes(to.len, args, from.len, true) and takes(to.elem, args, from.elem, true)
+        case typ.PtrType to:
+            let from = try got.kind is typ.PtrType else { return false }
+            to.is_mut == from.is_mut and takes(to.elem, args, from.elem, true)
+        case typ.FunType to:
+            let from = try got.kind is typ.FunType else { return false }
+            if to.params.len != from.params.len {
+                return false
+            }
+            for param, i in to.params {
+                if not takes(param, args, from.params[i], true) {
+                    return false
+                }
+            }
+            let has_marks = if is_exact {
+                to.is_unsafe == from.is_unsafe and to.is_sync == from.is_sync and to.marks.eq(from.marks)
+            } else {
+                (to.is_unsafe or not from.is_unsafe) and (from.is_sync or not to.is_sync) and to.marks.takes(from.marks)
+            }
+            has_marks and takes(to.result, args, from.result, true)
+        case typ.StructType or typ.UnionType:
+            if not want.is_made_like(got) {
+                return false
+            }
+            let @local = Arena()
+            let others = got.inside(@local)
+            for inner, i in want.inside(@local) {
+                if not takes(inner, args, others[i], true) {
+                    return false
+                }
+            }
+            true
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.EnumType or
+            typ.ArenaType or typ.ValueType:
+            if is_exact { want.id == got.id } else { want.takes(got) }
+    }
+}
+
+--- Check the arena that `e` takes its memory from. ---
+fun Verifier.arena(v &mut Verifier, e &cor.Expr, arena &cor.Expr) void {
+    v.expr(arena)
+    if not arena.type_.is_arena() {
+        v.fail(f"expression {e.id} uses a `{v.program.types.name(arena.type_)}` as an arena")
+    }
+}
+
+--- Check the type of a new slice in an arena, its length and the value of its elements. ---
+fun Verifier.new_slice(v &mut Verifier, e &cor.Expr, len &cor.Expr, fill ?&cor.Expr) void {
+    let types = v.program.types
+    v.expr(len)
+    if not len.type_.is_index() {
+        v.fail(f"expression {e.id} has a length of type `{types.name(len.type_)}`")
+    }
+    let slice = match e.type_.kind {
+        case typ.SliceType s if s.is_mut: s
+        else: v.fail(f"expression {e.id} is a new slice of type `{types.name(e.type_)}`")
+    }
+    let value = try fill else { return void }
+    v.expr(value)
+    if not slice.elem.takes(value.type_) {
+        v.fail(f"expression {e.id} gives a `{types.name(value.type_)}` to elements of type `{types.name(slice.elem)}`")
+    }
+}
+
+--- Check that a case takes only variants of the subset that the binding has as its type.
+
+    For an enum in a union the guard has to find it out. It is this `match` on the local, or an `and` that
+    starts with it:
+
+        match io {
+            case IOErr.broken or IOErr.closed: true
+            else: false
+        }
+    ---
+fun Verifier.check_subset(v &mut Verifier, e &cor.Expr, c cor.Case, b cor.Binding) void {
+    let @local = Arena()
+    let type_ = v.locals[b.local.index].type_.behind_ref()
+    let problem = f"expression {e.id} binds a `{v.program.types.name(type_)}` to local {b.local.index}, but the case takes other values too".build(@local)
+    let patterns = match b.variant {
+        case Int:
+            let guard = try c.guard else { v.fail(problem) }
+            let test = match guard.kind {
+                case cor.If i if is_bool(i.else_, false): i.cond
+                else: guard
+            }
+            let match_ = try test.kind is cor.Match else { v.fail(problem) }
+            let subject = try match_.subject.kind is cor.LocalRef else { v.fail(problem) }
+            if subject.local.index != b.local.index or match_.cases.len != 2 {
+                v.fail(problem)
+            }
+            let yes = match_.cases[0]
+            let no = match_.cases[1]
+            if yes.guard.is_some() or not is_bool(yes.body, true) or not is_bool(no.body, false) {
+                v.fail(problem)
+            }
+            v.subset_test = test.id
+            yes.patterns
+        case None: c.patterns
+    }
+    if patterns.len == 0 {
+        v.fail(problem)
+    }
+    let subset = try type_.kind is typ.EnumType else { v.fail(problem) }
+    for p in patterns {
+        let is_own = match p {
+            case cor.EnumPattern x: x.enum_.index == subset.enum_.index
+            case cor.UnionPattern: false
+        }
+        if not is_own {
+            v.fail(problem)
+        }
+    }
+}
+
+--- Report whether an expression is the constant `true` or the constant `false`, as `value` says. ---
+fun is_bool(e &cor.Expr, value Bool) Bool {
+    match e.kind {
+        case cor.BoolConst c: c.value == value
+        else: false
+    }
+}
+
+--- Check the expressions that run in order in `e`. The last one gives `e` its value. ---
+fun Verifier.row(v &mut Verifier, e &cor.Expr, exprs []&cor.Expr) void {
+    let types = v.program.types
+    let is_block = match e.kind {
+        case cor.Block: true
+        else: false
+    }
+    let arena_outside = v.last_arena
+    for child in exprs {
+        match child.kind {
+            case cor.Defer d if is_block: v.defer_(child, d)
+            case cor.Let l if is_block and is_new_arena(l.value): v.new_arena(child, l)
+            else: v.expr(child)
+        }
+    }
+    if exprs.len == 0 {
+        _ = try e.type_.kind is typ.VoidType else {
+            v.fail(f"expression {e.id} is empty, but it has the type `{types.name(e.type_)}`")
+        }
+        return void
+    }
+    for child in exprs[..exprs.len - 1] {
+        _ = try child.type_.kind is typ.VoidType else {
+            v.fail(f"expression {child.id} has the type `{types.name(child.type_)}`, but other expressions follow it")
+        }
+    }
+    let last = exprs[exprs.len - 1]
+    -- The stage `defers` cuts a block behind a copy of a deferred body that never ends.
+    let is_cut = match last.kind {
+        case cor.Block if is_block and v.after == CoreStage.defers: last.type_.is_never()
+        else: false
+    }
+    if last.type_.id != e.type_.id and not is_cut {
+        v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but its last expression is `{types.name(last.type_)}`")
+    }
+    if not last.type_.is_never() {
+        v.check_ended(e, arena_outside)
+    }
+    v.last_arena = arena_outside
+}
+
+--- Check the `defer` in `e`, which stands in a block. ---
+fun Verifier.defer_(v &mut Verifier, e &cor.Expr, d cor.Defer) void {
+    if v.after == CoreStage.defers {
+        v.fail(f"expression {e.id} is a `defer`")
+    }
+    v.node(e)
+    v.check_no_result(e)
+    _ = try d.body.kind is cor.Block else { v.fail(f"expression {e.id} is a `defer` with a body that is no block") }
+    if has_return(d.body) {
+        v.fail(f"expression {e.id} is a `defer` with a `return` in its body")
+    }
+    -- The body cannot name the loops around the `defer`.
+    let @local = Arena()
+    let around = v.loops.to_slice(@local)
+    v.loops.len = 0
+    v.expr(d.body)
+    v.loops.push_all(around)
+    if d.body.type_.has_result() {
+        v.fail(f"expression {e.id} is a `defer` with a body of type `{v.program.types.name(d.body.type_)}`")
+    }
+}
+
+fun is_new_arena(e &cor.Expr) Bool {
+    match e.kind {
+        case cor.NewArena: true
+        else: false
+    }
+}
+
+--- Check the `let` of a new arena in `e`, which stands in a block. ---
+fun Verifier.new_arena(v &mut Verifier, e &cor.Expr, l cor.Let) void {
+    v.node(e)
+    v.node(l.value)
+    let local = v.new_local(e, l.local)
+    if not local.type_.is_arena() or not l.value.type_.is_arena() {
+        let types = v.program.types
+        v.fail(f"expression {e.id} gives a new arena of type `{types.name(l.value.type_)}` to local {l.local.index} of type `{types.name(local.type_)}`")
+    }
+    v.check_no_result(e)
+    _ = v.declared.add(l.local.index)
+    v.visible.push(l.local)
+    v.arenas.set(l.local.index, v.last_arena)
+    v.last_arena = l.local.index
+}
+
+fun has_return(e &cor.Expr) Bool {
+    match e.kind {
+        case cor.Return: true
+        else: e.any_child(has_return)
+    }
+}
+
+--- Report whether a value of the type `stored` can be read as a `type_` through a `&` or a `[]`.
+
+    A `&mut` is read as a `&` there. But a generic function reads its `T` as a `T`. So after the stage `mono`, a
+    `&mut` can stay one. ---
+fun Verifier.can_read_shared(v &Verifier, type_ &typ.Type, stored &typ.Type) Bool {
+    type_.takes(stored) and (type_.is_weak() or v.after != CoreStage.check)
+}
+
+--- Check the type of a place that holds a value of the type `stored`. ---
+fun Verifier.check_read(v &Verifier, e &cor.Expr, stored &typ.Type) void {
+    let types = v.program.types
+    let is_shared = e.kind.is_behind_shared()
+    let is_right = if is_shared { v.can_read_shared(e.type_, stored) } else { e.type_.id == stored.id }
+    if not is_right {
+        let way = if is_shared { " through a `&` or a `[]`" } else { "" }
+        v.fail(f"expression {e.id} has the type `{types.name(e.type_)}`, but it reads a `{types.name(stored)}`{way}")
+    }
+}
+
+--- Check that the program can write to a place, if the place is in a local or a static, or behind a raw pointer. ---
+fun Verifier.check_mut(v &Verifier, e &cor.Expr, place &cor.Expr) void {
+    mut root = place
+    for {
+        match root.kind {
+            case cor.FieldRef f: root = f.subject
+            case cor.Index x if x.subject.type_.is_array(): root = x.subject
+            else: break
+        }
+    }
+    match root.kind {
+        case cor.LocalRef l:
+            if not v.locals[l.local.index].is_mut {
+                v.fail(f"expression {e.id} writes to local {l.local.index}, which is not `mut`")
+            }
+        case cor.StaticRef r: v.fail(f"expression {e.id} writes to `{v.program.statics[r.static_.index].name}`, which is a static")
+        case cor.Deref d if d.ref.type_.is_ptr() and not d.ref.type_.is_mut():
+            v.fail(f"expression {e.id} writes through a `{v.program.types.name(d.ref.type_)}`")
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.FunName or cor.FieldRef or cor.Index or cor.Len or cor.Deref or cor.Borrow or cor.Struct or cor.Array or
+            cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.Cast or cor.SlicePtr or
+            cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or
+            cor.Wrap or cor.Negate or cor.Binary or cor.Call or cor.FunValue or cor.CallValue or cor.Block or
+            cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or
+            cor.Continue or cor.Return or cor.Defer or cor.NewArena or cor.SubArena or cor.ArenaNew or
+            cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or cor.ParamValue: {}
+    }
+}
+
+--- Check an expression that is the size or the alignment of a type. ---
+fun Verifier.check_size(v &mut Verifier, e &cor.Expr, type_ &typ.Type) void {
+    v.type_(type_)
+    if not e.type_.is_index() {
+        v.fail(f"expression {e.id} is a size of type `{v.program.types.name(e.type_)}`")
+    }
+}
+
+fun Verifier.check_no_result(v &Verifier, e &cor.Expr) void {
+    _ = try e.type_.kind is typ.VoidType else {
+        v.fail(f"expression {e.id} has no result, but the type `{v.program.types.name(e.type_)}`")
+    }
+}
+
+fun Verifier.check_never(v &Verifier, e &cor.Expr) void {
+    _ = try e.type_.kind is typ.NeverType else {
+        v.fail(f"expression {e.id} never arrives, but it has the type `{v.program.types.name(e.type_)}`")
+    }
+}
+
+--- Check a `break` or a `continue` of this loop. ---
+fun Verifier.check_jump(v &Verifier, e &cor.Expr, id cor.LoopId) void {
+    v.check_never(e)
+    for around in v.loops.iter() {
+        if around.id.index == id.index {
+            v.check_ended(e, around.last_arena)
+            return void
+        }
+    }
+    v.fail(f"expression {e.id} names loop {id.index}, which is not around it")
+}
+
+--- Check that `e` can declare this local, and return it. ---
+fun Verifier.new_local(v &Verifier, e &cor.Expr, id typ.LocalId) cor.Local {
+    v.check_local(e, id)
+    let local = v.locals[id.index]
+    if id.index < v.param_count {
+        v.fail(f"expression {e.id} declares the parameter `{local.name}`")
+    }
+    if v.declared.has(id.index) {
+        v.fail(f"expression {e.id} declares local {id.index} again")
+    }
+    local
+}
+
+--- Check that `e` can use this local. ---
+fun Verifier.check_visible(v &Verifier, e &cor.Expr, id typ.LocalId) void {
+    v.check_local(e, id)
+    for visible in v.visible.iter() {
+        if visible.index == id.index {
+            return void
+        }
+    }
+    v.fail(f"expression {e.id} uses local {id.index}, which is not declared there")
+}
+
+--- Check that this local is no arena that has ended. ---
+fun Verifier.check_open(v &Verifier, e &cor.Expr, id typ.LocalId) void {
+    mut outermost = id.index
+    for {
+        outermost = try v.parents.get(outermost) else { break }
+    }
+    if not v.arenas.has(outermost) {
+        return void
+    }
+    mut arena = v.last_arena
+    for {
+        let open = try arena else { v.fail(f"expression {e.id} uses local {id.index}, which is an arena that has ended") }
+        if open == outermost {
+            return void
+        }
+        arena = try v.arenas.get(open) else { panic("an open arena is one of `arenas`") }
+    }
+}
+
+--- Check that the arenas of the blocks that `e` leaves have ended, and no others.
+
+    `outside` is the `last_arena` in front of these blocks. ---
+fun Verifier.check_ended(v &Verifier, e &cor.Expr, outside ?Int) void {
+    if v.after == CoreStage.defers and not v.last_arena.eq(outside) {
+        v.fail(f"expression {e.id} leaves a block, but the open arenas are not the ones around it")
+    }
+}
+
+fun Verifier.check_local(v &Verifier, e &cor.Expr, id typ.LocalId) void {
+    if id.index < 0 or id.index >= v.locals.len {
+        v.fail(f"expression {e.id} uses local {id.index}, which does not exist")
+    }
+}

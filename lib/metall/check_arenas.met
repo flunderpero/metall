@@ -1,0 +1,21 @@
+--- The calls of the methods of `Arena`, which the library only declares. ---
+use metall.check_known
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Make the node for a call of a method that returns a value of the type `type_`. ---
+pub fun new_node(
+    s &chk.State, b &mut chk.Body, stub check_known.ArenaStub, type_ &typ.Type, args []&cor.Expr, origin src.Origin,
+) &cor.Expr {
+    let kind cor.ExprKind = match stub {
+        case check_known.ArenaStub.new: cor.ArenaNew(args[0], args[1])
+        case check_known.ArenaStub.slice: cor.ArenaSlice(args[0], args[1], args[2])
+        case check_known.ArenaStub.slice_uninit: cor.ArenaSlice(args[0], args[1], None())
+        case check_known.ArenaStub.grow: cor.ArenaGrow(args[0], args[1], args[2], args[3])
+        case check_known.ArenaStub.grow_uninit: cor.ArenaGrow(args[0], args[1], args[2], None())
+        case check_known.ArenaStub.closure: panic("a box is made with its function literal")
+    }
+    b.new_expr(origin, type_, kind, s.@a)
+}

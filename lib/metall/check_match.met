@@ -1,0 +1,370 @@
+--- What a pattern of a `match` stands for, and what a case binds. ---
+use std.list.List
+use metall.check_shape
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Something that a case can take without taking anything else. ---
+pub struct Part {
+    --- The position of the variant in the union. It is 0 if the `match` is on an enum. ---
+    pub variant Int
+    --- A variant of the enum, if the value is one.
+
+        It is `None` for any other type, and for the variants that nobody has added to an open enum so far. ---
+    pub pattern ?cor.EnumPattern
+}
+
+--- Return the parts of an enum or a union. ---
+pub fun parts(s &chk.State, matched &typ.Type, @a Arena) []Part {
+    let @local = Arena()
+    let found = List<Part>.new(16, @local)
+    let variants = if matched.is_union() { s.types.variants(matched) } else { [matched][..].copy(@local) }
+    for type_, i in variants {
+        let enum_ = try type_.kind is typ.EnumType else {
+            found.push(Part(i, None()))
+            continue
+        }
+        for def in s.types.listing(enum_.enum_, @local) {
+            for n in 0..def.variants.len {
+                found.push(Part(i, cor.EnumPattern(def.kind.enum_, n)))
+            }
+        }
+        if s.types.enum_def(enum_.enum_).is_open() {
+            found.push(Part(i, None()))
+        }
+    }
+    found.to_slice(@a)
+}
+
+--- What a binding of a case holds. `cor.Binding` says the same about the local. ---
+pub struct Held {
+    --- The type of the local, or of what it refers to. ---
+    pub type_ &typ.Type
+    --- The position of the variant in the union, or `None` for the whole value that the `match` is on. ---
+    pub variant ?Int
+    --- Whether the type is a subset of the enum that the value has. ---
+    pub is_subset Bool
+}
+
+--- What a pattern of the program takes. ---
+pub struct Taken {
+    --- What a binding holds if the case has only this pattern. ---
+    pub held Held
+    --- The positions of the parts. ---
+    pub parts []Int
+}
+
+--- Find out what the patterns of a case take. ---
+pub fun find_taken(
+    s &mut chk.State, b &chk.Body, patterns []syn.MatchPattern, matched &typ.Type, parts []Part, @a Arena,
+) ![]Taken {
+    let @local = Arena()
+    let scope = b.scope(@local)
+    let all = List<Taken>.new(4, @local)
+    let named = List<Int>.new(8, @local)
+    for p in patterns {
+        let type_ = try check_shape.resolve(s, scope, p.type_)
+        let taken = try find_parts(s, p, type_, matched, parts, @a)
+        if matched.is_enum() {
+            for part in taken.parts {
+                for other in named.iter() {
+                    if other == part {
+                        let name = part_name(s, matched, parts[part], @local)
+                        return s.report.reject(patterns[0].span(), f"duplicate variant {name} in or-pattern")
+                    }
+                }
+            }
+            named.push_all(taken.parts)
+        }
+        all.push(taken)
+    }
+    all.to_slice(@a)
+}
+
+--- Return what a `try` without `is` takes, which is the first variant of the union. ---
+pub fun first_variant(s &chk.State, union_ &typ.Type, parts []Part, @a Arena) Taken {
+    let @local = Arena()
+    let found = List<Int>.new(8, @local)
+    for part, i in parts {
+        if part.variant == 0 {
+            found.push(i)
+        }
+    }
+    Taken(Held(s.types.variants(union_)[0], 0, false), found.to_slice(@a))
+}
+
+--- Return what a pattern takes. `type_` is the type in the pattern. ---
+fun find_parts(
+    s &mut chk.State, p syn.MatchPattern, type_ &typ.Type, matched &typ.Type, parts []Part, @a Arena,
+) !Taken {
+    let span = p.span()
+    if p.variant.is_some() and not type_.is_enum() {
+        return s.report.reject(span, f"{s.shown(type_)} is not an enum")
+    }
+    if matched.is_enum() and p.variant.is_none() and not type_.is_subset_of(matched) {
+        let what = if type_.is_enum() { "a subset" } else { "an enum variant or subset" }
+        return s.report.reject(span, f"{s.shown(type_)} is not {what} of {s.shown(matched)}")
+    }
+    let variant = try if matched.is_enum() { Option(0) } else { union_variant(s, matched, type_) } else {
+        return s.report.reject(span, f"type {s.shown(type_)} is not a variant of {s.shown(matched)}")
+    }
+    let index ?Int = match p.variant {
+        case syn.Name name:
+            let named = try type_.kind is typ.EnumType else { panic("this is checked above") }
+            let known = try s.types.enum_def(named.enum_).find(name.text) else {
+                return s.report.reject(span, f"unknown member: {s.shown(type_)}.{name.text}")
+            }
+            known
+        case None: None()
+    }
+    let held = if matched.is_union() {
+        Held(type_, variant, type_.is_subset_of(s.types.variants(matched)[variant]))
+    } else {
+        Held(type_, None(), type_.is_subset_of(matched))
+    }
+    let @local = Arena()
+    let found = List<Int>.new(8, @local)
+    let is_whole = index.is_none() and matched.is_union() and not held.is_subset
+    for part, i in parts {
+        let is_named = match part.pattern {
+            case cor.EnumPattern x:
+                let enum_ = try type_.kind is typ.EnumType else { continue }
+                x.enum_.index == enum_.enum_.index and index.or_default(x.variant) == x.variant
+            case None: false
+        }
+        if part.variant == variant and (is_whole or is_named) {
+            found.push(i)
+        }
+    }
+    if found.len == 0 {
+        let name = try p.variant else { panic("every enum in a pattern has variants") }
+        return s.report.reject(span, f"{s.shown(type_)}.{name.text} is not a variant of {s.shown(matched)}")
+    }
+    Taken(held, found.to_slice(@a))
+}
+
+--- Return the position of the variant that holds a value of the type in a pattern.
+
+    That is the type itself, or an enum that it is a subset of. The union can have both. ---
+fun union_variant(s &chk.State, union_ &typ.Type, type_ &typ.Type) ?Int {
+    let variants = s.types.variants(union_)
+    for v, i in variants {
+        if v.id == type_.id {
+            return i
+        }
+    }
+    for v, i in variants {
+        if type_.is_subset_of(v) {
+            return i
+        }
+    }
+    None()
+}
+
+--- What a case takes that no case in front of it takes. ---
+pub struct Taking {
+    pub patterns []cor.Pattern
+    --- What a binding of the case holds. ---
+    pub held Held
+    --- The parts that the case takes, without the ones that an earlier case takes. ---
+    pub parts []Part
+    --- The variants of the union that the case takes only in part.
+
+        Core has no pattern for a variant of an enum in a union. So a guard has to look at the enum. ---
+    pub partial []Int
+}
+
+--- Return what a case takes that has the parts `new`. The parts `left` are left for the cases behind it. ---
+pub fun taking(matched &typ.Type, held Held, parts []Part, new []Int, left []Int, @a Arena) Taking {
+    let @local = Arena()
+    let patterns = List<cor.Pattern>.new(4, @local)
+    let own = List<Part>.new(8, @local)
+    let variants = List<Int>.new(4, @local)
+    for i in new {
+        let part = parts[i]
+        own.push(part)
+        match part.pattern {
+            case cor.EnumPattern x if matched.is_enum(): patterns.push(x)
+            case cor.EnumPattern or None:
+                if not contains(variants.to_slice(@local), part.variant) {
+                    variants.push(part.variant)
+                    patterns.push(cor.UnionPattern(part.variant))
+                }
+        }
+    }
+    let partial = List<Int>.new(4, @local)
+    for variant in variants.iter() {
+        mut is_partial = false
+        for i in left {
+            -- A case with a guard does not take its own parts away from the others.
+            is_partial = is_partial or (parts[i].variant == variant and not contains(new, i))
+        }
+        if is_partial {
+            partial.push(variant)
+        }
+    }
+    Taking(patterns.to_slice(@a), held, own.to_slice(@a), partial.to_slice(@a))
+}
+
+--- Return what an `else` takes, which are the parts `left`.
+
+    If they belong to one variant of a union, the `else` is a case for it and binds its value. ---
+pub fun rest(s &chk.State, matched &typ.Type, parts []Part, left []Int, @a Arena) Taking {
+    let whole = Held(matched, None(), false)
+    let all = taking(matched, whole, parts, left, [], @a)
+    if matched.is_union() and all.patterns.len == 1 {
+        let variant = parts[left[0]].variant
+        return Taking(all.patterns, Held(s.types.variants(matched)[variant], variant, false), all.parts, [])
+    }
+    Taking([], whole, all.parts, [])
+}
+
+--- Report whether a case can take the value of the `match`. `known` is `None` if the compiler does not know it. ---
+pub fun Taking.can_take(taking Taking, known ?&cor.Expr) Bool {
+    let value = try known else { return true }
+    let variant = match value.kind {
+        case cor.Wrap w: w.variant
+        else: 0
+    }
+    let held = match value.kind {
+        case cor.Wrap w: w.value
+        else: value
+    }
+    for part in taking.parts {
+        let is_it = match part.pattern {
+            case cor.EnumPattern p:
+                let enum_ = try held.type_.kind is typ.EnumType else { continue }
+                let c = try held.kind is cor.EnumConst else { panic("a known enum is a variant") }
+                enum_.enum_.index == p.enum_.index and c.variant == p.variant
+            case None: not held.type_.is_enum()
+        }
+        if is_it and part.variant == variant {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether other enums add the variants of this type, so that not all of them are known. ---
+pub fun is_open_enum(s &chk.State, type_ &typ.Type) Bool {
+    let e = try type_.kind is typ.EnumType else { return false }
+    s.types.enum_def(e.enum_).is_open()
+}
+
+fun contains(list []Int, wanted Int) Bool {
+    for n in list {
+        if n == wanted {
+            return true
+        }
+    }
+    false
+}
+
+--- Give a case a binding that the program does not have, so that a guard can look at the value.
+
+    It is a reference, because the program never asked for a value here. So the case takes nothing out of the
+    subject. ---
+pub fun made_binding(s &chk.State, b &mut chk.Body, taking Taking, subject &cor.Expr, span src.Span) cor.Binding {
+    let matched = subject.type_.behind_ref()
+    let variant ?Int = if taking.patterns.len == 1 { taking.partial[0] } else { None() }
+    let held = match variant {
+        case Int i: s.types.variants(matched)[i]
+        case None: matched
+    }
+    let origin = src.Origin(span, src.Made("the value that a case takes", "a guard looks at it"))
+    let local = cor.Local(typ.LocalId(b.locals.len), origin, "value", s.types.ref(held, false), false)
+    b.locals.push(local)
+    cor.Binding(local.id, variant, false)
+}
+
+--- Make the guard for a case that takes only a part of an enum in a union.
+
+    `binding` is the local that the case binds. The guard of `case Color.red` is a `match` on it:
+
+        match color {
+            case Color.red: true
+            else: false
+        }
+
+    If the case binds the whole union, a `match` on that one comes first. ---
+pub fun part_guard(s &mut chk.State, b &mut chk.Body, taking Taking, binding typ.LocalId, span src.Span) &cor.Expr {
+    let origin = src.Origin(span, src.Made("a guard", "the pattern names a variant of an enum in a union"))
+    let whole = b.locals.get(binding.index)
+    let subject = b.new_expr(origin, whole.type_, cor.LocalRef(binding), s.@a)
+    let bool = s.types.bool()
+    if whole.type_.behind_ref().is_enum() {
+        return is_one_of(s, b, subject, taking.parts, origin)
+    }
+    let @local = Arena()
+    let cases = List<cor.Case>.new(4, @local)
+    let variants = s.types.variants(whole.type_.behind_ref())
+    for variant in taking.partial {
+        let type_ = s.types.ref(variants[variant], false)
+        let local = cor.Local(typ.LocalId(b.locals.len), origin, "value", type_, false)
+        b.locals.push(local)
+        let value = b.new_expr(origin, type_, cor.LocalRef(local.id), s.@a)
+        let own = List<Part>.new(8, @local)
+        for part in taking.parts {
+            if part.variant == variant {
+                own.push(part)
+            }
+        }
+        let test = is_one_of(s, b, value, own.to_slice(@local), origin)
+        let pattern = cor.Pattern(cor.UnionPattern(variant))
+        cases.push(cor.Case([pattern][..].copy(s.@a), cor.Binding(local.id, variant, false), None(), test))
+    }
+    if cases.len < variants.len {
+        -- The case takes every other variant completely.
+        let is_other = b.new_expr(origin, bool, cor.BoolConst(true), s.@a)
+        cases.push(cor.Case([], None(), None(), is_other))
+    }
+    b.new_expr(origin, bool, cor.Match(subject, cases.to_slice(s.@a)), s.@a)
+}
+
+--- Make a `match` that is true if an enum is one of these variants. ---
+fun is_one_of(s &chk.State, b &mut chk.Body, enum_ &cor.Expr, variants []Part, origin src.Origin) &cor.Expr {
+    let @local = Arena()
+    let patterns = List<cor.Pattern>.new(8, @local)
+    for part in variants {
+        patterns.push(try part.pattern else { panic("only a pattern for the whole enum takes an unknown variant") })
+    }
+    let bool = s.types.bool()
+    let yes = b.new_expr(origin, bool, cor.BoolConst(true), s.@a)
+    let no = b.new_expr(origin, bool, cor.BoolConst(false), s.@a)
+    let cases = [cor.Case(patterns.to_slice(s.@a), None(), None(), yes), cor.Case([], None(), None(), no)]
+    b.new_expr(origin, bool, cor.Match(enum_, cases[..].copy(s.@a)), s.@a)
+}
+
+--- Return a part of the type that a `match` is on, as a message shows it. ---
+pub fun part_name(s &chk.State, matched &typ.Type, part Part, @a Arena) Str {
+    if matched.is_union() {
+        return f"{s.shown(s.types.variants(matched)[part.variant])}".build(@a)
+    }
+    let pattern = try part.pattern else { panic("no message is about an unknown variant") }
+    let def = s.types.enum_def(pattern.enum_)
+    f"{def.name.name}.{def.variants[pattern.variant].name}".build(@a)
+}
+
+--- Return the type of the local that a case binds.
+
+    A subject that is a reference is bound as one, and any other by value. ---
+pub fun binding_type(s &mut chk.State, mode syn.CaptureMode, subject &cor.Expr, held Held, span src.Span) !&typ.Type {
+    let is_by_ref = mode != syn.CaptureMode.by_value
+    let is_mut = mode == syn.CaptureMode.by_mut_ref
+    when {
+        case is_by_ref and not subject.type_.is_ref():
+            s.report.reject(span, "cannot bind a reference here: the matched value is not a reference; match on `&value` to bind references")
+        case not is_by_ref and subject.type_.is_ref():
+            s.report.reject(span, "the matched value is a reference; bind with `&` or `&mut`, not by value")
+        case is_mut and not subject.type_.is_mut():
+            s.report.reject(span, "cannot take a `&mut` binding from a `&` value")
+        case is_by_ref and subject.type_.is_mut(): s.types.ref(held.type_, is_mut)
+        -- What is read through a `&` is immutable too, as for a field.
+        case is_by_ref: s.types.ref(s.types.weaker(held.type_), false)
+        case subject.kind.is_behind_shared(): s.types.weaker(held.type_)
+        else: held.type_
+    }
+}

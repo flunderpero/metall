@@ -1,0 +1,126 @@
+--- The diagnostic that a compile can end with, and how it is printed. ---
+use std.cmp
+use src = metall.source
+
+--- What a stage returns after it has recorded a diagnostic. ---
+pub enum CompileErr Err =
+    --- The program is wrong. The diagnostic says why. ---
+    | rejected
+    --- The program uses something that the compiler cannot compile yet. ---
+    | not_supported
+
+pub struct Diagnostic {
+    pub span src.Span
+    pub message Str
+    pub notes []Note
+    --- The steps that lead to the error, the oldest first. ---
+    pub trace []Note
+}
+
+--- A text that explains the error, and the place it is about. ---
+pub struct Note {
+    pub text Str
+    pub span ?src.Span
+}
+
+--- Holds the diagnostic of a compile.
+
+    The first error stops the compile, so there is only one. Every stage that
+    can stop gets the report as an out parameter. ---
+pub struct Report {
+    pub diagnostic ?Diagnostic
+    @a Arena
+}
+
+pub fun Report.new(@a Arena) &mut Report {
+    @a.new(Report(None(), @a))
+}
+
+--- Record that the program is wrong, and return the error that stops the compile. ---
+pub fun Report.reject<M HasFmt>(r &mut Report, span src.Span, message M) Err {
+    r.reject_with_notes(span, message, [], [])
+}
+
+--- Do the same as `reject`, and add notes and a trace.
+
+    Both have to live as long as the report. ---
+pub fun Report.reject_with_notes<M HasFmt>(r &mut Report, span src.Span, message M, notes []Note, trace []Note) Err {
+    let sw = StrWriter.new(64, r.@a)
+    sw.write(message)
+    r.diagnostic = Diagnostic(span, sw.as_str(), notes, trace)
+    CompileErr.rejected
+}
+
+--- Record that the program uses `feature`, and return the error that stops the compile. ---
+pub fun Report.not_supported<F HasFmt>(r &mut Report, span src.Span, feature F) Err {
+    let sw = StrWriter.new(64, r.@a)
+    sw.write("not supported yet: ")
+    sw.write(feature)
+    r.diagnostic = Diagnostic(span, sw.as_str(), [], [])
+    CompileErr.not_supported
+}
+
+--- Write the message, the lines around the place, the notes and the trace. ---
+pub fun Diagnostic.fmt(d Diagnostic, sw &mut StrWriter) void {
+    sw.write(f"{d.span}: {d.message}")
+    write_excerpt(d.span, 1, "    ", sw)
+    for n in d.notes {
+        write_note(n, "    ", "        ", sw)
+    }
+    if d.trace.len > 0 {
+        sw.write("\n    trace:")
+    }
+    for step in d.trace {
+        write_note(step, "      ", "        ", sw)
+    }
+    -- If the error starts in the last line of the file and nothing follows its marks, the text
+    -- ends without a line break.
+    let is_last_line = d.span.source.position(d.span.start).row == d.span.source.line_count()
+    if not is_last_line or d.notes.len > 0 or d.trace.len > 0 {
+        sw.write("\n")
+    }
+}
+
+--- Write the place and the text of a note, and the lines it is about below. ---
+fun write_note(note Note, indent Str, excerpt_indent Str, sw &mut StrWriter) void {
+    match note.span {
+        case src.Span span:
+            sw.write(f"\n{indent}{span}: {note.text}")
+            write_excerpt(span, 0, excerpt_indent, sw)
+        case None: sw.write(f"\n{indent}{note.text}")
+    }
+}
+
+--- Write the lines of a span and mark the span below them.
+
+    `around` is the number of lines to show before and after. A span on one line
+    gets a mark under each rune. A longer one gets a mark under its first and
+    its last rune. ---
+fun write_excerpt(span src.Span, around Int, indent Str, sw &mut StrWriter) void {
+    let source = span.source
+    let first = source.position(span.start)
+    let last = span.last_position()
+    let from = cmp.max(first.row - around, 1)
+    let to = cmp.min(last.row + around, source.line_count())
+    for row in from..=to {
+        sw.write(f"\n{indent}{source.line(row)}")
+        when {
+            case row == first.row and row == last.row: write_marks(first.col, last.col, indent, sw)
+            case row == first.row: write_marks(first.col, first.col, indent, sw)
+            case row == last.row: write_marks(last.col, last.col, indent, sw)
+            else: {}
+        }
+    }
+}
+
+--- Write a line with a `^` in every column from `first` to `last`. ---
+fun write_marks(first Int, last Int, indent Str, sw &mut StrWriter) void {
+    sw.write("\n")
+    sw.write(indent)
+    for _ in 1..first {
+        sw.write(" ")
+    }
+    for _ in first..=last {
+        sw.write("^")
+    }
+}

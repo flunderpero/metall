@@ -1622,6 +1622,13 @@ fun main() void {
 44
 ```
 
+```error:self-host
+test.met:1:24: an arena cannot be a type argument
+    fun via_option(@maybe ?Arena, v Int) &mut Int {
+                           ^^^^^
+        let @x = try @maybe else { panic("none") }
+```
+
 **int array**
 
 ```metall
@@ -3142,6 +3149,14 @@ fun main() void {
 test.met:4:15: integer overflow
 ```
 
+```error:self-host
+test.met:4:15: integer overflow: 9223372036854775808 does not fit Int
+        let xs = [10, 20, 30, 40]
+        let sub = xs[..][1..=hi]
+                  ^^^^^^^^^^^^^^
+        DebugIntern.print_int(sub.len)
+```
+
 **bool operators**
 
 ```metall
@@ -4140,6 +4155,14 @@ failed: test.FooErr.bad
 error trace:
   test.met:6:30 in test.Foo.check
   test.met:8:17 in test.Foo.check as Check.check
+  test.met:9:5 in test.call<&Foo>
+  test.met:14:9 in test.main
+```
+
+```panic:self-host
+failed: test.FooErr.bad
+error trace:
+  test.met:6:30 in test.Foo.check
   test.met:9:5 in test.call<&Foo>
   test.met:14:9 in test.main
 ```
@@ -6437,6 +6460,14 @@ hi
 0
 ```
 
+```error:self-host
+test.met:15:11: duplicate union variant: Int in Pair<Int>
+    fun main() void {
+        let a Pair<Int> = 42
+              ^^^^^^^^^
+        match a {
+```
+
 ## Never
 
 **never as a struct field, a union variant and a type argument**
@@ -6559,6 +6590,14 @@ fun main() void {
 test.met:3:27: index out of bounds
 ```
 
+```error:self-host
+test.met:3:27: index out of bounds: 3 is not below the length 3
+        let arr = [10, 20, 30]
+        DebugIntern.print_int(arr[3])
+                              ^^^^^^
+    }
+```
+
 **array index negative**
 
 ```metall
@@ -6571,6 +6610,14 @@ fun main() void {
 
 ```panic
 test.met:4:27: index out of bounds
+```
+
+```error:self-host
+test.met:4:27: index out of bounds: -1 is below 0
+        let i = -1
+        DebugIntern.print_int(arr[i])
+                              ^^^^^^
+    }
 ```
 
 **slice index out of bounds**
@@ -6600,6 +6647,14 @@ fun main() void {
 test.met:3:5: index out of bounds
 ```
 
+```error:self-host
+test.met:3:5: index out of bounds: 3 is not below the length 3
+        mut arr = [10, 20, 30]
+        arr[3] = 99
+        ^^^^^^
+    }
+```
+
 **subslice hi out of bounds**
 
 ```metall
@@ -6613,6 +6668,14 @@ fun main() void {
 test.met:3:13: slice out of bounds
 ```
 
+```error:self-host
+test.met:3:13: slice out of bounds: 0..4 of the length 3
+        let arr = [10, 20, 30]
+        let s = arr[0..4]
+                ^^^^^^^^^
+    }
+```
+
 **subslice lo greater than hi**
 
 ```metall
@@ -6624,6 +6687,14 @@ fun main() void {
 
 ```panic
 test.met:3:13: slice out of bounds
+```
+
+```error:self-host
+test.met:3:13: slice out of bounds: 2..1 of the length 3
+        let arr = [10, 20, 30]
+        let s = arr[2..1]
+                ^^^^^^^^^
+    }
 ```
 
 **subslice of slice out of bounds**
@@ -6830,7 +6901,7 @@ test.met:2:5: nope
 
 **simple macro**
 
-```metall
+```metall !self-host
 use local.hello_macro
 
 hello_macro.apply()
@@ -6846,7 +6917,7 @@ hello from macro
 
 **macro with argument**
 
-```metall
+```metall !self-host
 use local.repeat_macro
 
 repeat_macro.apply(3)
@@ -7540,6 +7611,14 @@ other
 0
 3
 1
+```
+
+```error:self-host
+test.met:106:10: duplicate when arm for true
+        case 1 == 1: 3
+        case true: 1
+             ^^^^
+        case false: 2
 ```
 
 ## References To Temporaries

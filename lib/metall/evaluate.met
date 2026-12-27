@@ -1,0 +1,688 @@
+--- Work out the value of a constant expression.
+
+    The result is data: constants, functions, new structs, unions and arrays, and references to and slices of
+    statics. ---
+use std.list.List
+use std.map.Map
+use metall.check_constants
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Return the value of the checked expression `code`, or `None` if the compiler does not know it.
+
+    `e` is what the program writes there. ---
+pub fun known_value(s &mut chk.State, b &mut chk.Body, e &syn.Expr, code &cor.Expr) !?&cor.Expr {
+    if not check_constants.is_constant(s, b, e) or has_new_storage(code) {
+        return Option<&cor.Expr>(None())
+    }
+    let mark = b.mark()
+    match evaluate(s, b, code) {
+        case &cor.Expr value: Option<&cor.Expr>(value)
+        case Err failure:
+            if not b.never_runs {
+                return failure
+            }
+            -- No check of a constant is an error in code that never runs. So this is the one place where the first
+            -- error does not stop the compile.
+            s.report.diagnostic = None()
+            b.free_since(mark)
+            Option<&cor.Expr>(None())
+    }
+}
+
+--- Put a node around an index or a bound that nobody has compared with the length of its array.
+
+    A number in core is an index that is inside of its array. With the node around it, it is no number, and the
+    program compares it when it runs. These are the reasons:
+
+    - It is outside of the array, in code that never runs.
+    - The length of the array is a type parameter.
+    - It is a value parameter, and `mono` makes a number of it. ---
+pub fun not_compared(s &chk.State, b &mut chk.Body, e &cor.Expr) &cor.Expr {
+    b.new_expr(e.origin, e.type_, cor.Steps([e][..].copy(s.@a)), s.@a)
+}
+
+--- Report whether a value refers to storage that it gets only when the function runs.
+
+    One reason is a `&` or a slice of something that has no storage. `promote` gives a constant a static. So this is
+    something that `promote` leaves in the function, like the array in `[&x][..]`, or like the one in
+    `Buf([1, 2][..])` if the field of `Buf` is a `[]mut Int`.
+
+    The other reason is a function literal with captures. The ones that are constants are none, see
+    `check.check_captures`. ---
+fun has_new_storage(e &cor.Expr) Bool {
+    match e.kind {
+        case cor.Borrow r if not r.subject.is_place(): true
+        case cor.SubSlice x if x.subject.type_.is_array() and not x.subject.is_place(): true
+        case cor.FunValue f if f.captures.type_.is_ref(): true
+        else: e.any_child(has_new_storage)
+    }
+}
+
+--- Return the value of an expression that `is_constant` allows.
+
+    All nodes of the result are new and belong to `b`, so the value of a default can go into every call.
+    An operation without a result, like a division by zero, is an error. ---
+pub fun evaluate(s &mut chk.State, b &mut chk.Body, e &cor.Expr) !&cor.Expr {
+    let @local = Arena()
+    let known = Map<Int, &cor.Expr>.new(8, @local)
+    value_of(s, b, known, e)
+}
+
+--- Return the value of an expression that the constant keeps, like an element of an array. The rest is as for `read`.
+
+    A place keeps its value too. So it is an error if the value cannot be copied. ---
+fun value_of(s &mut chk.State, b &mut chk.Body, known &mut Map<Int, &cor.Expr>, e &cor.Expr) !&cor.Expr {
+    let has_owner = match e.kind {
+        -- This is a local that the checker made, and it is read once.
+        case cor.LocalRef: false
+        else: e.is_place()
+    }
+    if has_owner and not s.types.is_copyable(e.type_) {
+        return s.report.reject(e.origin.span, f"cannot copy value of nocopy type {s.shown(e.type_, true)}")
+    }
+    read(s, b, known, e)
+}
+
+--- Return the value of an expression.
+
+    The map `known` has the values of the locals that the checker made inside of the expression. A known `let` of
+    the program is a static. ---
+fun read(s &mut chk.State, b &mut chk.Body, known &mut Map<Int, &cor.Expr>, e &cor.Expr) !&cor.Expr {
+    match e.kind {
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.EmptySlice or cor.NullPtr:
+            b.new_expr(e.origin, e.type_, e.kind, s.@a)
+        case cor.FunValue x:
+            let captures = try read(s, b, known, x.captures)
+            b.new_expr(e.origin, e.type_, cor.FunValue(x.fun_, captures), s.@a)
+        case cor.LocalRef l:
+            let value = try known.get(l.local.index) else { panic("a constant reads a local without a value") }
+            read(s, b, known, value)
+        case cor.StaticRef r: read(s, b, known, s.statics.get(r.static_.index).value)
+        case cor.FieldRef r:
+            let subject = try look_at(s, b, known, r.subject)
+            let struct_ = try subject.kind is cor.Struct else { panic("only a struct has fields") }
+            read(s, b, known, struct_.fields[r.field])
+        case cor.Deref d:
+            let ref = try value_of(s, b, known, d.ref)
+            let borrow = try ref.kind is cor.Borrow else { panic("only a reference points at something") }
+            read(s, b, known, borrow.subject)
+        case cor.Borrow r:
+            let place = try place_of(s, b, known, r.subject)
+            b.new_expr(e.origin, e.type_, cor.Borrow(place), s.@a)
+        case cor.Struct x:
+            let @local = Arena()
+            let fields = List<&cor.Expr>.new(8, @local)
+            for field in x.fields {
+                let value = try value_of(s, b, known, field)
+                fields.push(value)
+            }
+            b.new_expr(e.origin, e.type_, cor.Struct(fields.to_slice(s.@a)), s.@a)
+        case cor.Array x:
+            let @local = Arena()
+            let elems = List<&cor.Expr>.new(8, @local)
+            for elem in x.elems {
+                let value = try value_of(s, b, known, elem)
+                elems.push(value)
+            }
+            b.new_expr(e.origin, e.type_, cor.Array(elems.to_slice(s.@a)), s.@a)
+        case cor.ArrayFill f:
+            let value = try value_of(s, b, known, f.value)
+            try check_fill(s, value, e.origin.span)
+            b.new_expr(e.origin, e.type_, cor.ArrayFill(value), s.@a)
+        case cor.Index x:
+            let subject = try look_at(s, b, known, x.subject)
+            let index_value = try value_of(s, b, known, x.index)
+            let index = try index_value.kind is cor.IntConst else { panic("an index is a number") }
+            try check_index(s, index, length(subject), e.origin.span)
+            let elem = element(s, b, subject, index.magnitude.to_int_wrapping())
+            read(s, b, known, elem)
+        case cor.SubSlice x:
+            -- The slice refers to the array, so the array has to be stored somewhere.
+            let whole = if x.subject.type_.is_array() {
+                try place_of(s, b, known, x.subject)
+            } else {
+                try value_of(s, b, known, x.subject)
+            }
+            let len = length(whole)
+            let part = cor.SubSlice(whole, try bound_value(s, b, known, x.lo), try bound_value(s, b, known, x.hi))
+            try check_bounds(s, part, len, e.origin.span)
+            let lo = position(part.lo, 0)
+            let hi = position(part.hi, len)
+            let kind cor.ExprKind = match whole.kind {
+                case cor.EmptySlice: cor.EmptySlice()
+                case cor.StrConst c: cor.StrConst(c.value[lo..hi])
+                case cor.SubSlice w: slice(s, b, w.subject, position(w.lo, 0) + lo, position(w.lo, 0) + hi)
+                else: slice(s, b, whole, lo, hi)
+            }
+            b.new_expr(e.origin, e.type_, kind, s.@a)
+        case cor.Len l:
+            -- The type of an array says its length, but the elements can still be wrong.
+            let subject = try look_at(s, b, known, l.subject)
+            b.new_expr(e.origin, e.type_, cor.IntConst(false, length(subject).to_u128_wrapping()), s.@a)
+        case cor.Wrap w:
+            let value = try value_of(s, b, known, w.value)
+            b.new_expr(e.origin, e.type_, cor.Wrap(w.variant, value), s.@a)
+        case cor.Negate n:
+            let value = try value_of(s, b, known, n.value)
+            let float = try value.kind is cor.FloatConst else { panic("only a float is negated") }
+            b.new_expr(e.origin, e.type_, cor.FloatConst(-float.value), s.@a)
+        case cor.Binary o:
+            let lhs = try value_of(s, b, known, o.lhs)
+            let rhs = try value_of(s, b, known, o.rhs)
+            let kind cor.ExprKind = match lhs.kind {
+                case cor.IntConst left:
+                    let right = try rhs.kind is cor.IntConst else { panic("both sides have the same type") }
+                    if o.op.is_comparison() {
+                        cor.BoolConst(compare(o.op, left, right))
+                    } else {
+                        try arithmetic(s, e, o.op, left, right)
+                    }
+                case cor.FloatConst left:
+                    let right = try rhs.kind is cor.FloatConst else { panic("both sides have the same type") }
+                    if o.op.is_comparison() {
+                        cor.BoolConst(compare_floats(o.op, left.value, right.value))
+                    } else {
+                        let float = try e.type_.kind is typ.FloatType else {
+                            panic("an operation on floats gives a float")
+                        }
+                        cor.FloatConst(calculate(o.op, float, left.value, right.value))
+                    }
+                case cor.BoolConst or cor.EnumConst:
+                    let is_same = is_equal(s, b, lhs, rhs)
+                    cor.BoolConst(is_same == (o.op == cor.BinaryOp.equal))
+                case cor.StrConst or cor.VoidConst or cor.LocalRef or cor.StaticRef or cor.NullPtr or cor.SizeOf or
+                    cor.AlignOf or cor.Asm or cor.FieldRef or cor.Index or cor.Len or cor.Deref or cor.Borrow or
+                    cor.Cast or cor.Struct or cor.Array or cor.ArrayFill or cor.ArrayUninit or
+                    cor.EmptySlice or cor.SubSlice or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or
+                    cor.PtrToInt or cor.Wrap or cor.Negate or cor.Binary or cor.Call or cor.Block or
+                    cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or cor.Loop or
+                    cor.Break or cor.Continue or cor.Return or cor.Defer or cor.NewArena or cor.SubArena or
+                    cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or cor.FunName or
+                    cor.FunValue or cor.CallValue or cor.ParamValue:
+                    panic("an operation takes two scalars")
+            }
+            b.new_expr(e.origin, e.type_, kind, s.@a)
+        case cor.Call c:
+            -- A call that the program writes is not constant. So this is a `==` on strings, arrays or slices.
+            -- The other call that the checker makes is a `Rune(n)`, and no constant of the prelude has one.
+            let lhs = try look_at(s, b, known, c.args[0])
+            let rhs = try look_at(s, b, known, c.args[1])
+            let is_same = is_equal(s, b, lhs, rhs)
+            b.new_expr(e.origin, e.type_, cor.BoolConst(is_same), s.@a)
+        case cor.If i:
+            let cond = try value_of(s, b, known, i.cond)
+            let is_true = try cond.kind is cor.BoolConst else { panic("a condition is a `Bool`") }
+            value_of(s, b, known, if is_true.value { i.then } else { i.else_ })
+        case cor.Block x:
+            -- This is a side of an `if`, and `is_constant` allows only one expression in it.
+            value_of(s, b, known, x.exprs[0])
+        case cor.Steps x:
+            for child in x.exprs[..x.exprs.len - 1] {
+                _ = try value_of(s, b, known, child)
+            }
+            value_of(s, b, known, x.exprs[x.exprs.len - 1])
+        case cor.Let l:
+            let value = try value_of(s, b, known, l.value)
+            known.set(l.local.index, value)
+            value
+        case cor.ArrayUninit or cor.SizeOf or cor.AlignOf or cor.Asm or cor.Cast or cor.CallValue or
+            cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.Assign or cor.Discard or
+            cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or
+            cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or
+            cor.DestroyArena or cor.FunName or cor.ParamValue:
+            panic("a constant is something that runs")
+    }
+}
+
+--- Return the number of a bound. One in code that never runs can still be an expression. ---
+fun bound_value(
+    s &mut chk.State, b &mut chk.Body, known &mut Map<Int, &cor.Expr>, bound ?&cor.Expr,
+) !?&cor.Expr {
+    let e = try bound else { return bound }
+    if not is_unknown(e) {
+        return bound
+    }
+    let value = try value_of(s, b, known, e)
+    Option<&cor.Expr>(value)
+}
+
+--- Check that an array can have `value` in every element.
+
+    A union is new in each element, so only what it holds is copied. In `[3 of None()]` this is the `None`, and it
+    does not matter what else the union could hold. ---
+fun check_fill(s &mut chk.State, value &cor.Expr, span src.Span) !void {
+    mut copied = value
+    for {
+        let wrap = try copied.kind is cor.Wrap else { break }
+        copied = wrap.value
+    }
+    if not s.types.is_copyable(copied.type_) {
+        let shown = s.shown(copied.type_, true)
+        return s.report.reject(
+            span, f"cannot fill an array with nocopy type {shown}; use unsafe [N uninit T] and set each element",
+        )
+    }
+}
+
+--- Return the value of an expression of which only a part is needed. A value that is stored is not copied. ---
+fun look_at(s &mut chk.State, b &mut chk.Body, known &mut Map<Int, &cor.Expr>, e &cor.Expr) !&cor.Expr {
+    match stored(s, e) {
+        case &cor.Expr value: value
+        case None: read(s, b, known, e)
+    }
+}
+
+--- Return the node with the value at a place in a static, or `None` for any other expression.
+
+    This makes no node. An element behind a slice is stored too, but the slice has to be evaluated first. ---
+fun stored(s &chk.State, e &cor.Expr) ?&cor.Expr {
+    match e.kind {
+        case cor.StaticRef r: s.statics.get(r.static_.index).value
+        case cor.FieldRef r:
+            let subject = try stored(s, r.subject) else { return None() }
+            let struct_ = try subject.kind is cor.Struct else { panic("only a struct has fields") }
+            struct_.fields[r.field]
+        case cor.Index x if x.subject.type_.is_array() and not is_unknown(x.index):
+            let subject = try stored(s, x.subject) else { return None() }
+            array_element(subject, position(x.index, 0))
+        case cor.Deref d:
+            let ref = try stored(s, d.ref) else { return None() }
+            let borrow = try ref.kind is cor.Borrow else { panic("only a reference points at something") }
+            stored(s, borrow.subject)
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.LocalRef or cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.Index or cor.Len or
+            cor.Borrow or cor.Cast or cor.Struct or cor.Array or cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or
+            cor.SubSlice or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.Wrap or
+            cor.Negate or cor.Binary or cor.Call or cor.Block or cor.Steps or cor.Let or cor.Assign or
+            cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or
+            cor.Defer or cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or
+            cor.DestroyArena or cor.FunName or cor.FunValue or cor.CallValue or cor.ParamValue: None()
+    }
+}
+
+--- Return the place in a static that an expression names. ---
+fun place_of(s &mut chk.State, b &mut chk.Body, known &mut Map<Int, &cor.Expr>, e &cor.Expr) !&cor.Expr {
+    match e.kind {
+        case cor.StaticRef: b.new_expr(e.origin, e.type_, e.kind, s.@a)
+        case cor.LocalRef: panic("a constant refers to a local")
+        case cor.FieldRef r:
+            let subject = try place_of(s, b, known, r.subject)
+            b.new_expr(e.origin, e.type_, cor.FieldRef(subject, r.field), s.@a)
+        case cor.Index x if x.subject.type_.is_array():
+            let subject = try place_of(s, b, known, x.subject)
+            let index = try value_of(s, b, known, x.index)
+            let number = try index.kind is cor.IntConst else { panic("an index is a number") }
+            try check_index(s, number, length(subject), e.origin.span)
+            b.new_expr(e.origin, e.type_, cor.Index(subject, index), s.@a)
+        case cor.Index x:
+            let subject = try value_of(s, b, known, x.subject)
+            let part = try subject.kind is cor.SubSlice else {
+                -- The bytes of a string constant are in no static, so the byte gets one.
+                let byte = try value_of(s, b, known, e)
+                let static = new_static(s, b, byte.type_, byte)
+                return static_place(s, b, static)
+            }
+            let index_value = try value_of(s, b, known, x.index)
+            let index = try index_value.kind is cor.IntConst else { panic("an index is a number") }
+            try check_index(s, index, length(subject), e.origin.span)
+            let i = position(part.lo, 0) + index.magnitude.to_int_wrapping()
+            b.new_expr(e.origin, e.type_, cor.Index(part.subject, number(s, b, e, i)), s.@a)
+        case cor.Deref d:
+            let ref = try value_of(s, b, known, d.ref)
+            let borrow = try ref.kind is cor.Borrow else { panic("only a reference points at something") }
+            borrow.subject
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.Borrow or cor.Cast or cor.Struct or cor.Array or
+            cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.SlicePtr or
+            cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.Len or cor.Wrap or cor.Negate or
+            cor.Binary or cor.Call or cor.Block or cor.Steps or cor.Let or cor.Assign or cor.Discard or
+            cor.If or cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or
+            cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or
+            cor.DestroyArena or cor.FunName or cor.FunValue or cor.CallValue or cor.ParamValue:
+            panic("`has_new_storage` finds a value without storage")
+    }
+}
+
+--- Return the place of a static. ---
+fun static_place(s &chk.State, b &mut chk.Body, id typ.StaticId) &cor.Expr {
+    let static = s.statics.get(id.index)
+    b.new_expr(static.origin, static.type_, cor.StaticRef(id), s.@a)
+}
+
+--- Make a static of the type `type_`. The value can have a narrower type. ---
+fun new_static(s &mut chk.State, b &chk.Body, type_ &typ.Type, value &cor.Expr) typ.StaticId {
+    let origin = src.Origin(value.origin.span, src.Made("the storage of a value", "a constant refers to it"))
+    let name = s.names.full_name(b.scope(s.@a), None(), "value")
+    let id = typ.StaticId(s.statics.len)
+    s.statics.push(s.@a.new(cor.Static(id, origin, name, type_, value, static_params(s, b, value))))
+    id
+}
+
+--- Return the type parameters of a static with this value, which belongs to `b`. ---
+pub fun static_params(s &chk.State, b &chk.Body, value &cor.Expr) []&typ.TypeParam {
+    if depends_on_params(s, value) { b.type_params } else { [] }
+}
+
+--- Report whether every instance of a function needs another value.
+
+    These are the reasons:
+
+    - Its type has a type parameter. An example is a `None()` that is a `?T`.
+    - It is a function that uses a type parameter.
+    - It refers to a static that every instance has for itself. ---
+pub fun depends_on_params(s &chk.State, value &cor.Expr) Bool {
+    match value.kind {
+        case cor.FunValue x:
+            match x.fun_ {
+                case typ.FunId: false
+                case cor.FunUse or cor.Requirement: true
+            }
+        case cor.StaticRef r: s.statics.get(r.static_.index).params.len > 0
+        else: value.type_.has_param([]) or value.any_child(fun[s](e &cor.Expr) Bool { depends_on_params(s, e) })
+    }
+}
+
+--- Report whether there is an index or a bound that is no number. ---
+fun is_unknown(operand ?&cor.Expr) Bool {
+    let e = try operand else { return false }
+    match e.kind {
+        case cor.IntConst: false
+        else: true
+    }
+}
+
+--- Give a constant without storage a static, and return its place. The static lives as long as the program.
+
+    `e` is what the program writes there, and `code` is the checked expression. The result is `None` if `code` has
+    storage, or if its value is not known.
+
+    Only the static goes into the function, so its state goes back to `mark`. ---
+pub fun promote(s &mut chk.State, b &mut chk.Body, mark chk.Mark, e &syn.Expr, code &cor.Expr) !?&cor.Expr {
+    if code.is_place() {
+        return Option<&cor.Expr>(None())
+    }
+    let id = try try copy_to_static(s, b, mark, e, code) else { return Option<&cor.Expr>(None()) }
+    Option<&cor.Expr>(static_place(s, b, id))
+}
+
+--- Do the same as `promote`, but copy the value if `code` has storage, and return the static. ---
+pub fun copy_to_static(
+    s &mut chk.State, b &mut chk.Body, mark chk.Mark, e &syn.Expr, code &cor.Expr,
+) !?typ.StaticId {
+    -- The nodes of the data belong to the static.
+    mut aside = b.*
+    let value = try try known_value(s, &mut aside, e, code) else { return Option<typ.StaticId>(None()) }
+    let id = new_static(s, &aside, code.type_, value)
+    b.free_since(mark)
+    Option<typ.StaticId>(id)
+}
+
+--- Check a constant index of something with `len` elements. ---
+pub fun check_index(s &mut chk.State, index cor.IntConst, len Int, span src.Span) !void {
+    if index.is_negative {
+        return s.report.reject(span, f"index out of bounds: {index} is below 0")
+    }
+    if index.magnitude >= len.to_u128_wrapping() {
+        return s.report.reject(span, f"index out of bounds: {index} is not below the length {len}")
+    }
+}
+
+--- Check the constant bounds of a part of something with `len` elements. The message shows only these bounds. ---
+pub fun check_bounds(s &mut chk.State, part cor.SubSlice, len Int, span src.Span) !void {
+    if part.is_inside(len) {
+        return void
+    }
+    let @local = Arena()
+    let lo = bound_text(part.lo, @local)
+    let hi = bound_text(part.hi, @local)
+    s.report.reject(span, f"slice out of bounds: {lo}..{hi} of the length {len}")
+}
+
+fun bound_text(bound ?&cor.Expr, @a Arena) Str {
+    let e = try bound else { return "" }
+    match e.kind {
+        case cor.IntConst c: f"{c}".build(@a)
+        else: ""
+    }
+}
+
+--- Return how many elements the value of an array or a slice has. ---
+pub fun length(value &cor.Expr) Int {
+    match value.kind {
+        case cor.EmptySlice: 0
+        case cor.StrConst c: c.value.len
+        case cor.SubSlice part: position(part.hi, 0) - position(part.lo, 0)
+        else:
+            let array = try value.type_.kind is typ.ArrayType else { panic("only an array and a slice have a length") }
+            array.count()
+    }
+}
+
+--- Return the number of a constant bound, and `other` for one that is left out. ---
+fun position(bound ?&cor.Expr, other Int) Int {
+    let e = try bound else { return other }
+    let c = try e.kind is cor.IntConst else { panic("the checker works out a constant bound") }
+    c.magnitude.to_int_wrapping()
+}
+
+--- Return an element of an array or a slice that is data. The array or the slice has it. ---
+pub fun element(s &chk.State, b &mut chk.Body, value &cor.Expr, index Int) &cor.Expr {
+    match value.kind {
+        case cor.StrConst c: b.new_expr(value.origin, s.types.int(8, false), cor.IntConst(false, c.value[index].to_u128()), s.@a)
+        case cor.SubSlice part:
+            let whole = try stored(s, part.subject) else { panic("a slice that is data refers to something stored") }
+            array_element(whole, position(part.lo, 0) + index)
+        else: array_element(value, index)
+    }
+}
+
+--- Return an element of an array that is data. ---
+fun array_element(array &cor.Expr, index Int) &cor.Expr {
+    match array.kind {
+        case cor.Array a: a.elems[index]
+        case cor.ArrayFill f: f.value
+        else: panic("only an array and a slice have elements")
+    }
+}
+
+--- Report whether `==` is true for two values that are data and have the same type. ---
+pub fun is_equal(s &chk.State, b &chk.Body, left &cor.Expr, right &cor.Expr) Bool {
+    match left.kind {
+        case cor.IntConst l:
+            let r = try right.kind is cor.IntConst else { panic("both sides have the same type") }
+            l.eq(r)
+        case cor.FloatConst l:
+            let r = try right.kind is cor.FloatConst else { panic("both sides have the same type") }
+            l.value == r.value
+        case cor.BoolConst l:
+            let r = try right.kind is cor.BoolConst else { panic("both sides have the same type") }
+            l.value == r.value
+        case cor.EnumConst l:
+            let r = try right.kind is cor.EnumConst else { panic("both sides have the same type") }
+            -- Two subsets of one enum can both have a variant at this position.
+            left.type_.id == right.type_.id and l.variant == r.variant
+        case cor.Struct l:
+            -- This is the `Str` that `==` makes of a `[]U8`.
+            let r = try right.kind is cor.Struct else { panic("both sides have the same type") }
+            is_equal(s, b, l.fields[0], r.fields[0])
+        case cor.StrConst or cor.Array or cor.ArrayFill or cor.EmptySlice or cor.SubSlice:
+            let len = length(left)
+            if len != length(right) {
+                return false
+            }
+            -- The elements are only compared, so they take no ids of `b`.
+            mut aside = b.*
+            for i in 0..len {
+                let l = element(s, &mut aside, left, i)
+                let r = element(s, &mut aside, right, i)
+                if not is_equal(s, b, l, r) {
+                    return false
+                }
+            }
+            true
+        case cor.VoidConst or cor.LocalRef or cor.StaticRef or cor.NullPtr or cor.SizeOf or cor.AlignOf or
+            cor.Asm or cor.FieldRef or cor.Index or cor.Len or cor.Deref or cor.Borrow or cor.Cast or
+            cor.ArrayUninit or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.Wrap or
+            cor.Negate or cor.Binary or cor.Call or cor.Block or cor.Steps or cor.Let or cor.Assign or
+            cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or
+            cor.Defer or cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or
+            cor.DestroyArena or cor.FunName or cor.FunValue or cor.CallValue or cor.ParamValue:
+            panic("`==` compares no such value")
+    }
+}
+
+--- Make the slice of the elements from `lo` to `hi` of an array that is stored. ---
+fun slice(s &chk.State, b &mut chk.Body, array &cor.Expr, lo Int, hi Int) cor.SubSlice {
+    cor.SubSlice(array, number(s, b, array, lo), number(s, b, array, hi))
+}
+
+--- Make the constant of a position in `e`. ---
+fun number(s &chk.State, b &mut chk.Body, e &cor.Expr, position Int) &cor.Expr {
+    b.new_expr(e.origin, s.types.int(64, true), cor.IntConst(false, position.to_u128_wrapping()), s.@a)
+}
+
+fun compare(op cor.BinaryOp, l cor.IntConst, r cor.IntConst) Bool {
+    match op {
+        case cor.BinaryOp.equal: l.eq(r)
+        case cor.BinaryOp.not_equal: not l.eq(r)
+        case cor.BinaryOp.less: l.is_less(r)
+        case cor.BinaryOp.less_equal: not r.is_less(l)
+        case cor.BinaryOp.greater: r.is_less(l)
+        case cor.BinaryOp.greater_equal: not l.is_less(r)
+        case cor.BinaryOp.add or cor.BinaryOp.sub or cor.BinaryOp.mul or cor.BinaryOp.div or cor.BinaryOp.mod or
+            cor.BinaryOp.wrap_add or cor.BinaryOp.wrap_sub or cor.BinaryOp.wrap_mul or cor.BinaryOp.bit_and or
+            cor.BinaryOp.bit_or or cor.BinaryOp.bit_xor or cor.BinaryOp.shl or cor.BinaryOp.shr:
+            panic("this operator does not compare")
+    }
+}
+
+--- Calculate the operation `e` on two integers. ---
+fun arithmetic(s &mut chk.State, e &cor.Expr, op cor.BinaryOp, l cor.IntConst, r cor.IntConst) !cor.IntConst {
+    let int = try e.type_.kind is typ.IntType else { panic("arithmetic on something that is no integer") }
+    let span = e.origin.span
+    -- `None` is a number that needs more than 128 bits.
+    let exact ?cor.IntConst = match op {
+        case cor.BinaryOp.add: sum(l, r)
+        case cor.BinaryOp.sub: sum(l, negative(r))
+        case cor.BinaryOp.mul: product(l, r)
+        case cor.BinaryOp.div or cor.BinaryOp.mod:
+            if r.magnitude == 0 {
+                return s.report.reject(span, "division by zero")
+            }
+            -- The smallest number has no positive counterpart, so dividing it by -1 overflows.
+            let quotient = signed(l.is_negative != r.is_negative, l.magnitude / r.magnitude)
+            when {
+                case not int.holds(quotient): None()
+                case op == cor.BinaryOp.div: quotient
+                else: signed(l.is_negative, l.magnitude % r.magnitude)
+            }
+        case cor.BinaryOp.wrap_add: from_bits(bits(l) +% bits(r), int)
+        case cor.BinaryOp.wrap_sub: from_bits(bits(l) -% bits(r), int)
+        case cor.BinaryOp.wrap_mul: from_bits(bits(l) *% bits(r), int)
+        case cor.BinaryOp.bit_and: from_bits(bits(l) & bits(r), int)
+        case cor.BinaryOp.bit_or: from_bits(bits(l) | bits(r), int)
+        case cor.BinaryOp.bit_xor: from_bits(bits(l) ^ bits(r), int)
+        case cor.BinaryOp.shl or cor.BinaryOp.shr:
+            if r.is_negative or r.magnitude >= int.bits.to_u128_wrapping() {
+                let message = f"shift out of range: {r} is not below the {int.bits} bits of {s.shown(e.type_)}"
+                return s.report.reject(span, message)
+            }
+            when {
+                case op == cor.BinaryOp.shl: from_bits(bits(l) << r.magnitude, int)
+                -- The result rounds down, so -3 becomes -2.
+                case l.is_negative: cor.IntConst(true, ((l.magnitude - 1) >> r.magnitude) + 1)
+                else: cor.IntConst(false, l.magnitude >> r.magnitude)
+            }
+        case cor.BinaryOp.equal or cor.BinaryOp.not_equal or cor.BinaryOp.less or cor.BinaryOp.less_equal or
+            cor.BinaryOp.greater or cor.BinaryOp.greater_equal: panic("a comparison is a `Bool`")
+    }
+    let result = try exact else {
+        return s.report.reject(span, f"integer overflow: {l} {op.text} {r}")
+    }
+    if not int.holds(result) {
+        return s.report.reject(span, f"integer overflow: {result} does not fit {s.shown(e.type_)}")
+    }
+    if int.is_rune and not result.is_rune() {
+        return s.report.reject(span, f"illegal rune: {result}")
+    }
+    result
+}
+
+fun compare_floats(op cor.BinaryOp, l Float, r Float) Bool {
+    match op {
+        case cor.BinaryOp.equal: l == r
+        case cor.BinaryOp.not_equal: l != r
+        case cor.BinaryOp.less: l < r
+        case cor.BinaryOp.less_equal: l <= r
+        case cor.BinaryOp.greater: l > r
+        case cor.BinaryOp.greater_equal: l >= r
+        case cor.BinaryOp.add or cor.BinaryOp.sub or cor.BinaryOp.mul or cor.BinaryOp.div or cor.BinaryOp.mod or
+            cor.BinaryOp.wrap_add or cor.BinaryOp.wrap_sub or cor.BinaryOp.wrap_mul or cor.BinaryOp.bit_and or
+            cor.BinaryOp.bit_or or cor.BinaryOp.bit_xor or cor.BinaryOp.shl or cor.BinaryOp.shr:
+            panic("this operator does not compare")
+    }
+}
+
+--- Calculate an operation on two floats like the program does, so two `F32` are never calculated as a `Float`. ---
+fun calculate(op cor.BinaryOp, type_ typ.FloatType, l Float, r Float) Float {
+    let is_f32 = type_.bits == 32
+    let result = match op {
+        case cor.BinaryOp.add: if is_f32 { (l.to_f32() + r.to_f32()).to_float() } else { l + r }
+        case cor.BinaryOp.sub: if is_f32 { (l.to_f32() - r.to_f32()).to_float() } else { l - r }
+        case cor.BinaryOp.mul: if is_f32 { (l.to_f32() * r.to_f32()).to_float() } else { l * r }
+        case cor.BinaryOp.div: if is_f32 { (l.to_f32() / r.to_f32()).to_float() } else { l / r }
+        case cor.BinaryOp.mod or cor.BinaryOp.wrap_add or cor.BinaryOp.wrap_sub or cor.BinaryOp.wrap_mul or
+            cor.BinaryOp.equal or cor.BinaryOp.not_equal or cor.BinaryOp.less or cor.BinaryOp.less_equal or
+            cor.BinaryOp.greater or cor.BinaryOp.greater_equal or cor.BinaryOp.bit_and or cor.BinaryOp.bit_or or
+            cor.BinaryOp.bit_xor or cor.BinaryOp.shl or cor.BinaryOp.shr: panic("floats do not have this operator")
+    }
+    -- The CPU picks the sign of a new NaN, and x86_64 and aarch64 disagree. The compiler has to write the same
+    -- program on both.
+    if result.is_nan() { Float.from_bits(0x7ff8000000000000) } else { result }
+}
+
+--- Make a number. There is only one zero. ---
+fun signed(is_negative Bool, magnitude U128) cor.IntConst {
+    cor.IntConst(is_negative and magnitude != 0, magnitude)
+}
+
+fun negative(c cor.IntConst) cor.IntConst {
+    signed(not c.is_negative, c.magnitude)
+}
+
+fun sum(l cor.IntConst, r cor.IntConst) ?cor.IntConst {
+    if l.is_negative == r.is_negative {
+        let total = l.magnitude +% r.magnitude
+        return if total < l.magnitude { None() } else { signed(l.is_negative, total) }
+    }
+    if l.magnitude >= r.magnitude {
+        signed(l.is_negative, l.magnitude - r.magnitude)
+    } else {
+        signed(r.is_negative, r.magnitude - l.magnitude)
+    }
+}
+
+fun product(l cor.IntConst, r cor.IntConst) ?cor.IntConst {
+    let total = l.magnitude *% r.magnitude
+    if l.magnitude != 0 and total / l.magnitude != r.magnitude {
+        return None()
+    }
+    signed(l.is_negative != r.is_negative, total)
+}
+
+--- Return the 128 bits of a number, like the binary has them. ---
+fun bits(c cor.IntConst) U128 {
+    if c.is_negative { U128(0) -% c.magnitude } else { c.magnitude }
+}
+
+--- Return the number that the lowest bits of a pattern are in this type. ---
+fun from_bits(pattern U128, int typ.IntType) cor.IntConst {
+    let all = U128.max_value >> (128 - int.bits).to_u128_wrapping()
+    let own = pattern & all
+    if int.is_signed and own > int.max() { cor.IntConst(true, all - own + 1) } else { cor.IntConst(false, own) }
+}

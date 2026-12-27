@@ -145,7 +145,7 @@ The case is `!wasm` because of the printing, not the reflection: `io.println`
 writes straight out while `DebugIntern.print_int` goes through libc's buffered
 printf, and wasm has no such buffering, so the two interleave differently there.
 
-```metall !wasm
+```metall !wasm !self-host
 use std.comp
 use std.io
 use local.type_name_macro
@@ -227,7 +227,7 @@ union Shape
 as `p.fmt(sw)` like any hand-written method. Nothing in the file declares `fmt`
 itself.
 
-```metall
+```metall !self-host
 use std.comp
 use std.io
 use local.fmtstr_macro
@@ -254,7 +254,7 @@ Point{x=10, y=20}
 `gen_fmt` runs from inside `main`, and what it writes is `Pair.fmt`, a method on
 `Pair` rather than something local to `main`. The call two lines below finds it.
 
-```metall
+```metall !self-host
 use std.comp
 use std.io
 use local.fmtstr_macro
@@ -281,7 +281,7 @@ Pair{a=hello, b=42}
 `sw.write(v.y)` for them without knowing their types. Both print through the
 same `StrWriter`.
 
-```metall
+```metall !self-host
 use std.comp
 use std.io
 use local.fmtstr_macro
@@ -308,7 +308,7 @@ Vec2{x=1.5, y=2.5}
 are declared. `Event` declares a backing type and no variants at all, which
 reflects as an empty list rather than as an absent one.
 
-```metall
+```metall !self-host
 use std.comp
 use std.io
 use local.enum_reflect_macro

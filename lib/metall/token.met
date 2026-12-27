@@ -1,0 +1,120 @@
+--- The tokens of a file, which are what the parser reads. ---
+use src = metall.source
+
+--- What a token is, and the text that a diagnostic calls it by.
+
+    `is_word` is true for a name and for a keyword. A member can have such a name.
+
+    A `>` is always a token of its own. Two of them close two type lists in
+    `List<List<Int>>` and are one operator in `a >> b`, and only the parser can
+    tell the two apart. ---
+pub enum TokenKind(text Str, is_word Bool) U8 =
+    | ident("an identifier", true) = 1
+    | type_ident("a type name", false) = 2
+    | allocator_ident("an allocator name", false) = 3
+    | number("a number", false) = 4
+    | float("a float", false) = 5
+    | string("a string", false) = 6
+    | rune("a rune", false) = 7
+    | fstring_start("a format string", false) = 8
+    | fstring_text("the text of a format string", false) = 9
+    | fstring_end("the end of a format string", false) = 10
+    | fexpr_start("the start of an interpolation", false) = 11
+    | fexpr_end("the end of an interpolation", false) = 12
+    | newline("a line break", false) = 13
+    | eof("the end of the file", false) = 14
+    | amp("`&`", false) = 15
+    | amp_eq("`&=`", false) = 16
+    | caret("`^`", false) = 17
+    | caret_eq("`^=`", false) = 18
+    | colon("`:`", false) = 19
+    | comma("`,`", false) = 20
+    | dot("`.`", false) = 21
+    | dot_dot("`..`", false) = 22
+    | ellipsis("`...`", false) = 23
+    | equal("`=`", false) = 24
+    | equal_equal("`==`", false) = 25
+    | excl("`!`", false) = 26
+    | gt("`>`", false) = 27
+    | hash_if("`#if`", false) = 28
+    | hash_end("`#end`", false) = 29
+    | lbracket("`[`", false) = 30
+    | lcurly("`{`", false) = 31
+    | lparen("`(`", false) = 32
+    | lt("`<`", false) = 33
+    | lte("`<=`", false) = 34
+    | lt_lt("`<<`", false) = 35
+    | lt_lt_eq("`<<=`", false) = 36
+    | minus("`-`", false) = 37
+    | minus_eq("`-=`", false) = 38
+    | minus_percent("`-%`", false) = 39
+    | minus_percent_eq("`-%=`", false) = 40
+    | neq("`!=`", false) = 41
+    | percent("`%`", false) = 42
+    | percent_eq("`%=`", false) = 43
+    | pipe("`|`", false) = 44
+    | pipe_eq("`|=`", false) = 45
+    | plus("`+`", false) = 46
+    | plus_eq("`+=`", false) = 47
+    | plus_percent("`+%`", false) = 48
+    | plus_percent_eq("`+%=`", false) = 49
+    | question("`?`", false) = 50
+    | rbracket("`]`", false) = 51
+    | rcurly("`}`", false) = 52
+    | rparen("`)`", false) = 53
+    | slash("`/`", false) = 54
+    | slash_eq("`/=`", false) = 55
+    | star("`*`", false) = 56
+    | star_eq("`*=`", false) = 57
+    | star_percent("`*%`", false) = 58
+    | star_percent_eq("`*%=`", false) = 59
+    | tilde("`~`", false) = 60
+    | kw_and("`and`", true) = 61
+    | kw_break("`break`", true) = 62
+    | kw_case("`case`", true) = 63
+    | kw_continue("`continue`", true) = 64
+    | kw_defer("`defer`", true) = 65
+    | kw_else("`else`", true) = 66
+    | kw_enum("`enum`", true) = 67
+    | kw_export("`export`", true) = 68
+    | kw_extern("`extern`", true) = 69
+    | kw_false("`false`", true) = 70
+    | kw_for("`for`", true) = 71
+    | kw_fun("`fun`", true) = 72
+    | kw_if("`if`", true) = 73
+    | kw_in("`in`", true) = 74
+    | kw_is("`is`", true) = 75
+    | kw_let("`let`", true) = 76
+    | kw_match("`match`", true) = 77
+    | kw_mut("`mut`", true) = 78
+    | kw_nocopy("`nocopy`", true) = 79
+    | kw_noescape("`noescape`", true) = 80
+    | kw_nostore("`nostore`", true) = 81
+    | kw_not("`not`", true) = 82
+    | kw_or("`or`", true) = 83
+    | kw_pub("`pub`", true) = 84
+    | kw_return("`return`", true) = 85
+    | kw_shape("`shape`", true) = 86
+    | kw_struct("`struct`", true) = 87
+    | kw_sync("`sync`", true) = 88
+    | kw_true("`true`", true) = 89
+    | kw_try("`try`", true) = 90
+    | kw_union("`union`", true) = 91
+    | kw_unsafe("`unsafe`", true) = 92
+    | kw_unsync("`unsync`", true) = 93
+    | kw_use("`use`", true) = 94
+    | kw_when("`when`", true) = 95
+
+pub struct Token {
+    pub kind TokenKind
+    --- What is written between the quotes of a string or a rune, and all of any other token.
+
+        Escapes are not decoded yet. ---
+    pub text Str
+    pub span src.Span
+}
+
+--- Return whether nothing stands between the token and the one before it. ---
+pub fun Token.touches(t Token, before Token) Bool {
+    before.span.end == t.span.start
+}

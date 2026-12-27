@@ -1,0 +1,508 @@
+use std.test
+use metall.mdtest
+
+let three_cases = m"
+    # Top
+
+    ## Section A
+
+    **Named test**
+
+    Some description text.
+
+    ```metall
+    source code
+    ```
+
+    ```ast
+    expected ast
+    ```
+
+    ```metall
+    second test
+    ```
+
+    ```error
+    some error
+    ```
+
+    ## Section B
+
+    ```metall
+    third test
+    ```
+
+    ```ast
+    third ast
+    ```
+
+    ```error
+    third error
+    ```
+    "
+
+let marked_cases = m"
+    # Top
+
+    ## !only Focus Section
+
+    ```metall
+    test one
+    ```
+
+    ## Other Section
+
+    ```metall
+    test two
+    ```
+
+    ## Focus Section
+
+    ```metall !only module
+    test three
+    ```
+    "
+
+let two_errors = m"
+    test.met:1:1: first
+        let x = 1
+        ^^^
+        test.met:3:4: moved here
+            x
+
+    test.met:2:5: second
+        let y = 1
+            ^
+    "
+
+let first_error = m"
+    test.met:1:1: first
+        let x = 1
+        ^^^
+        test.met:3:4: moved here
+            x
+    "
+
+fun main() void {
+    let @main = Arena()
+    parse_tests(@main)
+    own_block_tests(@main)
+    wanted_error_tests(@main)
+    judge_tests(@main)
+    run_tests(@main)
+}
+
+fun parse_tests(@a Arena) void {
+    let suite = test.Suite.new("parse", @a)
+    suite.test("a case has a number, a name and a section", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse(three_cases, @local)
+        try test.eq(3, cases.len)
+        try test.eq("1 Named test", cases[0].name)
+        try test.eq("Top/Section A", cases[0].section)
+        try test.eq("Top/Section A/1 Named test", cases[0].full_name)
+        try test.eq("source code", cases[0].input)
+        try test.eq(9, cases[0].line)
+        try test.eq(1, cases[0].blocks.len)
+        try test.eq("ast", cases[0].blocks[0].name)
+        try test.eq("expected ast", cases[0].blocks[0].text)
+        try test.eq(13, cases[0].blocks[0].line)
+        try test.not_ok(cases[0].only)
+    })
+    suite.test("the number goes on inside a section and a name counts for one case", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse(three_cases, @local)
+        try test.eq("2", cases[1].name)
+        try test.eq("Top/Section A/2", cases[1].full_name)
+        try test.eq("second test", cases[1].input)
+        try test.eq("some error", cases[1].blocks[0].text)
+    })
+    suite.test("the number starts again in the next section", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse(three_cases, @local)
+        try test.eq("1", cases[2].name)
+        try test.eq("Top/Section B", cases[2].section)
+        try test.eq("third test", cases[2].input)
+        try test.eq(2, cases[2].blocks.len)
+        try test.eq("third ast", cases[2].blocks[0].text)
+        try test.eq("third error", cases[2].blocks[1].text)
+    })
+    suite.test("a mark on a fence or in the heading above marks a case", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse(marked_cases, @local)
+        try test.eq(3, cases.len)
+        try test.ok(cases[0].only)
+        try test.eq("Top/Focus Section/1", cases[0].full_name)
+        try test.not_ok(cases[1].only)
+        try test.ok(cases[2].only)
+        try test.eq(1, cases[2].tags.len)
+        try test.ok(cases[2].has_tag("module"))
+    })
+    suite.test("the words behind the fence are tags", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall !fast  tag:a\nx\n```", @local)
+        try test.eq("1", cases[0].full_name)
+        try test.eq(2, cases[0].tags.len)
+        try test.eq("!fast", cases[0].tags[0])
+        try test.eq("tag:a", cases[0].tags[1])
+        try test.not_ok(cases[0].has_tag("tag"))
+    })
+    suite.test("a heading that is higher up closes the sections below it", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("# A\n## B\n### C\n# D\n```metall\nx\n```", @local)
+        try test.eq("D/1", cases[0].full_name)
+    })
+    suite.test("a fence without a program is a case with an empty input", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\n```\n```module.a\nfun f() void {}\n```", @local)
+        try test.eq(1, cases.len)
+        try test.eq("", cases[0].input)
+        try test.eq("module.a", cases[0].blocks[0].name)
+    })
+    suite.test("a fence that nobody closes goes on to the end", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\na\nb", @local)
+        try test.eq(1, cases.len)
+        try test.eq("a\nb", cases[0].input)
+    })
+    suite.test("the last one of two blocks with the same name counts", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```output\n1\n```\n```output\n2\n```", @local)
+        try test.eq(1, cases[0].blocks.len)
+        try test.eq("2", cases[0].blocks[0].text)
+    })
+    suite.test("the last one of two modules with the same name counts", fun() !void {
+        let @local = Arena()
+        let content = "```metall\n```\n```module.a\n1\n```\n```metall\nx\n```\n```module.a\n2\n```\n```output\n3\n```"
+        let modules = mdtest.modules(mdtest.parse(content, @local), @local)
+        try test.eq(1, modules.len)
+        try test.eq("a", modules[0].name)
+        try test.eq("2", modules[0].text)
+    })
+    _ = suite.run()
+}
+
+fun own_block_tests(@a Arena) void {
+    let suite = test.Suite.new("self-host blocks", @a)
+    suite.test("an own block replaces the block of the same name", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```types\na\n```\n```types:self-host\nb\n```", @local)
+        try test.eq(1, cases[0].blocks.len)
+        try test.eq("types", cases[0].blocks[0].name)
+        try test.eq("b", cases[0].blocks[0].text)
+        try test.eq(7, cases[0].blocks[0].line)
+        try test.ok(cases[0].blocks[0].own)
+    })
+    suite.test("an own block counts if it comes first", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```types:self-host\nb\n```\n```types\na\n```", @local)
+        try test.eq(1, cases[0].blocks.len)
+        try test.eq("b", cases[0].blocks[0].text)
+    })
+    suite.test("an own block leaves the other blocks alone", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```types:self-host\nb\n```\n```error\na\n```", @local)
+        try test.eq(2, cases[0].blocks.len)
+    })
+    suite.test("an own output replaces the error", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```error\na\n```\n```output:self-host\n1\n```", @local)
+        try test.eq(1, cases[0].blocks.len)
+        try test.eq("output", cases[0].blocks[0].name)
+        try test.ok(cases[0].wanted_error().is_none())
+    })
+    suite.test("an own error replaces the output", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```output\n1\n```\n```error:self-host\na\n```", @local)
+        try test.eq(1, cases[0].blocks.len)
+        try test.eq("a", cases[0].wanted_error().or_default(""))
+    })
+    _ = suite.run()
+}
+
+fun wanted_error_tests(@a Arena) void {
+    let suite = test.Suite.new("wanted error", @a)
+    suite.test("a missing or an empty error block accepts the program", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```metall\nx\n```\n```error\n```", @local)
+        try test.eq(2, cases.len)
+        try test.ok(cases[0].wanted_error().is_none())
+        try test.ok(cases[1].wanted_error().is_none())
+    })
+    suite.test("an empty own error accepts a program that Go refuses", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```error\na\n```\n```error:self-host\n```", @local)
+        try test.ok(cases[0].wanted_error().is_none())
+    })
+    suite.test("only the first of several errors is expected", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", two_errors, false, @local)
+        try test.eq(first_error, c.wanted_error().or_default(""))
+    })
+    suite.test("an own error is expected as a whole", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", two_errors, true, @local)
+        try test.eq(two_errors, c.wanted_error().or_default(""))
+    })
+    suite.test("a single error stays as it is", fun() !void {
+        try test.eq(first_error, mdtest.first_diagnostic(first_error))
+    })
+    suite.test("a second error directly below the excerpt starts a new one", fun() !void {
+        let text = "a.met:1:1: one\n    x\n    ^\na.met:1:2: two\n    x"
+        try test.eq("a.met:1:1: one\n    x\n    ^\n", mdtest.first_diagnostic(text))
+    })
+    suite.test("a diagnostic starts with a file, a line and a column", fun() !void {
+        try test.ok(mdtest.is_diagnostic_start("test.met:1:12: message"))
+        try test.ok(mdtest.is_diagnostic_start("lib/a.met:1:12: a:b"))
+        try test.not_ok(mdtest.is_diagnostic_start("    test.met:1:12: note"))
+        try test.not_ok(mdtest.is_diagnostic_start("test.met:1: message"))
+        try test.not_ok(mdtest.is_diagnostic_start("test.met:1:: message"))
+        try test.not_ok(mdtest.is_diagnostic_start("test.met:1:12"))
+        try test.not_ok(mdtest.is_diagnostic_start("failed to link"))
+        try test.not_ok(mdtest.is_diagnostic_start(""))
+    })
+    _ = suite.run()
+}
+
+fun judge_tests(@a Arena) void {
+    let suite = test.Suite.new("judge", @a)
+    suite.test("the same text passes, whatever space is around it", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Refused(None(), f"\n{first_error}\n\n".build(@local)), @local)
+        try test.eq("whole", judgement.level.debug_name)
+        try test.ok(judgement.passes())
+    })
+    suite.test("a different excerpt reaches the first line", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Refused(None(), "test.met:1:1: first\n    let x = 1\n    ^"), @local)
+        try test.eq("first_line", judgement.level.debug_name)
+        try test.not_ok(judgement.passes())
+        try test.eq(4, judgement.line)
+    })
+    suite.test("a different message reaches the verdict", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Refused(None(), "test.met:1:1: other"), @local)
+        try test.eq("verdict", judgement.level.debug_name)
+    })
+    suite.test("a refused program that must be accepted reaches nothing", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", "", false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Refused(None(), "test.met:1:1: other"), @local)
+        try test.eq("nothing", judgement.level.debug_name)
+    })
+    suite.test("an accepted program that must be refused reaches nothing", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Accepted([][..]), @local)
+        try test.eq("nothing", judgement.level.debug_name)
+    })
+    suite.test("an accepted program passes if nothing else is expected", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", "", false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Accepted([][..]), @local)
+        try test.ok(judgement.passes())
+    })
+    suite.test("a feature that is not supported yet is no refusal", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.NotSupported(first_error), @local)
+        try test.eq("nothing", judgement.level.debug_name)
+    })
+    suite.test("a crash is no refusal", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Crashed(first_error), @local)
+        try test.eq("nothing", judgement.level.debug_name)
+    })
+    suite.test("a case that did not end reaches nothing", fun() !void {
+        let @local = Arena()
+        let c = make_case("output", "1", false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Failed("exit code 1", "1"), @local)
+        try test.eq("nothing", judgement.level.debug_name)
+        try test.eq("exit code 1", judgement.reason)
+    })
+    suite.test("a case that did not end shows the error that it expects", fun() !void {
+        let @local = Arena()
+        let c = make_case("error", first_error, false, @local)
+        let judgement = mdtest.judge(&c, mdtest.NotSupported("unions"), @local)
+        try test.eq(first_error, judgement.want)
+        try test.eq("unions", judgement.got)
+    })
+    suite.test("a refused program shows the text that the case expects", fun() !void {
+        let @local = Arena()
+        let c = make_case("output", "1", false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Refused(None(), "test.met:1:1: other"), @local)
+        try test.eq("1", judgement.want)
+    })
+    suite.test("an output is compared in the same steps", fun() !void {
+        let @local = Arena()
+        let c = make_case("output", "1\n2", false, @local)
+        let whole = mdtest.judge(&c, mdtest.Accepted([mdtest.Block("output", "1\n2\n", 0, false)][..]), @local)
+        try test.eq("whole", whole.level.debug_name)
+        let first_line = mdtest.judge(&c, mdtest.Accepted([mdtest.Block("output", "1\n3", 0, false)][..]), @local)
+        try test.eq("first_line", first_line.level.debug_name)
+        let verdict = mdtest.judge(&c, mdtest.Accepted([mdtest.Block("output", "2\n2", 0, false)][..]), @local)
+        try test.eq("verdict", verdict.level.debug_name)
+    })
+    suite.test("a text that the runner does not return reaches the verdict", fun() !void {
+        let @local = Arena()
+        let c = make_case("output", "1", false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Accepted([mdtest.Block("panic", "1", 0, false)][..]), @local)
+        try test.eq("verdict", judgement.level.debug_name)
+    })
+    suite.test("the worst of several blocks counts", fun() !void {
+        let @local = Arena()
+        let cases = mdtest.parse("```metall\nx\n```\n```a\n1\n```\n```b\n2\n```\n```c\n3\n```", @local)
+        let texts = [mdtest.Block("a", "1", 0, false), mdtest.Block("b", "9", 0, false)][..]
+        let judgement = mdtest.judge(&cases[0], mdtest.Accepted(texts), @local)
+        try test.eq("verdict", judgement.level.debug_name)
+        try test.eq(7, judgement.line)
+    })
+    suite.test("a module is not expected from the runner", fun() !void {
+        let @local = Arena()
+        let c = make_case("module.a", "1", false, @local)
+        let judgement = mdtest.judge(&c, mdtest.Accepted([][..]), @local)
+        try test.ok(judgement.passes())
+    })
+    suite.test("a difference is shown with the lines around it", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(256, @local)
+        mdtest.write_difference("a\nb\nc\nd", "a\nb\nc", sw)
+        let want = "    expected:\n         2 | b\n         3 | c\n    >    4 | d\n    got:\n         2 | b\n         3 | c\n    >  end | \n"
+        try test.eq(want, sw.as_str())
+    })
+    _ = suite.run()
+}
+
+fun run_tests(@a Arena) void {
+    let suite = test.Suite.new("run", @a)
+    suite.test("every step is counted for the suite and for the section", fun() !void {
+        let @local = Arena()
+        let s = make_suite(m"
+            # A
+            ```metall
+            ```
+            ```metall
+            whole
+            ```
+            ```output
+            1
+            2
+            ```
+            ```metall
+            first line
+            ```
+            ```output
+            1
+            2
+            ```
+            # B
+            ```metall
+            verdict
+            ```
+            ```output
+            1
+            2
+            ```
+            ```metall
+            nothing
+            ```
+            ```output
+            1
+            2
+            ```
+            ```metall
+            skipped
+            ```
+            ", @local)
+        let result = s.run(run_by_input, mdtest.Options("", false, false), @local)
+        try test.eq(5, result.total.cases)
+        try test.eq(1, result.total.setup)
+        try test.eq(1, result.total.skipped)
+        try test.eq(3, result.total.verdict)
+        try test.eq(2, result.total.first_line)
+        try test.eq(1, result.total.whole)
+        try test.eq(3, result.total.failed())
+        try test.eq(2, result.sections.len)
+        try test.eq("A", result.sections[0].name)
+        try test.eq(2, result.sections[0].cases)
+        try test.eq(2, result.sections[0].first_line)
+        try test.eq(1, result.sections[0].failed())
+        try test.eq("B", result.sections[1].name)
+        try test.eq(3, result.sections[1].cases)
+        try test.eq(1, result.sections[1].verdict)
+        try test.eq(2, result.sections[1].failed())
+    })
+    suite.test("a case with an empty program that expects something runs", fun() !void {
+        let @local = Arena()
+        let s = make_suite("```metall\n```\n```output\n1\n```", @local)
+        let result = s.run(run_by_input, mdtest.Options("", false, false), @local)
+        try test.eq(1, result.total.cases)
+        try test.eq(0, result.total.setup)
+        try test.eq(1, result.total.failed())
+    })
+    suite.test("the filter skips the cases with another name", fun() !void {
+        let @local = Arena()
+        let s = make_suite(three_cases, @local)
+        let result = s.run(run_by_input, mdtest.Options("Section B/1", false, false), @local)
+        try test.eq(3, result.total.cases)
+        try test.eq(2, result.total.skipped)
+        try test.eq(1, result.total.failed())
+    })
+    suite.test("only the marked cases run if there are any", fun() !void {
+        let @local = Arena()
+        let s = make_suite(marked_cases, @local)
+        let result = s.run(run_by_input, mdtest.Options("", false, false), @local)
+        try test.eq(3, result.total.cases)
+        try test.eq(1, result.total.skipped)
+        try test.eq(2, result.total.failed())
+    })
+    suite.test("a case with the tag `!self-host` is skipped, also if it is marked", fun() !void {
+        let @local = Arena()
+        let s = make_suite(m"
+            ```metall !self-host
+            whole
+            ```
+            ```metall !self-host !only
+            whole
+            ```
+            ```metall !only
+            whole
+            ```
+            ", @local)
+        let result = s.run(run_by_input, mdtest.Options("", false, false), @local)
+        try test.eq(3, result.total.cases)
+        try test.eq(2, result.total.skipped)
+        try test.eq(1, result.total.whole)
+    })
+    suite.test("a file without a case is an error", fun() !void {
+        let @local = Arena()
+        let res = mdtest.Suite.load("x", "lib/metall/host.met", None(), @local)
+        try test.err(res, mdtest.MdTestErr.no_cases)
+    })
+    _ = suite.run()
+}
+
+--- Return a case that has one block besides its input. ---
+fun make_case(block_name Str, text Str, own Bool, @a Arena) mdtest.Case {
+    let blocks = @a.slice.<mdtest.Block>(1, mdtest.Block(block_name, text, 4, own))
+    mdtest.Case("1", "", "1", [][..], "x", 1, blocks, false)
+}
+
+fun make_suite(content Str, @a Arena) mdtest.Suite {
+    mdtest.Suite("suite", "suite.md", None(), mdtest.parse(content, @a))
+}
+
+fun run_by_input(c &mdtest.Case, @a Arena) mdtest.Outcome {
+    let output = when {
+        case c.input.eq("whole"): "1\n2"
+        case c.input.eq("first line"): "1\n3"
+        case c.input.eq("verdict"): "3\n2"
+        case c.input.eq("skipped"): return mdtest.Skipped("not now")
+        else: return mdtest.Refused(None(), "test.met:1:1: no")
+    }
+    mdtest.Accepted(@a.slice.<mdtest.Block>(1, mdtest.Block("output", output, 0, false)))
+}

@@ -1,0 +1,182 @@
+--- Look into the types of the program: the associated types of an instance, its fields and its variants.
+
+    The phases 2 to 4 make types and look into none, because a type can mention every declaration. An associated
+    type even needs a signature. Here the field `item` of a `Peek<Counter>` is an `Int`, because `Counter.get`
+    returns one:
+
+        shape Source<Item> { fun Source.get(s Source) Item }
+        struct Peek<S Source> { item S.Item }
+        struct Holder { peek Peek<Counter> }
+        fun Counter.get(c Counter) Int { .. }
+
+    So `check_declared` looks into the types of the declarations when all signatures are known. In a body
+    `look_into` gets every type as soon as it is there. ---
+use std.list.List
+use metall.check_infer
+use metall.check_known
+use chk = metall.check_state
+use metall.check_types
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Check the types that the declarations from the marks on write. ---
+pub fun check_declared(s &mut chk.State, from chk.Marks) !void {
+    for i in from.types..s.names.types.len {
+        match find_endless(s, s.declared_types.get(i)) {
+            case &typ.Type endless:
+                let d = try s.owner(endless) else { panic("a struct and a union are declared") }
+                return s.report.reject(d.decl.span, f"generic type {typ.ShownName(d.name)} nests deeper than {typ.max_nesting} levels; likely unbounded recursion")
+            case None: {}
+        }
+    }
+    -- A field of an associated type can close a cycle that phase 3 did not see.
+    try check_types.check_sizes(s, from.types)
+    for i in from.types..s.names.types.len {
+        let d = s.names.types.get(i)
+        let type_ = s.declared_type(d)
+        match d.kind {
+            case &syn.StructDecl decl:
+                let fields = s.types.fields(type_)
+                for f, n in decl.fields {
+                    try check_types.check_place(s, f.name, fields[n].type_, f.name.span.to(f.type_.span))
+                    try look_into(s, fields[n].type_, f.type_.span)
+                }
+            case &syn.UnionDecl decl:
+                let variants = s.types.variants(type_)
+                for v, n in decl.variants {
+                    try look_into(s, variants[n], v.span)
+                }
+            case &syn.EnumDecl decl:
+                -- `debug_name` and `tag` stand in front of the fields that the enum declares.
+                let fields = s.data_of(type_).fields[2..]
+                for p, n in decl.params {
+                    try look_into(s, fields[n].type_, p.type_.span)
+                }
+            case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods: {}
+        }
+    }
+    for i in from.shapes..s.names.shapes.len {
+        for f in s.names.shapes.get(i).funs {
+            try check_signature(s, f.fun_, s.shapes.get(i).funs[f.index])
+        }
+    }
+    for i in from.funs..s.names.funs.len {
+        try check_signature(s, s.names.funs.get(i).fun_, s.signatures.get(i))
+    }
+}
+
+fun check_signature(s &mut chk.State, f &syn.FunDecl, signature chk.Signature) !void {
+    for p, i in f.params {
+        try look_into(s, signature.params[i], p.type_.span)
+    }
+    try look_into(s, signature.result, f.result.span)
+}
+
+--- Check that a type does not nest too deep, and that no union in it lists a type twice, like `Pair<Int>` for
+    `union Pair<T> = T | Int`.
+
+    From then on `Types.fields` and `Types.variants` know every type in it. `span` is the place where the type comes
+    into the program. The signatures of all functions must be known. A type with a type parameter in it can still
+    become wrong in an instance, and `mono` checks that. ---
+pub fun look_into(s &mut chk.State, type_ &typ.Type, span src.Span) !void {
+    try check_types.check_nesting(s, type_, span)
+    match find_endless(s, type_) {
+        case &typ.Type endless: try check_types.check_nesting(s, endless, span)
+        case None: {}
+    }
+    match s.types.repeated_variant(type_, s.seen_types) {
+        case typ.RepeatedVariant repeated: return s.report.reject(span, repeated)
+        case None: {}
+    }
+}
+
+--- Work out the fields and the variants of a type and of all types in it.
+
+    This returns a struct or a union that nests too deep, if the type leads to one. The declaration
+    `struct Nest<T> { child ?&Nest<Box<T>> }` leads from `Nest<T>` to `Nest<Box<T>>`, then to `Nest<Box<Box<T>>>` and
+    so on without end. This follows one such chain to its end before it looks at the next one. So the message names
+    the declaration that grows, and not the `Option` around it. ---
+fun find_endless(s &mut chk.State, type_ &typ.Type) ?&typ.Type {
+    if not s.filled_types.add(type_.id) {
+        return None()
+    }
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        match find_endless(s, inner) {
+            case &typ.Type endless: return endless
+            case None: {}
+        }
+    }
+    if type_.nesting > typ.max_nesting and (type_.is_struct() or type_.is_union()) {
+        return type_
+    }
+    -- What nobody knows yet has no functions, so it says nothing about an associated type.
+    if not s.is_open(type_) {
+        find_associated(s, type_)
+    }
+    s.types.fill(type_)
+    for part in s.types.parts(type_, @local) {
+        match find_endless(s, part) {
+            case &typ.Type endless: return endless
+            case None: {}
+        }
+    }
+    None()
+}
+
+--- Find the associated types of an instance, like the `S.Item` of a `Peek<Counter>` for a `struct Peek<S Source>`.
+
+    Nothing happens if a type argument does not satisfy its shape, and `check_shape.satisfy_all` reports that. ---
+pub fun find_associated(s &mut chk.State, instance &typ.Type) void {
+    if s.types.associated(instance).len == 0 {
+        return void
+    }
+    let @local = Arena()
+    let known = check_infer.Inference.of(s.types.type_args(instance, @local).copy(@local))
+    check_infer.learn_constraints(s, known)
+    let types = List<&typ.Type>.new(4, @local)
+    for arg in known.args {
+        if arg.param.base.is_some() {
+            types.push(try arg.type_ else { return void })
+        }
+    }
+    s.types.set_associated(instance, types.to_slice(s.@a))
+}
+
+--- Return the type with the type arguments in it, or `None` if one of them is not known yet.
+
+    `span` is the call or the new value that brings the type into the program. ---
+pub fun replace_known(
+    s &mut chk.State, known check_infer.Inference, type_ &typ.Type, span src.Span,
+) !?&typ.Type {
+    let new = try s.types.replace(type_, known.args) else { return Option<&typ.Type>(None()) }
+    try look_into(s, new, span)
+    Option<&typ.Type>(new)
+}
+
+--- Return the type of a place with the type arguments in it, and with `State.open` for each one that is not known.
+
+    So a value for a `[size]?U8` learns that its elements go to a `?U8`, before somebody knows the `size`. ---
+pub fun replace_open(s &mut chk.State, known check_infer.Inference, type_ &typ.Type, span src.Span) !&typ.Type {
+    let @local = Arena()
+    let args = known.args.copy(@local)
+    for arg, i in args {
+        args[i] = typ.TypeArg(arg.param, arg.type_.or_default(s.open))
+    }
+    let place = try s.types.replace(type_, args) else { panic("every type argument has a type") }
+    if s.is_open(place) {
+        -- An `Either<_, _>` does not list a type twice. This only works out the variants, and the complete type is
+        -- checked later.
+        _ = find_endless(s, place)
+    } else {
+        try look_into(s, place, span)
+    }
+    place
+}
+
+--- Do the same as `replace_known` if all type arguments are known. ---
+pub fun replace(s &mut chk.State, known check_infer.Inference, type_ &typ.Type, span src.Span) !&typ.Type {
+    let new = try replace_known(s, known, type_, span)
+    try new else { panic("`check_complete` finds an unknown type argument") }
+}

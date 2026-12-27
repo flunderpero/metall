@@ -1,0 +1,884 @@
+--- Phases 2 and 3 of the checker, and the meaning of a type expression. ---
+use std.list.List
+use std.set.Set
+use metall.check_known
+use metall.check_names
+use chk = metall.check_state
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- An enum that is a subset, and the enum that it extends. ---
+struct Subset {
+    enum_ &check_names.DeclaredType
+    root &check_names.DeclaredType
+}
+
+--- Give every declaration from the marks on its type, and its type parameters with their constraints.
+
+    The fields and the variants follow later, because a field can mention any type. The constraints come last for
+    the same reason. A subset gets its type after all other enums, because its type has the one that it extends.
+
+    The numbers of the variants follow the order of the enums. So the subsets are sorted, and the numbers do not
+    depend on which module imports which. ---
+pub fun declare_types(s &mut chk.State, from chk.Marks) !void {
+    let @local = Arena()
+    let subsets = List<Subset>.new(8, @local)
+    for i in from.types..s.names.types.len {
+        let d = s.names.types.get(i)
+        let own = try new_params(s, d.scope, type_params(d), d.scope.params)
+        let scope = if own.len > 0 { param_scope(s, d.scope, own, d.scope.params) } else { d.scope }
+        let written = List<&typ.TypeParam>.new(4, @local)
+        written.push_all(typ.written_params(d.scope.params, @local))
+        written.push_all(own)
+        let params = written.to_slice(s.@a)
+        s.headers.push(chk.Header(params, scope))
+        let type_ = match d.kind {
+            case check_known.BuiltinType builtin:
+                match builtin {
+                    case typ.VoidType: s.types.void()
+                    case typ.NeverType: s.types.never()
+                    case typ.BoolType: s.types.bool()
+                    case typ.IntType i: if i.is_rune { s.types.rune() } else { s.types.int(i.bits, i.is_signed) }
+                    case typ.FloatType f: s.types.float(f.bits)
+                    case typ.ArenaType: s.types.arena()
+                }
+            case check_known.RawPtr p: s.types.ptr(s.types.param(params[0]), p.is_mut)
+            case check_known.SliceMethods: s.types.slice(s.types.param(params[0]), false)
+            case &syn.StructDecl x:
+                let origin = src.Origin(d.decl.span, None())
+                s.types.new_struct(origin, d.name, params, x.is_nocopy, is_sync = declared_sync(x.sync_mode))
+            case &syn.EnumDecl decl:
+                match try find_root(s, d, decl) {
+                    case &check_names.DeclaredType root:
+                        try check_subset(s, d, decl, root)
+                        subsets.push(Subset(d, root))
+                        s.types.void()
+                    case None:
+                        s.enums.push(d)
+                        s.types.new_enum(src.Origin(d.decl.span, None()), d.name)
+                }
+            case &syn.UnionDecl u:
+                let origin = src.Origin(d.decl.span, None())
+                s.types.new_union(origin, d.name, params, u.is_nocopy, declared_sync(u.sync_mode))
+        }
+        s.declared_types.push(type_)
+        match type_.kind {
+            -- Nothing has a value of these types, so nothing can have a method.
+            case typ.VoidType or typ.NeverType: {}
+            case typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or typ.EnumType or typ.UnionType or
+                typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or
+                typ.ParamType or typ.ValueType: s.owners.set(type_.id, d)
+        }
+    }
+    subsets.sort_in_place(fun(a, b) {
+        match a.enum_.name.name.cmp(b.enum_.name.name) {
+            case Ordering.equal: a.enum_.name.module.cmp(b.enum_.name.module)
+            case Ordering.less: Ordering.less
+            case Ordering.greater: Ordering.greater
+        }
+    })
+    for subset in subsets.iter() {
+        let d = subset.enum_
+        let type_ = s.types.new_enum(src.Origin(d.decl.span, None()), d.name, s.declared_type(subset.root))
+        s.enums.push(d)
+        s.declared_types.set(d.index, type_)
+        s.owners.set(type_.id, d)
+    }
+    for _ in from.shapes..s.names.shapes.len {
+        s.shape_headers.push(chk.NotRead())
+    }
+    for i in from.shapes..s.names.shapes.len {
+        let d = s.names.shapes.get(i)
+        _ = try shape_header(s, d, d.decl.span)
+    }
+    for i in from.types..s.names.types.len {
+        let d = s.names.types.get(i)
+        let header = s.headers.get(i)
+        let written = type_params(d)
+        let own = header.params[header.params.len - written.len..]
+        let constrained = try set_constraints(s, d.scope, written, own, [])
+        let associated = List<&typ.TypeParam>.new(4, @local)
+        for p in d.scope.params {
+            if p.base.is_some() {
+                associated.push(p)
+            }
+        }
+        associated.push_all(constrained[own.len..])
+        if associated.len == 0 {
+            continue
+        }
+        let type_ = s.declared_type(d)
+        -- An enum has no type arguments, but its methods have all type parameters of the function around.
+        if type_.is_struct() or type_.is_union() {
+            s.types.declare_associated(type_, associated.to_slice(s.@a))
+        }
+        let params = List<&typ.TypeParam>.new(8, @local)
+        params.push_all(header.params)
+        params.push_all(associated.to_slice(@local))
+        s.headers.set(i, chk.Header(params.to_slice(s.@a), header.scope))
+    }
+}
+
+--- Return the type parameters that the declaration of a type writes. ---
+fun type_params(d &check_names.DeclaredType) []syn.TypeParam {
+    match d.decl.kind {
+        case &syn.StructDecl x: x.type_params
+        case &syn.UnionDecl u: u.type_params
+        else: []
+    }
+}
+
+--- Return what a declaration says about its type with `sync` or `unsync`, or `None` if it has neither. ---
+fun declared_sync(mode syn.SyncMode) ?Bool {
+    match mode {
+        case syn.SyncMode.inferred: None()
+        case syn.SyncMode.sync_: true
+        case syn.SyncMode.unsync_: false
+    }
+}
+
+--- Return the type parameters of a shape. The first call reads them.
+
+    `span` is the place that needs them. ---
+fun shape_header(s &mut chk.State, d &check_names.DeclaredShape, span src.Span) !chk.Header {
+    match s.shape_headers.get(d.index) {
+        case chk.Header known: return known
+        case chk.BeingRead: return s.report.not_supported(span, "a shape whose type parameters lead back to it")
+        case chk.NotRead: {}
+    }
+    s.shape_headers.set(d.index, chk.BeingRead())
+    let written = d.shape_.type_params
+    let own = try new_params(s, d.scope, written, d.scope.params)
+    let params = try set_constraints(s, d.scope, written, own, [])
+    let header = chk.Header(params, param_scope(s, d.scope, params, []))
+    s.shape_headers.set(d.index, header)
+    header
+}
+
+--- Declare the type parameters of a type, a shape or a function that is declared in `scope`.
+
+    Their constraints follow with `set_constraints`. `owned` has the ones of the function around, and for a method
+    the ones of its type. ---
+pub fun new_params(
+    s &mut chk.State, scope &check_names.Scope, written []syn.TypeParam, owned []&typ.TypeParam,
+) ![]&typ.TypeParam {
+    let @local = Arena()
+    let params = List<&typ.TypeParam>.new(4, @local)
+    for p in written {
+        let name = p.name.text
+        match scope.module.find(name) {
+            case check_names.Binding other if other.is_reserved and not scope.module.is_prelude():
+                return s.report.reject(p.name.span, f"reserved symbol: {name} (defined in prelude)")
+            case check_names.Binding or None: {}
+        }
+        for other in owned {
+            if other.name == name {
+                return s.report.reject(p.name.span, f"type parameter {name} shadows owner type parameter")
+            }
+        }
+        for other in params.iter() {
+            if other.name == name {
+                return s.report.reject(p.name.span, f"duplicate type parameter: {name}")
+            }
+        }
+        let origin = src.Origin(p.name.span, None())
+        let param = match p.constraint {
+            case &syn.TypeExpr t if p.is_value:
+                let int = try find_int(s, scope, t) else {
+                    return s.report.reject(t.span, f"value parameter {name} must have an integer type, got {t.span.text()}")
+                }
+                s.types.new_param(origin, name, None(), int)
+            case &syn.TypeExpr or None: s.types.new_param(origin, name, is_sync = p.is_sync)
+        }
+        params.push(param)
+    }
+    params.to_slice(s.@a)
+}
+
+--- Set the constraints of the type parameters that `new_params` made of `written`.
+
+    The result has the associated types that the constraints add behind `params`. All declared types must have their
+    type. A constraint can name only the type parameters in front of it, the ones in `owned`, and what `scope` has. ---
+pub fun set_constraints(
+    s &mut chk.State, scope &check_names.Scope, written []syn.TypeParam, params []&typ.TypeParam,
+    owned []&typ.TypeParam,
+) ![]&typ.TypeParam {
+    let @local = Arena()
+    let all = List<&typ.TypeParam>.new(4, @local)
+    all.push_all(params)
+    let in_front = List<&typ.TypeParam>.new(4, @local)
+    in_front.push_all(owned)
+    for p, i in written {
+        match p.constraint {
+            case &syn.TypeExpr t if not p.is_value:
+                let inside = param_scope(s, scope, in_front.to_slice(@local), scope.params)
+                let constraint = try read_constraint(s, inside, t, params[i], all)
+                s.types.set_constraint(params[i], constraint)
+            case &syn.TypeExpr or None: {}
+        }
+        in_front.push(params[i])
+    }
+    all.to_slice(s.@a)
+}
+
+--- Return the integer type that a type expression names, or `None` if it is something else.
+
+    No other declaration needs its type for this, because some of them get it later. ---
+fun find_int(s &chk.State, scope &check_names.Scope, t &syn.TypeExpr) ?&typ.Type {
+    let written = try t.kind is syn.NamedType else { return None() }
+    let binding = try s.names.find(scope, written.name.text) else { return None() }
+    let d = try binding.meaning is &check_names.DeclaredType else { return None() }
+    let builtin = try d.kind is check_known.BuiltinType else { return None() }
+    let int = try builtin is typ.IntType else { return None() }
+    if written.args.len > 0 {
+        return None()
+    }
+    if int.is_rune { s.types.rune() } else { s.types.int(int.bits, int.is_signed) }
+}
+
+--- Return the constraint that a type expression stands for behind the name of the type parameter `param`.
+
+    A constraint names all type parameters of the shape or none. With none, `S Source` means `S Source<S.Item>`.
+    This declares such an `S.Item` and pushes it onto `params`. ---
+fun read_constraint(
+    s &mut chk.State, scope &check_names.Scope, t &syn.TypeExpr, param &typ.TypeParam,
+    params &mut List<&typ.TypeParam>,
+) !typ.Constraint {
+    let args = match t.kind {
+        case syn.NamedType n: n.args
+        case &syn.QualifiedType q: q.args
+        else: return s.report.reject(t.span, "constraint must be a shape")
+    }
+    let binding = try find_name(s, scope, t)
+    let d = match binding.meaning {
+        case &check_names.DeclaredShape d: d
+        case &check_names.Module or &check_names.DeclaredType or &check_names.DeclaredFun or
+            &check_names.DeclaredStub or &check_names.DeclaredConst or &typ.TypeParam or check_names.UnreadableParam:
+            return s.report.reject(t.span, "constraint must be a shape")
+    }
+    let shape_ = typ.ShapeId(d.index)
+    let header = try shape_header(s, d, t.span)
+    let @local = Arena()
+    let asked = typ.written_params(header.params, @local)
+    let given = List<typ.TypeArg>.new(4, @local)
+    if args.len > 0 {
+        if asked.len == 0 {
+            return s.report.reject(t.span, f"{d.name.name} does not take type arguments")
+        }
+        if args.len != asked.len {
+            return s.report.reject(t.span, f"type argument count mismatch: expected {asked.len}, got {args.len}")
+        }
+        for a, i in args {
+            let arg = typ.TypeArg(asked[i], try read_inside(s, scope, a, "a type argument"))
+            try check_arg(s, arg, t.span)
+            given.push(arg)
+        }
+    } else {
+        for p in header.params {
+            let name = f"{param.name}.{p.name}".build(s.@a)
+            let associated = s.types.new_param(param.origin, name, None(), p.number, param, p.is_sync)
+            params.push(associated)
+            given.push(typ.TypeArg(p, s.types.param(associated)))
+        }
+        let first = params.len - header.params.len
+        for p, i in header.params {
+            let c = try p.constraint else { continue }
+            let types = c.args.copy(s.@a)
+            for type_, n in c.args {
+                types[n] = try s.types.replace(type_, given.to_slice(@local)) else {
+                    panic("every type argument is given")
+                }
+            }
+            s.types.set_constraint(params.get(first + i), typ.Constraint(c.shape_, c.name, types))
+        }
+    }
+    let types = List<&typ.Type>.new(4, @local)
+    for arg in given.to_slice(@local)[..asked.len] {
+        types.push(try arg.type_ else { panic("every type argument is given") })
+    }
+    let constraint = typ.Constraint(shape_, d.name, types.to_slice(s.@a))
+    if args.len > 0 {
+        s.written.push(chk.Written(constraint, t.span))
+    }
+    constraint
+}
+
+--- Return a scope in `outer` that has the names of the type parameters `named` too.
+
+    `params` are the type parameters of the function that the scope is in, see `check_names.Scope.params`. ---
+pub fun param_scope(
+    s &mut chk.State, outer &check_names.Scope, named []&typ.TypeParam, params []&typ.TypeParam,
+) &check_names.Scope {
+    let @local = Arena()
+    let visible = List<check_names.Visible>.new(16, @local)
+    visible.push_all(outer.visible)
+    for p in named {
+        visible.push(check_names.Visible(p.name, check_names.BindingId(s.names.bindings.len)))
+        s.names.bindings.push(check_names.Binding(p, false, false))
+    }
+    s.@a.new(check_names.Scope(outer.module, outer.inside, visible.to_slice(s.@a), outer.visible.len, params))
+}
+
+--- Return the enum that another one is a subset of, or `None` if there is an integer type instead. ---
+fun find_root(s &mut chk.State, d &check_names.DeclaredType, decl &syn.EnumDecl) !?&check_names.DeclaredType {
+    match decl.backing.kind {
+        case syn.NamedType or &syn.QualifiedType: {}
+        else: return Option<&check_names.DeclaredType>(None())
+    }
+    let binding = try find_name(s, d.scope, decl.backing)
+    let found = try binding.meaning is &check_names.DeclaredType else {
+        return Option<&check_names.DeclaredType>(None())
+    }
+    match found.kind {
+        case &syn.EnumDecl: Option<&check_names.DeclaredType>(found)
+        case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods or &syn.StructDecl or
+            &syn.UnionDecl:
+            Option<&check_names.DeclaredType>(None())
+    }
+}
+
+--- Check that an enum can be a subset of the enum `root`. ---
+fun check_subset(
+    s &mut chk.State, d &check_names.DeclaredType, decl &syn.EnumDecl, root &check_names.DeclaredType,
+) !void {
+    let name = decl.name.text
+    let extended = try root.kind is &syn.EnumDecl else { panic("only an enum has subsets") }
+    if extended.variants.is_some() {
+        return s.report.reject(decl.backing.span, f"enum {name}: {root.name.name} is not an open enum and cannot be subsetted")
+    }
+    if decl.params.len > 0 {
+        return s.report.reject(d.decl.span, f"subset enum {name} cannot declare its own associated-data params")
+    }
+    if decl.variants.is_none() {
+        return s.report.reject(d.decl.span, f"enum {name}: a subset of an open enum must have variants")
+    }
+}
+
+--- Give every struct from the index `from` on its fields, and every union its variants.
+
+    The other checks are in `check_inside.met`, because they look into types. A type can mention any other one, and
+    its associated types need the signatures of all functions. ---
+pub fun set_fields(s &mut chk.State, from Int) !void {
+    for i in from..s.names.types.len {
+        let d = s.names.types.get(i)
+        match d.kind {
+            case &syn.StructDecl decl: try set_struct_fields(s, d, decl)
+            case &syn.UnionDecl decl: try set_union_variants(s, d, decl)
+            case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods or &syn.EnumDecl: {}
+        }
+        -- The types behind this one are still empty, so the last type of a cycle finds the cycle.
+        try check_size(s, d)
+    }
+    -- The last type of a cycle can be a `Box<T>`, and only a `Box<Node>` in another type closes the cycle.
+    try check_sizes(s, from)
+}
+
+--- Check that no value of a type that is declared from the index `from` on has another value of this type in it.
+
+    An instance whose associated types are not known yet counts as empty. ---
+pub fun check_sizes(s &mut chk.State, from Int) !void {
+    for i in from..s.names.types.len {
+        try check_size(s, s.names.types.get(i))
+    }
+}
+
+--- Check that no value of a declared type has another value of this type in it. ---
+fun check_size(s &mut chk.State, d &check_names.DeclaredType) !void {
+    let message = "has infinite size; break the cycle with a reference (`&` or `?&`)"
+    let type_ = s.declared_type(d)
+    match d.kind {
+        case &syn.StructDecl decl:
+            for field, i in s.types.fields(type_) {
+                if holds(s.types, field.type_, type_) {
+                    let f = decl.fields[i]
+                    return s.report.reject(f.name.span.to(f.type_.span), f"recursive type {d.name.name} {message}")
+                }
+            }
+        case &syn.UnionDecl decl:
+            for variant, i in s.types.variants(type_) {
+                if holds(s.types, variant, type_) {
+                    return s.report.reject(decl.variants[i].span, f"recursive type {d.name.name} {message}")
+                }
+            }
+        case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods or &syn.EnumDecl: {}
+    }
+}
+
+--- Check that a type does not nest too deep, like a `Box<Box<Box<..>>>` with 65 levels. ---
+pub fun check_nesting(s &mut chk.State, type_ &typ.Type, span src.Span) !void {
+    if type_.nesting > typ.max_nesting {
+        return s.report.reject(span, f"type nests deeper than {typ.max_nesting} levels")
+    }
+}
+
+fun set_struct_fields(s &mut chk.State, d &check_names.DeclaredType, decl &syn.StructDecl) !void {
+    let span = d.decl.span
+    let is_sync = decl.sync_mode == syn.SyncMode.sync_
+    if is_sync and not decl.is_unsafe {
+        return s.report.reject(span, "a sync struct must be declared `unsafe sync struct`: asserting it is safe to share across threads is a soundness claim")
+    }
+    if decl.is_unsafe and not is_sync {
+        return s.report.reject(span, "`unsafe` on a struct only accompanies `sync`: write `unsafe sync struct`")
+    }
+    let @local = Arena()
+    let fields = List<typ.Field>.new(8, @local)
+    for f in decl.fields {
+        let type_ = try read(s, s.headers.get(d.index).scope, f.type_)
+        try check_nesting(s, type_, f.type_.span)
+        for other in fields.iter() {
+            if other.name == f.name.text {
+                return s.report.reject(f.name.span.to(f.type_.span), f"duplicate field: {f.name.text}")
+            }
+        }
+        fields.push(typ.Field(f.name.text, type_))
+    }
+    s.types.set_fields(s.declared_type(d), fields.to_slice(s.@a))
+}
+
+fun set_union_variants(s &mut chk.State, d &check_names.DeclaredType, decl &syn.UnionDecl) !void {
+    let span = d.decl.span
+    let is_sync = decl.sync_mode == syn.SyncMode.sync_
+    if is_sync and not decl.is_unsafe {
+        return s.report.reject(span, "a sync union must be declared `unsafe sync union`: asserting it is safe to share across threads is a soundness claim")
+    }
+    if decl.is_unsafe and not is_sync {
+        return s.report.reject(span, "`unsafe` on a union only accompanies `sync`: write `unsafe sync union`")
+    }
+    let @local = Arena()
+    let variants = List<&typ.Type>.new(8, @local)
+    for v in decl.variants {
+        let scope = s.headers.get(d.index).scope
+        let type_ = try read_inside(s, scope, v, "a variant of a union")
+        try check_nesting(s, type_, v.span)
+        for other in variants.iter() {
+            if other.id == type_.id {
+                return s.report.reject(v.span, f"duplicate union variant: {s.shown(type_)}")
+            }
+        }
+        -- A `match` names the type of a variant, so whoever sees the union has to see that type.
+        match find_private(s, type_) {
+            case &typ.Type private if d.decl.is_pub:
+                return s.report.reject(v.span, f"public union {d.name.name} contains non-public variant type {s.shown(private, true)}")
+            case &typ.Type or None: {}
+        }
+        variants.push(type_)
+    }
+    s.types.set_union_variants(s.declared_type(d), variants.to_slice(s.@a))
+}
+
+--- Return the first type in a type that is not `pub`, or `None`. It can be the type itself. ---
+fun find_private(s &chk.State, type_ &typ.Type) ?&typ.Type {
+    match s.owner(type_) {
+        case &check_names.DeclaredType d if not d.decl.is_pub: return type_
+        case &check_names.DeclaredType or None: {}
+    }
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        match find_private(s, inner) {
+            case &typ.Type private: return private
+            case None: {}
+        }
+    }
+    None()
+}
+
+--- Report whether a value of the type `type_` has a value of the declared type `part` in it.
+
+    Every instance of the declaration counts. If `Tree<T>` holds a `Tree<Int>`, then `Tree<Int>` holds itself. ---
+fun holds(types typ.Types, type_ &typ.Type, part &typ.Type) Bool {
+    let @local = Arena()
+    let seen = Set<Int>.new(16, @local)
+    let pending = List<&typ.Type>.new(16, @local)
+    pending.push(type_)
+    for {
+        let t = try pending.pop() else { break }
+        if t.is_made_like(part) {
+            return true
+        }
+        if not seen.add(t.id) {
+            continue
+        }
+        types.fill(t)
+        pending.push_all(types.parts(t, @local))
+    }
+    false
+}
+
+--- Check that a field or a parameter with this name can have this type. ---
+pub fun check_place(s &mut chk.State, name syn.Name, type_ &typ.Type, span src.Span) !void {
+    let has_at = name.text.starts_with("@")
+    if type_.is_arena() and not has_at {
+        return s.report.reject(span, f"allocator '{name.text}' must be bound to an @-identifier")
+    }
+    if has_at and not type_.is_arena() {
+        return s.report.reject(span, f"@-identifier '{name.text}' must hold an allocator, got {s.shown(type_)}")
+    }
+}
+
+--- Return the type that a type expression stands for in a scope.
+
+    Nothing looks into the type here, so its declaration can still be empty. Everything with type arguments goes to
+    `chk.State.written`, and `check_shape.check_type` does the rest. ---
+pub fun read(s &mut chk.State, scope &check_names.Scope, t &syn.TypeExpr) !&typ.Type {
+    match t.kind {
+        case syn.NamedType n:
+            let binding = try find_name(s, scope, t)
+            read_binding(s, scope, binding, n.args, t.span)
+        case &syn.QualifiedType q:
+            let binding = try find_name(s, scope, t)
+            read_binding(s, scope, binding, q.args, t.span)
+        case syn.SliceType slice:
+            let elem = try read_inside(s, scope, slice.elem, "an element of a slice")
+            s.types.slice(elem, slice.is_mut)
+        case &syn.ProjectedType p: read_projected(s, scope, p, t.span)
+        case syn.OptionType option:
+            let elem = try read_inside(s, scope, option.elem, "a type argument")
+            instance(s, s.known.option, [elem][..])
+        case syn.ResultType result:
+            let elem = try read_inside(s, scope, result.elem, "a type argument")
+            instance(s, s.known.result, [elem][..])
+        case syn.ArrayType array:
+            let len = try array_len(s, scope, array.len)
+            let elem = try read_inside(s, scope, array.elem, "an element of an array")
+            s.types.array_of(elem, len)
+        case syn.RefType ref:
+            let elem = try read_inside(s, scope, ref.elem, "the target of a reference")
+            s.types.ref(elem, ref.is_mut)
+        case syn.FunType f:
+            let @local = Arena()
+            let params = List<&typ.Type>.new(8, @local)
+            let param_marks = List<typ.ParamMarks>.new(8, @local)
+            for param in f.params {
+                let type_ = try read(s, scope, param.type_)
+                params.push(type_)
+                let marks = try read_param_marks(s, param.marks, type_, param.type_.span)
+                param_marks.push(marks)
+            }
+            let result = try read(s, scope, f.result)
+            let is_noescape = try read_result_marks(s, f.result_marks, result, f.result.span)
+            let marks = typ.FunMarks(param_marks.to_slice(@local), is_noescape)
+            let is_sync = f.sync_mode == syn.SyncMode.sync_
+            s.types.fun_type(params.to_slice(@local), result, false, is_sync, marks)
+        case &syn.IntLit number:
+            let magnitude = try number.magnitude else {
+                return s.report.reject(t.span, f"literal {t.span.text()} out of range for U128")
+            }
+            s.types.value(typ.IntConst(false, magnitude))
+        case syn.InferredType: panic("a function literal finds the type that it leaves out by itself")
+    }
+}
+
+--- Return the marks of a parameter of the type `type_`.
+
+    An arena cannot be `nostore`. For every other type `check_shape.check_marks` checks later that the marks make
+    sense, because the type can still be empty here. ---
+pub fun read_param_marks(
+    s &mut chk.State, marks syn.Marks, type_ &typ.Type, span src.Span,
+) !typ.ParamMarks {
+    if marks.is_nostore and type_.is_arena() {
+        return s.report.reject(span, "an arena cannot be nostore")
+    }
+    if marks.is_noescape {
+        s.marked.push(chk.MarkedType(type_, "noescape", "parameter", span))
+    }
+    if marks.is_nostore {
+        s.marked.push(chk.MarkedType(type_, "nostore", "parameter", span))
+    }
+    typ.ParamMarks(marks.is_noescape, marks.is_nostore)
+}
+
+--- Report whether a result of the type `type_` is `noescape`. This leaves the same check to `check_marks`. ---
+pub fun read_result_marks(s &mut chk.State, marks syn.Marks, type_ &typ.Type, span src.Span) !Bool {
+    if marks.is_nostore {
+        return s.report.reject(span, "a result cannot be nostore")
+    }
+    if marks.is_noescape {
+        s.marked.push(chk.MarkedType(type_, "noescape", "return type", span))
+    }
+    marks.is_noescape
+}
+
+--- Return the type that `S.Item` stands for, which the constraint of `S` says. ---
+fun read_projected(
+    s &mut chk.State, scope &check_names.Scope, t &syn.ProjectedType, span src.Span,
+) !&typ.Type {
+    let base = try read(s, scope, t.base)
+    let name = t.name.text
+    let p = try base.kind is typ.ParamType else {
+        return s.report.reject(span, f"unknown type: {span.text()}")
+    }
+    let constraint = try p.param.constraint else {
+        return s.report.reject(span, f"type parameter {p.param.name} is unconstrained: cannot project {name}")
+    }
+    let @local = Arena()
+    for param, i in typ.written_params(s.shape_params(constraint.shape_), @local) {
+        if param.name != name {
+            continue
+        }
+        if t.args.len > 0 {
+            return s.report.reject(span, f"{p.param.name}.{name} does not take type arguments")
+        }
+        return constraint.args[i]
+    }
+    s.report.reject(span, f"unknown associated type: {p.param.name}.{name}")
+}
+
+--- Do the same as `read` for a type that is a part of another type. `part` is what a message calls it. ---
+pub fun read_inside(s &mut chk.State, scope &check_names.Scope, t &syn.TypeExpr, part Str) !&typ.Type {
+    let type_ = try read(s, scope, t)
+    try check_part(s, type_, part, t.span)
+    type_
+}
+
+--- Check that a type can be a part of another type, like a type argument, a variant or an element.
+
+    `part` is what a message calls it. A field of a struct is no such part, and `check_place` decides about it. ---
+pub fun check_part(s &mut chk.State, type_ &typ.Type, part Str, span src.Span) !void {
+    if type_.is_arena() {
+        return s.report.reject(span, f"an arena cannot be {part}")
+    }
+}
+
+--- Check that a type argument can be what its parameter stands for: a type, or a number that fits.
+
+    `span` is the whole instance or the call. ---
+pub fun check_arg(s &mut chk.State, arg typ.TypeArg, span src.Span) !void {
+    let r = &mut s.report
+    let type_ = try arg.type_ else { panic("the caller knows the type argument") }
+    if type_.is_number() != arg.param.number.is_some() {
+        let noun = if type_.is_number() { "type" } else { "value" }
+        return r.reject(span, f"type argument {arg.param.name} must be a {noun}, got {s.shown(type_)}")
+    }
+    let number = try arg.param.number else { return check_part(s, type_, "a type argument", span) }
+    match type_.kind {
+        case typ.ValueType v:
+            let int = try number.kind is typ.IntType else { panic("a value parameter has an integer type") }
+            if not int.holds(v.value) or (int.is_rune and not v.value.is_rune()) {
+                return r.reject(span, f"literal {v.value} out of range for {s.shown(number)}")
+            }
+        case typ.ParamType p:
+            let got = try p.param.number else { panic("this type parameter stands for a number") }
+            if got.id != number.id {
+                return r.reject(span, f"type mismatch: expected {s.shown(number)}, got {s.shown(got)}")
+            }
+        else: panic("only these two are a number")
+    }
+}
+
+--- Return the length of an array, like the 4 in `[4]Int` and in `[4 of 0]`. It can be a value parameter. ---
+pub fun array_len(s &mut chk.State, scope &check_names.Scope, t &syn.TypeExpr) !&typ.Type {
+    let r = &mut s.report
+    let max = Int.max_value.to_u128_wrapping()
+    let binding ?check_names.Binding = match t.kind {
+        case &syn.IntLit number:
+            if number.is_negative {
+                return r.reject(t.span, "an array length cannot be negative")
+            }
+            -- A number that no integer type can hold is `None`.
+            let magnitude = number.magnitude.or_default(U128.max_value)
+            if magnitude > max {
+                return r.reject(t.span, f"literal {t.span.text()} out of range for Int")
+            }
+            return s.types.value(typ.IntConst(false, magnitude))
+        case syn.NamedType n: s.names.find(scope, n.name.text)
+        else: None()
+    }
+    match binding {
+        case check_names.Binding found:
+            match found.meaning {
+                case &typ.TypeParam p:
+                    match p.number {
+                        case &typ.Type number:
+                            let int = try number.kind is typ.IntType else { panic("a value parameter has an integer type") }
+                            if int.max() > max {
+                                return r.reject(t.span, f"{p.name} cannot be an array length: not every {int} fits an Int")
+                            }
+                            return s.types.param(p)
+                        case None: {}
+                    }
+                case check_names.UnreadableParam p: return cannot_read(s, p, t.span)
+                else: {}
+            }
+        case None: {}
+    }
+    r.reject(t.span, f"array length must be an integer literal or a value parameter, got {t.span.text()}")
+}
+
+--- Return what a name or a path stands for in a scope. ---
+fun find_name(s &mut chk.State, scope &check_names.Scope, t &syn.TypeExpr) !check_names.Binding {
+    match t.kind {
+        case syn.NamedType n:
+            try s.names.find(scope, n.name.text) else {
+                return s.report.reject(t.span, f"unknown type: {n.name.text}")
+            }
+        case &syn.QualifiedType q:
+            let imported = match s.names.find(scope, q.module.text) {
+                case check_names.Binding b: b.meaning
+                case None: return s.report.reject(t.span, f"module not found: {q.module.text}")
+            }
+            let other = try imported is &check_names.Module else {
+                return s.report.reject(t.span, f"module not found: {q.module.text}")
+            }
+            let binding = try other.names.get(q.name.text) else {
+                return s.report.reject(t.span, f"symbol not defined in {q.module.text}: {q.name.text}")
+            }
+            if not binding.is_pub and not scope.module.sees_private(other) {
+                return s.report.reject(t.span, f"{q.module.text}.{q.name.text} is not public")
+            }
+            binding
+        else: panic("only a name and a path stand for a declaration")
+    }
+}
+
+--- Return the instance of a declared type with these type arguments, one for each type parameter. ---
+pub fun instance(s &chk.State, d &check_names.DeclaredType, args []&typ.Type) &typ.Type {
+    match s.declared_type(d).kind {
+        case typ.StructType x: s.types.struct_type(x.struct_, args)
+        case typ.UnionType u: s.types.union_type(u.union_, args)
+        case typ.PtrType p: s.types.ptr(args[0], p.is_mut)
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.EnumType or
+            typ.ArrayType or typ.SliceType or typ.RefType or typ.FunType or typ.ArenaType or typ.ParamType or
+            typ.ValueType: panic("only a struct, a union and a raw pointer have instances")
+    }
+}
+
+--- What stands in front of arguments. It is a declaration for `Box(1)`, where the type arguments are left out. ---
+pub union Constructed = &typ.Type | &check_names.DeclaredType
+
+--- Find out what stands in front of arguments, like `Point` in `Point(1, 2)`. The parser reads it as an expression. ---
+pub fun resolve_constructed(s &mut chk.State, scope &check_names.Scope, e &syn.Expr) !Constructed {
+    let kind syn.TypeExprKind = match e.kind {
+        case syn.Ident i: syn.NamedType(syn.Name(i.name, e.span), i.type_args)
+        case &syn.FieldAccess f:
+            let i = try f.subject.kind is syn.Ident else { panic("only a module has types behind a dot") }
+            s.@a.new(syn.QualifiedType(syn.Name(i.name, f.subject.span), f.name, f.type_args))
+        else: panic("only a name or a path is the type of a new value")
+    }
+    let type_ = syn.TypeExpr(e.id, e.span, kind)
+    let binding = try find_name(s, scope, &type_)
+    let args = match kind {
+        case syn.NamedType n: n.args
+        case &syn.QualifiedType q: q.args
+        else: panic("the kind is made above")
+    }
+    match binding.meaning {
+        case &check_names.DeclaredType d if args.len == 0:
+            let @local = Arena()
+            let type_ = s.declared_type(d)
+            if (type_.is_struct() or type_.is_union()) and asked_params(s, d, @local).len > 0 {
+                return Constructed(d)
+            }
+        else: {}
+    }
+    let constructed = try read_binding(s, scope, binding, args, e.span)
+    Constructed(constructed)
+}
+
+--- Return the type that a name stands for, with the type arguments behind the name. This is a part of `read`. ---
+pub fun read_binding(
+    s &mut chk.State, scope &check_names.Scope, binding check_names.Binding, args []&syn.TypeExpr, span src.Span,
+) !&typ.Type {
+    let d = match binding.meaning {
+        case &check_names.DeclaredType d: d
+        case &typ.TypeParam p:
+            if args.len > 0 {
+                return s.report.reject(span, f"{p.name} does not take type arguments")
+            }
+            return s.types.param(p)
+        case check_names.UnreadableParam p: return cannot_read(s, p, span)
+        case &check_names.DeclaredShape x:
+            let name = x.name.name
+            return s.report.reject(span, f"{name} is a shape, so it constrains a type parameter (`<T {name}>`) rather than typing a value")
+        case &check_names.Module or &check_names.DeclaredFun or &check_names.DeclaredStub or &check_names.DeclaredConst:
+            return s.report.reject(span, f"unknown type: {span.text()}")
+    }
+    match d.kind {
+        case check_known.SliceMethods: return s.report.not_supported(span, "`Slice` as a type")
+        case check_known.BuiltinType or check_known.RawPtr or &syn.StructDecl or &syn.UnionDecl or &syn.EnumDecl: {}
+    }
+    let @local = Arena()
+    let params = asked_params(s, d, @local)
+    let given = List<&typ.Type>.new(4, @local)
+    for a in args {
+        given.push(try read_inside(s, scope, a, "a type argument"))
+    }
+    if params.len == 0 {
+        if args.len > 0 {
+            return s.report.reject(span, f"{d.name.name} does not take type arguments")
+        }
+        return s.declared_type(d)
+    }
+    if args.len == 0 {
+        match own_instance(s, scope, d) {
+            case &typ.Type own: return own
+            case None: {}
+        }
+        match find_unreadable(s, scope, d) {
+            case check_names.UnreadableParam p: return cannot_read(s, p, span)
+            case None: {}
+        }
+    }
+    if args.len != params.len {
+        return s.report.reject(span, f"type argument count mismatch: expected {params.len}, got {args.len}")
+    }
+    for type_, i in given.iter() {
+        try check_arg(s, typ.TypeArg(params[i], type_), span)
+    }
+    let all = List<&typ.Type>.new(4, @local)
+    for p in typ.written_params(d.scope.params, @local) {
+        all.push(s.types.param(p))
+    }
+    all.push_all(given.to_slice(@local))
+    let type_ = instance(s, d, all.to_slice(@local))
+    -- The signature of a method can be unknown here, so nobody can tell yet if a type argument satisfies a shape.
+    s.written.push(chk.Written(type_, span))
+    type_
+}
+
+--- Report that a method uses a type parameter of its type that it does not have. ---
+pub fun cannot_read(s &mut chk.State, p check_names.UnreadableParam, span src.Span) Err {
+    let type_ = p.owner.name.name
+    s.report.reject(span, f"{p.param.name} belongs to {type_}, but the header of this method does not name it")
+}
+
+--- Return the type parameters that need a type argument behind the name of a declared type.
+
+    The ones of the function around the type need none, because the name can be seen only inside of this function.
+    They stand for themselves there. ---
+pub fun asked_params(s &chk.State, d &check_names.DeclaredType, @a Arena) []&typ.TypeParam {
+    let @local = Arena()
+    let asked = List<&typ.TypeParam>.new(4, @local)
+    for p in typ.written_params(s.headers.get(d.index).params, @local) {
+        if not p.is_one_of(d.scope.params) {
+            asked.push(p)
+        }
+    }
+    asked.to_slice(@a)
+}
+
+--- Return what the bare name of a generic type means in its own methods, which is `Box<T>` for `Box`.
+
+    It means this wherever the function has all type parameters of the type. So it is `None` everywhere else, and in
+    a method that cannot read every type parameter of the type. ---
+pub fun own_instance(s &chk.State, scope &check_names.Scope, d &check_names.DeclaredType) ?&typ.Type {
+    let @local = Arena()
+    for p in typ.written_params(s.headers.get(d.index).params, @local) {
+        if not p.is_one_of(scope.params) {
+            return None()
+        }
+    }
+    s.declared_type(d)
+}
+
+--- Return a type parameter of a declared type that the code in a scope cannot read, or `None` if there is none. ---
+fun find_unreadable(s &chk.State, scope &check_names.Scope, d &check_names.DeclaredType) ?check_names.UnreadableParam {
+    for v in scope.visible {
+        let id = try v.meaning is check_names.BindingId else { continue }
+        let p = try s.names.bindings.get(id.index).meaning is check_names.UnreadableParam else { continue }
+        if p.owner.index == d.index {
+            return p
+        }
+    }
+    None()
+}

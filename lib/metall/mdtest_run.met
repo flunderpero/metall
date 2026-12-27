@@ -1,0 +1,706 @@
+--- The program that runs the test suites.
+
+        mdtest_run [options] <suite>
+        mdtest_run list
+
+    It runs in the root of the repository, because the suites, `lib` and compiler-rt are found from
+    there. A suite that ends at a stage runs with the stages that are part of this program, see
+    `mdtest_stages.met`. A suite that runs its programs calls a compiler, which tells the outcome
+    by its exit status:
+
+    - 0: The program is accepted.
+    - 1: The program is refused, and a diagnostic is on stderr.
+    - 3: The program needs something that the compiler does not support yet.
+
+    Every other status counts as a crash, and so does status 1 without a diagnostic.
+
+    A case with an `asan` block always runs with the address sanitizer. The block holds the name
+    of the memory error that the sanitizer has to report. ---
+use std.fs
+use std.fs.Path
+use std.io
+use std.list.List
+use std.os
+use std.os.Exited
+use std.os.Signaled
+use std.time
+use std.time.Instant
+use metall.host
+use metall.mdtest
+use metall.mdtest_stages
+use tgt = metall.target
+
+let usage = m"
+    Usage:
+      mdtest_run [options] <suite>
+      mdtest_run list                  Count the cases of all suites
+
+    Suites:
+      all                              All suites
+      run                              The suites that build and run programs:
+                                       e2e, std, errors, unoptimized, export, own-export, book
+      stages                           The suites that end at a stage of the compiler:
+                                       lex, syntax, load, core, mir, moves, ir, facts, parser,
+                                       check, lifetime
+      programs                         Programs that are built and run too. They are not in `run`,
+                                       because the Go compiler gives some of them another output.
+
+    Options:
+      --include PATH                   A directory for modules, passed to every compile as `-I PATH`.
+                                       It can be given several times. The first match counts.
+                                       (default lib/metall/override, then lib)
+      --filter TEXT                    Run only the cases with TEXT in their full name
+      --failures                       Print one line for every case that fails
+      --diff                           Print the first difference of every case that fails
+      --sections                       Print the sections of every suite
+
+    Options for the suites that build and run programs:
+      --compiler PATH                  The compiler to test (default .tmp/metallc)
+      --target native|wasm32|wasm64    The target of the programs (default native)
+      --opt none|safe|fast             The optimization level (default none)
+      --asan on|off                    Run native programs with the address sanitizer (default off)
+      --passes-flag FLAG               The flag of the compiler that takes a list of LLVM passes.
+                                       `FLAG verify` is given to it for the suite `unoptimized`.
+    "
+
+--- How the programs of a suite are built and run. ---
+enum ProgramKind U8 =
+    --- The programs use the minimal prelude and the modules beside the suite. ---
+    | minimal = 1
+    --- This is like `minimal`, but without optimization. ---
+    | unoptimized = 2
+    --- The programs use the standard library. ---
+    | std = 3
+    --- The programs are called from C or TypeScript. ---
+    | exports = 4
+    --- The programs are only for the compiler in `lib/metall`. They use the minimal prelude. ---
+    | own = 5
+
+union SuiteKind = ProgramKind | mdtest_stages.StageSuite
+
+struct SuiteFile {
+    name Str
+    kind SuiteKind
+    path Str
+}
+
+--- The suites that do not end at a stage. `mdtest_stages.met` has the others. ---
+let suite_files = [
+    SuiteFile("programs", ProgramKind.own, "lib/metall/programs_test.md"),
+    SuiteFile("e2e", ProgramKind.minimal, "metallc/internal/compiler/e2e_test.md"),
+    SuiteFile("std", ProgramKind.std, "metallc/internal/compiler/e2e_std_test.md"),
+    SuiteFile("errors", ProgramKind.std, "metallc/internal/compiler/e2e_errors_test.md"),
+    SuiteFile("unoptimized", ProgramKind.unoptimized, "metallc/internal/compiler/e2e_unoptimized_test.md"),
+    SuiteFile("export", ProgramKind.exports, "metallc/internal/compiler/e2e_export.md"),
+    SuiteFile("own-export", ProgramKind.exports, "lib/metall/export_test.md"),
+    SuiteFile("book", ProgramKind.std, "doc/book.md"),
+][..]
+
+struct Config {
+    compiler Str
+    target Str
+    opt Str
+    asan Bool
+    passes_flag Str
+    --- The directories for modules, in the order in which they are searched. ---
+    includes []Str
+    --- The directory for all temporary files. ---
+    work_dir Str
+    --- The options of `cc` that name the SDK and the architecture. ---
+    cc_flags Str
+}
+
+fun Config.is_wasm(c &Config) Bool {
+    not c.target.eq("native")
+}
+
+fun main() void {
+    let @main = Arena()
+    let args = os.args()
+    mut config = Config(".tmp/metallc", "native", "none", false, "", [][..], "", "")
+    mut options = mdtest.Options("", false, false)
+    let includes = List<Str>.new(4, @main)
+    mut show_sections = false
+    mut wanted = ""
+    mut i = 1
+    for i < args.len {
+        let arg = args[i]
+        i += 1
+        when {
+            case arg.eq("--failures"):
+                options.list_failures = true
+                continue
+            case arg.eq("--diff"):
+                options.show_differences = true
+                continue
+            case arg.eq("--sections"):
+                show_sections = true
+                continue
+            case not arg.starts_with("-"):
+                if not wanted.is_empty() {
+                    fail("only one suite can be named")
+                }
+                wanted = arg
+                continue
+            else: {}
+        }
+        if i == args.len {
+            fail(f"unknown option, or a value is missing: {arg}".build(@main))
+        }
+        let value = args[i]
+        i += 1
+        when {
+            case arg.eq("--compiler"): config.compiler = value
+            case arg.eq("--include"): includes.push(value)
+            case arg.eq("--passes-flag"): config.passes_flag = value
+            case arg.eq("--filter"): options.filter = value
+            case arg.eq("--target") and (value.eq("native") or value.eq("wasm32") or value.eq("wasm64")):
+                config.target = value
+            case arg.eq("--opt") and (value.eq("none") or value.eq("safe") or value.eq("fast")):
+                config.opt = value
+            case arg.eq("--asan") and (value.eq("on") or value.eq("off")): config.asan = value.eq("on")
+            else: fail(f"unknown option or value: {arg} {value}".build(@main))
+        }
+    }
+    if includes.len == 0 {
+        -- The compiler in `lib/metall` has a prelude of its own, which has to be found before `lib`.
+        includes.push("lib/metall/override")
+        includes.push("lib")
+    }
+    config.includes = includes.to_slice(@main)
+    if wanted.is_empty() {
+        fail(usage)
+    }
+
+    let known = List<SuiteFile>.new(32, @main)
+    for s in mdtest_stages.suites {
+        known.push(SuiteFile(s.name, s, s.path))
+    }
+    known.push_all(suite_files)
+    let suites = List<mdtest.Suite>.new(32, @main)
+    let kinds = List<SuiteKind>.new(32, @main)
+    for file in known.iter() {
+        let group = match file.kind {
+            case ProgramKind kind if kind == ProgramKind.own: ""
+            case ProgramKind: "run"
+            case mdtest_stages.StageSuite: "stages"
+        }
+        let is_wanted = when wanted {
+            case "list" or "all": true
+            else: wanted == file.name or wanted == group
+        }
+        if not is_wanted {
+            continue
+        }
+        let loaded = match file.kind {
+            case mdtest_stages.StageSuite s: s.load(@main)
+            case ProgramKind: mdtest.Suite.load(file.name, file.path, None(), @main)
+        }
+        let suite = try loaded else e {
+            fail(f"cannot read the suite {file.path}: {e.debug_name}".build(@main))
+        }
+        kinds.push(file.kind)
+        suites.push(suite)
+    }
+    if suites.len == 0 {
+        fail(f"unknown suite: {wanted}".build(@main))
+    }
+    if wanted.eq("list") {
+        print_list(suites, kinds)
+        return void
+    }
+
+    let temp_root = host.temp_root(@main)
+    config.work_dir = try host.make_temp_dir(temp_root, @main) else e {
+        fail(f"cannot create a temporary directory: {e.debug_name}".build(@main))
+    }
+    write(config.work_dir, "run_wasm.mjs", wasm_script)
+    #if os.darwin
+    if not config.is_wasm() {
+        let sdk = try os.run(["xcrun", "--show-sdk-path"][..], @main) else {
+            fail("xcrun cannot find the macOS SDK")
+        }
+        let quoted_sdk = host.quote(Str.from_utf8_lossy(sdk, @main).trim(), @main)
+        #if arch.x86_64
+        config.cc_flags = f" -isysroot {quoted_sdk} -arch x86_64".build(@main)
+        #end
+        #if not arch.x86_64
+        config.cc_flags = f" -isysroot {quoted_sdk} -arch arm64".build(@main)
+        #end
+    }
+    #end
+    let start = Instant.new()
+    let rows = List<mdtest.Counts>.new(suites.len, @main)
+    mut total = mdtest.Counts.new("total")
+    for suite, suite_index in suites.iter() {
+        let result = match kinds.get(suite_index) {
+            case mdtest_stages.StageSuite s: s.run(&suite, config.includes, options, @main)
+            case ProgramKind kind: run_programs(&suite, kind, &config, options, @main)
+        }
+        if show_sections or suites.len == 1 {
+            mdtest.print_table("section", result.sections, result.total)
+            io.println("")
+        }
+        rows.push(result.total)
+        total.add(result.total)
+    }
+    if suites.len > 1 {
+        mdtest.print_table("suite", rows.to_slice(@main), total)
+        io.println("")
+    }
+    let elapsed = start.elapsed().to(time.millisecond)
+    io.println(f"{total.failed()} of {total.cases - total.skipped} cases failed in {elapsed} ms")
+    _ = host.remove_dir(config.work_dir)
+    if total.cases == total.skipped {
+        fail("no case was run")
+    }
+    if total.failed() > 0 {
+        host.exit(1)
+    }
+}
+
+fun fail(message Str) never {
+    DebugIntern.print_str(message, 2)
+    host.exit(2)
+}
+
+fun print_list(suites &List<mdtest.Suite>, kinds &List<SuiteKind>) void {
+    let @local = Arena()
+    mut cases = 0
+    mut setup = 0
+    io.println("suite        kind     last stage  block   cases  setup  file")
+    for suite, i in suites.iter() {
+        mut suite_setup = 0
+        for c in suite.cases {
+            if c.is_setup() {
+                suite_setup += 1
+            }
+        }
+        let suite_cases = suite.cases.len - suite_setup
+        let name = suite.name.rpad(11, @local)
+        let kind = match kinds.get(i) {
+            case ProgramKind: "program                    "
+            case mdtest_stages.StageSuite s:
+                let stage = s.stages.last.debug_name.rpad(10, @local)
+                let block = s.block.or_default("error").rpad(6, @local)
+                f"stage    {stage}  {block}".build(@local)
+        }
+        io.println(f"{name}  {kind}  {suite_cases:width=5}  {suite_setup:width=5}  {suite.path}")
+        cases += suite_cases
+        setup += suite_setup
+    }
+    io.println(f"total                                     {cases:width=5}  {setup:width=5}")
+}
+
+--- Run the cases of a suite that builds and runs programs. ---
+fun run_programs(
+    suite &mdtest.Suite, kind ProgramKind, config &Config, options mdtest.Options, @a Arena,
+) mdtest.SuiteResult {
+    let modules = collect_modules(suite, kind, @a)
+    let runner = fun[config, kind, modules](c &mdtest.Case, @a Arena) mdtest.Outcome {
+        match kind {
+            case ProgramKind.exports: run_export(c, config, @a)
+            case ProgramKind.minimal or ProgramKind.unoptimized or ProgramKind.std or ProgramKind.own:
+                run_program(c, kind, modules, config, @a)
+        }
+    }
+    suite.run(runner, options, @a)
+}
+
+--- Return the modules that the cases of a suite can import. ---
+fun collect_modules(suite &mdtest.Suite, kind ProgramKind, @a Arena) []mdtest.Block {
+    let @local = Arena()
+    let fenced = mdtest.modules(suite.cases, @a)
+    if kind != ProgramKind.minimal and kind != ProgramKind.unoptimized {
+        return fenced
+    }
+    -- A module of the suite comes last, so that it overwrites a file of the same name.
+    let found = List<mdtest.Block>.new(16, @local)
+    let dir = Path.from_str(suite.path).dir()
+    mut entries = try fs.read_dir(dir, @local) else { panic("cannot read the directory of the suite") }
+    defer { entries.close() }
+    for {
+        let next = try entries.next() else { break }
+        let entry = try next else { panic("cannot read the directory of the suite") }
+        let file_name = Str.from_utf8_lossy(entry.name.as_bytes(), @a)
+        if not file_name.ends_with(".met") {
+            continue
+        }
+        let raw = try fs.read_file(dir.join(entry.name, @local), @a) else {
+            panic("cannot read a module beside the suite")
+        }
+        let name_len = file_name.bytes_len() - ".met".bytes_len()
+        let module_name = unsafe file_name.as_bytes()[..name_len].as_str()
+        found.push(mdtest.Block(module_name, Str.from_utf8_lossy(raw, @a), 0, false))
+    }
+    found.push_all(fenced)
+    found.to_slice(@a)
+}
+
+--- Return why the case does not apply to the target and the opt level, or `None` if it does. ---
+fun skip_reason(c &mdtest.Case, config &Config) ?Str {
+    when {
+        case c.has_tag("!fast") and config.opt.eq("fast"): "tagged !fast"
+        case c.has_tag("!wasm") and config.is_wasm(): "tagged !wasm"
+        case c.has_tag("!native") and not config.is_wasm(): "tagged !native"
+        else: None()
+    }
+}
+
+fun write(dir Str, name Str, text Str) void {
+    let @local = Arena()
+    let path = Path.from_str(f"{dir}/{name}".build(@local))
+    try fs.write_file(path, text.as_bytes()) else e {
+        panic(f"cannot write {path}: {e.debug_name}".build(@local))
+    }
+}
+
+--- Build the program of a case and run it. ---
+fun run_program(c &mdtest.Case, kind ProgramKind, modules []mdtest.Block, config &Config, @a Arena) mdtest.Outcome {
+    match skip_reason(c, config) {
+        case None: {}
+        case Str reason: return mdtest.Skipped(reason)
+    }
+    let wants_report = c.block("asan").is_some()
+    if wants_report and config.is_wasm() {
+        return mdtest.Skipped("there is no address sanitizer for wasm")
+    }
+    let dir = make_case_dir(c, config, @a)
+    for m in modules {
+        write(dir, f"{m.name}.met".build(@a), m.text)
+    }
+    write(dir, "test.met", c.input)
+
+    let is_std = kind == ProgramKind.std
+    let flags = StrWriter.new(256, @a)
+    if not is_std and not c.has_tag("fullprelude") {
+        flags.write(" -minimal-prelude")
+    }
+    for tag in c.tags {
+        if tag.starts_with("tag:") {
+            flags.write(f" -tag {host.quote(tag.substr(4), @a)}")
+        }
+    }
+    let is_unoptimized = kind == ProgramKind.unoptimized
+    let opt = if is_unoptimized { "none" } else { config.opt }
+    flags.write(f" -opt {opt} -target {config.target}")
+    if is_unoptimized and not config.passes_flag.is_empty() {
+        flags.write(f" {config.passes_flag} verify")
+    }
+    flags.write(" -sanitize alignment")
+    let use_asan = wants_report or (config.asan and not config.is_wasm())
+    if use_asan {
+        flags.write(" -sanitize address")
+    }
+    -- Small arenas make a program allocate more often, which tests the allocator.
+    flags.write(" -arena-stack 32 -arena-min 512 -arena-max 2048")
+    let program = f"{dir}/program".build(@a)
+    let binary = host.quote(program, @a)
+    let source = host.quote(f"{dir}/test.met".build(@a), @a)
+    flags.write(f" -o {binary} {source}")
+    let built = compile(flags.as_str(), dir, config, @a)
+    match built {
+        case mdtest.Accepted: {}
+        case mdtest.Refused r:
+            return mdtest.Refused(None(), if is_std { redact_positions(r.text, config, @a) } else { r.text })
+        else: return built
+    }
+    if not host.exists(program) {
+        return mdtest.Failed("the compiler accepts the program and writes no file", "")
+    }
+    if c.wanted_error().is_some() {
+        return mdtest.Accepted([][..])
+    }
+
+    let command = StrWriter.new(256, @a)
+    if use_asan {
+        command.write("ASAN_OPTIONS=detect_stack_use_after_return=1 ")
+    }
+    if config.is_wasm() {
+        let script = host.quote(f"{config.work_dir}/run_wasm.mjs".build(@a), @a)
+        command.write(f"exec node {script} {binary}")
+    } else {
+        command.write(f"exec {binary}")
+    }
+    let result = run_command(command.as_str(), dir, @a)
+    if wants_report {
+        let error = try memory_error(result.output) else {
+            return mdtest.Failed("the address sanitizer reports nothing", result.output)
+        }
+        return mdtest.Accepted([mdtest.Block("asan", error, 0, false)][..].copy(@a))
+    }
+    let wants_panic = c.block("panic").is_some()
+    match wrong_end(result.status, wants_panic, config.is_wasm(), @a) {
+        case None: {}
+        case Str reason: return mdtest.Failed(reason, result.output)
+    }
+    let texts = @a.slice.<mdtest.Block>(1, mdtest.Block("output", result.output, 0, false))
+    if wants_panic {
+        let output = if is_std { redact_positions(result.output, config, @a) } else { result.output }
+        texts[0] = mdtest.Block("panic", output, 0, false)
+    }
+    mdtest.Accepted(texts)
+}
+
+--- Build the exports of a case and call them from its own C or TypeScript program. ---
+fun run_export(c &mdtest.Case, config &Config, @a Arena) mdtest.Outcome {
+    match skip_reason(c, config) {
+        case None: {}
+        case Str reason: return mdtest.Skipped(reason)
+    }
+    let wants_error = c.wanted_error().is_some()
+    if config.is_wasm() and wants_error {
+        return mdtest.Skipped("error cases only run on native")
+    }
+    let dir = make_case_dir(c, config, @a)
+    let quoted_dir = host.quote(dir, @a)
+    -- The file name is part of the expected errors.
+    let name = StrWriter.new(128, @a)
+    name.write("export_")
+    mut after_other = false
+    for r in c.full_name.iter() {
+        let is_other = not r.is_ascii_alphanumeric()
+        when {
+            case not is_other: name.write(r)
+            case not after_other: name.write("_")
+            else: {}
+        }
+        after_other = is_other
+    }
+    let shown = name.as_str()
+    -- A module name has no upper case letters.
+    let base = shown.fold_case(@a)
+    write(dir, f"{base}.met".build(@a), c.input)
+
+    let binary = if config.is_wasm() { f"{dir}/metall.wasm".build(@a) } else { f"{dir}/{base}.o".build(@a) }
+    -- The program is linked by `cc` or run by node, and neither has the address sanitizer.
+    let flags = StrWriter.new(256, @a)
+    flags.write(f" -opt none -target {config.target} -sanitize alignment")
+    if config.is_wasm() {
+        flags.write(f" -emit-typescript -o {quoted_dir}/metall.wasm")
+    } else {
+        flags.write(f" -c -emit-header-file -o {quoted_dir}/{base}.o")
+    }
+    flags.write(f" {quoted_dir}/{base}.met")
+    let built = compile(flags.as_str(), dir, config, @a)
+    match built {
+        case mdtest.Accepted: {}
+        case mdtest.Refused r: return mdtest.Refused(None(), replace(r.text, base, shown, @a))
+        else: return built
+    }
+    if not host.exists(binary) {
+        return mdtest.Failed("the compiler accepts the program and writes no file", "")
+    }
+    if wants_error {
+        return mdtest.Accepted([][..])
+    }
+
+    let texts = List<mdtest.Block>.new(2, @a)
+    let command = StrWriter.new(256, @a)
+    if config.is_wasm() {
+        let driver = try c.block("ts") else { return mdtest.Skipped("no ts driver") }
+        write(dir, "runner.mts", driver.text)
+        command.write(f"cd {quoted_dir} && exec node runner.mts")
+    } else {
+        let driver = try c.block("c") else { return mdtest.Skipped("no c driver") }
+        write(dir, f"{base}.c".build(@a), driver.text)
+        let header_path = Path.from_str(f"{dir}/{base}.h".build(@a))
+        let header = try fs.read_file(header_path, @a) else {
+            return mdtest.Failed("the compiler wrote no C header", "")
+        }
+        let header_text = Str.from_utf8_lossy(header, @a)
+        texts.push(mdtest.Block("header", replace(header_text, base, shown, @a), 0, false))
+        let link = StrWriter.new(256, @a)
+        link.write(f"exec cc -I {quoted_dir} -include {quoted_dir}/{base}.h")
+        link.write(f" -o {quoted_dir}/{base} {quoted_dir}/{base}.c {quoted_dir}/{base}.o{config.cc_flags}")
+        let linked = run_command(link.as_str(), dir, @a)
+        if linked.status != 0 {
+            return mdtest.Failed("the C program cannot be linked", linked.output)
+        }
+        command.write(f"exec {quoted_dir}/{base}")
+    }
+    let result = run_command(command.as_str(), dir, @a)
+    let wants_panic = c.block("panic").is_some()
+    match wrong_end(result.status, wants_panic, config.is_wasm(), @a) {
+        case None: {}
+        case Str reason: return mdtest.Failed(reason, result.output)
+    }
+    texts.push(mdtest.Block(if wants_panic { "panic" } else { "output" }, result.output, 0, false))
+    mdtest.Accepted(texts.to_slice(@a))
+}
+
+--- Return the name of the memory error that the address sanitizer reports, like `heap-use-after-free`.
+
+    The rest of a report has addresses, which are different in every run. ---
+fun memory_error(output Str) ?Str {
+    let start = try output.lfind("ERROR: AddressSanitizer: ") else { return None() }
+    let report = output.substr(start.end)
+    let end = try report.lfind(" on ") else { return None() }
+    unsafe report.as_bytes()[..end.start].as_str()
+}
+
+--- Return why a program did not end as expected, or `None` if it did.
+
+    A panic ends a native program with the trap of the CPU. An error that `main` returns counts
+    as a panic too, and ends the program with 1. The harness for wasm returns 1 for both. ---
+fun wrong_end(status Int, wants_panic Bool, is_wasm Bool, @a Arena) ?Str {
+    -- A signal counts as 128 plus its number: SIGTRAP is 5 and SIGILL is 4.
+    let trap = match host.current_arch() {
+        case tgt.Arch.aarch64: 133
+        case tgt.Arch.x86_64: 132
+        case tgt.Arch.wasm32 or tgt.Arch.wasm64: panic("the harness does not run on wasm")
+    }
+    when {
+        case not wants_panic and status == 0: None()
+        case wants_panic and status == 1: None()
+        case wants_panic and not is_wasm and status == trap: None()
+        case status == 126 or status == 127: f"the program cannot be started (exit code {status})".build(@a)
+        else: f"the program ended with exit code {status}".build(@a)
+    }
+}
+
+--- Create an empty directory for the files of a case. ---
+fun make_case_dir(c &mdtest.Case, config &Config, @a Arena) Str {
+    try host.make_temp_dir(config.work_dir, @a) else e {
+        panic(f"cannot create a directory for {c.full_name}: {e.debug_name}".build(@a))
+    }
+}
+
+--- Call the compiler with `args` and tell what its exit status means.
+
+    What it prints is returned without the path of `dir`, so it names the files as the suites do. ---
+fun compile(args Str, dir Str, config &Config, @a Arena) mdtest.Outcome {
+    let compiler = host.quote(config.compiler, @a)
+    let command = StrWriter.new(512, @a)
+    command.write(f"exec {compiler} build")
+    for include in config.includes {
+        command.write(f" -I {host.quote(include, @a)}")
+    }
+    command.write(args)
+    let result = run_command(command.as_str(), dir, @a)
+    when {
+        case result.status == 0: mdtest.Accepted([][..])
+        case result.status == 1 and mdtest.is_diagnostic_start(result.output):
+            mdtest.Refused(None(), strip_more_messages(result.output))
+        case result.status == 3: mdtest.NotSupported(result.output)
+        else:
+            let text = f"exit status {result.status}\n{result.output}".build(@a)
+            mdtest.Crashed(text)
+    }
+}
+
+struct CommandResult {
+    --- The exit code, or 128 plus the number of the signal that ended the program. ---
+    status Int
+    --- What the program wrote to stdout and stderr, without the path of its directory. ---
+    output Str
+}
+
+fun run_command(command Str, dir Str, @a Arena) CommandResult {
+    -- Both streams go into one pipe, so the output keeps the order in which it was written.
+    let script = f"{command} 2>&1".build(@a)
+    let result = try os.run_unchecked(["/bin/sh", "-c", script][..], @a) else e {
+        panic(f"cannot run {command}: {e.debug_name}".build(@a))
+    }
+    let output = Str.from_utf8_lossy(result.stdout, @a)
+    let status = match result.status {
+        case Exited e: e.code
+        case Signaled s: 128 + s.signal
+    }
+    CommandResult(status, replace(output, f"{dir}/".build(@a), "", @a))
+}
+
+--- Return the text with every `old` replaced by `new`. ---
+fun replace(text Str, old Str, new Str, @a Arena) Str {
+    let sw = StrWriter.new(text.bytes_len() + 1, @a)
+    for part, i in text.lsplit(old) {
+        if i > 0 {
+            sw.write(new)
+        }
+        sw.write(part)
+    }
+    sw.as_str()
+}
+
+--- Remove the last line of the Go command line, which counts the errors that it does not print. ---
+fun strip_more_messages(text Str) Str {
+    let range = try text.rfind("\n... ") else { return text }
+    if not text.substr(range.start).contains(" more message") {
+        return text
+    }
+    unsafe text.as_bytes()[..range.start].as_str()
+}
+
+--- Replace every position in the prelude and in `std`, because it moves whenever that file changes.
+
+    `../lib/std/list.met:12:5` becomes `std/list.met:<ignored in test>`. ---
+fun redact_positions(text Str, config &Config, @a Arena) Str {
+    let bytes = text.as_bytes()
+    let sw = StrWriter.new(bytes.len + 64, @a)
+    -- The bytes from `copied` on are not written yet.
+    mut copied = 0
+    for dot in 0..bytes.len {
+        if not bytes[dot..].starts_with(b".met:") {
+            continue
+        }
+        let row_start = dot + 5
+        let row_end = mdtest.skip_digits(bytes, row_start)
+        if row_end == row_start or row_end == bytes.len or bytes[row_end] != ':' {
+            continue
+        }
+        let column_end = mdtest.skip_digits(bytes, row_end + 1)
+        if column_end == row_end + 1 {
+            continue
+        }
+        mut word_start = dot
+        for word_start > copied and (bytes[word_start - 1].is_alnum() or bytes[word_start - 1] == '_') {
+            word_start -= 1
+        }
+        let name_start = when {
+            case word_start < dot and bytes[copied..word_start].ends_with(b"std/"): word_start - 4
+            case bytes[word_start..dot].ends_with(b"prelude"): dot - 7
+            else: continue
+        }
+        mut path_start = name_start
+        if bytes[copied..path_start].ends_with(b"prelude/") {
+            path_start -= 8
+        }
+        if bytes[copied..path_start].ends_with(b"lib/") {
+            path_start -= 4
+        }
+        for include in config.includes {
+            let prefix = f"{include.rtrim(['/'][..])}/".build(@a)
+            if bytes[copied..path_start].ends_with(prefix.as_bytes()) {
+                path_start -= prefix.bytes_len()
+                break
+            }
+        }
+        for bytes[copied..path_start].ends_with(b"../") {
+            path_start -= 3
+        }
+        unsafe sw.write_utf8_unchecked(bytes[copied..path_start])
+        unsafe sw.write_utf8_unchecked(bytes[name_start..dot])
+        sw.write(".met:<ignored in test>")
+        copied = column_end
+    }
+    unsafe sw.write_utf8_unchecked(bytes[copied..])
+    sw.as_str()
+}
+
+--- This runs a wasm program like the Go compiler does, with the harness that it carries. ---
+let wasm_script = m#"
+    import fs from "node:fs"
+    const { runMetall } = await import(process.cwd() + "/metallc/internal/gen/wasm_harness.ts")
+    const write = (fd, text) => (fd === 2 ? process.stderr : process.stdout).write(text)
+    let code
+    try {
+        code = await runMetall(fs.readFileSync(process.argv[2]), { write })
+    } catch (e) {
+        // Node would exit with 1, which is the code of a panic.
+        console.error(e)
+        process.exit(2)
+    }
+    if (code !== 0) {
+        process.exit(code)
+    }
+    "#

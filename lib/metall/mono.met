@@ -1,0 +1,588 @@
+--- Make core without type parameters.
+
+    A generic function is copied once for each list of type arguments that the program uses it with. Such a copy
+    is an instance. The checker recorded the arguments at every call, so this stage only replaces and decides
+    nothing. This is a program with two instances of one function:
+
+        fun test.id<T>(x T) T { x }
+        fun test.main() void {
+            _ = test.id.<Int>(1)
+            _ = test.id.<Str>("a")
+        }
+
+    It becomes this:
+
+        fun test.main() void {
+            _ = test.id<Int>(1)
+            _ = test.id<Str>("a")
+        }
+        fun test.id<Int>(x Int) Int { x }
+        fun test.id<Str>(x Str) Str { x }
+
+    Every function without type parameters is in the new program, also if nothing calls it. The functions that
+    they ask for come behind them.
+
+    A static that depends on type parameters gets an instance in the same way, and all uses in one instance of the
+    function read that one. ---
+use std.cmp
+use std.list.List
+use std.map.Map
+use std.set.Set
+use cor = metall.core
+use dia = metall.diag
+use src = metall.source
+use typ = metall.types
+
+--- Return the program without type parameters.
+
+    A generic function that nobody calls gets an instance too, so the later stages check its body. An empty struct
+    stands for each type parameter, and a loop without an end is the body of each function that a constraint asks
+    for. Such a function stores nothing, and its result points at nothing. So these stages find only what is wrong
+    for every type. ---
+pub fun mono(program &cor.Program, report &mut dia.Report, @a Arena) !&cor.Program {
+    let @local = Arena()
+    let old_funs = List<&cor.Fun>.new(256, @local)
+    old_funs.push_all(program.funs)
+    let instances = Map<InstanceKey, &Instance>.new(256, @local)
+    let used = Set<Int>.new(256, @local)
+    let waiting = List<&Instance>.new(256, @local)
+    let done = List<&cor.Fun>.new(256, @local)
+    let replaced = Map<Int, &typ.Type>.new(16, @local)
+    let seen_types = Set<Int>.new(256, @local)
+    let statics = List<&cor.Static>.new(64, @local)
+    let static_ids = Map<StaticKey, typ.StaticId>.new(64, @local)
+    mut m = Mono(
+        program, program.types, old_funs, instances, used, waiting, done, statics, static_ids, None(), [], replaced,
+        seen_types, None(), 0, @local, @a,
+    )
+    for f in program.funs {
+        if f.params.len == 0 {
+            _ = m.add(InstanceKey(f.id, []), [], [], None(), f.origin)
+        }
+    }
+    for s in program.statics {
+        if s.params.len == 0 {
+            _ = m.static_(s.id)
+        }
+    }
+    let roots = waiting.to_slice(@local)
+    waiting.reset()
+    for root in roots {
+        waiting.push(root)
+        try m.write_waiting(report)
+    }
+    let types = program.types
+    for f in program.funs {
+        _ = try f.body is cor.Code else { continue }
+        if used.has(f.id.index) {
+            continue
+        }
+        let args = @a.slice(f.params.len, types.void())
+        let stand_ins = List<typ.TypeArg>.new(4, @local)
+        for param, i in f.params {
+            args[i] = if param.number.is_some() {
+                -- Nobody writes these numbers, and each of them fits every integer type.
+                types.count(127 - i)
+            } else {
+                let name = typ.DeclName(f.name.module, f.name.path(@a), None(), param.name, 1, [])
+                let struct_ = types.new_struct(param.origin, name, [])
+                types.set_fields(struct_, [])
+                struct_
+            }
+            stand_ins.push(typ.TypeArg(param, args[i]))
+        }
+        let known = stand_ins.to_slice(@local)
+        let bounds = List<Bound>.new(4, @local)
+        for r in f.requirements {
+            let origin = r.param.origin
+            let locals = List<cor.Local>.new(4, @local)
+            for param, i in r.params {
+                let type_ = try types.replace(param, known) else { panic("a type argument of an instance is missing") }
+                locals.push(cor.Local(typ.LocalId(i), origin, "arg", type_, false))
+            }
+            let result = try types.replace(r.result, known) else { panic("a type argument of an instance is missing") }
+            let nothing = @a.new(cor.Expr(0, origin, types.void(), cor.Block([]), None()))
+            let loop_ &cor.Expr = @a.new(cor.Expr(1, origin, types.never(), cor.Loop(cor.LoopId(0), nothing), None()))
+            let body = @a.new(cor.Expr(2, origin, types.never(), cor.Block([loop_][..].copy(@a)), None()))
+            let id = typ.FunId(old_funs.len)
+            let name = typ.DeclName(f.name.module, f.name.path(@a), r.param.name, r.name, 1, [])
+            old_funs.push(@a.new(cor.Fun(
+                id, origin, name, locals.to_slice(@a), r.params.len, result, r.marks, false, cor.Code(body), None(),
+                [], [],
+            )))
+            bounds.push(Bound(id, None(), f.origin.span))
+        }
+        _ = m.add(InstanceKey(f.id, args), bounds.to_slice(@a), [], None(), f.origin)
+        try m.write_waiting(report)
+    }
+    let funs = done.to_slice(@a)
+    for f in done.iter() {
+        funs[f.id.index] = f
+    }
+    let entry ?typ.FunId = match program.entry {
+        case typ.FunId id: m.new_id(id)
+        case None: None()
+    }
+    let old = program.arena_funs
+    let arena_funs = cor.ArenaFuns(
+        m.new_id(old.create), m.new_id(old.sub), m.new_id(old.alloc), m.new_id(old.realloc), m.new_id(old.destroy),
+    )
+    @a.new(cor.Program(program.types, statics.to_slice(@a), funs, entry, m.new_id(program.panic_), arena_funs))
+}
+
+--- A function and what its type parameters stand for. The list is empty for a function without type parameters. ---
+struct InstanceKey {
+    fun_ typ.FunId
+    args []&typ.Type
+}
+
+pub fun InstanceKey.eq(k InstanceKey, other InstanceKey) Bool {
+    k.fun_.eq(other.fun_) and typ.are_equal(k.args, other.args)
+}
+
+pub fun InstanceKey.hash(k InstanceKey) U64 {
+    typ.hash_types(k.fun_.index.hash(), k.args)
+}
+
+--- Return the name of the function with the type arguments in it. ---
+fun InstanceKey.name(k InstanceKey, fun_ &cor.Fun, program &cor.Program, @a Arena) typ.DeclName {
+    let args = arg_names(fun_.params, k.args, &program.types, @a)
+    fun_.name.with_args(args)
+}
+
+--- Return the names of the type arguments.
+
+    The associated types are left out, because they follow from the others. ---
+fun arg_names(params []&typ.TypeParam, args []&typ.Type, types &typ.Types, @a Arena) []typ.TypeName {
+    let @local = Arena()
+    let names = List<typ.TypeName>.new(4, @local)
+    for arg, i in args {
+        if params[i].base.is_none() {
+            names.push(types.name(arg))
+        }
+    }
+    names.to_slice(@a)
+}
+
+--- A static and what its type parameters stand for. The list is empty for a static without type parameters. ---
+struct StaticKey {
+    static_ typ.StaticId
+    args []&typ.Type
+}
+
+pub fun StaticKey.eq(k StaticKey, other StaticKey) Bool {
+    k.static_.index == other.static_.index and typ.are_equal(k.args, other.args)
+}
+
+pub fun StaticKey.hash(k StaticKey) U64 {
+    typ.hash_types(k.static_.index.hash(), k.args)
+}
+
+--- A function of the new program. ---
+struct Instance {
+    key InstanceKey
+    fun_ &cor.Fun
+    --- One for each type parameter. No type in it has a type parameter. ---
+    args []typ.TypeArg
+    --- One for each requirement of the function. ---
+    funs []Bound
+    --- One for each type argument that cannot be copied. ---
+    blames []ParamBlame
+    --- The generic function that asked first. ---
+    asked_by ?&Instance
+    --- The place that asked first. ---
+    asked_at src.Origin
+    --- The id in the new program. ---
+    id typ.FunId
+}
+
+--- A type parameter whose type argument cannot be copied. ---
+struct ParamBlame {
+    param &typ.Type
+    blame &typ.Blame
+}
+
+--- Return the type argument that keeps a value from being copied. `written` is its type in the generic function.
+
+    It is `None` if the type arguments do not matter. Then the value can be copied, or the function itself is wrong. ---
+fun Instance.blame(i &Instance, written &typ.Type, types typ.Types) ?&typ.Blame {
+    for b in i.blames {
+        if types.has_part(written, b.param) {
+            return if types.is_copyable(written) { b.blame } else { None() }
+        }
+    }
+    None()
+}
+
+--- What satisfies a requirement of an instance.
+
+    Nobody asks for this function before a body calls it. Two functions can need each other for their
+    requirements, and to ask for them earlier would never end. ---
+struct Bound {
+    callee cor.Callee
+    --- The instance that says what the type parameters in `callee` stand for, or `None` if there are none. ---
+    around ?&Instance
+    --- The place of the call that brought the function along. ---
+    given_at src.Span
+}
+
+--- The new program as far as it is written. ---
+struct Mono {
+    --- The program with type parameters. ---
+    program &cor.Program
+    types typ.Types
+    --- The functions of that program, and behind them the ones that stand for a function of a shape. ---
+    funs &mut List<&cor.Fun>
+    instances &mut Map<InstanceKey, &Instance>
+    --- The ids of the functions in `funs` that have an instance. ---
+    used &mut Set<Int>
+    --- The instances that are not written yet. The last one is next.
+
+        So the limit is found if a function asks for two bigger ones. If the first one was next, all instances of
+        one size would come before the next size, and there are 2^64 of the last size.
+
+        The ones that one function asks for are written in the order in which it asks. ---
+    waiting &mut List<&Instance>
+    --- The functions that are written, in the order in which that happened. ---
+    done &mut List<&cor.Fun>
+    --- The statics of the new program. ---
+    statics &mut List<&cor.Static>
+    static_ids &mut Map<StaticKey, typ.StaticId>
+    --- The function that is written now, if it is generic. ---
+    current ?&Instance
+    --- What the type parameters of this function stand for. ---
+    args []typ.TypeArg
+    --- The types of this function so far with the arguments in them, by the id of the type without them. ---
+    replaced &mut Map<Int, &typ.Type>
+    --- The ids of the types that a repeated variant was looked for in. ---
+    seen_types &mut Set<Int>
+    --- One thing that is wrong with this function as soon as it has its arguments. ---
+    fault ?Fault
+    next_expr Int
+    @scratch Arena
+    @a Arena
+}
+
+--- What can be wrong with an instance of a function that is right in itself. ---
+union Fault =
+    --- A type that a union lists twice, like the `Int` of `Pair<Int>` for `union Pair<T> = T | Int`. ---
+    | typ.RepeatedVariant
+    --- A `{1}` in assembly over a `[n]U64`, if `n` is 1. ---
+    | typ.MissingAsmValue
+
+--- Make the instance for a key that has none yet. ---
+fun Mono.add(
+    m &mut Mono, key InstanceKey, funs []Bound, blames []ParamBlame, asked_by ?&Instance, asked_at src.Origin,
+) &Instance {
+    let f = m.funs.get(key.fun_.index)
+    let @local = Arena()
+    let args = List<typ.TypeArg>.new(4, @local)
+    for param, i in f.params {
+        args.push(typ.TypeArg(param, key.args[i]))
+    }
+    let id = typ.FunId(m.instances.len)
+    let instance = m.@a.new(Instance(key, f, args.to_slice(m.@a), funs, blames, asked_by, asked_at, id))
+    m.instances.set(key, instance)
+    _ = m.used.add(f.id.index)
+    m.waiting.push(instance)
+    instance
+}
+
+--- Return the instance that a callee stands for if the type parameters in it are the ones of `around`.
+
+    The first one that asks for an instance makes it. `asked_at` is the place that needs the function, and `given_at`
+    is the place where the program named it. Only a function behind a shape has two places. ---
+fun Mono.find(
+    m &mut Mono, callee cor.Callee, around ?&Instance, asked_at src.Origin, given_at src.Span,
+) &Instance {
+    match callee {
+        case typ.FunId id:
+            let key = InstanceKey(id, [])
+            match m.instances.get(key) {
+                case &Instance instance: instance
+                -- Only a function that stands for one of a shape has no instance from the start.
+                case None: m.add(key, [], [], m.current, asked_at)
+            }
+        case cor.FunUse use_:
+            let known []typ.TypeArg = match around {
+                case &Instance i: i.args
+                case None: []
+            }
+            let args = use_.args.copy(m.@a)
+            for type_, i in use_.args {
+                args[i] = try m.types.replace(type_, known) else {
+                    panic("a type argument of an instance is missing")
+                }
+                m.look_into(args[i])
+            }
+            let key = InstanceKey(use_.fun_, args)
+            match m.instances.get(key) {
+                case &Instance instance: return instance
+                case None: {}
+            }
+            let @local = Arena()
+            let funs = List<Bound>.new(4, @local)
+            for f in use_.funs {
+                funs.push(Bound(f, around, given_at))
+            }
+            let blames = List<ParamBlame>.new(4, @local)
+            let f = m.funs.get(use_.fun_.index)
+            for arg, i in args {
+                -- Nobody works out the fields of the types behind a repeated variant, and that error comes first.
+                if arg.is_number() or m.fault.is_some() or m.types.is_copyable(arg) {
+                    continue
+                }
+                let param = m.types.param(f.params[i])
+                let written = use_.args[i]
+                let handed ?&typ.Blame = match around {
+                    case &Instance outer: outer.blame(written, m.types)
+                    case None: None()
+                }
+                -- A function in the body of another one is a part of that one, and has its type parameters.
+                let is_part = f.name.inside.is_some() and written.id == param.id
+                let blame = match handed {
+                    case &typ.Blame b if is_part or b.handed_on.is_some(): b
+                    case &typ.Blame b: m.@a.new(typ.Blame(b.call, b.fun_, b.param, b.type_, given_at))
+                    case None: m.@a.new(typ.Blame(given_at, key.name(f, m.program, m.@a), f.params[i].name, arg, None()))
+                }
+                blames.push(ParamBlame(param, blame))
+            }
+            m.add(key, funs.to_slice(m.@a), blames.to_slice(m.@a), m.current, asked_at)
+        case cor.Requirement r:
+            let instance = try around else { panic("only a generic function has requirements") }
+            for required, i in instance.fun_.requirements {
+                if required.param.id.eq(r.param.id) and required.name == r.name {
+                    let bound = instance.funs[i]
+                    return m.find(bound.callee, bound.around, asked_at, bound.given_at)
+                }
+            }
+            panic("the function does not have this requirement")
+    }
+}
+
+--- Return the id that a function without type parameters has in the new program. ---
+fun Mono.new_id(m &Mono, id typ.FunId) typ.FunId {
+    let instance = try m.instances.get(InstanceKey(id, [])) else { panic("a generic function has no arguments") }
+    instance.id
+}
+
+--- Write the waiting instances and the ones that they ask for. ---
+fun Mono.write_waiting(m &mut Mono, report &mut dia.Report) !void {
+    for {
+        let instance = try m.waiting.pop() else { return void }
+        let first = m.waiting.len
+        for arg in instance.args {
+            let type_ = try arg.type_ else { panic("a type argument of an instance is missing") }
+            if type_.nesting > typ.max_nesting {
+                return report.reject(instance.asked_at.span, TooDeep(m.program, instance))
+            }
+        }
+        let f = instance.fun_
+        m.current = if f.params.len > 0 { instance } else { None() }
+        m.args = instance.args
+        m.replaced = Map<Int, &typ.Type>.new(16, m.@scratch)
+        m.next_expr = 0
+        let locals = f.locals.copy(m.@a)
+        for l, i in f.locals {
+            locals[i] = cor.Local(l.id, l.origin, l.name, m.type_(l.type_), l.is_mut)
+        }
+        let body cor.FunBody = match f.body {
+            case cor.Code c: cor.Code(m.copy(c.body))
+            case cor.Runtime r: r
+            case cor.Extern e: e
+        }
+        let name = instance.key.name(f, m.program, m.@a)
+        let result = m.type_(f.result)
+        match m.fault {
+            case Fault fault: return report.reject(instance.asked_at.span, FaultInInstance(m.program, fault, instance))
+            case None: {}
+        }
+        m.done.push(m.@a.new(cor.Fun(
+            instance.id, f.origin, name, locals, f.param_count, result, f.marks, f.takes_captures, body, f.export_,
+            [], [],
+        )))
+        -- The last one is next, so the ones that this function asked for turn around.
+        let end = m.waiting.len - 1
+        for i in 0..(m.waiting.len - first) / 2 {
+            m.waiting.swap(first + i, end - i)
+        }
+    }
+}
+
+--- Return the static that `id` stands for in the function that is written now.
+
+    The first instance that asks for a static makes it. A function literal and a function in a block have the type
+    parameters of the function around them, so they find the same one. ---
+fun Mono.static_(m &mut Mono, id typ.StaticId) typ.StaticId {
+    let s = m.program.statics[id.index]
+    let args = m.@a.slice(s.params.len, m.types.void())
+    for param, i in s.params {
+        args[i] = m.type_(m.types.param(param))
+    }
+    let key = StaticKey(id, args)
+    match m.static_ids.get(key) {
+        case typ.StaticId known: return known
+        case None: {}
+    }
+    let next_expr = m.next_expr
+    m.next_expr = 0
+    let value = m.copy(s.value)
+    m.next_expr = next_expr
+    -- The statics that the value refers to have their ids by now, so they stand in front of this one.
+    let new = typ.StaticId(m.statics.len)
+    let shown = arg_names(s.params, args, &m.program.types, m.@a)
+    let name = s.name.with_args(shown)
+    m.statics.push(m.@a.new(cor.Static(new, s.origin, name, m.type_(s.type_), value, [])))
+    m.static_ids.set(key, new)
+    new
+}
+
+--- Return the type in the function that is written now. ---
+fun Mono.type_(m &mut Mono, type_ &typ.Type) &typ.Type {
+    let new = if m.args.len == 0 {
+        type_
+    } else {
+        try m.types.replace_known(type_, m.args, m.replaced) else {
+            panic("a type argument of an instance is missing")
+        }
+    }
+    m.look_into(new)
+    new
+}
+
+--- Look for a union that lists a type twice.
+
+    Every type of the new program comes here, so the later stages can read its fields and variants. ---
+fun Mono.look_into(m &mut Mono, type_ &typ.Type) void {
+    if m.fault.is_none() {
+        m.fault = Fault(try m.types.repeated_variant(type_, m.seen_types) else { return void })
+    }
+}
+
+--- Return a copy of an expression without type parameters.
+
+    The locals and the loops keep their ids. ---
+pub fun Mono.copy(m &mut Mono, e &cor.Expr) &cor.Expr {
+    let kind cor.ExprKind = match e.kind {
+        case cor.Call c:
+            let args = c.args.copy(m.@a)
+            for arg, i in c.args {
+                args[i] = m.copy(arg)
+            }
+            let callee = m.find(c.fun_, m.current, e.origin, e.origin.span)
+            match c.fun_ {
+                case cor.Requirement:
+                    for arg, i in args {
+                        let type_ = m.types.replace(callee.fun_.locals[i].type_, callee.args)
+                        let param = try type_ else { panic("a type argument of an instance is missing") }
+                        if not param.takes(arg.type_) {
+                            args[i] = m.behind(arg)
+                        }
+                    }
+                -- The checker fitted the arguments to the parameters of this function.
+                case typ.FunId or cor.FunUse: {}
+            }
+            cor.Call(callee.id, args)
+        case cor.FunValue f:
+            let callee = m.find(f.fun_, m.current, e.origin, e.origin.span)
+            cor.FunValue(callee.id, m.copy(f.captures))
+        case cor.StaticRef r: cor.StaticRef(m.static_(r.static_))
+        case cor.SizeOf s: cor.SizeOf(m.type_(s.type_))
+        case cor.AlignOf a: cor.AlignOf(m.type_(a.type_))
+        case cor.ParamValue x:
+            let arg = m.type_(m.types.param(x.param))
+            let number = try arg.kind is typ.ValueType else { panic("a number stands for a value parameter") }
+            number.value
+        case cor.Asm a:
+            let values = m.copy(a.values)
+            let array = try values.type_.kind is typ.ArrayType else { panic("the values of assembly are an array") }
+            for part in a.code {
+                let value = try part is cor.AsmValue else { continue }
+                if m.fault.is_none() and value.index >= array.count() {
+                    m.fault = Fault(typ.MissingAsmValue(value.index.to_u64_wrapping(), array.count()))
+                }
+            }
+            cor.Asm(a.code, values, a.scratch)
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.FunName or cor.LocalRef or cor.FieldRef or cor.Index or cor.Len or cor.Deref or cor.Borrow or
+            cor.Struct or cor.Array or cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or
+            cor.Cast or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.NullPtr or cor.Wrap or
+            cor.Negate or cor.Binary or cor.CallValue or cor.Block or cor.Steps or cor.Let or cor.Assign or
+            cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or
+            cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena:
+            e.kind.copy(m, m.@a)
+    }
+    let id = m.next_expr
+    m.next_expr += 1
+    let blame ?&typ.Blame = match m.current {
+        case &Instance i: i.blame(e.type_, m.types)
+        case None: None()
+    }
+    m.@a.new(cor.Expr(id, e.origin, m.type_(e.type_), kind, blame))
+}
+
+--- Return the reference that an argument refers to.
+
+    The type argument can be a reference. A `&T` of the shape then is a `&&Foo` for a `&Foo`, but the function of
+    `Foo` has a `&Foo` there. ---
+fun Mono.behind(m &mut Mono, arg &cor.Expr) &cor.Expr {
+    let ref = try arg.type_.kind is typ.RefType else { panic("only an argument that is a reference does not fit") }
+    let made = src.Made("the reference behind this one", "the type argument is a reference")
+    let kind = cor.ExprKind(cor.Deref(arg))
+    let type_ = if kind.is_behind_shared() { m.types.weaker(ref.elem) } else { ref.elem }
+    let id = m.next_expr
+    m.next_expr += 1
+    m.@a.new(cor.Expr(id, src.Origin(arg.origin.span, made), type_, kind, None()))
+}
+
+--- The error for a generic function that asks for a bigger one without end. ---
+struct TooDeep {
+    program &cor.Program
+    --- The first instance that is too much. ---
+    last &Instance
+}
+
+pub fun TooDeep.fmt(t TooDeep, sw &mut StrWriter) void {
+    let @local = Arena()
+    let path = t.last.fun_.name.path(@local)
+    sw.write(f"generic instantiation of {path} nests deeper than {typ.max_nesting} levels; likely unbounded recursion")
+    write_asking(t.program, t.last.asked_by, sw)
+}
+
+--- The error for what is wrong with an instance. ---
+struct FaultInInstance {
+    program &cor.Program
+    fault Fault
+    instance &Instance
+}
+
+pub fun FaultInInstance.fmt(f FaultInInstance, sw &mut StrWriter) void {
+    match f.fault {
+        case typ.RepeatedVariant repeated: sw.write(repeated)
+        case typ.MissingAsmValue missing: sw.write(missing)
+    }
+    write_asking(f.program, f.instance, sw)
+}
+
+--- Write the name of an instance and the ones that asked for it, with the first one on top.
+
+    A name can be twice as long as the one in front of it, so only the first six are written. ---
+fun write_asking(program &cor.Program, last ?&Instance, sw &mut StrWriter) void {
+    let @local = Arena()
+    let asking = List<&Instance>.new(64, @local)
+    mut next = last
+    for {
+        let instance = try next else { break }
+        asking.push(instance)
+        next = instance.asked_by
+    }
+    let shown = cmp.min(asking.len, 6)
+    for i in 0..shown {
+        let instance = asking.get(asking.len - 1 - i)
+        let name = instance.key.name(instance.fun_, program, @local)
+        sw.write(f"\n  instantiated in {name.text(@local)}")
+    }
+    if asking.len > shown {
+        sw.write(f"\n  ... {asking.len - shown} more")
+    }
+}

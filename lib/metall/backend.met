@@ -1,0 +1,475 @@
+--- Turn LLVM IR into an object file, and an object file into a program.
+
+    This is the only file that links LLVM and LLD. The C functions are the ones of
+    `metallc/internal/backend/bridge.h`. ---
+use std.ffi
+use std.ffi.Ptr
+use std.ffi.PtrMut
+use std.fs
+use std.fs.Path
+use std.json
+use std.list.List
+use fal = metall.failure
+use metall.host
+use tgt = metall.target
+
+extern fun metall_llvm_major() U32
+extern fun metall_data_layout(triple Ptr<U8>, out PtrMut<Ptr<U8>>, err PtrMut<Ptr<U8>>) I32
+extern fun metall_cpu_valid(triple Ptr<U8>, cpu Ptr<U8>) I32
+extern fun metall_emit_object(ir Ptr<U8>, ir_len Int, triple Ptr<U8>, cpu Ptr<U8>, codegen_level I32, passes Ptr<U8>, sanitize_address I32, out_path Ptr<U8>, err PtrMut<Ptr<U8>>) I32
+extern fun metall_lld_macho(argc I32, argv Ptr<Ptr<U8>>, can_run_again PtrMut<I32>) I32
+extern fun metall_lld_wasm(argc I32, argv Ptr<Ptr<U8>>, can_run_again PtrMut<I32>) I32
+extern fun metall_lld_elf(argc I32, argv Ptr<Ptr<U8>>, can_run_again PtrMut<I32>) I32
+extern fun free(p Ptr<U8>) void
+
+--- What `metall_emit_object` returns if only the last step failed, which writes the file. ---
+let emit_status_write_failed = I32(5)
+
+--- What the backend writes. ---
+pub struct Output {
+    pub object Str
+    --- The program, or None if only the object file is wanted. ---
+    pub program ?Str
+    --- The pass pipeline of LLVM. Without it the opt level decides. ---
+    pub passes ?Str
+    pub link_flags []Str
+    --- Whether the program stops with a report at a wrong access to memory. ---
+    pub checks_addresses Bool
+}
+
+--- Write the object file of a program, and the program itself if `output` names one.
+
+    `exports` are the C symbols that the program exports. ---
+pub fun backend(
+    ir Str, exports []Str, target &tgt.Target, opt tgt.OptLevel, output Output, failure &mut fal.Failure,
+) !void {
+    let passes = output.passes.or_default(default_passes(opt))
+    try emit_object(ir, target, opt, passes, output.checks_addresses, output.object, failure)
+    let path = try output.program else { return void }
+    link(output.object, target, exports, output.link_flags, output.checks_addresses, path, failure)
+}
+
+--- Return how LLVM lays out the data of a target. ---
+fun data_layout(triple Str, failure &mut fal.Failure, @a Arena) !Str {
+    let @local = Arena()
+    let c_triple = ffi.cstr(triple.as_bytes(), @local)
+    mut out = Ptr<U8>.null()
+    mut err = Ptr<U8>.null()
+    let status = unsafe metall_data_layout(c_triple, ffi.ref_ptr_mut(&mut out), ffi.ref_ptr_mut(&mut err))
+    if status != 0 {
+        return failure.fail(take_cstr(err, @local))
+    }
+    take_cstr(out, @a)
+}
+
+--- Return whether LLVM knows the CPU. "native" is not a name of a CPU. ---
+fun is_cpu_valid(triple Str, cpu Str) Bool {
+    let @local = Arena()
+    let c_triple = ffi.cstr(triple.as_bytes(), @local)
+    let c_cpu = ffi.cstr(cpu.as_bytes(), @local)
+    let status = unsafe metall_cpu_valid(c_triple, c_cpu)
+    status == 1
+}
+
+pub enum Platform U8 =
+    --- The system that the compiler runs on. ---
+    | native = 1
+    | wasm32 = 2
+    | wasm64 = 3
+
+--- What the user says about the target. An empty string means the default. ---
+pub struct TargetRequest {
+    pub platform Platform
+    --- The architecture of a native program, `x86_64` or `aarch64`. ---
+    pub arch Str
+    --- The oldest CPU, or `native` for the one of this machine. ---
+    pub cpu Str
+    --- The oldest macOS. ---
+    pub macos_version Str
+}
+
+--- Turn what the user asks for into a target. ---
+pub fun make_target(request TargetRequest, failure &mut fal.Failure, @a Arena) !&tgt.Target {
+    let is_wasm = request.platform != Platform.native
+    if is_wasm and not request.arch.is_empty() {
+        return failure.fail("-arch is only for the native target")
+    }
+    if is_wasm and request.cpu == "native" {
+        return failure.fail("-cpu native cannot be used for a wasm target")
+    }
+    if not request.macos_version.is_empty() and (is_wasm or host.current_os() != tgt.OS.darwin) {
+        return failure.fail("-macos-version is only for a program for macOS")
+    }
+    let os = if is_wasm { tgt.OS.wasm } else { host.current_os() }
+    let arch = match request.platform {
+        case Platform.wasm32: tgt.Arch.wasm32
+        case Platform.wasm64: tgt.Arch.wasm64
+        case Platform.native:
+            when request.arch {
+                case "": host.current_arch()
+                case "x86_64": tgt.Arch.x86_64
+                case "aarch64": tgt.Arch.aarch64
+                else: return failure.fail(f"unknown -arch {request.arch}: use x86_64 or aarch64")
+            }
+    }
+    if request.cpu == "native" and arch != host.current_arch() {
+        return failure.fail(f"-cpu native cannot be used with -arch {arch.debug_name}: this machine is {host.current_arch().debug_name}")
+    }
+    let triple = try tgt.build_triple(os, arch, request.macos_version, @a) else {
+        return failure.fail(f"-macos-version {request.macos_version} is not a version")
+    }
+    let layout = try data_layout(triple, failure, @a)
+    if not request.cpu.is_empty() and request.cpu != "native" and not is_cpu_valid(triple, request.cpu) {
+        return failure.fail(f"unknown -cpu {request.cpu} for {triple}")
+    }
+    let cpu = if request.cpu.is_empty() { tgt.default_cpu(os, arch) } else { request.cpu }
+    @a.new(tgt.Target(os, arch, triple, cpu, layout))
+}
+
+--- Return the LLVM passes of an opt level.
+
+    `none` runs the few passes that make the code much smaller in little time.
+    The others run O3 twice, because the second run inlines and vectorizes
+    further. That makes tight loops about 25% faster. ---
+fun default_passes(opt tgt.OptLevel) Str {
+    match opt {
+        -- A dead instruction may stay behind, which the check for a fixpoint takes for an error.
+        case tgt.OptLevel.none: "globaldce,function(mem2reg,sroa,early-cse,instcombine<no-verify-fixpoint>,simplifycfg)"
+        case tgt.OptLevel.safe: "default<O3>,default<O3>"
+        case tgt.OptLevel.fast: "default<O3>,default<O3>"
+    }
+}
+
+--- Compile LLVM IR and write the object file to `out`.
+
+    `passes` is a pass pipeline of LLVM. The empty string runs no passes. The pass
+    of the address sanitizer runs after them. ---
+fun emit_object(
+    ir Str, target &tgt.Target, opt tgt.OptLevel, passes Str, checks_addresses Bool, out Str, failure &mut fal.Failure,
+) !void {
+    let @local = Arena()
+    let bytes = ir.as_bytes()
+    let triple = ffi.cstr(target.triple.as_bytes(), @local)
+    let cpu = ffi.cstr(target.cpu.as_bytes(), @local)
+    let all_passes = when {
+        case not checks_addresses: passes
+        case passes.is_empty(): "asan"
+        else: f"{passes},asan".build(@local)
+    }
+    let c_passes = ffi.cstr(all_passes.as_bytes(), @local)
+    let sanitize_address = if checks_addresses { I32(1) } else { I32(0) }
+    let c_out = ffi.cstr(out.as_bytes(), @local)
+    -- These are the values of `LLVMCodeGenOptLevel` for -O0 and -O3.
+    let codegen_level I32 = match opt {
+        case tgt.OptLevel.none: 0
+        case tgt.OptLevel.safe: 3
+        case tgt.OptLevel.fast: 3
+    }
+    mut err = Ptr<U8>.null()
+    let status = unsafe metall_emit_object(ffi.slice_ptr(bytes), bytes.len, triple, cpu, codegen_level, c_passes, sanitize_address, c_out, ffi.ref_ptr_mut(&mut err))
+    if status != 0 {
+        let message = take_cstr(err, @local)
+        if status == emit_status_write_failed {
+            return failure.fail(f"cannot write {out}: {message}")
+        }
+        return failure.fail(f"LLVM failed: {message}")
+    }
+}
+
+--- Link an object file into a program.
+
+    `exports` are the symbols that a wasm module exports besides its own ones.
+    `flags` go to the linker as they are. With `checks_addresses` the program gets
+    the runtime of the address sanitizer, which wasm does not have. ---
+fun link(
+    object Str, target &tgt.Target, exports []Str, flags []Str, checks_addresses Bool, out Str,
+    failure &mut fal.Failure,
+) !void {
+    if target.os != tgt.OS.wasm and target.os != host.current_os() {
+        return failure.not_supported(f"linking a program for {target.os.debug_name} on {host.current_os().debug_name}")
+    }
+    -- LLD ends the whole process if it cannot open the output.
+    try host.check_output(out) else e {
+        let @local = Arena()
+        return failure.fail(f"cannot write {out}: {host.error_text(e, @local)}")
+    }
+    match target.os {
+        case tgt.OS.wasm: link_wasm(object, target, exports, flags, out, failure)
+        case tgt.OS.darwin: link_macho(object, target, flags, checks_addresses, out, failure)
+        case tgt.OS.linux: link_elf(object, target, flags, checks_addresses, out, failure)
+    }
+}
+
+fun link_macho(
+    object Str, target &tgt.Target, flags []Str, checks_addresses Bool, out Str, failure &mut fal.Failure,
+) !void {
+    let @local = Arena()
+    let sdk = try find_macos_sdk(failure, @local)
+    let resource_dir = try find_resource_dir(failure, @local)
+    let runtime_dir = f"{resource_dir}/lib/darwin".build(@local)
+    let compiler_rt = f"{runtime_dir}/libclang_rt.osx.a".build(@local)
+    let arch = match target.arch {
+        case tgt.Arch.aarch64: "arm64"
+        case tgt.Arch.x86_64: "x86_64"
+        case tgt.Arch.wasm32 or tgt.Arch.wasm64: panic("wasm is not linked as Mach-O")
+    }
+    let args = List<Str>.new(32, @local)
+    args.push_all([
+        "ld64.lld",
+        "-arch", arch,
+        "-platform_version", "macos", macos_version(target.triple), sdk.version,
+        "-syslibroot", sdk.path,
+        "-lSystem",
+        "-o", out, object,
+    ][..])
+    if checks_addresses {
+        let asan = f"{runtime_dir}/libclang_rt.asan_osx_dynamic.dylib".build(@local)
+        args.push_all([asan, "-rpath", runtime_dir][..])
+    }
+    args.push_all(flags)
+    -- It comes last, so that it also provides what the libraries in `flags` need.
+    args.push(compiler_rt)
+    let argv = to_argv(args, @local)
+    mut can_run_again = I32(0)
+    let status = unsafe metall_lld_macho(argv.len.to_i32_wrapping(), ffi.slice_ptr(argv), ffi.ref_ptr_mut(&mut can_run_again))
+    if status != 0 {
+        return failure.fail("the linker failed, its messages are above")
+    }
+}
+
+--- Return the macOS version of a triple.
+
+    The triple "arm64-apple-macosx11.0.0" has the version "11.0". The linker
+    warns if the object file has another version than the program. ---
+fun macos_version(triple Str) Str {
+    let start = try triple.lfind("macosx") else { panic("the triple has no macOS version") }
+    let version = triple.as_bytes()[start.end..]
+    mut end = 0
+    mut dots = 0
+    for end < version.len {
+        if version[end] == '.' {
+            dots += 1
+        }
+        if dots == 2 {
+            break
+        }
+        end += 1
+    }
+    unsafe version[..end].as_str()
+}
+
+struct MacOSSDK {
+    path Str
+    version Str
+}
+
+fun find_macos_sdk(failure &mut fal.Failure, @a Arena) !MacOSSDK {
+    let @local = Arena()
+    let xcrun = try host.run_output(["xcrun", "--show-sdk-path"][..], @a) else e {
+        return failure.fail(f"cannot run xcrun: {host.error_text(e, @local)}")
+    }
+    if xcrun.code != 0 {
+        return failure.fail("cannot find the macOS SDK with xcrun")
+    }
+    let path = xcrun.text.rtrim()
+    let settings_path = f"{path}/SDKSettings.json".build(@local)
+    let text = try fs.read_file(Path.from_str(settings_path), @local) else e {
+        return failure.fail(f"cannot read {settings_path}: {host.error_text(e, @local)}")
+    }
+    let settings = try json.decode(text, @local) else e {
+        return failure.fail(f"{settings_path} is not valid JSON: {host.error_text(e, @local)}")
+    }
+    let version = try settings.get("Version").as_str() else {
+        return failure.fail(f"{settings_path} has no version")
+    }
+    MacOSSDK(path, version.copy(@a))
+}
+
+--- Return the resource directory of clang, which holds the compiler-rt builtins.
+
+    `$METALL_RESOURCE_DIR` names it. Without that, it is next to the compiler in
+    a release, and in the build of LLVM during development. ---
+fun find_resource_dir(failure &mut fal.Failure, @a Arena) !Str {
+    match host.env("METALL_RESOURCE_DIR", @a) {
+        case Str dir if not dir.is_empty(): return dir
+        else: {}
+    }
+    let @local = Arena()
+    let major = unsafe metall_llvm_major()
+    let executable = try host.executable(@local) else e {
+        return failure.fail(f"cannot find the compiler: {host.error_text(e, @local)}")
+    }
+    let executable_dir = dir_of(executable)
+    let release_dir = f"{executable_dir}/lib/clang/{major}".build(@a)
+    if host.is_dir(release_dir) {
+        return release_dir
+    }
+    -- The build of LLVM names the architectures like Go does.
+    let host_arch = match host.current_arch() {
+        case tgt.Arch.aarch64: "arm64"
+        case tgt.Arch.x86_64: "amd64"
+        case tgt.Arch.wasm32 or tgt.Arch.wasm64: panic("the compiler does not run on wasm")
+    }
+    let host_os = host.current_os().debug_name
+    mut dir = try host.cwd(@local) else e {
+        return failure.fail(f"cannot find the working directory: {host.error_text(e, @local)}")
+    }
+    for {
+        let build_dir = f"{dir}/.build/llvm-static/{host_os}-{host_arch}/lib/clang/{major}".build(@a)
+        if host.is_dir(build_dir) {
+            return build_dir
+        }
+        if dir == "/" {
+            break
+        }
+        dir = dir_of(dir)
+    }
+    failure.fail("cannot find the compiler-rt of clang, set METALL_RESOURCE_DIR")
+}
+
+fun dir_of(path Str) Str {
+    let dir = Path.from_str(path).dir()
+    unsafe dir.as_bytes().as_str()
+}
+
+--- Link with the flags that `clang -nostdlib` uses for wasm. ---
+fun link_wasm(object Str, target &tgt.Target, exports []Str, flags []Str, out Str, failure &mut fal.Failure) !void {
+    let @local = Arena()
+    let args = List<Str>.new(32, @local)
+    args.push_all([
+        "wasm-ld",
+        "--no-entry",
+        "--export=main",
+        "--export=memory",
+        -- The host reads the upper half of a 128 bit result there.
+        "--export=__metall_ret128_addr",
+        "--allow-undefined",
+        -- The 64 KiB that the linker reserves by default are too little for a modest recursion.
+        "-z", "stack-size=1048576",
+    ][..])
+    if target.arch == tgt.Arch.wasm64 {
+        args.push("-mwasm64")
+    }
+    for name in exports {
+        args.push(f"--export={name}".build(@local))
+    }
+    args.push_all(flags)
+    args.push_all(["-o", out, object][..])
+    let argv = to_argv(args, @local)
+    mut can_run_again = I32(0)
+    let status = unsafe metall_lld_wasm(argv.len.to_i32_wrapping(), ffi.slice_ptr(argv), ffi.ref_ptr_mut(&mut can_run_again))
+    if status != 0 {
+        return failure.fail("the linker failed, its messages are above")
+    }
+}
+
+--- Link with the flags that clang uses for a program on Linux.
+
+    The start files, libc and libgcc are the ones of the C compiler of this
+    machine. ---
+fun link_elf(
+    object Str, target &tgt.Target, flags []Str, checks_addresses Bool, out Str, failure &mut fal.Failure,
+) !void {
+    if target.arch != host.current_arch() {
+        return failure.not_supported("linking a Linux program for another CPU architecture than the one of this machine")
+    }
+    let @local = Arena()
+    let scrt1 = try find_crt_file("Scrt1.o", failure, @local)
+    let crti = try find_crt_file("crti.o", failure, @local)
+    let crtn = try find_crt_file("crtn.o", failure, @local)
+    let crtbegin = try find_crt_file("crtbeginS.o", failure, @local)
+    let crtend = try find_crt_file("crtendS.o", failure, @local)
+    let dynamic_linker = match target.arch {
+        case tgt.Arch.aarch64: "/lib/ld-linux-aarch64.so.1"
+        case tgt.Arch.x86_64: "/lib64/ld-linux-x86-64.so.2"
+        case tgt.Arch.wasm32 or tgt.Arch.wasm64: panic("wasm is not linked as ELF")
+    }
+    let emulation = match target.arch {
+        case tgt.Arch.aarch64: "aarch64linux"
+        case tgt.Arch.x86_64: "elf_x86_64"
+        case tgt.Arch.wasm32 or tgt.Arch.wasm64: panic("wasm is not linked as ELF")
+    }
+    let args = List<Str>.new(64, @local)
+    args.push_all([
+        "ld.lld", "-m", emulation, "--eh-frame-hdr", "-pie",
+        "-dynamic-linker", dynamic_linker,
+        "-o", out,
+        scrt1, crti, crtbegin,
+        -- libgcc is beside `crtbeginS.o`, and libc is beside `crti.o`.
+        "-L", dir_of(crtbegin),
+        "-L", dir_of(crti),
+        object,
+    ][..])
+    if checks_addresses {
+        let resource_dir = try find_resource_dir(failure, @local)
+        let runtime_dir = f"{resource_dir}/lib/{target.arch.debug_name}-unknown-linux-gnu".build(@local)
+        let asan = f"{runtime_dir}/libclang_rt.asan.a".build(@local)
+        let asan_static = f"{runtime_dir}/libclang_rt.asan_static.a".build(@local)
+        args.push_all([
+            -- The linker would leave out the functions of the runtime that take the place of `malloc` and others.
+            "--whole-archive", asan, "--no-whole-archive", asan_static,
+            "--export-dynamic",
+            "-lstdc++", "-lpthread", "-lrt", "-ldl", "-lresolv",
+        ][..])
+    }
+    args.push_all(flags)
+    args.push_all(["-lgcc", "--as-needed", "-lgcc_s", "--no-as-needed", "-lc", "-lm", crtend, crtn][..])
+    let argv = to_argv(args, @local)
+    mut can_run_again = I32(0)
+    let status = unsafe metall_lld_elf(argv.len.to_i32_wrapping(), ffi.slice_ptr(argv), ffi.ref_ptr_mut(&mut can_run_again))
+    if status != 0 {
+        return failure.fail("the linker failed, its messages are above")
+    }
+}
+
+--- Return the path of a file that belongs to the C compiler. ---
+fun find_crt_file(name Str, failure &mut fal.Failure, @a Arena) !Str {
+    let @local = Arena()
+    let flag = f"-print-file-name={name}".build(@local)
+    let cc = try host.run_output(["cc", flag][..], @a) else e {
+        return failure.fail(f"cannot run cc: {host.error_text(e, @local)}")
+    }
+    if cc.code != 0 {
+        return failure.fail("linking needs a C compiler, and `cc` does not work: install the package build-essential, gcc or build-base")
+    }
+    let path = cc.text.rtrim()
+    -- `cc` prints the bare name if it does not know the file.
+    if not path.starts_with("/") {
+        return failure.fail(f"`cc` cannot find {name}: install the package build-essential, gcc or build-base")
+    }
+    path
+}
+
+--- Return the command that runs a wasm program under Node.
+
+    `harness` is the path of `wasm_harness.ts` or `wasm_panics.ts`. ---
+pub fun wasm_command(harness Str, program Str, @a Arena) []Str {
+    -- The default writer of the harness ends every chunk with a line break.
+    let script = m#"
+        import fs from "node:fs"
+        import url from "node:url"
+        const harness = await import(url.pathToFileURL(process.argv[1]).href)
+        const write = (fd, text) => (fd === 2 ? process.stderr : process.stdout).write(text)
+        const options = process.env.METALL_WASM_RUN_USE_DEFAULT_WRITE ? {} : {write}
+        const code = await harness.runMetall(fs.readFileSync(process.argv[2]), options)
+        if (code !== 0) {
+            process.exit(code)
+        }
+        "#
+    ["node", "--input-type=module", "-e", script, harness, program][..].copy(@a)
+}
+
+fun to_argv(args &List<Str>, @a Arena) []Ptr<U8> {
+    let argv = @a.slice(args.len, Ptr<U8>.null())
+    for arg, i in args.iter() {
+        argv[i] = ffi.cstr(arg.as_bytes(), @a)
+    }
+    argv
+}
+
+--- Copy a string that C allocated and free it. ---
+fun take_cstr(p Ptr<U8>, @a Arena) Str {
+    let copy = (unsafe ffi.from_cstr(p)).copy(@a)
+    unsafe free(p)
+    unsafe copy.as_str()
+}

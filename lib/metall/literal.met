@@ -1,0 +1,291 @@
+--- Decode what is written in a literal: numbers, runes and strings. ---
+use std.cmp
+use std.list.List
+use dia = metall.diag
+use src = metall.source
+
+--- Return the value of digits like `1_000` or `0xFF`.
+
+    `None` means that no integer type can hold it. ---
+pub fun decode_int(text Str) ?U128 {
+    let @local = Arena()
+    let bytes = text.as_bytes()
+    let base = when {
+        case bytes.starts_with(b"0x"): 16
+        case bytes.starts_with(b"0o"): 8
+        case bytes.starts_with(b"0b"): 2
+        else: 10
+    }
+    let digits = remove_separators(if base == 10 { bytes } else { bytes[2..] }, @local)
+    let magnitude = try U128.from_ascii_str(digits, base) else { return None() }
+    magnitude
+}
+
+--- Return the value of a literal like `-1_000.5e3`, or `None` if it is too large for a `Float`. ---
+pub fun decode_float(text Str) ?Float {
+    let @local = Arena()
+    let digits = remove_separators(text.as_bytes(), @local)
+    let value = try Float.from_ascii_str(digits) else { return None() }
+    value
+}
+
+--- Return the value of a literal like `-1_000.5e3`, or `None` if it is too large for an `F32`. ---
+pub fun decode_f32(text Str) ?F32 {
+    let @local = Arena()
+    let digits = remove_separators(text.as_bytes(), @local)
+    let value = try F32.from_ascii_str(digits) else { return None() }
+    value
+}
+
+--- Return the bytes of a number without the `_` between its digits. ---
+fun remove_separators(text []U8, @a Arena) []U8 {
+    let @local = Arena()
+    let digits = List<U8>.new(32, @local)
+    for b in text {
+        if b != '_' {
+            digits.push(b)
+        }
+    }
+    digits.to_slice(@a)
+}
+
+--- Return the rune that is written between two `'`, as itself or as an escape. ---
+pub fun decode_rune(text Str, span src.Span, report &mut dia.Report) !Rune {
+    let bytes = text.as_bytes()
+    let too_many = "a rune literal cannot hold more than one rune"
+    if bytes[0] != '\\' {
+        let decoded = Rune.decode_utf8(bytes)
+        if decoded.len != bytes.len {
+            return report.reject(span, too_many)
+        }
+        return decoded.rune.or_default('?')
+    }
+    let escape = try decode_escape(bytes, '\'', span, report)
+    if escape.len != bytes.len {
+        return report.reject(span, too_many)
+    }
+    escape.value
+}
+
+struct Escape {
+    value Rune
+    --- The number of bytes that the escape takes in the source. ---
+    len Int
+}
+
+--- Decode the escape at the start of `text`, which is a backslash.
+
+    `quote` is the one that encloses the literal, so `\'` is only an escape in
+    a rune and `\"` only in a string. ---
+fun decode_escape(text []U8, quote U8, span src.Span, report &mut dia.Report) !Escape {
+    -- The last line of a multi-line string can end with a backslash.
+    if text.len == 1 {
+        return report.reject(span, "unexpected end of escape sequence")
+    }
+    let c = text[1]
+    when {
+        case c == 'n': Escape('\n', 2)
+        case c == 't': Escape('\t', 2)
+        case c == '0': Escape('\0', 2)
+        case c == 'r': Escape('\r', 2)
+        case c == '\\': Escape('\\', 2)
+        case c == quote: Escape(Rune.from_u32_lossy(quote.to_u32()), 2)
+        case c == 'x':
+            let value = try decode_hex(text, 2, 4) else { return report.reject(span, "invalid byte escape sequence") }
+            Escape(value, 4)
+        case c == 'u':
+            let end = try find_escape_end(text) else { return report.reject(span, "invalid unicode escape sequence") }
+            let value = try decode_hex(text, 3, end) else { return report.reject(span, "invalid unicode escape sequence") }
+            Escape(value, end + 1)
+        else:
+            let rune = Rune.decode_utf8(text[1..]).rune.or_default('?')
+            report.reject(span, f"unknown escape sequence '\\{rune}'")
+    }
+}
+
+--- Return the position of the `}` that ends an escape like `\u{1F600}`. ---
+fun find_escape_end(text []U8) ?Int {
+    let brace = try text.lfind(b"}")
+    -- No rune needs more than six digits.
+    if text[2] != '{' or brace.start > 9 { None() } else { brace.start }
+}
+
+--- Return the rune whose number is written in hex digits from `start` to `end`. ---
+fun decode_hex(text []U8, start Int, end Int) ?Rune {
+    if end > text.len {
+        return None()
+    }
+    let number = try U32.from_ascii_str(text[start..end], 16) else { return None() }
+    let rune = try Rune.from_u32_checked(number) else { return None() }
+    rune
+}
+
+--- The text of a string without its quotes, its escapes and its indentation. ---
+pub struct DecodedString {
+    pub pieces [][]U8
+    --- True for `b"..."`, which is a `[]U8` and no `Str`. ---
+    pub is_bytes Bool
+}
+
+--- Decode the pieces of a string.
+
+    A format string has a piece in front of each interpolation and one behind
+    the last, which can be empty. Any other string has one piece. `span` is the
+    string with its modifiers, or the part of it up to its text. ---
+pub fun decode_string(pieces [][]U8, span src.Span, report &mut dia.Report, @a Arena) !DecodedString {
+    let @local = Arena()
+    let modifiers = try decode_modifiers(span, report)
+    let lines = if modifiers.is_multiline { try dedent(pieces, span, report, @local) } else { pieces }
+    let decoded = List<[]U8>.new(8, @local)
+    for piece in lines {
+        let bytes = try decode_escapes(piece, modifiers, span, report, @a)
+        decoded.push(bytes)
+    }
+    DecodedString(decoded.to_slice(@a), modifiers.is_bytes)
+}
+
+--- The letters in front of a string.
+
+    The `f` of a format string is left out, because the lexer splits such a
+    string into several tokens. ---
+struct Modifiers {
+    is_bytes Bool
+    is_multiline Bool
+}
+
+--- Read the letters `f`, `b` and `m`, which have to be in this order. ---
+fun decode_modifiers(span src.Span, report &mut dia.Report) !Modifiers {
+    let order = "fbm"
+    mut modifiers = Modifiers(false, false)
+    mut allowed = 0
+    for b in span.text().as_bytes() {
+        if not b.is_alpha() {
+            break
+        }
+        let place = try order.as_bytes().lfind([b][..]) else {
+            let letter = Rune.from_u32_lossy(b.to_u32())
+            return report.reject(span, f#"unknown string modifier "#{letter}""#)
+        }
+        if place.start < allowed {
+            return report.reject(span, "string modifiers must be written in the order f, b, m, each at most once")
+        }
+        allowed = place.end
+        when b {
+            case 'b': modifiers.is_bytes = true
+            case 'm': modifiers.is_multiline = true
+            else: {}
+        }
+    }
+    modifiers
+}
+
+--- Remove the frame and the indentation of a multi-line string.
+
+    The line of the opening quote and the line of the closing quote are not
+    part of the string. The closing quote marks the left edge, and the spaces up
+    to it are removed from every line. ---
+fun dedent(pieces [][]U8, span src.Span, report &mut dia.Report, @a Arena) ![][]U8 {
+    let @local = Arena()
+    let edge_message = "multi-line string: only spaces may appear to the left of the closing quote"
+    let first = pieces[0]
+    let last = pieces[pieces.len - 1]
+    let open = skip_blanks(first, 0)
+    if open == first.len or first[open] != '\n' {
+        return report.reject(span, "multi-line string: the opening quote must be followed by a newline")
+    }
+    let close = try last.rfind(b"\n") else { return report.reject(span, edge_message) }
+    let edge = last.len - close.end
+    if skip_spaces(last[close.end..]) < edge {
+        return report.reject(span, edge_message)
+    }
+    if pieces.len == 1 and close.start == open {
+        return @a.slice.<[]U8>(1, b"")
+    }
+    let out = List<[]U8>.new(pieces.len, @local)
+    for piece, i in pieces {
+        let is_last = i == pieces.len - 1
+        let start = if i == 0 { open + 1 } else { 0 }
+        let end = if is_last { close.start } else { piece.len }
+        mut rest = piece[start..end]
+        mut is_line_start = i == 0
+        let kept = List<U8>.new(piece.len + 1, @local)
+        for {
+            if is_line_start {
+                let spaces = skip_spaces(rest)
+                -- Behind a piece that is not the last one, the line goes on with an interpolation.
+                let is_blank_line = if spaces == rest.len { is_last } else { rest[spaces] == '\n' }
+                if spaces < edge and not is_blank_line {
+                    return report.reject(span, edge_message)
+                }
+                rest = rest[cmp.min(edge, spaces)..]
+            }
+            let newline = try rest.lfind(b"\n") else {
+                kept.push_all(rest)
+                break
+            }
+            kept.push_all(rest[..newline.end])
+            rest = rest[newline.end..]
+            is_line_start = true
+        }
+        out.push(kept.to_slice(@a))
+    }
+    out.to_slice(@a)
+}
+
+--- Replace the escapes in the text of a string.
+
+    A backslash at the end of a line continues it without the whitespace that
+    the next line starts with. In a byte string `\xNN` is that byte, and in any
+    other string it is the rune with that number. ---
+fun decode_escapes(text []U8, modifiers Modifiers, span src.Span, report &mut dia.Report, @a Arena) ![]U8 {
+    -- No escape is shorter than the UTF-8 of its rune.
+    let out = unsafe @a.slice_uninit.<U8>(text.len)
+    mut len = 0
+    mut i = 0
+    for i < text.len {
+        when {
+            case text[i] == '\\':
+                let blank = skip_blanks(text, i + 1)
+                if blank < text.len and text[blank] == '\n' {
+                    i = skip_blanks(text, blank + 1)
+                    continue
+                }
+                if blank > i + 1 {
+                    return report.reject(span, "expected a newline after a line-continuation backslash")
+                }
+                let escape = try decode_escape(text[i..], '"', span, report)
+                if modifiers.is_bytes and text[i + 1] == 'x' {
+                    out[len] = escape.value.to_u32().to_u8_wrapping()
+                    len += 1
+                } else {
+                    len += out[len..].set(escape.value.to_bytes().as_slice())
+                }
+                i += escape.len
+            case text[i] == '\n' and not modifiers.is_multiline:
+                return report.reject(span, "newline in single-line string; use a multi-line string")
+            else:
+                out[len] = text[i]
+                len += 1
+                i += 1
+        }
+    }
+    out[..len]
+}
+
+--- Return the first position from `start` on that is no space and no tab. ---
+fun skip_blanks(text []U8, start Int) Int {
+    mut i = start
+    for i < text.len and text[i].is_blank() {
+        i += 1
+    }
+    i
+}
+
+--- Return how many spaces `text` starts with. ---
+fun skip_spaces(text []U8) Int {
+    mut i = 0
+    for i < text.len and text[i] == ' ' {
+        i += 1
+    }
+    i
+}

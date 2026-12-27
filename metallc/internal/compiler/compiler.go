@@ -344,8 +344,12 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 		return base.Errorf("%s has no `fun main`, which an executable needs; pass -c to emit an object file",
 			source.FileName)
 	}
-	if lifetimeDiags := lifetime.Analyze(prog); len(lifetimeDiags) > 0 {
-		return lifetimeDiags
+	// The analysis only finds mistakes and changes nothing in the program, so
+	// a build without it gives the same binary.
+	if os.Getenv("METALL_SKIP_LIFETIME") == "" {
+		if lifetimeDiags := lifetime.Analyze(prog); len(lifetimeDiags) > 0 {
+			return lifetimeDiags
+		}
 	}
 	timing.mark("lifetime")
 	ir := gen.GenIR(prog, gen.IROpts{

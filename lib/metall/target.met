@@ -1,0 +1,130 @@
+--- What a compile is for: the machine, the opt level and the names that `#if` knows. ---
+use std.list.List
+
+pub enum OptLevel U8 =
+    --- No optimization. ---
+    | none = 1
+    --- Full optimization, and all checks stay. ---
+    | safe = 2
+    --- Full optimization without the checks of integer arithmetic. ---
+    | fast = 3
+
+--- Read an opt level as it is written on the command line. ---
+pub fun OptLevel.from_str(text Str) ?OptLevel {
+    when text {
+        case "none": OptLevel.none
+        case "safe": OptLevel.safe
+        case "fast": OptLevel.fast
+        else: None()
+    }
+}
+
+pub enum OS U8 =
+    | darwin = 1
+    | linux = 2
+    | wasm = 3
+
+--- The architectures. Their names are the ones of LLVM. ---
+pub enum Arch U8 =
+    | aarch64 = 1
+    | x86_64 = 2
+    | wasm32 = 3
+    | wasm64 = 4
+
+pub struct Target {
+    pub os OS
+    pub arch Arch
+    pub triple Str
+    --- The CPU, or an empty string for the default of LLVM. ---
+    pub cpu Str
+    --- The layout of the types in memory as LLVM writes it. ---
+    pub data_layout Str
+}
+
+pub enum TargetErr Err = invalid_macos_version
+
+--- Build the triple that LLVM knows the target by.
+
+    `macos_version` is the oldest macOS that the program runs on. If it is
+    empty, that is 11.0.0. The first Macs with an ARM CPU came with macOS 11, so
+    an older version is raised to 11.0.0 there. ---
+pub fun build_triple(os OS, arch Arch, macos_version Str, @a Arena) !Str {
+    match os {
+        case OS.wasm: f"{arch.debug_name}-unknown-unknown".build(@a)
+        case OS.linux: f"{arch.debug_name}-unknown-linux-gnu".build(@a)
+        case OS.darwin:
+            let apple_arch = if arch == Arch.aarch64 { "arm64" } else { arch.debug_name }
+            if macos_version.is_empty() {
+                return f"{apple_arch}-apple-macosx11.0.0".build(@a)
+            }
+            mut major = 0
+            for part, i in macos_version.lsplit(".") {
+                let number = try Int.from_ascii_str(part.as_bytes()) else { return TargetErr.invalid_macos_version }
+                if i == 0 {
+                    major = number
+                }
+            }
+            if arch == Arch.aarch64 and major < 11 {
+                return f"{apple_arch}-apple-macosx11.0.0".build(@a)
+            }
+            f"{apple_arch}-apple-macosx{macos_version}".build(@a)
+    }
+}
+
+--- Return the oldest CPU that a program runs on if the user names none.
+
+    It is empty for wasm, because LLVM has no stable wasm CPU with SIMD. ---
+pub fun default_cpu(os OS, arch Arch) Str {
+    match arch {
+        case Arch.aarch64: if os == OS.darwin { "apple-m1" } else { "neoverse-n1" }
+        case Arch.x86_64: "x86-64-v3"
+        case Arch.wasm32 or Arch.wasm64: ""
+    }
+}
+
+--- The names that an `#if` can ask for, like `os.linux`. ---
+pub struct Env {
+    --- The names of a group follow each other. ---
+    pub names []EnvName
+}
+
+pub struct EnvName {
+    pub group Str
+    pub name Str
+    pub is_true Bool
+}
+
+pub fun Env.new(target &Target, tags []Str, is_errtrace Bool, @a Arena) Env {
+    let @local = Arena()
+    let names = List<EnvName>.new(16, @local)
+    names.push(EnvName("os", "darwin", target.os == OS.darwin))
+    names.push(EnvName("os", "linux", target.os == OS.linux))
+    names.push(EnvName("os", "windows", false))
+    names.push(EnvName("os", "wasm", target.os == OS.wasm))
+    names.push(EnvName("arch", "aarch64", target.arch == Arch.aarch64))
+    names.push(EnvName("arch", "x86_64", target.arch == Arch.x86_64))
+    names.push(EnvName("arch", "wasm32", target.arch == Arch.wasm32))
+    names.push(EnvName("arch", "wasm64", target.arch == Arch.wasm64))
+    names.push(EnvName("endian", "little", true))
+    names.push(EnvName("endian", "big", false))
+    names.push(EnvName("flags", "errtrace", is_errtrace))
+    for tag in tags {
+        names.push(EnvName("tag", tag, true))
+    }
+    Env(names.to_slice(@a))
+}
+
+--- Report whether `group.name` is true, or return `None` if there is no such name.
+
+    Every name in the group `tag` exists. It is false if the user did not set it. ---
+pub fun Env.get(e &Env, group Str, name Str) ?Bool {
+    for n in e.names {
+        if n.group == group and n.name == name {
+            return n.is_true
+        }
+    }
+    if group == "tag" {
+        return false
+    }
+    None()
+}

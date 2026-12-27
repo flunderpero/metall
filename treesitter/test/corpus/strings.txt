@@ -98,6 +98,22 @@ let s = #"raw "quotes" ok"#
       (string_suffix))))
 
 ================================================================================
+A string with two sigils does not end at a quote with one
+================================================================================
+
+let s = ##"use #"a"# here"##
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (string_literal
+      (string_prefix)
+      (string_content)
+      (string_suffix))))
+
+================================================================================
 Format string built with .build
 ================================================================================
 
@@ -215,6 +231,114 @@ let s = f#"q="#{v}" r"#.build(@a)
         field: (identifier))
       arguments: (argument_list
         (allocator_identifier)))))
+
+================================================================================
+A format string with two sigils does not end at a quote with one
+================================================================================
+
+let s = f##"a"# b"##
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (format_string
+      (fstring_prefix)
+      (fstring_start)
+      (string_fragment)
+      (string_fragment)
+      (fstring_end)
+      (string_suffix))))
+
+================================================================================
+In a format string with two sigils, one sigil and a brace are text
+================================================================================
+
+let s = f##"#{a}##{b}"##
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (format_string
+      (fstring_prefix)
+      (fstring_start)
+      (string_fragment)
+      (interpolation
+        (interp_start)
+        (identifier)
+        (interp_end))
+      (fstring_end)
+      (string_suffix))))
+
+================================================================================
+A quote before an interpolation with two sigils is text
+================================================================================
+
+let s = f##""##{v}"##
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (format_string
+      (fstring_prefix)
+      (fstring_start)
+      (string_fragment)
+      (interpolation
+        (interp_start)
+        (identifier)
+        (interp_end))
+      (fstring_end)
+      (string_suffix))))
+
+================================================================================
+A sigil in front of an interpolation is text
+================================================================================
+
+let s = f#"##{v}"#
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (format_string
+      (fstring_prefix)
+      (fstring_start)
+      (string_fragment)
+      (interpolation
+        (interp_start)
+        (identifier)
+        (interp_end))
+      (fstring_end)
+      (string_suffix))))
+
+================================================================================
+An interpolation can end with a string with sigils
+================================================================================
+
+let s = f"{#"a"#}"
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (format_string
+      (fstring_prefix)
+      (fstring_start)
+      (interpolation
+        (interp_start)
+        (string_literal
+          (string_prefix)
+          (string_content)
+          (string_suffix))
+        (interp_end))
+      (fstring_end))))
 
 ================================================================================
 Interpolation holds an if-expression with braced branches

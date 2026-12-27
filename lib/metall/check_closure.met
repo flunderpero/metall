@@ -1,0 +1,195 @@
+--- Functions that are values.
+
+    A value of a function type is a function and its captures. A function that is declared takes no captures. So
+    the program gets a small function that takes them and does nothing but call the other one. For
+    `let f = double` this is:
+
+        fun __fun_value_0(captures Ptr<void>, n Int) Int { double(n) }
+        let f = (__fun_value_0, null)
+
+    A built-in function like `ffi.ref_ptr` has no code, so there is nothing to call. It gets two functions: this small
+    one, and the one of `check_ffi.stub_fun` that the small one calls. That one has the declared parameters.
+
+    A function literal needs no second function. For `let f = fun(n Int) Int { n * 2 }` this is:
+
+        fun __fun_lit_0(captures Ptr<void>, n Int) Int { n * 2 }
+        let f = (__fun_lit_0, null)
+
+    The captures of a literal are a struct, and the function gets a reference to it. For
+    `let f = fun[k, &mut sum](n Int) void { sum.* += n * k }` this is:
+
+        struct Captures0 { k Int  sum &mut Int }
+        fun __fun_lit_0(captures &mut Captures0, n Int) void { captures.sum.* += n * captures.k }
+        mut captures = Captures0(k, &mut sum)
+        let f = (__fun_lit_0, &mut captures)
+
+    With `@a.closure` the captures lie in an arena, and the value can leave the function. For
+    `let f = @a.closure(fun[k](n Int) Int { n * k })` this is:
+
+        let f = (__fun_lit_0, @a.new(Captures0(k)))
+
+    ---
+use std.list.List
+use metall.check_fits
+use metall.check_infer
+use metall.check_names
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Return the function type that a place of the type `want` gives to a function with `count` parameters.
+
+    It is `None` if the place wants no function. ---
+pub fun fun_want(s &chk.State, want ?&typ.Type, count Int) ?typ.FunType {
+    let place = try want else { return None() }
+    let wanted ?&typ.Type = if place.is_union() {
+        check_fits.find_want(s, place, fun[count](v &typ.Type) Bool {
+            let f = try v.kind is typ.FunType else { return false }
+            f.params.len == count
+        })
+    } else {
+        place
+    }
+    let type_ = try wanted else { return None() }
+    try type_.kind is typ.FunType else { return None() }
+}
+
+--- Return the type arguments that a place gives to a generic function with these parameters and this result.
+
+    `want` is the type of the place. ---
+pub fun place_args(
+    s &chk.State, type_params []&typ.TypeParam, params []&typ.Type, result &typ.Type, want ?&typ.Type, @a Arena,
+) []typ.TypeArg {
+    let wanted = try fun_want(s, want, params.len) else { return [] }
+    if wanted.params.len != params.len {
+        return []
+    }
+    let own = check_infer.Inference.new("", type_params, [], [], [], @a)
+    for param, i in params {
+        check_infer.learn(s, own, param, wanted.params[i])
+    }
+    check_infer.learn(s, own, result, wanted.result)
+    own.args
+}
+
+--- A function that the program uses as a value. ---
+pub struct NamedFun {
+    pub decl &syn.FunDecl
+    pub callee cor.Callee
+    --- What the type parameters of the function stand for. ---
+    pub args []&typ.Type
+    pub params []&typ.Type
+    pub result &typ.Type
+    --- It is `None` for a function without marks. ---
+    pub marks ?typ.FunMarks
+}
+
+--- Write the small function, and make the value. ---
+pub fun fun_value(s &mut chk.State, b &mut chk.Body, f NamedFun, span src.Span) &cor.Expr {
+    let @local = Arena()
+    let origin = made_origin(span)
+    let id = s.names.new_fun_id()
+    let scope = b.scope(@local)
+    let number = new_number(s, scope, "__fun_value")
+    let name = s.names.full_name(scope, None(), f"__fun_value_{number}".build(s.@a))
+    -- Nobody checks what the code of another language does.
+    let is_unsafe = f.decl.is_unsafe or f.decl.extern_.is_some()
+    let is_sync = match f.callee {
+        -- The function that a type has for its shape can be `unsync`.
+        case cor.Requirement: false
+        case typ.FunId or cor.FunUse: f.decl.sync_mode != syn.SyncMode.unsync_
+    }
+    let type_ = s.types.fun_type(f.params, f.result, is_unsafe, is_sync, f.marks)
+    let used = List<&typ.Type>.new(4, @local)
+    used.push(type_)
+    used.push_all(f.args)
+    let type_params = typ.params_in(used.to_slice(@local), s.@a)
+
+    let small = chk.Body.new(scope, name, chk.FunCode(f.result), type_params, @local)
+    small.locals.push(captures_param(s, None(), span))
+    let args = List<&cor.Expr>.new(8, @local)
+    for param, i in f.decl.params {
+        let local = cor.Local(typ.LocalId(i + 1), origin, param.name.text, f.params[i], false)
+        small.locals.push(local)
+        args.push(small.new_expr(origin, local.type_, cor.LocalRef(local.id), s.@a))
+    }
+    let call = small.new_expr(origin, f.result, cor.Call(f.callee, args.to_slice(s.@a)), s.@a)
+    let body = cor.Code(small.new_expr(origin, call.type_, cor.Block([call][..].copy(s.@a)), s.@a))
+    let asked = check_infer.requirements(s, type_params, s.@a)
+    let locals = small.locals.to_slice(s.@a)
+    -- The other function keeps its own promises, so this one makes none.
+    let marks = typ.FunMarks.none(locals.len, s.@a)
+    s.funs.push(s.@a.new(cor.Fun(
+        id, origin, name, locals, locals.len, f.result, marks, true, body, None(), type_params, asked,
+    )))
+    new_value(s, b, id, type_params, type_, span)
+}
+
+--- Make the value of a function without captures. `type_params` are the ones of the function. ---
+pub fun new_value(
+    s &chk.State, b &mut chk.Body, id typ.FunId, type_params []&typ.TypeParam, type_ &typ.Type, span src.Span,
+) &cor.Expr {
+    let param = captures_param(s, None(), span)
+    let captures = b.new_expr(param.origin, param.type_, cor.NullPtr(), s.@a)
+    let value = cor.FunValue(s.pass_on(id, type_params), captures)
+    b.new_expr(src.Origin(span, None()), type_, value, s.@a)
+}
+
+--- Make the value of a function literal with captures.
+
+    `struct_` is the new struct with them, and the captures are a local of the function `b`. The origin of the
+    struct says what they are. ---
+pub fun new_closure(
+    s &chk.State, b &mut chk.Body, id typ.FunId, type_ &typ.Type, struct_ &cor.Expr, span src.Span,
+) &cor.Expr {
+    let origin = struct_.origin
+    let local = cor.Local(typ.LocalId(b.locals.len), origin, "captures", struct_.type_, true)
+    b.locals.push(local)
+    let let_ = b.new_expr(origin, s.types.void(), cor.Let(local.id, struct_), s.@a)
+    let captures = b.new_expr(origin, struct_.type_, cor.LocalRef(local.id), s.@a)
+    let ref = b.new_expr(origin, s.types.ref(struct_.type_, true), cor.Borrow(captures), s.@a)
+    let value = b.new_expr(src.Origin(span, None()), type_, cor.FunValue(s.pass_on(id, b.type_params), ref), s.@a)
+    b.new_expr(value.origin, type_, cor.Steps([let_, value][..].copy(s.@a)), s.@a)
+}
+
+--- Make the value of a function literal that `@a.closure` puts into an arena.
+
+    `struct_` is the new struct with its captures. A literal without captures needs no memory, but the arena can be
+    a call. ---
+pub fun new_box(
+    s &chk.State, b &mut chk.Body, id typ.FunId, type_ &typ.Type, arena &cor.Expr, struct_ ?&cor.Expr, span src.Span,
+) &cor.Expr {
+    let origin = src.Origin(span, None())
+    let steps = match struct_ {
+        case &cor.Expr new:
+            let captures = b.new_expr(origin, s.types.ref(new.type_, true), cor.ArenaNew(arena, new), s.@a)
+            let value = b.new_expr(origin, type_, cor.FunValue(s.pass_on(id, b.type_params), captures), s.@a)
+            -- A `cor.FunValue` alone is the name of a function, which nothing evaluates.
+            [value][..].copy(s.@a)
+        case None:
+            let drop = b.new_expr(arena.origin, s.types.void(), cor.Discard(arena), s.@a)
+            let value = new_value(s, b, id, b.type_params, type_, span)
+            [drop, value][..].copy(s.@a)
+    }
+    b.new_expr(origin, type_, cor.Steps(steps), s.@a)
+}
+
+--- Return the first parameter of every function that a value holds. `struct_` is the struct with the captures. ---
+pub fun captures_param(s &chk.State, struct_ ?&typ.Type, span src.Span) cor.Local {
+    let type_ = match struct_ {
+        case &typ.Type t: s.types.ref(t, true)
+        case None: s.types.ptr(s.types.void(), false)
+    }
+    cor.Local(typ.LocalId(0), made_origin(span), "captures", type_, false)
+}
+
+pub fun made_origin(span src.Span) src.Origin {
+    src.Origin(span, src.Made("a function used as a value", "a call of a value passes captures"))
+}
+
+--- Return the number for the name of something in a scope that the program does not name. The first one gets 0. ---
+pub fun new_number(s &mut chk.State, scope &check_names.Scope, noun Str) Int {
+    s.names.full_name(scope, None(), noun).count - 1
+}

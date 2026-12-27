@@ -1,0 +1,93 @@
+use std.ffi
+use std.ffi.Ptr
+use std.fs
+use std.fs.Path
+use std.io
+use std.test
+use metall.host
+
+extern("unsetenv") fun c_unsetenv(name Ptr<U8>) I32
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("host", @local)
+    suite.test("A `$TMPDIR` that is empty or not set stands for /tmp", fun() {
+        let @local = Arena()
+        let old = host.temp_root(@local)
+        host.set_env("TMPDIR", "/somewhere")
+        let set = host.temp_root(@local)
+        host.set_env("TMPDIR", "")
+        let empty = host.temp_root(@local)
+        _ = unsafe c_unsetenv(ffi.cstr(b"TMPDIR", @local))
+        let unset = host.temp_root(@local)
+        host.set_env("TMPDIR", old)
+        try test.eq("/somewhere", set)
+        try test.eq("/tmp", empty)
+        try test.eq("/tmp", unset)
+    })
+    suite.test("A program that is started sees the last value of an environment variable", fun() {
+        let @local = Arena()
+        host.set_env("METALL_HOST_TEST", "old")
+        host.set_env("METALL_HOST_TEST", "new")
+        let result = try host.run_output(["printenv", "METALL_HOST_TEST"][..], @local)
+        try test.eq("new\n", result.text)
+    })
+    suite.test("A temporary directory is new and can be removed with its files", fun() {
+        let @local = Arena()
+        let root = host.temp_root(@local)
+        let a = try host.make_temp_dir(root, @local)
+        let b = try host.make_temp_dir(root, @local)
+        try test.neq(a, b)
+        let file = f"{a}/file".build(@local)
+        try test.not_ok(host.exists(file))
+        try fs.write_file(Path.from_str(file), b"x")
+        try test.ok(host.exists(file))
+        try host.remove_dir(a)
+        try host.remove_dir(b)
+        try test.not_ok(host.exists(a))
+        try test.not_ok(host.exists(b))
+    })
+    suite.test("A temporary directory in no directory is an error", fun() {
+        let @local = Arena()
+        try test.err(host.make_temp_dir("/nonexistent", @local), io.IOErr.not_found)
+    })
+    suite.test("An output can replace a file and be a new one", fun() {
+        let @local = Arena()
+        let root = host.temp_root(@local)
+        let dir = try host.make_temp_dir(root, @local)
+        let file = f"{dir}/file".build(@local)
+        try host.check_output(file)
+        try fs.write_file(Path.from_str(file), b"x")
+        try host.check_output(file)
+        try host.remove_dir(dir)
+    })
+    suite.test("An output can be /dev/null and a file without a directory", fun() {
+        try host.check_output("/dev/null")
+        try host.check_output("program")
+    })
+    suite.test("An output in a directory that does not exist is an error", fun() {
+        try test.err(host.check_output("/nonexistent/x"), io.IOErr.not_found)
+        try test.err(host.check_output("/nonexistent/"), io.IOErr.not_found)
+    })
+    suite.test("An output that is a directory is an error", fun() {
+        try test.err(host.check_output("lib"), io.IOErr.is_a_directory)
+        try test.err(host.check_output("lib/"), io.IOErr.is_a_directory)
+    })
+    suite.test("An output below a file is an error", fun() {
+        try test.err(host.check_output("lib/metall/host.met/x"), io.IOErr.not_a_directory)
+    })
+    suite.test("The text of an error is the last part of its name in words", fun() {
+        let @local = Arena()
+        try test.eq("permission denied", host.error_text(io.IOErr.permission_denied, @local))
+        try test.eq("is a directory", host.error_text(io.IOErr.is_a_directory, @local))
+        try test.eq("other", host.error_text(io.IOErr.other, @local))
+    })
+    suite.test("A quoted text is one word for the shell", fun() {
+        let @local = Arena()
+        try test.eq("''", host.quote("", @local))
+        try test.eq("'a b$c'", host.quote("a b$c", @local))
+        try test.eq("'it'\\''s'", host.quote("it's", @local))
+    })
+    _ = suite.run()
+}

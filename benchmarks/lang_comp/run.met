@@ -219,9 +219,9 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
             _ = try run(
                 ["env", "GOWORK=off", "GOEXPERIMENT=jsonv2", "go", "build", "-o", go_bin, source.concat(".go", @a)][..], @a)
         }
-        _ = try run([
-            "go", "run", "../metallc/...", "build", "-I", "../lib",
-            "-opt", "fast", "-cpu", "native", "-o", met_bin, source.concat(".met", @a)][..], @a)
+        -- The recipe knows which compiler builds the benchmarks.
+        _ = try run(
+            ["just", "_build-metall", source.concat(".met", @a), met_bin, "-cpu", "native"][..], @a)
     }
 
     io.print("[")

@@ -1,6 +1,7 @@
 package lifetime
 
 import (
+	"encoding/binary"
 	"iter"
 	"math/bits"
 	"slices"
@@ -320,4 +321,21 @@ func (r *Regions) hasAny(other *Regions) bool {
 		}
 	}
 	return false
+}
+
+// The regions of the set as a map key. Two sets with the same regions have
+// the same key.
+func (r *Regions) key() string {
+	if r == nil {
+		return ""
+	}
+	n := len(r.words)
+	for n > 0 && r.words[n-1] == 0 {
+		n--
+	}
+	out := make([]byte, 0, n*8)
+	for _, word := range r.words[:n] {
+		out = binary.LittleEndian.AppendUint64(out, word)
+	}
+	return string(out)
 }

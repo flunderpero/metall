@@ -1,0 +1,219 @@
+--- The trace of an error, which has a frame for every function that the error leaves.
+
+    Each thread keeps the trace of one error, which is the last one. A call that returns an error has
+    written the frames of that error, so the caller adds its own. An error from anywhere else can be older
+    than the trace. So it starts the trace again.
+
+    Only the variants of a union count as errors that leave. An error in a field of a struct is data. ---
+use std.list.List
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Return the value that a function returns, with the code that writes the frame if it is an error.
+
+    `span` is the place in the function that the frame shows. `return read()` becomes this:
+
+        return steps {
+            let value Result<Int> = read()
+            match value {
+                case Err error: std$errors.record_frame("main.met:3:5", "main.f")
+                else: void
+            }
+            value
+        }
+    ---
+pub fun trace(s &chk.State, b &mut chk.Body, value &cor.Expr, span src.Span) &cor.Expr {
+    let funs = try s.known.trace else { return value }
+    if not value.type_.is_union() or not can_hold_error(s, value.type_) {
+        return value
+    }
+    let kind = match value.kind {
+        case cor.Block x if has_defer(x): return trace_value(s, b, value, funs.restart_trace, span)
+        case cor.Block x: cor.ExprKind(cor.Block(trace_last(s, b, x.exprs, span)))
+        case cor.Steps x: cor.ExprKind(cor.Steps(trace_last(s, b, x.exprs, span)))
+        case cor.If i:
+            let then = trace(s, b, i.then, span)
+            let else_ = trace(s, b, i.else_, span)
+            cor.ExprKind(cor.If(i.cond, then, else_))
+        case cor.Match m:
+            let @local = Arena()
+            let cases = List<cor.Case>.new(16, @local)
+            for c in m.cases {
+                let body = if is_unnamed(b, c.body) and ends_with_call(b, m.subject) {
+                    trace_value(s, b, c.body, funs.record_frame, span)
+                } else {
+                    trace(s, b, c.body, span)
+                }
+                cases.push(cor.Case(c.patterns, c.binding, c.guard, body))
+            }
+            cor.ExprKind(cor.Match(m.subject, cases.to_slice(s.@a)))
+        case cor.Wrap w:
+            let inner = if is_error(s, w.value.type_) {
+                trace_value(s, b, w.value, funs.restart_trace, span)
+            } else {
+                trace(s, b, w.value, span)
+            }
+            cor.ExprKind(cor.Wrap(w.variant, inner))
+        case cor.Call or cor.CallValue: return trace_value(s, b, value, funs.record_frame, span)
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.LocalRef or cor.StaticRef or cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.FieldRef or
+            cor.Index or cor.Len or cor.Deref or cor.Borrow or cor.Cast or cor.Struct or cor.Array or cor.ArrayFill or
+            cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.SlicePtr or cor.PtrSlice or
+            cor.PtrOffset or cor.PtrToInt or cor.Negate or cor.Binary or cor.Let or cor.Assign or
+            cor.Discard or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or
+            cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or
+            cor.DestroyArena or cor.FunName or cor.FunValue or cor.ParamValue:
+            return trace_value(s, b, value, funs.restart_trace, span)
+    }
+    s.@a.new(cor.Expr(value.id, value.origin, value.type_, kind, None()))
+}
+
+--- Return the body of a function, with the code that writes the frame if its value is an error.
+
+    This is `trace`, but a `defer` of the function itself does not count. It runs behind the frame, as it does
+    behind the frame of a `return`. ---
+pub fun trace_body(s &chk.State, b &mut chk.Body, body &cor.Expr, span src.Span) &cor.Expr {
+    match body.kind {
+        case cor.Block x if body.type_.is_union():
+            s.@a.new(cor.Expr(body.id, body.origin, body.type_, cor.Block(trace_last(s, b, x.exprs, span)), None()))
+        else: trace(s, b, body, span)
+    }
+}
+
+fun trace_last(s &chk.State, b &mut chk.Body, exprs []&cor.Expr, span src.Span) []&cor.Expr {
+    let traced = exprs.copy(s.@a)
+    let last = exprs.len - 1
+    traced[last] = trace(s, b, exprs[last], span)
+    traced
+}
+
+--- Report whether the block itself has a `defer`. It runs behind the last expression, and it can write a trace. ---
+fun has_defer(block cor.Block) Bool {
+    for e in block.exprs {
+        match e.kind {
+            case cor.Defer: return true
+            else: {}
+        }
+    }
+    false
+}
+
+--- Return the value that a `try` without an `else` returns, with the code that writes the frame.
+
+    `subject` is what the `try` is on, and `failure` is the local with the failure. ---
+pub fun trace_failure(
+    s &chk.State, b &mut chk.Body, value &cor.Expr, subject &cor.Expr, failure cor.Local, span src.Span,
+) &cor.Expr {
+    let funs = try s.known.trace else { return value }
+    if not value.type_.is_union() or not can_hold_error(s, failure.type_) {
+        return value
+    }
+    let callee = if ends_with_call(b, subject) { funs.record_frame } else { funs.restart_trace }
+    let frame = write_frame(s, b, failure, callee, span)
+    b.new_expr(value.origin, value.type_, cor.Steps([frame, value][..].copy(s.@a)), s.@a)
+}
+
+--- Report whether every value of the expression is what a call returned, so that the trace belongs to it.
+
+    A function that returns an error itself, and not in a union, writes no frame. ---
+fun ends_with_call(b &chk.Body, e &cor.Expr) Bool {
+    if e.type_.is_never() {
+        return true
+    }
+    match e.kind {
+        case cor.Call or cor.CallValue: e.type_.is_union()
+        case cor.Block x: not has_defer(x) and ends_with_call(b, x.exprs[x.exprs.len - 1])
+        case cor.Steps x: ends_with_call(b, x.exprs[x.exprs.len - 1])
+        case cor.If i: ends_with_call(b, i.then) and ends_with_call(b, i.else_)
+        case cor.Match m:
+            for c in m.cases {
+                let value = if is_unnamed(b, c.body) { m.subject } else { c.body }
+                if not ends_with_call(b, value) {
+                    return false
+                }
+            }
+            true
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.LocalRef or cor.StaticRef or cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.FieldRef or
+            cor.Index or cor.Len or cor.Deref or cor.Borrow or cor.Cast or cor.Struct or cor.Array or cor.ArrayFill or
+            cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.SlicePtr or cor.PtrSlice or
+            cor.PtrOffset or cor.PtrToInt or cor.Wrap or cor.Negate or cor.Binary or cor.Let or
+            cor.Assign or cor.Discard or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or
+            cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or
+            cor.DestroyArena or cor.FunName or cor.FunValue or cor.ParamValue: false
+    }
+}
+
+--- Report whether the body of a case is the value that a `try` gives.
+
+    The program has no name for that value, so nothing ran since the subject of the `match`. ---
+fun is_unnamed(b &chk.Body, body &cor.Expr) Bool {
+    match body.kind {
+        case cor.LocalRef l: b.locals.get(l.local.index).origin.made.is_some()
+        else: false
+    }
+}
+
+--- Evaluate a value, and call `callee` with the frame if it is an error. ---
+fun trace_value(s &chk.State, b &mut chk.Body, value &cor.Expr, callee typ.FunId, span src.Span) &cor.Expr {
+    let origin = src.Origin(span, src.Made("the value that leaves the function", "the trace looks at it"))
+    let local = cor.Local(typ.LocalId(b.locals.len), origin, "value", value.type_, false)
+    b.locals.push(local)
+    let let_ = b.new_expr(origin, s.types.void(), cor.Let(local.id, value), s.@a)
+    let frame = write_frame(s, b, local, callee, span)
+    let read = b.new_expr(origin, value.type_, cor.LocalRef(local.id), s.@a)
+    b.new_expr(value.origin, value.type_, cor.Steps([let_, frame, read][..].copy(s.@a)), s.@a)
+}
+
+--- Make the code that calls `callee` with the frame if the local holds an error.
+
+    The local is an error, or a union that can hold one. ---
+fun write_frame(s &chk.State, b &mut chk.Body, local cor.Local, callee typ.FunId, span src.Span) &cor.Expr {
+    let origin = src.Origin(span, src.Made("a frame of the trace", "an error can leave the function here"))
+    let void_ = s.types.void()
+    if not local.type_.is_union() {
+        let str_ = s.declared_type(s.known.str_)
+        let position = b.new_expr(origin, str_, cor.StrConst(f"{span}".build(s.@a).as_bytes()), s.@a)
+        let name = b.new_expr(origin, str_, cor.FunName(), s.@a)
+        return b.new_expr(origin, void_, cor.Call(callee, [position, name][..].copy(s.@a)), s.@a)
+    }
+    let @local = Arena()
+    let cases = List<cor.Case>.new(4, @local)
+    let variants = s.types.variants(local.type_)
+    for variant, i in variants {
+        if not can_hold_error(s, variant) {
+            continue
+        }
+        let error = cor.Local(typ.LocalId(b.locals.len), origin, "error", variant, false)
+        b.locals.push(error)
+        let body = write_frame(s, b, error, callee, span)
+        let pattern = cor.Pattern(cor.UnionPattern(i))
+        cases.push(cor.Case([pattern][..].copy(s.@a), cor.Binding(error.id, i, false), None(), body))
+    }
+    if cases.len < variants.len {
+        let nothing = b.new_expr(origin, void_, cor.VoidConst(), s.@a)
+        cases.push(cor.Case([], None(), None(), nothing))
+    }
+    let subject = b.new_expr(origin, local.type_, cor.LocalRef(local.id), s.@a)
+    b.new_expr(origin, void_, cor.Match(subject, cases.to_slice(s.@a)), s.@a)
+}
+
+--- Report whether the type is an error, or a union with a variant that can hold one. ---
+fun can_hold_error(s &chk.State, type_ &typ.Type) Bool {
+    if not type_.is_union() {
+        return is_error(s, type_)
+    }
+    for variant in s.types.variants(type_) {
+        if can_hold_error(s, variant) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether the type is `Err` or a subset of it. ---
+fun is_error(s &chk.State, type_ &typ.Type) Bool {
+    s.declared_type(s.known.err).takes(type_)
+}

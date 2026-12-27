@@ -1,0 +1,649 @@
+--- Write down what the statements of a function do with pointers.
+
+    A fact is plain data, and nothing is judged here. A number has no facts, because it points at nothing. What a
+    constant holds is no fact of a function, because no statement puts it there. ---
+use std.list.List
+use metall.mir
+use src = metall.source
+use typ = metall.types
+
+--- What the lifetime stage knows about one function, in the order of the statements. ---
+pub struct Facts {
+    pub fun_ &mir.Fun
+    pub facts []Fact
+    --- All statements of the function. A `mir.StmtId` is an index into this list. ---
+    pub stmts []&mir.Stmt
+    --- All blocks of the function. Each one stands behind the block around it. ---
+    pub blocks []NestedBlock
+}
+
+pub struct NestedBlock {
+    pub block &mir.Block
+    --- The block that this one stands in. It is `None` for the body of the function. ---
+    pub around ?mir.BlockId
+    --- Where the statement is that the block belongs to. For the body it is the function. ---
+    pub origin src.Origin
+}
+
+--- One thing that a statement does with pointers.
+
+    In the docs of the facts, "the value" is the value of this statement, also if it goes to a place. ---
+pub struct Fact {
+    pub stmt &mir.Stmt
+    --- The block that the statement stands in. ---
+    pub block mir.BlockId
+    pub kind FactKind
+}
+
+pub union FactKind =
+    | Point
+    | Load
+    | Join
+    | Put
+    | Fill
+    | Within
+    | Allocate
+    | Function
+    | CallFact
+    | Give
+    | HandOut
+    | Confine
+    | OnePiece
+    | Hold
+    | Retag
+    | Moved
+
+--- The value points at the place. ---
+pub struct Point {
+    pub place mir.Place
+}
+
+--- The value gets what the place holds. ---
+pub struct Load {
+    pub place mir.Place
+}
+
+--- The value gets what the value of an earlier statement holds. ---
+pub struct Join {
+    --- The part of the value that gets it. If it is `None`, the whole value does. ---
+    pub part ?Part
+    pub from mir.StmtId
+}
+
+--- A field of a struct or a variant of a union. ---
+pub union Part = mir.FieldStep | mir.VariantStep
+
+--- The place gets what the value holds. ---
+pub struct Put {
+    pub place mir.Place
+}
+
+--- The captures in the place get what the value holds. They can live longer than that.
+
+    This is right as long as nobody uses the closure any more, see `Within`. ---
+pub struct Fill {
+    pub place mir.Place
+}
+
+--- The value is a closure with its captures in the place. It cannot outlive what they hold. ---
+pub struct Within {
+    pub place mir.Place
+}
+
+--- The value points at new storage in an arena, or it is a new arena. ---
+pub struct Allocate {
+    --- The arena that the storage dies with. If it is `None`, the value is an arena that dies with the block. ---
+    pub arena ?mir.StmtId
+    --- What the storage holds. It is `None` if that points at nothing. ---
+    pub value ?mir.StmtId
+    --- The slice that grows. The value can still point at its elements, and new storage holds what they hold. ---
+    pub grown ?mir.Place
+}
+
+--- The value is this function. ---
+pub struct Function {
+    pub fun_ typ.FunId
+}
+
+--- The value is the result of a call. ---
+pub struct CallFact {
+    pub callee Callee
+    --- One for each argument. It is `None` if the argument points at nothing.
+
+        If the function is a value, that value is the first argument. ---
+    pub args []?mir.StmtId
+    --- The block that the result cannot leave. It is `None` if the result is not `noescape` or points at nothing. ---
+    pub stays_in ?mir.BlockId
+    --- Whether the statement only makes a closure. Then nobody takes the result, and what it does to unions does not
+        count.
+
+        Nobody sees all calls of a closure, because foreign code can call it too. So it counts as called here. ---
+    pub is_literal Bool
+}
+
+--- What a call calls. A statement stands for the function that its value is. ---
+pub union Callee = typ.FunId | mir.StmtId
+
+--- The function returns the value of an earlier statement. ---
+pub struct Give {
+    pub value mir.StmtId
+}
+
+--- The program gets the value of an earlier statement, a pointer, as a number.
+
+    Nobody can follow the number, so from then on foreign code has the pointer. ---
+pub struct HandOut {
+    pub value mir.StmtId
+}
+
+--- The value cannot leave the block of the statement. ---
+pub struct Confine {}
+
+--- The fields around the target of the value cannot be told apart, because a raw pointer can get to all of them. ---
+pub struct OnePiece {}
+
+--- The statement reads the payload of the union in the place, because a `match` has found out its variant.
+
+    An enum is like a union here if other enums have its values. ---
+pub struct Hold {
+    pub place mir.Place
+    pub type_ &typ.Type
+    --- The statement that has read which variant the union holds. ---
+    pub since mir.StmtId
+}
+
+--- The place gets a new value, and each union in it can get another variant. ---
+pub struct Retag {
+    pub place mir.Place
+    pub type_ &typ.Type
+}
+
+--- The value has left the place, which has only fields as its steps.
+
+    A payload takes the whole union with it. ---
+pub struct Moved {
+    pub place mir.Place
+}
+
+struct Maker {
+    program &mir.Program
+    fun_ &mir.Fun
+    facts &mut List<Fact>
+    blocks &mut List<NestedBlock>
+    --- The block around the next one. ---
+    around ?mir.BlockId
+    --- The innermost block of the program. ---
+    program_block mir.BlockId
+    --- All statements so far. A `mir.StmtId` is an index into this list. ---
+    stmts &mut List<&mir.Stmt>
+    --- The statement that has read the variant for the innermost `switch`. It is `None` outside of each `switch`. ---
+    variant_read ?mir.StmtId
+    @a Arena
+}
+
+--- Return the facts of a function that has code. ---
+pub fun Facts.new(program &mir.Program, fun_ &mir.Fun, @a Arena) Facts {
+    let code = try fun_.body is mir.Code else { panic("only a function with code has facts") }
+    let @local = Arena()
+    let facts = List<Fact>.new(64, @local)
+    let blocks = List<NestedBlock>.new(16, @local)
+    let stmts = List<&mir.Stmt>.new(64, @local)
+    mut m = Maker(program, fun_, facts, blocks, None(), code.block.id, stmts, None(), @a)
+    m.block(code.block, fun_.origin)
+    Facts(fun_, facts.to_slice(@a), stmts.to_slice(@a), blocks.to_slice(@a))
+}
+
+fun Maker.block(m &mut Maker, b &mir.Block, origin src.Origin) void {
+    let around = m.around
+    let program_block = m.program_block
+    m.blocks.push(NestedBlock(b, around, origin))
+    m.around = b.id
+    if b.is_program_block {
+        m.program_block = b.id
+    }
+    for s in b.stmts {
+        m.stmts.push(s)
+        m.stmt(b, s)
+    }
+    m.around = around
+    m.program_block = program_block
+}
+
+--- Add the facts of a statement, which stands in `b`. ---
+fun Maker.stmt(m &mut Maker, b &mir.Block, s &mir.Stmt) void {
+    match s.kind {
+        case mir.Copy c:
+            m.hold(b, s, c.place)
+            if m.program.types.holds_pointer(s.type_) {
+                m.push(b, s, Load(c.place))
+            }
+        case mir.Move x:
+            m.hold(b, s, x.place)
+            if m.program.types.holds_pointer(s.type_) {
+                m.push(b, s, Load(x.place))
+            }
+            m.push(b, s, Moved(m.left_by(x)))
+        case mir.Look x:
+            m.hold(b, s, x.place)
+            if m.program.types.holds_pointer(s.type_) {
+                m.push(b, s, Load(x.place))
+            }
+        case mir.Address a:
+            m.hold(b, s, a.place)
+            m.push(b, s, Point(a.place))
+            for step in a.place.steps {
+                match step {
+                    -- The union can get another variant later, and the enum another value.
+                    case mir.VariantStep or mir.SubsetStep:
+                        m.push(b, s, Confine())
+                        break
+                    case mir.FieldStep or mir.IndexStep or mir.LenStep or mir.PtrStep or mir.DerefStep or
+                        mir.TagStep: {}
+                }
+            }
+        case mir.Use u: m.join(b, s, None(), u.value)
+        case mir.Struct x:
+            for field, i in x.fields {
+                m.join(b, s, Part(mir.FieldStep(i, s.origin)), field)
+            }
+        case mir.Union u: m.join(b, s, Part(mir.VariantStep(u.variant)), u.value)
+        case mir.Array a:
+            for elem in a.elems {
+                m.join(b, s, None(), elem)
+            }
+        case mir.ArrayFill x: m.join(b, s, None(), x.value)
+        case mir.SubSlice x:
+            let kind FactKind = if m.type_of(x.place).is_array() { Point(x.place) } else { Load(x.place) }
+            m.push(b, s, kind)
+        case mir.Cast c:
+            m.join(b, s, None(), c.value)
+            let from = match c.value {
+                case mir.Const x: x.type_
+                case mir.StmtResult r: m.stmts.get(r.stmt.index).type_
+            }
+            let deref = mir.Step(mir.DerefStep())
+            let old = deref.target(from, m.program.types)
+            let new = deref.target(s.type_, m.program.types)
+            if old.id != new.id {
+                m.push(b, s, OnePiece())
+            }
+        case mir.PtrOffset o:
+            m.join(b, s, None(), o.ptr)
+            m.push(b, s, OnePiece())
+        case mir.PtrSlice x:
+            m.join(b, s, None(), x.ptr)
+            m.push(b, s, OnePiece())
+        case mir.NewArena: m.push(b, s, Allocate(None(), None(), None()))
+        case mir.SubArena a: m.push(b, s, Allocate(m.value(a.parent), None(), None()))
+        case mir.ArenaNew n: m.push(b, s, Allocate(m.value(n.arena), m.value(n.value), None()))
+        case mir.ArenaSlice x: m.push(b, s, Allocate(m.value(x.arena), m.fill(x.fill), None()))
+        case mir.ArenaGrow g: m.push(b, s, Allocate(m.value(g.arena), m.fill(g.fill), g.slice))
+        case mir.FunValue f:
+            m.push(b, s, Function(behind_wrapper(m.program, f.fun_, s.type_)))
+            m.join(b, s, None(), f.captures)
+            match f.captures {
+                case mir.StmtResult captures:
+                    match m.stmts.get(captures.stmt.index).kind {
+                        case mir.Address a: m.push(b, s, Within(a.place))
+                        -- They are in an arena, and that holds nothing that dies before it.
+                        else: {}
+                    }
+                    let args = m.@a.slice.<?mir.StmtId>(m.program.funs[f.fun_.index].param_count, None())
+                    args[0] = captures.stmt
+                    m.push(b, s, CallFact(f.fun_, args, None(), true))
+                case mir.Const: {}
+            }
+        case mir.Call c:
+            let @local = Arena()
+            let args = List<?mir.StmtId>.new(8, @local)
+            mut has_pointer = m.program.types.holds_pointer(s.type_)
+            for arg in c.args {
+                let value = m.value(arg)
+                has_pointer = has_pointer or value.is_some()
+                args.push(value)
+            }
+            if has_pointer {
+                let stays_in = m.stays_in(s, m.program.funs[c.fun_.index].marks)
+                m.push(b, s, CallFact(c.fun_, args.to_slice(m.@a), stays_in, false))
+            }
+        case mir.CallValue c:
+            let @local = Arena()
+            let callee = try c.callee is mir.StmtResult else { panic("a function that is a value is no `mir.Const`") }
+            let type_ = try m.stmts.get(callee.stmt.index).type_.kind is typ.FunType else {
+                panic("only a function is called")
+            }
+            let args = List<?mir.StmtId>.new(8, @local)
+            args.push(callee.stmt)
+            for arg in c.args {
+                args.push(m.value(arg))
+            }
+            m.push(b, s, CallFact(callee.stmt, args.to_slice(m.@a), m.stays_in(s, type_.marks), false))
+        case mir.Return r:
+            match m.value(r.value) {
+                case mir.StmtId value: m.push(b, s, Give(value))
+                case None: {}
+            }
+        case &mir.Block x: m.block(x, s.origin)
+        case mir.If x:
+            m.block(x.then, s.origin)
+            m.block(x.else_, s.origin)
+        case mir.Switch x:
+            let outer = m.variant_read
+            m.variant_read = m.read_of(x)
+            for c in x.cases {
+                m.block(c.body, s.origin)
+            }
+            match x.else_ {
+                case &mir.Block else_: m.block(else_, s.origin)
+                case None: {}
+            }
+            m.variant_read = outer
+        case mir.Loop x: m.block(x.body, s.origin)
+        case mir.Checked x: m.block(x.overflow, s.origin)
+        case mir.PtrToInt x:
+            if x.is_handed_out {
+                match m.value(x.ptr) {
+                    case mir.StmtId value: m.push(b, s, HandOut(value))
+                    case None: {}
+                }
+            }
+        -- The result is a number or has no contents.
+        case mir.ArrayUninit or mir.Asm or mir.Negate or mir.Binary or mir.Unsigned: {}
+        -- An arena dies with its block, so its end says nothing new.
+        case mir.DestroyArena: {}
+        case mir.Break or mir.Continue or mir.Unreachable: {}
+        case mir.Fill: panic("only the stage `arenas` fills memory")
+    }
+    match s.to {
+        case mir.Target to:
+            if m.program.types.holds_pointer(s.type_) {
+                let is_captures = m.program.types.is_captures(s.type_)
+                let kind FactKind = if is_captures { Fill(to.place) } else { Put(to.place) }
+                m.push(b, s, kind)
+            }
+            let type_ = m.type_of(to.place)
+            if not to.is_new and m.has_variant(type_) {
+                m.push(b, s, Retag(to.place, type_))
+            }
+        case None: {}
+    }
+}
+
+--- Return the block that the value of a call cannot leave. `marks` are the ones of the function that is called.
+
+    A function that the compiler has made only hands the result on. Its callers keep the promise. ---
+fun Maker.stays_in(m &Maker, call &mir.Stmt, marks typ.FunMarks) ?mir.BlockId {
+    let is_view = marks.is_result_noescape and m.program.types.holds_pointer(call.type_)
+    if is_view and m.fun_.origin.made.is_none() { m.program_block } else { None() }
+}
+
+--- Return the function of the program that a value of the type `type_` holds.
+
+    A function with a name is in a wrapper there. The wrapper only calls the function, and the program does not know
+    it. ---
+pub fun behind_wrapper(program &mir.Program, id typ.FunId, type_ &typ.Type) typ.FunId {
+    let fun_ = program.funs[id.index]
+    if fun_.origin.made.is_none() {
+        return id
+    }
+    let code = try fun_.body is mir.Code else { panic("a wrapper has code") }
+    for s in code.block.stmts {
+        let call = try s.kind is mir.Call else { continue }
+        let callee = program.funs[call.fun_.index]
+        if not has_same_params(fun_, callee) {
+            return id
+        }
+        -- A call through the value would leave a function of another type out, and a wrong program would compile.
+        if not has_type(callee, type_) {
+            let @local = Arena()
+            let first = if callee.takes_captures { 1 } else { 0 }
+            let params = List<&typ.Type>.new(4, @local)
+            for param in callee.locals[first..callee.param_count] {
+                params.push(param.type_)
+            }
+            let types = program.types
+            let own = types.fun_type(params.to_slice(@local), callee.result, false, false)
+            panic(f"`{callee.name}` is a `{types.name(own)}` in a value of type `{types.name(type_)}`".build(@local))
+        }
+        return call.fun_
+    }
+    panic("a wrapper calls a function")
+}
+
+--- Report whether a function has the parameters and the result of a function type. ---
+pub fun has_type(fun_ &mir.Fun, type_ &typ.Type) Bool {
+    let wanted = try type_.kind is typ.FunType else { panic("only a function is called") }
+    let first = if fun_.takes_captures { 1 } else { 0 }
+    if fun_.param_count - first != wanted.params.len or fun_.result.id != wanted.result.id {
+        return false
+    }
+    for param, i in wanted.params {
+        if fun_.locals[first + i].type_.id != param.id {
+            return false
+        }
+    }
+    true
+}
+
+--- Report whether a wrapper hands its parameters on as they are.
+
+    It does not for `T.show` if `T` is a `&Foo`. The wrapper gets a `&&Foo` there, and `Foo.show` takes a `&Foo`. ---
+fun has_same_params(wrapper &mir.Fun, callee &mir.Fun) Bool {
+    if wrapper.param_count != callee.param_count + 1 {
+        return false
+    }
+    for param, i in callee.locals[..callee.param_count] {
+        if param.type_.id != wrapper.locals[i + 1].type_.id {
+            return false
+        }
+    }
+    true
+}
+
+fun Maker.push(m &mut Maker, b &mir.Block, s &mir.Stmt, kind FactKind) void {
+    m.facts.push(Fact(s, b.id, kind))
+}
+
+--- Add that the value of `s`, or a part of it, gets what an operand holds. ---
+fun Maker.join(m &mut Maker, b &mir.Block, s &mir.Stmt, part ?Part, from mir.Operand) void {
+    match m.value(from) {
+        case mir.StmtId value: m.push(b, s, Join(part, value))
+        case None: {}
+    }
+}
+
+--- Add a `Hold` for each union that the place goes into. `s` reads the place. ---
+fun Maker.hold(m &mut Maker, b &mir.Block, s &mir.Stmt, place mir.Place) void {
+    mut since = m.variant_read
+    for step, i in place.steps {
+        match step {
+            case mir.VariantStep or mir.SubsetStep:
+                let read = try since else { panic("only a `switch` finds out a variant") }
+                let whole = mir.Place(place.root, place.origin, place.steps[..i])
+                m.push(b, s, Hold(whole, m.type_of(whole), read))
+                -- For an enum in a union, the `match` reads the value of the enum behind this statement.
+                since = s.id
+            case mir.FieldStep or mir.IndexStep or mir.LenStep or mir.PtrStep or mir.DerefStep or mir.TagStep: {}
+        }
+    }
+}
+
+--- Return the statement that has read the variant for a `switch`.
+
+    If a guard can change the union, the variant is in a local, and each `switch` of the `match` reads that. ---
+fun Maker.read_of(m &Maker, x mir.Switch) mir.StmtId {
+    let value = try x.value is mir.StmtResult else { panic("a `switch` is on a value of the program") }
+    let copy = try m.stmts.get(value.stmt.index).kind is mir.Copy else { return value.stmt }
+    let local = try copy.place.root is typ.LocalId else { return value.stmt }
+    if copy.place.steps.len > 0 or m.fun_.locals[local.index].is_mut {
+        return value.stmt
+    }
+    for s in m.stmts.iter() {
+        let to = try s.to else { continue }
+        let filled = try to.place.root is typ.LocalId else { continue }
+        if filled.index == local.index {
+            return s.id
+        }
+    }
+    value.stmt
+}
+
+--- Return the place that loses its value in a move.
+
+    A local that a `mir.Look` has filled only shows another place, and the value is still there. ---
+fun Maker.left_by(m &Maker, move mir.Move) mir.Place {
+    mut place = move.place
+    mut i = m.stmts.len
+    for i > 0 {
+        i -= 1
+        let s = m.stmts.get(i)
+        let to = try s.to else { continue }
+        let filled = try to.place.root is typ.LocalId else { continue }
+        let local = try place.root is typ.LocalId else { panic("only a local gives its value away") }
+        if filled.index != local.index or to.place.steps.len > 0 {
+            continue
+        }
+        let look = try s.kind is mir.Look else { break }
+        place = look.place
+    }
+    place.cut()
+}
+
+--- Return the type of what is stored in a place. ---
+fun Maker.type_of(m &Maker, place mir.Place) &typ.Type {
+    mut type_ = match place.root {
+        case typ.LocalId id: m.fun_.locals[id.index].type_
+        case typ.StaticId id: m.program.statics[id.index].type_
+    }
+    for step in place.steps {
+        type_ = step.target(type_, m.program.types)
+    }
+    type_
+}
+
+--- Return the statement whose value an operand is, or `None` if the operand points at nothing. ---
+fun Maker.value(m &Maker, o mir.Operand) ?mir.StmtId {
+    let result = try o is mir.StmtResult else { return None() }
+    if m.program.types.holds_pointer(m.stmts.get(result.stmt.index).type_) { result.stmt } else { None() }
+}
+
+--- Do the same as `value` for what the new elements of a slice hold. ---
+fun Maker.fill(m &Maker, fill ?mir.Operand) ?mir.StmtId {
+    let value = try fill else { return None() }
+    m.value(value)
+}
+
+--- Report whether a value of the type is a union or has one in it. ---
+fun Maker.has_variant(m &Maker, type_ &typ.Type) Bool {
+    match type_.kind {
+        case typ.UnionType: true
+        -- The subsets of an open enum are its variants.
+        case typ.EnumType x: m.program.types.enum_def(x.enum_).is_open()
+        case typ.StructType or typ.ArrayType:
+            let @local = Arena()
+            for part in m.program.types.parts(type_, @local) {
+                if m.has_variant(part) {
+                    return true
+                }
+            }
+            false
+        case typ.RefType or typ.SliceType or typ.PtrType or typ.ArenaType or typ.VoidType or typ.NeverType or
+            typ.BoolType or typ.IntType or typ.FloatType or typ.FunType: false
+        case typ.ParamType or typ.ValueType: panic("there is no type parameter after `mono`")
+    }
+}
+
+--- Write the facts with one on each line. ---
+pub fun Facts.print(f &Facts, program &mir.Program, sw &mut StrWriter) void {
+    sw.write(f"facts {f.fun_.name}\n")
+    for fact in f.facts {
+        let value = fact.stmt.id.index
+        sw.write("    ")
+        match fact.kind {
+            case Point p:
+                sw.write(f"point s{value} at ")
+                f.fun_.print_place(p.place, program, sw)
+            case Load l:
+                sw.write(f"load s{value} from ")
+                f.fun_.print_place(l.place, program, sw)
+            case Join j:
+                sw.write(f"join s{value}")
+                match j.part {
+                    case Part part:
+                        let type_ = fact.stmt.type_
+                        match part {
+                            case mir.FieldStep x: sw.write(f".{program.types.fields(type_)[x.index].name}")
+                            case mir.VariantStep x:
+                                let variant = program.types.variants(type_)[x.index]
+                                sw.write(f".as<{program.types.name(variant)}>")
+                        }
+                    case None: {}
+                }
+                sw.write(f" from s{j.from.index}")
+            case Put p:
+                sw.write(f"put s{value} into ")
+                f.fun_.print_place(p.place, program, sw)
+            case Fill x:
+                sw.write(f"fill s{value} into ")
+                f.fun_.print_place(x.place, program, sw)
+            case Within x:
+                sw.write(f"keep s{value} within ")
+                f.fun_.print_place(x.place, program, sw)
+            case Allocate a:
+                sw.write(f"allocate s{value} in ")
+                match a.arena {
+                    case mir.StmtId arena: sw.write(f"s{arena.index}")
+                    case None: sw.write(f"b{fact.block.index}")
+                }
+                match a.value {
+                    case mir.StmtId held: sw.write(f" with s{held.index}")
+                    case None: {}
+                }
+                match a.grown {
+                    case mir.Place slice:
+                        sw.write(" from ")
+                        f.fun_.print_place(slice, program, sw)
+                    case None: {}
+                }
+            case Function x: sw.write(f"function s{value} is {program.funs[x.fun_.index].name}")
+            case CallFact c:
+                sw.write(if c.is_literal { "make " } else { "call " })
+                if fact.stmt.type_.has_result() and not c.is_literal {
+                    sw.write(f"s{value} = ")
+                }
+                match c.callee {
+                    case typ.FunId id: sw.write(f"{program.funs[id.index].name}(")
+                    case mir.StmtId id: sw.write(f"s{id.index}(")
+                }
+                for arg, i in c.args {
+                    if i > 0 {
+                        sw.write(", ")
+                    }
+                    match arg {
+                        case mir.StmtId id: sw.write(f"s{id.index}")
+                        case None: sw.write("_")
+                    }
+                }
+                sw.write(")")
+                match c.stays_in {
+                    case mir.BlockId block: sw.write(f" in b{block.index}")
+                    case None: {}
+                }
+            case Give g: sw.write(f"give s{g.value.index}")
+            case HandOut h: sw.write(f"hand out s{h.value.index}")
+            case Confine: sw.write(f"confine s{value} to b{fact.block.index}")
+            case OnePiece: sw.write(f"one piece s{value}")
+            case Hold h:
+                sw.write("hold ")
+                f.fun_.print_place(h.place, program, sw)
+                sw.write(f" from s{h.since.index} to s{value}")
+            case Retag r:
+                sw.write("retag ")
+                f.fun_.print_place(r.place, program, sw)
+            case Moved m:
+                sw.write(f"moved s{value} out of ")
+                f.fun_.print_place(m.place, program, sw)
+        }
+        sw.write("\n")
+    }
+}

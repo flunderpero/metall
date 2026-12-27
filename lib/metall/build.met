@@ -1,0 +1,145 @@
+--- # Build a program that links LLVM and LLD
+
+    The compiler is such a program, and so is `backend_test.met`. Run this from the root of the
+    repository:
+
+        metallc run -I lib/metall/override -I lib lib/metall/build.met \
+            -opt fast -o .tmp/out --compiler .tmp/metallc
+
+    `--compiler` names the compiler that builds the program. Every other argument goes to its
+    command `build`. Without a source file the program is the compiler itself.
+
+    Metall reaches LLVM through a bridge of three C and C++ files. This program compiles them
+    and passes them to the linker, together with the libraries of LLVM. ---
+use std.fs
+use std.io
+use std.list.List
+use std.os
+
+fun main() !void {
+    let @local = Arena()
+    let args = os.args()
+    let build_args = List<Str>.new(8, @local)
+    mut compiler = ""
+    mut has_source = false
+    mut i = 1
+    for i < args.len {
+        let arg = args[i]
+        when arg {
+            case "--compiler" or "-compiler":
+                i += 1
+                compiler = if i < args.len { args[i] } else { "" }
+            else:
+                has_source = has_source or arg.ends_with(".met")
+                build_args.push(arg)
+        }
+        i += 1
+    }
+    if compiler.is_empty() {
+        io.eprintln("usage: metallc run lib/metall/build.met [FLAGS] --compiler PATH [FILE.met]")
+        os.exit(2)
+    }
+    if not has_source {
+        build_args.push("lib/metall/metallc.met")
+    }
+
+    #if os.darwin
+    let os_name = "darwin"
+    let cxx_library = "-lc++"
+    #end
+    #if os.linux
+    let os_name = "linux"
+    let cxx_library = "-lstdc++"
+    #end
+    #if arch.aarch64
+    let arch_name = "arm64"
+    #end
+    #if arch.x86_64
+    let arch_name = "amd64"
+    #end
+
+    let flags_path = f"metallc/internal/backend/cgoflags_{os_name}_{arch_name}.go".build(@local)
+    let flags_file = try fs.read_file(fs.Path.from_str(flags_path), @local) else e {
+        io.eprintln(f"cannot read {flags_path}, `just llvm genflags` writes it")
+        return e
+    }
+    let flags = try Str.from_utf8_checked(flags_file, @local)
+
+    let c_flags = List<Str>.new(8, @local)
+    c_flags.push("-O2")
+    -- The compiler is linked as a position independent program on Linux.
+    c_flags.push("-fPIC")
+    #if os.darwin and arch.x86_64
+    c_flags.push_all(["-arch", "x86_64"][..])
+    #end
+    for flag in cgo_flags(flags, "CPPFLAGS").lsplit(" ") {
+        c_flags.push(flag)
+    }
+    let cxx_flags = List<Str>.from_slice(c_flags.to_slice(@local), @local)
+    for flag in cgo_flags(flags, "CXXFLAGS").lsplit(" ") {
+        cxx_flags.push(flag)
+    }
+
+    let tmp = try run(["mktemp", "-d"][..], [][..], @local)
+    defer { _ = run(["rm", "-rf", tmp][..], [][..], @local) }
+    let bridge_o = f"{tmp}/bridge.o".build(@local)
+    let cpu_o = f"{tmp}/cpu.o".build(@local)
+    let lld_o = f"{tmp}/lld.o".build(@local)
+    let cc = ["cc", "-o", bridge_o, "-c", "metallc/internal/backend/bridge.c"]
+    let cxx_cpu = ["c++", "-o", cpu_o, "-c", "metallc/internal/backend/cpu.cpp"]
+    let cxx_lld = ["c++", "-o", lld_o, "-c", "metallc/internal/backend/lld.cpp"]
+    _ = try run(cc[..], c_flags.to_slice(@local), @local)
+    _ = try run(cxx_cpu[..], cxx_flags.to_slice(@local), @local)
+    _ = try run(cxx_lld[..], cxx_flags.to_slice(@local), @local)
+
+    let llvm = cgo_flags(flags, "LDFLAGS")
+    let link = f"{bridge_o} {cpu_o} {lld_o} {llvm} {cxx_library}".build(@local)
+    let build = List<Str>.new(8, @local)
+    build.push_all([compiler, "build", "-link", link][..])
+    #if os.darwin
+    -- LLVM is built for the macOS of this machine. The linker warns about each of its objects
+    -- if the program is for an older one.
+    let macos_version = try run(["sw_vers", "-productVersion"][..], [][..], @local)
+    build.push_all(["-macos-version", macos_version][..])
+    #end
+    #if not tag.go_compiler
+    -- The Go compiler cannot read the files in `override`.
+    build.push_all(["-I", "lib/metall/override", "-I", "lib"][..])
+    #end
+    _ = try run(build.to_slice(@local), build_args.to_slice(@local), @local)
+}
+
+--- Return the flags in the line `// #cgo NAME: FLAGS`. ---
+fun cgo_flags(file Str, name Str) Str {
+    let @local = Arena()
+    let start = f"// #cgo {name}: ".build(@local)
+    for line in file.lsplit("\n") {
+        if line.starts_with(start) {
+            return line.substr(start.bytes_len())
+        }
+    }
+    panic("build: a #cgo line is missing in the file with the flags")
+}
+
+--- Print a command, run it and print its output.
+
+    Return the trimmed text of its stdout. A command that fails is an error. ---
+fun run(command []Str, args []Str, @a Arena) !Str {
+    let words = command.concat([args][..], @a)
+    for word in words {
+        if word.contains(" ") {
+            io.print(f"'{word}' ")
+        } else {
+            io.print(f"{word} ")
+        }
+    }
+    io.println("")
+    let result = try os.run_unchecked(words, @a)
+    let stdout = Str.from_utf8_lossy(result.stdout, @a)
+    io.print(stdout)
+    io.eprint(Str.from_utf8_lossy(result.stderr, @a))
+    match result.status {
+        case os.Exited e if e.code == 0: stdout.trim()
+        else: os.RunErr.failed
+    }
+}

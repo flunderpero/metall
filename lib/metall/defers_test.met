@@ -1,0 +1,40 @@
+use std.ffi
+use std.test
+use cor = metall.core
+use metall.defers
+use src = metall.source
+use typ = metall.types
+
+fun origin(@a Arena) src.Origin {
+    src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+}
+
+fun expr(id Int, type_ &typ.Type, kind cor.ExprKind, @a Arena) &cor.Expr {
+    @a.new(cor.Expr(id, origin(@a), type_, kind, None()))
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("defers", @local)
+    suite.test("A function without a `defer` and an arena stays the same tree", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let int = types.int(64, true)
+        let let_ = expr(1, types.void(), cor.Let(typ.LocalId(0), expr(0, int, cor.IntConst(false, 5), @a)), @a)
+        let read = expr(2, int, cor.LocalRef(typ.LocalId(0)), @a)
+        let body = expr(3, int, cor.Block([let_, read][..].copy(@a)), @a)
+        let x = cor.Local(typ.LocalId(0), origin(@a), "x", int, false)
+        let name = typ.DeclName.new("test", None(), "f")
+        let marks = typ.FunMarks([], false)
+        let f &cor.Fun = @a.new(cor.Fun(
+            typ.FunId(0), origin(@a), name, [x][..].copy(@a), 0, int, marks, false, cor.Code(body), None(), [], [],
+        ))
+        let arena_funs = cor.ArenaFuns(typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0))
+        let program = @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+        let after = defers.defers(program, @a)
+        let before_address = ffi.ref_ptr(program.funs[0]).as_u64()
+        let after_address = ffi.ref_ptr(after.funs[0]).as_u64()
+        try test.eq(before_address, after_address)
+    })
+    _ = suite.run()
+}

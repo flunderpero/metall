@@ -1,0 +1,67 @@
+use std.fs
+use std.fs.Path
+use std.test
+use dia = metall.diag
+use metall.lex
+use metall.parse
+use src = metall.source
+use syn = metall.syntax
+use tgt = metall.target
+
+fun linux(@a Arena) tgt.Env {
+    let target = tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", "")
+    tgt.Env.new(&target, [], false, @a)
+}
+
+fun parse_file(text Str, report &mut dia.Report, @a Arena) !&syn.File {
+    let source = src.Source.new("test.met", text, @a)
+    let tokens = try lex.lex(source, report, @a)
+    let env = linux(@a)
+    parse.parse(tokens, source, &env, syn.Ids.new(@a), report, @a)
+}
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("parse", @local)
+    suite.test("Every file of the standard library is accepted, except for macro calls", fun() {
+        let @a = Arena()
+        mut accepted = 0
+        for entry in try fs.read_dir(Path.from_str("lib/std"), @a) {
+            let @local = Arena()
+            let e = try entry
+            let path = Path.from_str("lib/std").join(e.name, @local)
+            let name = f"{path}".build(@local)
+            if not path.as_bytes().ends_with(b".met") {
+                continue
+            }
+            let data = try fs.read_file(path, @local)
+            let text = try Str.from_utf8_checked(data, @local)
+            let report = dia.Report.new(@local)
+            match parse_file(text, report, @local) {
+                case &syn.File: accepted += 1
+                case Err:
+                    let d = try report.diagnostic else { panic("the parser failed without a diagnostic") }
+                    try test.eq("not supported yet: macros", d.message, name)
+            }
+        }
+        try test.ok(accepted > 0)
+    })
+    suite.test("A single statement is read without a file around it", fun() {
+        let @a = Arena()
+        let report = dia.Report.new(@a)
+        let source = src.Source.new("test.met", "a = 1", @a)
+        let tokens = try lex.lex(source, report, @a)
+        let env = linux(@a)
+        let statement = try parse.parse_statement(tokens, &env, syn.Ids.new(@a), report, @a)
+        let sw = StrWriter.new(64, @a)
+        statement.print(sw)
+        try test.eq(m#"
+            Assign()
+              place=Ident(name="a")
+              value=IntLit(value=1)
+
+            "#, sw.as_str())
+    })
+    _ = suite.run()
+}

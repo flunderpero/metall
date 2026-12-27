@@ -1,0 +1,97 @@
+--- The functions that compare two arrays or two slices.
+
+    No stage behind the checker knows such a comparison. This is the function for a `[]Float`:
+
+        fun equal(a []Float, b []Float) Bool {
+            if a.len == b.len then void else return false
+            for i in 0..a.len {
+                if a[i] == b[i] then void else return false
+            }
+            true
+        }
+
+    The elements are compared by the same rules as everywhere else. So a NaN differs from itself, and the
+    function for a `[][]Float` calls the one for a `[]Float`. ---
+use std.list.List
+use metall.check_for
+use metall.check_infer
+use metall.check_names
+use metall.check_operators
+use metall.check_places
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Write all functions of `chk.State.equal_funs`. The elements of one can need another one, which gets to the end. ---
+pub fun write_funs(s &mut chk.State) !void {
+    mut next = 0
+    for next < s.equal_funs.len {
+        let written = s.equal_funs.get(next)
+        next += 1
+        let f = try write_fun(s, written)
+        s.funs.push(f)
+    }
+}
+
+fun write_fun(s &mut chk.State, f chk.EqualFun) !&cor.Fun {
+    let @local = Arena()
+    let span = f.span
+    let made = src.Made("a function that compares two values", "`==` on an array or a slice calls it")
+    let origin = src.Origin(span, made)
+    let bool = s.types.bool()
+    let int = s.types.int(64, true)
+    let scope = check_names.Scope(f.module, None(), [], 0, f.params)
+    let name = s.names.full_name(&scope, None(), "equal")
+    let b = chk.Body.new(&scope, name, chk.FunCode(bool), f.params, @local)
+    let left = cor.Local(typ.LocalId(0), origin, "a", f.type_, false)
+    let right = cor.Local(typ.LocalId(1), origin, "b", f.type_, false)
+    b.locals.push(left)
+    b.locals.push(right)
+    let exprs = List<&cor.Expr>.new(4, @local)
+    if f.type_.is_slice() {
+        let l = len(s, b, left, span)
+        let r = len(s, b, right, span)
+        let is_equal = try check_operators.binary(s, b, cor.BinaryOp.equal, l, r, span)
+        exprs.push(return_unless(s, b, is_equal, origin))
+    }
+    let zero = b.new_expr(origin, int, cor.IntConst(false, 0), s.@a)
+    let end = len(s, b, left, span)
+    let walk = check_for.over_range(s, b, zero, end, false)
+    let i = cor.Local(typ.LocalId(b.locals.len), origin, "i", int, false)
+    b.locals.push(i)
+    let l = element(s, b, left, i, span)
+    let r = element(s, b, right, i, span)
+    let is_equal = try check_operators.binary(s, b, cor.BinaryOp.equal, l, r, span)
+    let body = return_unless(s, b, is_equal, origin)
+    let id = cor.LoopId(b.next_loop)
+    exprs.push(check_for.loop(s, b, id, walk, i.id, None(), body, span))
+    exprs.push(b.new_expr(origin, bool, cor.BoolConst(true), s.@a))
+    let block = b.new_expr(origin, bool, cor.Block(exprs.to_slice(s.@a)), s.@a)
+    let asked = check_infer.requirements(s, f.params, s.@a)
+    let locals = b.locals.to_slice(s.@a)
+    let marks = typ.FunMarks.none(2, s.@a)
+    s.@a.new(cor.Fun(f.id, origin, name, locals, 2, bool, marks, false, cor.Code(block), None(), f.params, asked))
+}
+
+--- Make the code that returns `false` if a condition is false. ---
+fun return_unless(s &chk.State, b &mut chk.Body, cond &cor.Expr, origin src.Origin) &cor.Expr {
+    let nothing = b.new_expr(origin, s.types.void(), cor.VoidConst(), s.@a)
+    let false_ = b.new_expr(origin, s.types.bool(), cor.BoolConst(false), s.@a)
+    let return_ = b.new_expr(origin, s.types.never(), cor.Return(false_), s.@a)
+    b.new_expr(origin, s.types.void(), cor.If(cond, nothing, return_), s.@a)
+}
+
+--- Make the node of `list.len`. ---
+fun len(s &mut chk.State, b &mut chk.Body, list cor.Local, span src.Span) &cor.Expr {
+    let subject = b.new_expr(list.origin, list.type_, cor.LocalRef(list.id), s.@a)
+    check_places.len(s, b, subject, span)
+}
+
+--- Make the node of `list[index]`. ---
+fun element(s &mut chk.State, b &mut chk.Body, list cor.Local, index cor.Local, span src.Span) &cor.Expr {
+    let subject = b.new_expr(list.origin, list.type_, cor.LocalRef(list.id), s.@a)
+    let position = b.new_expr(index.origin, index.type_, cor.LocalRef(index.id), s.@a)
+    let elem = try list.type_.elem() else { panic("only arrays and slices are compared like this") }
+    check_places.index(s, b, subject, position, elem, span)
+}

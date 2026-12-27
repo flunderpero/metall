@@ -1,0 +1,265 @@
+use std.test
+use metall.arenas
+use metall.driver
+use metall.load
+use tgt = metall.target
+
+--- Compile a program up to the stage `mono`. ---
+fun compile(c &mut driver.Compile, text Str, @a Arena) !void {
+    let disk = driver.Files.on_disk(c.failure, @a)
+    let files = driver.Files(@a.closure(fun[text, disk](path Str, name Str) !?[]U8 {
+        if path == "test.met" {
+            return Option<[]U8>(text.as_bytes())
+        }
+        disk.read(path, name)
+    }))
+    let target = tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", "")
+    let includes = ["lib/metall/override", "lib"][..]
+    let options = driver.Options(&target, tgt.OptLevel.none, [], false, load.Prelude.minimal, includes, "/", false, arenas.ArenaOptions.default(), true, driver.Stage.mono)
+    c.run("test.met", "test", &options, files)
+}
+
+--- Return the names of the functions that the module has after `mono`, with a space between them. ---
+fun names(text Str, @a Arena) !Str {
+    let c = driver.Compile.new(@a)
+    try compile(c, text, @a)
+    let program = try c.core else { panic("there is no core") }
+    let sw = StrWriter.new(256, @a)
+    for f in program.funs {
+        if f.name.module == "test" {
+            sw.write(f"{f.name} ")
+        }
+    }
+    sw.as_str().rtrim()
+}
+
+--- Return the message that refuses the program, or an empty string. ---
+fun error(text Str, @a Arena) Str {
+    let c = driver.Compile.new(@a)
+    _ = compile(c, text, @a)
+    let d = try c.report.diagnostic else { return "" }
+    d.message
+}
+
+--- Return a program that calls `f` with a `1` inside of `count` arrays, like `f([[1]])`. ---
+fun nested(count Int, @a Arena) Str {
+    let sw = StrWriter.new(256, @a)
+    sw.write("fun f<T>(x T) void {}\nfun main() void { f(")
+    for _ in 0..count {
+        sw.write("[")
+    }
+    sw.write("1")
+    for _ in 0..count {
+        sw.write("]")
+    }
+    sw.write(") }")
+    sw.as_str()
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("mono", @local)
+    suite.test("The instances stand behind the other functions in the order in which they are asked for", fun() {
+        let @a = Arena()
+        let text = m"
+            fun a<T>(x T) void {}
+            fun main() void {
+                a(true)
+                a(1)
+                a(false)
+            }
+            fun last() void {}
+            "
+        try test.eq("test.main test.last test.a<Bool> test.a<Int>", try names(text, @a))
+    })
+    suite.test("The instance that was asked for first is written first, so its callees get the lower ids", fun() {
+        let @a = Arena()
+        let text = m"
+            fun a<T>(x T) void { of_a(x) }
+            fun of_a<T>(x T) void {}
+            fun b<T>(x T) void { of_b(x) }
+            fun of_b<T>(x T) void {}
+            fun main() void {
+                a(1)
+                b(1)
+            }
+            "
+        try test.eq("test.main test.a<Int> test.b<Int> test.of_a<Int> test.of_b<Int>", try names(text, @a))
+    })
+    suite.test("A type argument can nest 64 levels deep, but not 65", fun() {
+        let @a = Arena()
+        try test.eq("", error(nested(64, @a), @a))
+        try test.eq("type nests deeper than 64 levels", error(nested(65, @a), @a))
+    })
+    suite.test("A function that asks for two bigger ones is refused at the first type that nests too deep", fun() {
+        let @a = Arena()
+        let text = m"
+            fun f<T>(x T) void {
+                f(&x)
+                f([x, x])
+            }
+            fun main() void { f(1) }
+            "
+        let message = m"
+            generic instantiation of f nests deeper than 64 levels; likely unbounded recursion
+              instantiated in test.f<Int>
+              instantiated in test.f<&Int>
+              instantiated in test.f<&&Int>
+              instantiated in test.f<&&&Int>
+              instantiated in test.f<&&&&Int>
+              instantiated in test.f<&&&&&Int>
+              ... 59 more
+            "
+        try test.eq(message.rtrim(), error(text, @a))
+    })
+    suite.test("A type argument of a struct is one level", fun() {
+        let @a = Arena()
+        let text = m"
+            struct Box<T> { v T }
+            fun f<T>(x T) void { f(Box(x)) }
+            fun main() void { f(1) }
+            "
+        let message = m"
+            generic instantiation of f nests deeper than 64 levels; likely unbounded recursion
+              instantiated in test.f<Int>
+              instantiated in test.f<Box<Int>>
+              instantiated in test.f<Box<Box<Int>>>
+              instantiated in test.f<Box<Box<Box<Int>>>>
+              instantiated in test.f<Box<Box<Box<Box<Int>>>>>
+              instantiated in test.f<Box<Box<Box<Box<Box<Int>>>>>>
+              ... 59 more
+            "
+        try test.eq(message.rtrim(), error(text, @a))
+    })
+    suite.test("An instance that gives a union the same variant twice is refused at its call", fun() {
+        let @a = Arena()
+        let text = m"
+            fun wrap<T>(x T) ?T { x }
+            fun f<T>(x T) void { _ = wrap(x) }
+            fun main() void { f(None()) }
+            "
+        let message = m"
+            duplicate union variant: None in ?None
+              instantiated in test.f<None>
+            "
+        try test.eq(message.rtrim(), error(text, @a))
+    })
+    suite.test("An instance whose assembly uses a value that its array does not have is refused at its call", fun() {
+        let @a = Arena()
+        let text = m#"
+            use std.asm
+            fun f<n Int>(a [n]U64) [n]U64 { unsafe asm.asm("add {0}, {1}", a, []) }
+            fun main() void { _ = f([U64(1)]) }
+            "#
+        let message = m"
+            the code uses {1}, but there is 1 value
+              instantiated in test.f<1>
+            "
+        try test.eq(message.rtrim(), error(text, @a))
+    })
+    suite.test("An instance with two things wrong is refused for one of them", fun() {
+        let @a = Arena()
+        let text = m#"
+            use std.asm
+            union Either<T> = T | Int
+            fun f<T, n Int>(x T, a [n]U64) [n]U64 {
+                let e Either<T> = x
+                unsafe asm.asm("add {0}, {1}", a, [])
+            }
+            fun main() void { _ = f(2, [U64(1)]) }
+            "#
+        let message = m"
+            duplicate union variant: Int in Either<Int>
+              instantiated in test.f<Int, 1>
+            "
+        try test.eq(message.rtrim(), error(text, @a))
+    })
+    suite.test("A type that has the same type in it many times is replaced once", fun() {
+        let @a = Arena()
+        let sw = StrWriter.new(256, @a)
+        sw.write("struct Two<A, B> { a A b B }\nfun f<T>(x T) void {\nlet a0 = Two(x, x)\n")
+        for i in 0..30 {
+            sw.write(f"let a{i + 1} = Two(&a{i}, &a{i})\n")
+        }
+        sw.write("}\nfun main() void { f(1) }\n")
+        try test.eq("test.main test.f<Int>", try names(sw.as_str(), @a))
+    })
+    suite.test("A generic function that nobody calls gets an instance with a struct for each type parameter", fun() {
+        let @a = Arena()
+        let text = "fun f<A, B>(a A, b B) void {}"
+        try test.eq("test.f<test.f.A, test.f.B>", try names(text, @a))
+    })
+    suite.test("Two value parameters of a function that nobody calls get two numbers", fun() {
+        let @a = Arena()
+        let text = "fun f<n Int, m Int>() void {}"
+        try test.eq("test.f<127, 126>", try names(text, @a))
+    })
+    suite.test("A generic function that only such an instance calls gets no struct of its own", fun() {
+        let @a = Arena()
+        let text = m"
+            fun f<A>(a A) void { g(a) }
+            fun g<B>(b B) void {}
+            "
+        try test.eq("test.f<test.f.A> test.g<test.f.A>", try names(text, @a))
+    })
+    suite.test("An instance of a function with a constraint that nobody calls has a function for each one that it calls", fun() {
+        let @a = Arena()
+        let text = m"
+            shape Show {
+                fun Show.show(s Show) void
+                fun Show.hide(s Show) void
+            }
+            fun f<T Show>(t T) void { t.show() }
+            fun main() void {}
+            "
+        try test.eq("test.main test.f<test.f.T> test.f.T.show", try names(text, @a))
+    })
+    suite.test("Two type parameters with the same constraint get two functions", fun() {
+        let @a = Arena()
+        let text = m"
+            shape Show { fun Show.show(s Show) void }
+            fun f<A Show, B Show>(a A, b B) void {
+                a.show()
+                b.show()
+            }
+            "
+        try test.eq("test.f<test.f.A, test.f.B> test.f.A.show test.f.B.show", try names(text, @a))
+    })
+    suite.test("A function that satisfies a constraint has an instance only if a body calls it", fun() {
+        let @a = Arena()
+        let text = m"
+            shape Show { fun Show.show(s Show) void }
+            struct Box<T> { v T }
+            fun Box.show(b Box) void {}
+            fun silent<T Show>(t T) void {}
+            fun loud<T Show>(t T) void { t.show() }
+            fun main() void {
+                silent(Box(true))
+                loud(Box(1))
+            }
+            "
+        let want = "test.main test.silent<test.Box<Bool>> test.loud<test.Box<Int>> test.Box.show<Int>"
+        try test.eq(want, try names(text, @a))
+    })
+    suite.test("The name of an instance leaves out the associated types", fun() {
+        let @a = Arena()
+        let text = m"
+            shape Source<Item> { fun Source.get(s Source) Item }
+            struct Box {}
+            fun Box.get(b Box) Int { 1 }
+            fun f<S Source>(s S) S.Item { s.get() }
+            fun main() void { _ = f(Box()) }
+            "
+        try test.eq("test.Box.get test.main test.f<test.Box>", try names(text, @a))
+    })
+    suite.test("A generic `extern` function that nobody calls has no instance", fun() {
+        let @a = Arena()
+        let text = m#"
+            use std.ffi
+            extern("free") fun release<T>(p ffi.Ptr<T>) void
+            fun main() void {}
+            "#
+        try test.eq("test.main", try names(text, @a))
+    })
+    _ = suite.run()
+}

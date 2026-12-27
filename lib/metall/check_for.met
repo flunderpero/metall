@@ -1,0 +1,342 @@
+--- The loop that a `for` with `in` becomes.
+
+    Core has no node for it. This is a `for x, i in xs`:
+
+        steps {
+            let list []Int = xs
+            mut next Int = 0
+            loop#0 {
+                if next < list.len then steps {
+                    let x Int = list[next]
+                    let i Int = next
+                    next = next +% 1
+                    { .. }
+                } else break#0
+            }
+        }
+
+    And this is a `for x in lo..hi`:
+
+        steps {
+            mut next Int = lo
+            let end Int = hi
+            loop#0 {
+                if next < end then steps {
+                    let x Int = next
+                    next = next +% 1
+                    { .. }
+                } else break#0
+            }
+        }
+
+    And this is a `for x, i in down()` over an iterator:
+
+        steps {
+            mut it Down = down()
+            mut count Int = 0
+            loop#0 {
+                match Down.next(&mut it) {
+                    case Int x: steps {
+                        let i Int = count
+                        count = count +% 1
+                        { .. }
+                    }
+                    case None: break#0
+                }
+            }
+        }
+
+    The counter goes up in front of the body, so a `continue` in the body needs nothing. A counter that is
+    compared with another `Int` cannot overflow, because it is below that one. ---
+use std.list.List
+use metall.check_infer
+use metall.check_inside
+use metall.check_places
+use metall.check_shape
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- What a loop goes through. ---
+pub struct Walk {
+    --- The code in front of the loop. ---
+    setup []&cor.Expr
+    step Step
+    --- The type of the local that gets the element. ---
+    pub elem_type &typ.Type
+    --- These go up in every iteration. If the program has a name for the index, the last one is the index. ---
+    counters []cor.Local
+    --- Set if an iteration gets a slice of elements. ---
+    parts ?Parts
+}
+
+--- How the elements of a slice get out that an iteration has. A loop of its own goes through the slice. ---
+struct Parts {
+    --- The local with the slice. ---
+    slice typ.LocalId
+    --- The id of the inner loop. ---
+    id cor.LoopId
+    --- What the inner loop goes through. ---
+    walk &Walk
+}
+
+--- Return the loop that a `continue` goes on with. The whole loop is `id`. ---
+pub fun Walk.inner(w Walk, id cor.LoopId) cor.LoopId {
+    match w.parts {
+        case Parts p: p.id
+        case None: id
+    }
+}
+
+--- How every iteration gets its element. ---
+union Step = Element | NextCall
+
+--- An element that the loop reads itself. ---
+struct Element {
+    --- This is true if there is another element. ---
+    cond &cor.Expr
+    value &cor.Expr
+}
+
+--- A call that gives the next element, or a `None` behind the last one. ---
+struct NextCall {
+    call &cor.Expr
+}
+
+--- Go through the elements of an array or a slice. `name` is the name that the program gives to an element.
+
+    By value, a loop over an array goes through a copy. So it does not see what its body writes to the array. ---
+pub fun over_list(s &mut chk.State, b &mut chk.Body, list &cor.Expr, name syn.Binding, span src.Span) !Walk {
+    let is_by_ref = name.mode != syn.CaptureMode.by_value
+    let is_mut = name.mode == syn.CaptureMode.by_mut_ref
+    let is_array = list.type_.is_array()
+    let is_writable = if is_array { check_places.is_writable(b, list) } else { list.type_.is_mut() }
+    if is_mut and not is_writable {
+        let message = f"`for &mut` requires a mutable slice ([]mut T) or a mutable array, got {s.shown(list.type_)}"
+        return s.report.reject(span, message)
+    }
+    let made = src.Origin(list.origin.span, src.Made("a reference to the array", "the loop refers to its elements"))
+    let value = if is_by_ref and is_array {
+        b.new_expr(made, s.types.ref(list.type_, is_mut), cor.Borrow(list), s.@a)
+    } else {
+        list
+    }
+    let @local = Arena()
+    let setup = List<&cor.Expr>.new(2, @local)
+    let list_local = add_local(s, b, setup, "list", value, false)
+    let zero = b.new_expr(made, s.types.int(64, true), cor.IntConst(false, 0), s.@a)
+    let next = add_local(s, b, setup, "next", zero, true)
+    let len_subject = read(s, b, list_local)
+    let len = check_places.len(s, b, len_subject, list.origin.span)
+    let cond = is_below(s, b, next, len)
+    let subject = read(s, b, list_local)
+    let index = read(s, b, next)
+    let stored = try list.type_.elem() else { panic("a list has elements") }
+    -- By value the loop reads the element into its name, so a message about the read points there.
+    let read_span = if is_by_ref { list.origin.span } else { name.name.span }
+    let place = check_places.index(s, b, subject, index, stored, read_span)
+    let elem = if is_by_ref {
+        b.new_expr(place.origin, s.types.ref(place.type_, is_mut), cor.Borrow(place), s.@a)
+    } else {
+        place
+    }
+    -- The local with a copy of the array does not say that the array was read through a `&`.
+    let elem_type = if list.kind.is_behind_shared() { s.types.weaker(elem.type_) } else { elem.type_ }
+    Walk(setup.to_slice(s.@a), Element(cond, elem), elem_type, [next][..].copy(s.@a), None())
+}
+
+--- Go through the numbers from `lo` up to `hi`, without `hi`.
+
+    The index of the element is a counter of its own, so it exists only if something reads it. ---
+pub fun over_range(s &chk.State, b &mut chk.Body, lo &cor.Expr, hi &cor.Expr, has_index Bool) Walk {
+    let @local = Arena()
+    let setup = List<&cor.Expr>.new(4, @local)
+    let counters = List<cor.Local>.new(2, @local)
+    let next = add_local(s, b, setup, "next", lo, true)
+    counters.push(next)
+    let end = add_local(s, b, setup, "end", hi, false)
+    if has_index {
+        let zero = b.new_expr(lo.origin, lo.type_, cor.IntConst(false, 0), s.@a)
+        let count = add_local(s, b, setup, "count", zero, true)
+        counters.push(count)
+    }
+    let end_value = read(s, b, end)
+    let cond = is_below(s, b, next, end_value)
+    let elem = read(s, b, next)
+    Walk(setup.to_slice(s.@a), Element(cond, elem), elem.type_, counters.to_slice(s.@a), None())
+}
+
+--- Go through what the `next` of an iterator gives. The program writes `value` behind the `in`.
+
+    The loop moves an iterator forward that the program has a name for, so the program can go on with it. Any other
+    one is new and belongs to the loop. A new one gives its elements in slices if it has a `next_slice`. An iterator
+    with a name does not, because elements would be missing in it behind a `break`. ---
+pub fun over_iterator(
+    s &mut chk.State, b &mut chk.Body, value &cor.Expr, f &syn.ForIn, span src.Span,
+) !Walk {
+    let value_span = value.origin.span
+    let target = value.type_.behind_ref()
+    -- Only one reference is looked through, as for the receiver of a method.
+    let type_ = if target.is_ref() { value.type_ } else { target }
+    let is_ref = value.type_.is_ref()
+    let is_new = not is_ref and not value.is_place()
+    let @local = Arena()
+    let iter = typ.Constraint(typ.ShapeId(s.known.iter.index), s.known.iter.name, [])
+    let chunked = typ.Constraint(typ.ShapeId(s.known.chunked_iter.index), s.known.chunked_iter.name, [])
+    let nexts = try check_shape.satisfy(s, type_, iter, [], value_span, @local)
+    try check_by_value(s, f, span)
+    let shape_args = check_infer.shape_args(s, type_, iter.shape_)
+    let elem = try shape_args[0].type_ else { panic("the `next` of an iterator gives the type of an element") }
+    try check_inside.look_into(s, elem, value_span)
+    -- A `&mut` that is read out of a slice is a `&`, and the one of `next` is a `&mut`. A value that cannot be copied
+    -- does not get out of a slice at all.
+    let can_leave_slice = elem.is_weak() and s.types.is_copyable(elem)
+    -- TODO: Warn if the type has a `next_slice` and the loop does not use it. The loop takes the
+    -- slower way then, and nothing tells the programmer.
+    let by_slice = is_new and can_leave_slice and check_shape.has_funs(s, type_, chunked)
+    let shape_ = if by_slice { chunked.shape_ } else { iter.shape_ }
+    let asked = if by_slice { s.known.chunked_iter.funs[1] } else { s.known.iter.funs[0] }
+    let callee = if by_slice {
+        let next_and_next_slice = try check_shape.satisfy(s, type_, chunked, [], value_span, @local)
+        next_and_next_slice[1]
+    } else {
+        nexts[0]
+    }
+    let found = try check_infer.find_candidate(s, type_, shape_, asked) else {
+        panic("a type that satisfies a shape has its functions")
+    }
+    let is_mut = found.signature.params[0].is_mut()
+    let is_writable = if is_ref { value.type_.is_mut() } else { check_places.is_writable(b, value) }
+    if is_mut and not is_writable {
+        let name = s.shown(type_)
+        return s.report.reject(value_span, f"cannot iterate over immutable {name}: its next() takes a &mut {name}")
+    }
+    let made = src.Origin(value_span, src.Made("a reference to the iterator", "the loop moves it forward"))
+    let iterator = if is_ref or is_new {
+        value
+    } else {
+        b.new_expr(made, s.types.ref(type_, is_mut), cor.Borrow(value), s.@a)
+    }
+    let setup = List<&cor.Expr>.new(2, @local)
+    let it = add_local(s, b, setup, "it", iterator, is_new)
+    let counters = List<cor.Local>.new(1, @local)
+    if f.index.is_some() {
+        let zero = b.new_expr(made, s.types.int(64, true), cor.IntConst(false, 0), s.@a)
+        counters.push(add_local(s, b, setup, "count", zero, true))
+    }
+    let read_it = read(s, b, it)
+    let arg = if is_new {
+        b.new_expr(made, s.types.ref(type_, is_mut), cor.Borrow(read_it), s.@a)
+    } else {
+        read_it
+    }
+    let asked_args = check_infer.shape_args(s, type_, shape_)
+    let result = s.shape_signature(shape_, asked, type_, asked_args, @local).result
+    try check_inside.look_into(s, result, value_span)
+    let origin = src.Origin(value_span, src.Made("the next element", "a `for` calls `next`"))
+    let call = b.new_expr(origin, result, cor.Call(callee, [arg][..].copy(s.@a)), s.@a)
+    if not by_slice {
+        return Walk(setup.to_slice(s.@a), NextCall(call), elem, counters.to_slice(s.@a), None())
+    }
+    let slice_origin = src.Origin(value_span, src.Made("a slice of the iterator", "a loop goes through its elements"))
+    let slice = cor.Local(typ.LocalId(b.locals.len), slice_origin, "part", s.types.slice(elem, false), false)
+    b.locals.push(slice)
+    let list = read(s, b, slice)
+    let own = try over_list(s, b, list, f.elem, span)
+    let all_counters = List<cor.Local>.new(2, @local)
+    all_counters.push_all(own.counters)
+    all_counters.push_all(counters.to_slice(@local))
+    let walk = s.@a.new(Walk(own.setup, own.step, elem, all_counters.to_slice(s.@a), None()))
+    let inner = cor.LoopId(b.next_loop)
+    b.next_loop += 1
+    Walk(setup.to_slice(s.@a), NextCall(call), elem, [], Parts(slice.id, inner, walk))
+}
+
+--- Check that a loop binds its elements by value, because no array and no slice holds them. ---
+pub fun check_by_value(s &mut chk.State, f &syn.ForIn, span src.Span) !void {
+    if f.elem.mode != syn.CaptureMode.by_value {
+        return s.report.reject(span, "for-in over an iterator cannot bind a reference; have next() yield one")
+    }
+}
+
+--- Make the loop `id`. The locals `elem` and `index` are the names that the program gives to an element. ---
+pub fun loop(
+    s &chk.State, b &mut chk.Body, id cor.LoopId, walk Walk, elem typ.LocalId, index ?typ.LocalId, body &cor.Expr,
+    span src.Span,
+) &cor.Expr {
+    match walk.parts {
+        case Parts p:
+            let inner = loop(s, b, p.id, p.walk.*, elem, index, body, span)
+            let outer = Walk(walk.setup, walk.step, walk.elem_type, walk.counters, None())
+            return loop(s, b, id, outer, p.slice, None(), inner, span)
+        case None: {}
+    }
+    let origin = src.Origin(span, src.Made("a step of the loop", "a `for` goes to the next element"))
+    let void_ = s.types.void()
+    let @local = Arena()
+    let steps = List<&cor.Expr>.new(8, @local)
+    -- The binding of the element stands where the program names the element.
+    let name = b.locals.get(elem.index).origin
+    match walk.step {
+        case Element e: steps.push(b.new_expr(name, void_, cor.Let(elem, e.value), s.@a))
+        -- The `match` on the result binds the element.
+        case NextCall: {}
+    }
+    match index {
+        case typ.LocalId i:
+            let count = read(s, b, walk.counters[walk.counters.len - 1])
+            steps.push(b.new_expr(origin, void_, cor.Let(i, count), s.@a))
+        case None: {}
+    }
+    for counter in walk.counters {
+        let old = read(s, b, counter)
+        let one = b.new_expr(origin, counter.type_, cor.IntConst(false, 1), s.@a)
+        let sum = b.new_expr(origin, counter.type_, cor.Binary(cor.BinaryOp.wrap_add, old, one), s.@a)
+        let place = read(s, b, counter)
+        steps.push(b.new_expr(origin, void_, cor.Assign(place, sum), s.@a))
+    }
+    steps.push(body)
+    let iteration = b.new_expr(name, body.type_, cor.Steps(steps.to_slice(s.@a)), s.@a)
+    let end = src.Origin(span, src.Made("the end of the loop", "there is no other element"))
+    let break_ = b.new_expr(end, s.types.never(), cor.Break(id), s.@a)
+    let choice = match walk.step {
+        case Element e: cor.ExprKind(cor.If(e.cond, iteration, break_))
+        case NextCall n:
+            let some = [cor.Pattern(cor.UnionPattern(0))][..].copy(s.@a)
+            let none = [cor.Pattern(cor.UnionPattern(1))][..].copy(s.@a)
+            let on_some = cor.Case(some, cor.Binding(elem, 0, false), None(), iteration)
+            let on_none = cor.Case(none, None(), None(), break_)
+            cor.ExprKind(cor.Match(n.call, [on_some, on_none][..].copy(s.@a)))
+    }
+    let choose = b.new_expr(end, body.type_, choice, s.@a)
+    let block = b.new_expr(origin, body.type_, cor.Block([choose][..].copy(s.@a)), s.@a)
+    let loop_ = b.new_expr(src.Origin(span, None()), void_, cor.Loop(id, block), s.@a)
+    let exprs = List<&cor.Expr>.new(4, @local)
+    for e in walk.setup {
+        exprs.push(e)
+    }
+    exprs.push(loop_)
+    b.new_expr(src.Origin(span, None()), void_, cor.Steps(exprs.to_slice(s.@a)), s.@a)
+}
+
+--- Add a local that the program has no name for, and add its `let` to `setup`. ---
+fun add_local(
+    s &chk.State, b &mut chk.Body, setup &mut List<&cor.Expr>, name Str, value &cor.Expr, is_mut Bool,
+) cor.Local {
+    let origin = src.Origin(value.origin.span, src.Made("a local of the loop", "a `for` goes from element to element"))
+    let local = cor.Local(typ.LocalId(b.locals.len), origin, name, value.type_, is_mut)
+    b.locals.push(local)
+    setup.push(b.new_expr(origin, s.types.void(), cor.Let(local.id, value), s.@a))
+    local
+}
+
+fun read(s &chk.State, b &mut chk.Body, local cor.Local) &cor.Expr {
+    b.new_expr(local.origin, local.type_, cor.LocalRef(local.id), s.@a)
+}
+
+fun is_below(s &chk.State, b &mut chk.Body, next cor.Local, end &cor.Expr) &cor.Expr {
+    let value = read(s, b, next)
+    b.new_expr(next.origin, s.types.bool(), cor.Binary(cor.BinaryOp.less, value, end), s.@a)
+}

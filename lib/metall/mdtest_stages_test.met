@@ -1,0 +1,146 @@
+use std.test
+use metall.driver
+use metall.mdtest
+use metall.mdtest_stages
+
+fun main() void {
+    let @main = Arena()
+    suite_tests(@main)
+    outcome_tests(@main)
+}
+
+fun suite_tests(@a Arena) void {
+    let suite = test.Suite.new("stage suites", @a)
+    suite.test("every case of `lex` passes", fun() !void { try check_suite("lex") })
+    suite.test("every case of `syntax` passes", fun() !void { try check_suite("syntax") })
+    suite.test("every case of `load` passes", fun() !void { try check_suite("load") })
+    suite.test("every case of `core` passes", fun() !void { try check_suite("core") })
+    suite.test("every case of `mir` passes", fun() !void { try check_suite("mir") })
+    suite.test("every case of `moves` passes", fun() !void { try check_suite("moves") })
+    suite.test("every case of `ir` passes", fun() !void { try check_suite("ir") })
+    suite.test("every case of `facts` passes", fun() !void { try check_suite("facts") })
+    _ = suite.run()
+}
+
+fun outcome_tests(@a Arena) void {
+    let suite = test.Suite.new("outcomes", @a)
+    suite.test("an error of a stage that the suite is about is a verdict", fun() !void {
+        let @local = Arena()
+        let result = run_cases(mdtest.StageRange(driver.Stage.check, driver.Stage.lifetime), m"
+            ```metall
+            fun main() void {
+                missing()
+            }
+            ```
+
+            ```error
+            another text
+            ```
+            ", @local)
+        try test.eq(1, result.total.verdict)
+    })
+    suite.test("an error of an earlier stage with the expected text passes", fun() !void {
+        let @local = Arena()
+        let result = run_cases(mdtest.StageRange(driver.Stage.moves, driver.Stage.lifetime), m"
+            ```metall
+            fun main() void {
+                missing()
+            }
+            ```
+
+            ```error
+            test.met:2:5: unknown identifier: missing
+                fun main() void {
+                    missing()
+                    ^^^^^^^
+                }
+            ```
+            ", @local)
+        try test.eq(1, result.total.whole)
+    })
+    suite.test("an error of another stage is no verdict", fun() !void {
+        let @local = Arena()
+        let result = run_cases(mdtest.StageRange(driver.Stage.moves, driver.Stage.lifetime), m"
+            ```metall
+            fun main() void {
+                missing()
+            }
+            ```
+
+            ```error
+            another text
+            ```
+            ", @local)
+        try test.eq(0, result.total.verdict)
+        try test.eq(1, result.total.failed())
+    })
+    suite.test("a case that expects a tree of the Go parser is skipped", fun() !void {
+        let @local = Arena()
+        let result = run_cases(mdtest.StageRange(driver.Stage.lex, driver.Stage.parse), m"
+            ```metall
+            fun main() void {}
+            ```
+
+            ```ast
+            Fun(name='main')
+            ```
+            ", @local)
+        try test.eq(1, result.total.cases)
+        try test.eq(1, result.total.skipped)
+    })
+    suite.test("a case that expects a tree and an error runs", fun() !void {
+        let @local = Arena()
+        let result = run_cases(mdtest.StageRange(driver.Stage.lex, driver.Stage.parse), m"
+            ```metall
+            fun main() void {
+            ```
+
+            ```error
+            test.met:1:17: another text
+            ```
+
+            ```ast
+            Fun(name='main')
+            ```
+            ", @local)
+        try test.eq(0, result.total.skipped)
+        try test.eq(1, result.total.verdict)
+    })
+    suite.test("the cases behind a crash still run", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(1000000, @local)
+        sw.write("```metall\nfun main() void {\n    ")
+        -- So many levels overflow the stack of the parser.
+        for _ in 0..200000 {
+            sw.write("(")
+        }
+        sw.write("\n}\n```\n\n```error\nany text\n```\n\n```metall\nfun main() void {}\n```\n")
+        let result = run_cases(mdtest.StageRange(driver.Stage.lex, driver.Stage.parse), sw.as_str(), @local)
+        try test.eq(2, result.total.cases)
+        -- A program that is refused would be a verdict too.
+        try test.eq(1, result.total.verdict)
+        try test.eq(1, result.total.whole)
+    })
+    _ = suite.run()
+}
+
+fun check_suite(name Str) !void {
+    let @local = Arena()
+    for s in mdtest_stages.suites {
+        if s.name != name {
+            continue
+        }
+        let suite = try s.load(@local)
+        let result = s.run(&suite, ["lib/metall/override", "lib"][..], mdtest.Options("", true, true), @local)
+        try test.eq(0, result.total.failed())
+        return void
+    }
+    panic("there is no such suite")
+}
+
+--- Run the cases in `text`. They end at the last stage of `stages`, and only errors are compared. ---
+fun run_cases(stages mdtest.StageRange, text Str, @a Arena) mdtest.SuiteResult {
+    let s = mdtest_stages.StageSuite("test", "test.md", stages, None(), "test", false)
+    let suite = mdtest.Suite(s.name, s.path, stages, mdtest.parse(text, @a))
+    s.run(&suite, ["lib/metall/override", "lib"][..], mdtest.Options("", false, false), @a)
+}

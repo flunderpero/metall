@@ -31,8 +31,8 @@ module.exports = grammar({
 
   word: ($) => $.identifier,
 
-  // String lexing is done by the external scanner (src/scanner.c): it matches
-  // sigils without counting and splits f-strings into fragments + interpolations.
+  // String lexing is done by the external scanner (src/scanner.c): it counts the
+  // sigils and splits f-strings into fragments + interpolations.
   externals: ($) => [
     $.string_prefix,
     $.fstring_prefix,

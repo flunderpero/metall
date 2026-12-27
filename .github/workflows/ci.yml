@@ -26,20 +26,11 @@ jobs:
           clean: ${{ runner.environment == 'github-hosted' }}
       - uses: ./.github/actions/setup
 
-      - name: just go-mod
-        run: just go-mod
-
-      - name: Verify go.mod / go.sum clean
-        run: git diff --exit-code
-
-      - name: just fmt
-        run: just fmt
-
-      - name: Verify fmt clean
-        run: git diff --exit-code
-
       - name: just lint
         run: just lint
+
+      - name: just build
+        run: just build
 
       - name: just benchmarks compile-check
         run: just benchmarks compile-check
@@ -66,6 +57,15 @@ jobs:
           clean: ${{ runner.environment == 'github-hosted' }}
       - uses: ./.github/actions/setup
 
+      - name: just build
+        run: just build
+
+      # The compiler does not depend on the opt level of the tests, so one of
+      # the three jobs of a platform is enough.
+      - name: just test-self-build
+        if: matrix.opt == 'safe'
+        run: just test-self-build
+
       # The constant time test of `just test` runs under valgrind, which
       # exists for Linux only.
       - name: Install valgrind
@@ -74,12 +74,6 @@ jobs:
 
       - name: just test ${{ matrix.opt }}
         run: just test ${{ matrix.opt }}
-
-      # Times only compare on the same machine, so this runs on the self-hosted
-      # one only. It covers every opt level itself, so once is enough.
-      - name: just test-compiler-speed
-        if: matrix.platform.name == 'darwin' && matrix.opt == 'safe'
-        run: just test-compiler-speed
 
       # wasm runs through node, so it's platform-independent; test it on linux only.
       - name: just test ${{ matrix.opt }} wasm32
@@ -119,6 +113,9 @@ jobs:
       - name: just llvm build amd64
         run: just llvm build amd64
 
+      - name: just darwin-x86_64 build
+        run: just darwin-x86_64 build
+
       - name: just darwin-x86_64 test
         run: just darwin-x86_64 test
 
@@ -140,6 +137,9 @@ jobs:
           # so we don't re-fetch it every run; hosted runners are ephemeral.
           clean: ${{ runner.environment == 'github-hosted' }}
       - uses: ./.github/actions/setup
+
+      - name: just build
+        run: just build
 
       # Real X11/GL/audio dev libs so SDL builds a normal desktop binary that
       # would run on a real Linux box (the CI demo itself still runs headless
@@ -169,6 +169,165 @@ jobs:
 
       # Saved right after the build so the cache survives even when a later
       # step fails, keeping iteration fast.
+      - name: Save vendored SDL3
+        if: runner.environment == 'github-hosted' && steps.sdl-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: examples/evil_geometry/vendor/sdl3
+          key: sdl3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/evil_geometry/sdl3.justfile') }}
+
+      - name: Build
+        run: just -f examples/evil_geometry/justfile build
+
+      - name: Run headless demo
+        run: just -f examples/evil_geometry/justfile demo 2
+
+  # The jobs from here on run the compiler that is written in Go, with its own
+  # recipes in go.justfile. Both compilers read the same suites, `lib` and the
+  # book, so a change for one can break the other. These jobs go away together
+  # with the Go compiler.
+  go-check:
+    name: "Go: check"
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - uses: ./.github/actions/setup
+
+      - name: just -f go.justfile go-mod
+        run: just -f go.justfile go-mod
+
+      - name: Verify go.mod / go.sum clean
+        run: git diff --exit-code
+
+      - name: just -f go.justfile fmt
+        run: just -f go.justfile fmt
+
+      - name: Verify fmt clean
+        run: git diff --exit-code
+
+      - name: just -f go.justfile lint
+        run: just -f go.justfile lint
+
+      - name: just -f go.justfile benchmarks compile-check
+        run: just -f go.justfile benchmarks compile-check
+
+  go-test:
+    name: "Go: test ${{ matrix.opt }} (${{ matrix.platform.name }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux
+            runner: ubuntu-24.04
+          - name: linux-arm64
+            runner: ubuntu-24.04-arm
+          - name: darwin
+            runner: [self-hosted, macOS]
+        opt: [none, safe, fast]
+    runs-on: ${{ matrix.platform.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - uses: ./.github/actions/setup
+
+      # The constant time test of `test` runs under valgrind, which exists for
+      # Linux only.
+      - name: Install valgrind
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y valgrind libc6-dbg
+
+      - name: just -f go.justfile test ${{ matrix.opt }}
+        run: just -f go.justfile test ${{ matrix.opt }}
+
+      # Times only compare on the same machine, so this runs on the self-hosted
+      # one only. It covers every opt level itself, so once is enough.
+      - name: just -f go.justfile test-compiler-speed
+        if: matrix.platform.name == 'darwin' && matrix.opt == 'safe'
+        run: just -f go.justfile test-compiler-speed
+
+      # wasm runs through node, so it's platform-independent; test it on linux only.
+      - name: just -f go.justfile test ${{ matrix.opt }} wasm32
+        if: matrix.platform.name == 'linux'
+        run: just -f go.justfile test ${{ matrix.opt }} wasm32
+
+      - name: just -f go.justfile test ${{ matrix.opt }} wasm64
+        if: matrix.platform.name == 'linux'
+        run: just -f go.justfile test ${{ matrix.opt }} wasm64
+
+      - name: just -f go.justfile examples ${{ matrix.opt }}
+        run: just -f go.justfile examples ${{ matrix.opt }}
+
+      - name: just -f go.justfile examples ${{ matrix.opt }} wasm32
+        if: matrix.platform.name == 'linux'
+        run: just -f go.justfile examples ${{ matrix.opt }} wasm32
+
+      - name: just -f go.justfile examples ${{ matrix.opt }} wasm64
+        if: matrix.platform.name == 'linux'
+        run: just -f go.justfile examples ${{ matrix.opt }} wasm64
+
+  # x86_64 on the arm64 runner, through Rosetta. One opt level is enough here,
+  # since the question is whether the architecture works at all.
+  go-test-darwin-amd64:
+    name: "Go: test none (darwin/amd64)"
+    runs-on: [self-hosted, macOS]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - uses: ./.github/actions/setup
+
+      - name: just -f go.justfile llvm build amd64
+        run: just -f go.justfile llvm build amd64
+
+      - name: just -f go.justfile darwin-x86_64 test
+        run: just -f go.justfile darwin-x86_64 test
+
+  go-evil-geometry:
+    name: "Go: evil geometry (${{ matrix.platform.name }})"
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - name: linux
+            runner: ubuntu-24.04
+          - name: darwin
+            runner: [self-hosted, macOS]
+    runs-on: ${{ matrix.platform.runner }}
+    # The justfile of the game builds with the Go compiler if this names go.justfile.
+    env:
+      METALL_JUSTFILE: go.justfile
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: ${{ runner.environment == 'github-hosted' }}
+      - uses: ./.github/actions/setup
+
+      # The libraries that SDL needs to build a normal desktop binary. Linux
+      # only, the mac runner already has Cocoa.
+      - name: Install SDL build deps
+        if: matrix.platform.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev \
+            libxfixes-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libgl-dev libegl-dev libgles-dev \
+            libasound2-dev libpulse-dev
+
+      - name: Restore vendored SDL3
+        id: sdl-cache
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/restore@v5
+        with:
+          path: examples/evil_geometry/vendor/sdl3
+          key: sdl3-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/evil_geometry/sdl3.justfile') }}
+
+      - name: Build SDL3 if not cached
+        run: just -f examples/evil_geometry/sdl3.justfile
+
       - name: Save vendored SDL3
         if: runner.environment == 'github-hosted' && steps.sdl-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5

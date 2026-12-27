@@ -129,6 +129,28 @@ fun main() void {
         try test.eq(U32(42), unsafe ptr.read_at.<U32>(8))
         try test.eq(U32(42), f.c)
     })
+    rw_suite.test("Ptr.read_at reads a struct at an odd offset", fun() !void {
+        struct Pair {
+            a U64
+            b U64
+        }
+        let buf = [U8(0), 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0]
+        let ptr = ffi.slice_ptr(buf[..])
+        let pair = unsafe ptr.read_at.<Pair>(3)
+        try test.eq(U64(0x0807_0605_0403_0201), pair.a)
+        try test.eq(U64(0x100F_0E0D_0C0B_0A09), pair.b)
+    })
+    rw_suite.test("PtrMut.write_at writes a struct at an odd offset", fun() !void {
+        struct Pair {
+            a U64
+            b U64
+        }
+        mut buf = [20 of U8(0)]
+        let ptr = ffi.slice_ptr_mut(buf[..])
+        unsafe ptr.write_at.<Pair>(3, Pair(0x0807_0605_0403_0201, 0x100F_0E0D_0C0B_0A09))
+        let want = [U8(0), 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0]
+        try test.eq(want[..], buf[..])
+    })
     _ = rw_suite.run()
 
     let overlap_suite = test.Suite.new("are_overlapping", @local)

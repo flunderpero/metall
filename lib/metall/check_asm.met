@@ -1,0 +1,64 @@
+--- The code and the registers of inline assembly, which the checker reads out of two constants. ---
+use std.list.List
+use chk = metall.check_state
+use cor = metall.core
+use metall.evaluate
+use src = metall.source
+use typ = metall.types
+
+--- Make the node for a call of `std.asm.asm`.
+
+    `code` and `scratch` are values, and the nodes of both are in no function. ---
+pub fun new_node(
+    s &mut chk.State, b &mut chk.Body, code &cor.Expr, values &cor.Expr, scratch &cor.Expr, span src.Span,
+) !&cor.Expr {
+    let @local = Arena()
+    let array = try values.type_.kind is typ.ArrayType else { panic("the values of assembly are an array") }
+    let count = array.max_count()
+    let bytes = try code.kind is cor.StrConst else { panic("the code of assembly is a string") }
+    let text = unsafe bytes.value.as_str()
+    let parts = List<cor.AsmPart>.new(16, @local)
+    for line, n in text.lsplit("\n") {
+        if n > 0 {
+            parts.push(cor.AsmText("\n"))
+        }
+        let end = match line.lfind("//") {
+            case Range comment: comment.start
+            case None: line.bytes_len()
+        }
+        let instruction = unsafe line.as_bytes()[..end].as_str()
+        for piece, i in instruction.lsplit("{") {
+            if i == 0 {
+                parts.push(cor.AsmText(piece))
+                continue
+            }
+            let brace = match piece.lfind("}") {
+                case Range close: close.start
+                case None: 0
+            }
+            match U64.from_ascii_str(piece.as_bytes()[..brace]) {
+                case U64 index:
+                    -- `mono` compares it again in each instance, if the length is a value parameter.
+                    if index >= count.to_u64_wrapping() {
+                        return s.report.reject(span, typ.MissingAsmValue(index, count))
+                    }
+                    parts.push(cor.AsmValue(index.to_int_wrapping()))
+                    parts.push(cor.AsmText(piece.substr(brace + 1)))
+                case Err:
+                    -- The brace is one of the CPU's own syntax, like in `{v0.16b}`.
+                    parts.push(cor.AsmText("{"))
+                    parts.push(cor.AsmText(piece))
+            }
+        }
+        parts.push(cor.AsmText(line.substr(end)))
+    }
+    mut aside = b.*
+    let names = List<Str>.new(8, @local)
+    for i in 0..evaluate.length(scratch) {
+        let register = evaluate.element(s, &mut aside, scratch, i)
+        let variant = try register.kind is cor.EnumConst else { panic("a register is a variant of an enum") }
+        names.push(s.types.variant(register.type_, variant.variant).name)
+    }
+    let kind = cor.Asm(parts.to_slice(s.@a), values, names.to_slice(s.@a))
+    b.new_expr(src.Origin(span, None()), values.type_, kind, s.@a)
+}

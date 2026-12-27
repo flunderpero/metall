@@ -1,0 +1,666 @@
+--- The command line of the compiler. ---
+use std.enums
+use std.fs
+use std.fs.Path
+use std.io
+use std.list.List
+use std.time
+use std.os
+use std.time.Duration
+use metall.arenas
+use metall.backend
+use metall.c_header
+use dia = metall.diag
+use metall.driver
+use fal = metall.failure
+use metall.host
+use metall.load
+use metall.mir
+use src = metall.source
+use tgt = metall.target
+use metall.typescript
+
+let version = "dev"
+
+let usage = m#"
+    Usage:
+      metallc build [flags] <file.met>          Compile only
+      metallc run   [flags] <file.met> [args]   Compile and run, args go to the program
+      metallc dump  [flags] <file.met>          Print the program after a stage
+      metallc version                           Print version info
+
+    Flags for all commands:
+      -opt none|safe|fast  Optimization level (default none)
+      -target <name>       Compile target: native (default), wasm32, wasm64
+      -arch <name>         Cross-compile the native target: x86_64, aarch64
+      -cpu <name>          Oldest CPU the program has to run on, native is the one of this machine
+      -macos-version <v>   Minimum macOS version the native binary requires
+      -tag <name>          Define a compile-time tag that #if tag.<name> tests (repeatable)
+      -no-errtrace         Disable automatic error return traces (on by default)
+      -minimal-prelude     Compile against the minimal prelude (default for dump)
+      -I <path>            Add an include path for module resolution (repeatable)
+      -verify              Check the program after every stage, to find bugs of the compiler
+      -timing              Print how long each stage takes
+      -error-limit <n>     Has no effect, the compiler stops at the first error
+
+    Flags for build and run:
+      -o <path>            Output binary path
+      -c                   Emit an object file instead of linking an executable
+      -link <flags>        Extra linker flags, LDFLAGS-style (repeatable, whitespace-split)
+      -passes <list>       LLVM pass pipeline, instead of the one of the optimization level
+      -sanitize <name>     Enable a sanitizer: all, address, alignment (repeatable)
+      -emit-header-file    Write a C header declaring every export next to the output (native)
+      -emit-typescript     Write TypeScript bindings for every export next to the output (wasm)
+      -arena-debug         Print what the arenas do
+      -arena-stack <n>     Bytes of the first page of an arena, which is on the stack (default 1024)
+      -arena-min <n>       Bytes of the second page, which comes from malloc (default 4096)
+      -arena-max <n>       Bytes of the largest page (default 65536)
+
+    Flags for build:
+      -keep-ir             Keep the generated .ll file
+
+    Flags for dump:
+      -stage <name>        lex, parse (default), load, check, mono, defers, flatten,
+                           moves, lifetime, arenas, emit or backend
+
+    Exit codes:
+      0  The program was compiled
+      1  The program is wrong
+      2  The command line is wrong
+      3  The program or a flag needs something that is not supported yet
+      4  LLVM, the linker or a file failed
+    "#
+
+enum Exit U8 =
+    | ok = 0
+    | rejected = 1
+    | usage = 2
+    | not_supported = 3
+    | failed = 4
+
+--- The commands that take flags. ---
+enum Command U8 =
+    | build = 1
+    | run = 2
+    | dump = 3
+
+--- What `Args` returns if the flags do not lead to a compile. ---
+enum FlagErr Err =
+    --- The user asks for the help. ---
+    | help
+    --- The command line is wrong. The message says why. ---
+    | wrong
+
+--- What the command line says. An empty string means that the flag is not there. ---
+struct Flags {
+    output Str
+    opt tgt.OptLevel
+    platform backend.Platform
+    arch Str
+    cpu Str
+    macos_version Str
+    is_object_only Bool
+    is_ir_kept Bool
+    is_header_written Bool
+    is_typescript_written Bool
+    is_timed Bool
+    checks_alignment Bool
+    checks_addresses Bool
+    arenas arenas.ArenaOptions
+    is_verified Bool
+    is_traced Bool
+    prelude load.Prelude
+    stage driver.Stage
+    passes ?Str
+    tags &mut List<Str>
+    include_paths &mut List<Str>
+    link_flags &mut List<Str>
+}
+
+--- Reads the arguments one after the other. ---
+struct Args {
+    args []Str
+    --- The next argument. ---
+    pos Int
+    --- The flag that is being read, without its dashes. ---
+    name Str
+    --- What stands behind the `=` of the flag. ---
+    value ?Str
+    --- Says what is wrong after a `FlagErr`. ---
+    message Str
+    @a Arena
+}
+
+fun Args.new(args []Str, @a Arena) &mut Args {
+    @a.new(Args(args, 0, "", None(), "", @a))
+}
+
+fun main() void {
+    let @a = Arena()
+    let args = Args.new(os.args()[1..], @a)
+    if args.next_flag() {
+        when args.name {
+            case "h" or "help": quit(Exit.ok, usage)
+            else: quit_usage(f"unknown flag: -{args.name}")
+        }
+    }
+    let command = try args.next() else { quit(Exit.usage, usage) }
+    when command {
+        case "build": build(Command.build, args, @a)
+        case "run": build(Command.run, args, @a)
+        case "dump": dump(args, @a)
+        case "version": io.println(f"metallc {version}")
+        case "help": io.println(usage)
+        else: quit_usage(f"unknown command: {command}")
+    }
+}
+
+fun quit<M HasFmt>(code Exit, message M) never {
+    let @local = Arena()
+    let sw = StrWriter.new(256, @local)
+    sw.write(message)
+    DebugIntern.print_str(sw.as_str(), 2)
+    host.exit(code.tag.to_int())
+}
+
+fun quit_usage<M HasFmt>(message M) never {
+    quit(Exit.usage, f"{message}\n\n{usage}")
+}
+
+--- Print the help or what is wrong with the flags, and exit. ---
+fun quit_flags(err Err, args &Args) never {
+    let code = exit_code(err)
+    match code {
+        case Exit.ok: quit(code, usage)
+        case Exit.usage: quit_usage(args.message)
+        else: quit(code, args.message)
+    }
+}
+
+--- Record what is wrong with a flag, and return the error. ---
+fun Args.reject<M HasFmt>(a &mut Args, message M) Err {
+    let sw = StrWriter.new(64, a.@a)
+    sw.write(message)
+    a.message = sw.as_str()
+    FlagErr.wrong
+}
+
+--- Return the next argument, whatever it is. ---
+fun Args.next(a &mut Args) ?Str {
+    if a.pos == a.args.len {
+        return None()
+    }
+    a.pos += 1
+    a.args[a.pos - 1]
+}
+
+--- Read the next argument if it is a flag, and return whether it was one.
+
+    The flags end at the first argument that does not start with "-", and behind
+    "--". So the arguments behind the file belong to the program. A flag may have
+    one or two dashes, and its value may stand behind a "=" or in the next
+    argument. ---
+fun Args.next_flag(a &mut Args) Bool {
+    if a.pos == a.args.len {
+        return false
+    }
+    let arg = a.args[a.pos]
+    if arg == "-" or not arg.starts_with("-") {
+        return false
+    }
+    a.pos += 1
+    if arg == "--" {
+        return false
+    }
+    let bytes = arg.as_bytes()
+    let start = if arg.starts_with("--") { 2 } else { 1 }
+    let end = match arg.lfind("=") {
+        case Range r: r.start
+        case None: bytes.len
+    }
+    a.name = unsafe bytes[start..end].as_str()
+    a.value = if end < bytes.len { Option<Str>(unsafe bytes[end + 1..].as_str()) } else { None() }
+    true
+}
+
+fun Args.take_str(a &mut Args) !Str {
+    match a.value {
+        case Str value: value
+        case None: try a.next() else { return a.reject(f"flag needs an argument: -{a.name}") }
+    }
+}
+
+--- Return the value of a flag that is on or off. Its value can only stand behind a "=". ---
+fun Args.take_bool(a &mut Args) !Bool {
+    let value = try a.value else { return true }
+    when value {
+        case "1" or "t" or "T" or "true" or "TRUE" or "True": true
+        case "0" or "f" or "F" or "false" or "FALSE" or "False": false
+        else: a.reject(f"invalid value {value} for flag -{a.name}: use true or false")
+    }
+}
+
+fun Args.take_int(a &mut Args) !Int {
+    let value = try a.take_str()
+    try Int.from_ascii_str(value.as_bytes()) else {
+        return a.reject(f"invalid value {value} for flag -{a.name}: use a number")
+    }
+}
+
+--- Return the size of a page. The value 0 stands for the default size. ---
+fun Args.take_page_size(a &mut Args, default Int) !Int {
+    let size = try a.take_int()
+    if size < 0 {
+        return a.reject(f"invalid value {size} for flag -{a.name}: a size cannot be negative")
+    }
+    if size == 0 { default } else { size }
+}
+
+fun Args.take_stage(a &mut Args) !driver.Stage {
+    let name = try a.take_str()
+    for stage in enums.variants.<driver.Stage>() {
+        if stage.debug_name == name {
+            return stage
+        }
+    }
+    a.reject(f"unknown -stage {name}")
+}
+
+--- Read the flags up to the file. ---
+fun read_flags(args &mut Args, command Command, @a Arena) !&Flags {
+    let is_dump = command == Command.dump
+    let default = arenas.ArenaOptions.default()
+    let f = @a.new(Flags(
+        "", tgt.OptLevel.none, backend.Platform.native, "", "", "",
+        false, false, false, false, false, false, false, default, false, true,
+        if is_dump { load.Prelude.minimal } else { load.Prelude.full }, driver.Stage.parse, None(),
+        List<Str>.new(8, @a), List<Str>.new(8, @a), List<Str>.new(8, @a),
+    ))
+    for args.next_flag() {
+        let is_known = when args.name {
+            case "stage": is_dump
+            case "keep-ir": command == Command.build
+            case "o" or "c" or "link" or "passes" or "sanitize" or "emit-header-file" or "emit-typescript": not is_dump
+            case "arena-debug" or "arena-stack" or "arena-min" or "arena-max": not is_dump
+            else: true
+        }
+        if not is_known {
+            return args.reject(f"unknown flag for this command: -{args.name}")
+        }
+        when args.name {
+            case "h" or "help": return FlagErr.help
+            case "opt":
+                let name = try args.take_str()
+                f.opt = try tgt.OptLevel.from_str(name) else { return args.reject(f"unknown -opt {name}: use none, safe or fast") }
+            case "target":
+                let name = try args.take_str()
+                f.platform = when name {
+                    case "native": backend.Platform.native
+                    case "wasm32": backend.Platform.wasm32
+                    case "wasm64": backend.Platform.wasm64
+                    else: return args.reject(f"unknown -target {name}: use native, wasm32 or wasm64")
+                }
+            case "arch": f.arch = try args.take_str()
+            case "cpu": f.cpu = try args.take_str()
+            case "macos-version": f.macos_version = try args.take_str()
+            case "tag": f.tags.push(try args.take_str())
+            case "I":
+                let dir = try args.take_str()
+                f.include_paths.push(driver.clean_include_path(dir, @a))
+            case "no-errtrace": f.is_traced = not (try args.take_bool())
+            case "minimal-prelude":
+                f.prelude = if try args.take_bool() { load.Prelude.minimal } else { load.Prelude.full }
+            case "verify": f.is_verified = try args.take_bool()
+            case "timing": f.is_timed = try args.take_bool()
+            case "stage": f.stage = try args.take_stage()
+            case "o": f.output = try args.take_str()
+            case "c": f.is_object_only = try args.take_bool()
+            case "keep-ir": f.is_ir_kept = try args.take_bool()
+            case "link":
+                let words = try args.take_str()
+                for word in words.lsplit(" ") {
+                    let part = word.trim()
+                    if not part.is_empty() {
+                        f.link_flags.push(part)
+                    }
+                }
+            case "passes": f.passes = try args.take_str()
+            case "sanitize":
+                let name = try args.take_str()
+                when name {
+                    case "alignment": f.checks_alignment = true
+                    case "address": f.checks_addresses = true
+                    case "all":
+                        f.checks_alignment = true
+                        f.checks_addresses = true
+                    else: return args.reject(f"unknown -sanitize {name}: use all, address or alignment")
+                }
+            case "arena-debug": f.arenas.is_debug = try args.take_bool()
+            case "arena-stack": f.arenas.stack = try args.take_page_size(default.stack)
+            case "arena-min": f.arenas.min = try args.take_page_size(default.min)
+            case "arena-max": f.arenas.max = try args.take_page_size(default.max)
+            case "emit-header-file": f.is_header_written = try args.take_bool()
+            case "emit-typescript": f.is_typescript_written = try args.take_bool()
+            case "error-limit": _ = try args.take_int()
+            else: return args.reject(f"unknown flag: -{args.name}")
+        }
+    }
+    if f.is_header_written and f.platform != backend.Platform.native {
+        return args.reject("-emit-header-file cannot be used for wasm targets")
+    }
+    if f.is_typescript_written and f.platform == backend.Platform.native {
+        return args.reject("-emit-typescript cannot be used for the native target")
+    }
+    if f.checks_addresses and f.platform != backend.Platform.native {
+        return args.reject("the address sanitizer is not supported for wasm targets")
+    }
+    -- Any `-I` replaces the default.
+    if f.include_paths.len == 0 {
+        f.include_paths.push("lib")
+    }
+    let executable = try host.executable(@a) else e {
+        quit(Exit.failed, f"cannot find the compiler: {host.error_text(e, @a)}")
+    }
+    let release_lib = f"{driver.parent_dir(executable)}/lib".build(@a)
+    f.include_paths.push(release_lib)
+    f
+}
+
+--- Return the target that the flags ask for. ---
+fun read_target(flags &Flags, @a Arena) &tgt.Target {
+    let is_macos = flags.platform == backend.Platform.native and host.current_os() == tgt.OS.darwin
+    let macos_version = if flags.macos_version.is_empty() and is_macos {
+        host.env("MACOSX_DEPLOYMENT_TARGET", @a).or_default("")
+    } else {
+        flags.macos_version
+    }
+    let request = backend.TargetRequest(flags.platform, flags.arch, flags.cpu, macos_version)
+    let failure = fal.Failure.new(@a)
+    try backend.make_target(request, failure, @a) else { quit(Exit.usage, failure.message) }
+}
+
+--- Turn the flags into the options of a compile that runs up to `last`. ---
+fun to_options(flags &Flags, target &tgt.Target, last driver.Stage, @a Arena) &driver.Options {
+    let cwd = try host.cwd(@a) else e { quit(Exit.failed, f"cannot find the working directory: {host.error_text(e, @a)}") }
+    @a.new(driver.Options(
+        target, flags.opt, flags.tags.to_slice(@a), flags.is_traced, flags.prelude,
+        flags.include_paths.to_slice(@a), cwd, flags.checks_alignment, flags.arenas, flags.is_verified, last,
+    ))
+}
+
+--- Return what the compiler exits with after an error. ---
+fun exit_code(err Err) Exit {
+    match err {
+        case FlagErr.help: Exit.ok
+        case dia.CompileErr.rejected: Exit.rejected
+        case FlagErr.wrong: Exit.usage
+        case dia.CompileErr.not_supported or fal.FailureErr.not_supported: Exit.not_supported
+        else: Exit.failed
+    }
+}
+
+--- Print why the compile stopped, and return the exit code. ---
+fun report_error(err Err, c &driver.Compile) Exit {
+    let @local = Arena()
+    let sw = StrWriter.new(256, @local)
+    match err {
+        case dia.CompileErr:
+            match c.report.diagnostic {
+                case None: panic("a stage stopped without a diagnostic")
+                else d: sw.write(d)
+            }
+        case fal.FailureErr: sw.write(c.failure.message)
+        else: panic(f"the stage {c.clock.stage.debug_name} returned an unknown error: {err.debug_name}".build(@local))
+    }
+    DebugIntern.print_str(sw.as_str(), 2)
+    exit_code(err)
+}
+
+fun print_times(c &driver.Compile) void {
+    let @local = Arena()
+    mut total = Duration.new(0, time.nanosecond)
+    for t in c.clock.times {
+        total = total.add(t.to(time.nanosecond), time.nanosecond)
+    }
+    io.println(f"compilation time : {to_milliseconds(total):precision=2} ms")
+    for stage in enums.variants.<driver.Stage>() {
+        let name = stage.debug_name.rpad(15, @local)
+        let elapsed = c.clock.times[stage.tag.to_int() - 1]
+        io.println(f"  {name}: {to_milliseconds(elapsed):precision=2} ms")
+    }
+}
+
+fun to_milliseconds(d Duration) Float {
+    d.to(time.nanosecond).to_float() / 1000000.0
+}
+
+--- Run the stages for the program in `file`, up to `options.last`. ---
+fun compile(
+    c &mut driver.Compile, file Str, options &driver.Options, output backend.Output, files driver.Files, @a Arena,
+) !void {
+    let name = try driver.module_name(file, options, @a) else {
+        return c.failure.fail(f"{file} cannot be a module: every part of its name must start with a lowercase ASCII letter or `_` and hold only lowercase ASCII letters, digits and `_`")
+    }
+    try c.run(file, name, options, files)
+    if options.last != driver.Stage.backend {
+        return void
+    }
+
+    c.clock.enter(driver.Stage.backend)
+    let program = try c.mir else { panic("there is no MIR") }
+    -- The linker would find this too, but its message does not name the file.
+    if output.program.is_some() and options.target.os != tgt.OS.wasm and program.entry.is_none() {
+        let entry_file = try c.file else { panic("there is no syntax tree") }
+        return c.report.reject(src.Span(entry_file.source, 0, 0), "a program needs a `fun main`: pass -c to emit an object file")
+    }
+    let symbols = List<Str>.new(8, @a)
+    for f in exported_funs(program, @a) {
+        symbols.push(try f.export_ else { panic("an export has no C symbol") })
+    }
+    backend.backend(c.ir, symbols.to_slice(@a), options.target, options.opt, output, c.failure)
+}
+
+--- Return the functions that the program exports. The C function `main` is not one of them. ---
+fun exported_funs(program &mir.Program, @a Arena) []&mir.Fun {
+    let @local = Arena()
+    let funs = List<&mir.Fun>.new(8, @local)
+    for f in program.funs {
+        if f.export_.is_some() and not program.entry.eq(f.id) {
+            funs.push(f)
+        }
+    }
+    funs.to_slice(@a)
+}
+
+--- Return the path of a file that stands beside the output, like `out/add.h` for `out/add.o`.
+
+    `ending` takes the place of the last ending of `output`. ---
+fun beside(output Str, ending Str, @a Arena) Str {
+    let end = match output.rfind(".") {
+        case Range dot if not output.substr(dot.start).contains("/"): dot.start
+        else: output.bytes_len()
+    }
+    let stem = unsafe output.as_bytes()[..end].as_str()
+    f"{stem}{ending}".build(@a)
+}
+
+--- Compile a program and run it if the command is `run`. ---
+fun build(command Command, args &mut Args, @a Arena) void {
+    let is_run = command == Command.run
+    let flags = try read_flags(args, command, @a) else e { quit_flags(e, args) }
+    let file = try args.next() else { quit_usage("there is no file to compile") }
+    let program_args = args.args[args.pos..]
+    if not is_run and program_args.len > 0 {
+        quit_usage(f"build takes one file, and {program_args[0]} has nothing to run")
+    }
+    if is_run and flags.is_object_only {
+        quit_usage("an object file cannot run")
+    }
+    if program_args.len > 0 and flags.platform != backend.Platform.native {
+        quit_usage("a wasm program takes no arguments")
+    }
+    let target = read_target(flags, @a)
+    let temp_root = host.temp_root(@a)
+    let temp_dir = try host.make_temp_dir(temp_root, @a) else e { quit(Exit.failed, f"cannot create a temporary directory: {host.error_text(e, @a)}") }
+    let code = build_in(temp_dir, is_run, flags, target, file, program_args, @a)
+    try host.remove(temp_dir) else e { quit(Exit.failed, f"cannot remove {temp_dir}: {host.error_text(e, @a)}") }
+    host.exit(code)
+}
+
+--- Compile and run a program, and return the exit code.
+
+    `temp_dir` holds what the user did not ask for. It is empty again at the end. ---
+fun build_in(temp_dir Str, is_run Bool, flags &Flags, target &tgt.Target, file Str, program_args []Str, @a Arena) Int {
+    let file_name = Path.from_str(file).base().as_bytes()
+    let name_end = if file_name.ends_with(b".met") { file_name.len - 4 } else { file_name.len }
+    let name = unsafe file_name[..name_end].as_str()
+    let program = when {
+        case not flags.output.is_empty(): flags.output
+        case is_run: f"{temp_dir}/{name}".build(@a)
+        else: name
+    }
+    if is_same_file(file, program) {
+        DebugIntern.print_str(f"the output {program} is the source file: name another one with -o".build(@a), 2)
+        return Exit.usage.tag.to_int()
+    }
+    let is_program_temporary = is_run and flags.output.is_empty()
+    let is_object_temporary = not flags.is_object_only and not flags.is_ir_kept
+    let object = when {
+        case flags.is_object_only: program
+        case flags.is_ir_kept: f"{program}.o".build(@a)
+        else: f"{temp_dir}/{name}.o".build(@a)
+    }
+    let output = backend.Output(
+        object, if flags.is_object_only { None() } else { Option<Str>(program) },
+        flags.passes, flags.link_flags.to_slice(@a), flags.checks_addresses,
+    )
+    let c = driver.Compile.new(@a)
+    let options = to_options(flags, target, driver.Stage.backend, @a)
+    let files = driver.Files.on_disk(c.failure, @a)
+    let result = compile(c, file, options, output, files, @a)
+    c.clock.stop()
+    if is_object_temporary {
+        -- There is no object file if an earlier stage stopped.
+        _ = host.remove(object)
+    }
+    if flags.is_ir_kept and not c.ir.is_empty() {
+        let ir_path = f"{program}.ll".build(@a)
+        try fs.write_file(Path.from_str(ir_path), c.ir.as_bytes()) else e {
+            DebugIntern.print_str(f"cannot write {ir_path}: {host.error_text(e, @a)}".build(@a), 2)
+            return Exit.failed.tag.to_int()
+        }
+    }
+    match result {
+        case Err e:
+            if is_program_temporary {
+                -- The linker may have written a part of the program.
+                _ = host.remove(program)
+            }
+            return report_error(e, c).tag.to_int()
+        else: {}
+    }
+    if flags.is_header_written and not is_program_temporary {
+        let compiled = try c.mir else { panic("there is no MIR") }
+        let exports = exported_funs(compiled, @a)
+        let header = c_header.print(exports, compiled.types, unsafe file_name.as_str(), @a)
+        let header_path = beside(program, ".h", @a)
+        try fs.write_file(Path.from_str(header_path), header.as_bytes()) else e {
+            DebugIntern.print_str(f"cannot write {header_path}: {host.error_text(e, @a)}".build(@a), 2)
+            return Exit.failed.tag.to_int()
+        }
+    }
+    if flags.is_typescript_written and not is_program_temporary {
+        let script = "metall/wasm_harness.ts"
+        let search = try driver.find_file(script, options, files, @a) else e { return report_error(e, c).tag.to_int() }
+        let found = try search else {
+            DebugIntern.print_str(f"cannot find {script} in the include paths".build(@a), 2)
+            return Exit.failed.tag.to_int()
+        }
+        let harness = Str.from_utf8_lossy(found.bytes, @a)
+        let compiled = try c.mir else { panic("there is no MIR") }
+        let exports = exported_funs(compiled, @a)
+        let module = typescript.print(exports, compiled.types, target, unsafe file_name.as_str(), harness, @a)
+        let module_path = beside(program, ".ts", @a)
+        try fs.write_file(Path.from_str(module_path), module.as_bytes()) else e {
+            DebugIntern.print_str(f"cannot write {module_path}: {host.error_text(e, @a)}".build(@a), 2)
+            return Exit.failed.tag.to_int()
+        }
+    }
+    if flags.is_timed {
+        print_times(c)
+    }
+    if not is_run {
+        return 0
+    }
+    if flags.checks_addresses {
+        -- The compiler decides the options of the sanitizer. A value that the user has set is replaced.
+        host.set_env("ASAN_OPTIONS", "detect_stack_use_after_return=1")
+    }
+    let code = run(program, options, files, program_args, @a)
+    if is_program_temporary {
+        _ = host.remove(program)
+    }
+    match code {
+        case fal.FailureErr:
+            DebugIntern.print_str(c.failure.message, 2)
+            Exit.failed.tag.to_int()
+        case Err e:
+            DebugIntern.print_str(f"cannot run {program}: {host.error_text(e, @a)}".build(@a), 2)
+            Exit.failed.tag.to_int()
+        else n: n
+    }
+}
+
+fun is_same_file(a Str, b Str) Bool {
+    let @local = Arena()
+    -- A file that does not exist is not the same as any other.
+    let real_a = try host.real_path(a, @local) else { return false }
+    let real_b = try host.real_path(b, @local) else { return false }
+    real_a == real_b
+}
+
+--- Run a program and return its exit code. Node runs a wasm program. ---
+fun run(program Str, options &driver.Options, files driver.Files, program_args []Str, @a Arena) !Int {
+    let path = try host.real_path(program, @a)
+    if options.target.os != tgt.OS.wasm {
+        let command = [path][..].concat([program_args][..], @a)
+        return host.run(command)
+    }
+    let runs_panics = not host.env("METALL_WASM_RUN_TEST_PANICS", @a).or_default("").is_empty()
+    let script = if runs_panics { "metall/wasm_panics.ts" } else { "metall/wasm_harness.ts" }
+    let found = try (try driver.find_file(script, options, files, @a)) else {
+        DebugIntern.print_str(f"cannot find {script} in the include paths".build(@a), 2)
+        return Exit.failed.tag.to_int()
+    }
+    let harness = try host.real_path(found.path, @a)
+    host.run(backend.wasm_command(harness, path, @a))
+}
+
+--- Print the form of the program after a stage. ---
+fun dump(args &mut Args, @a Arena) void {
+    let flags = try read_flags(args, Command.dump, @a) else e { quit_flags(e, args) }
+    let file = try args.next() else { quit_usage("there is no file to compile") }
+    if args.next().is_some() {
+        quit_usage("dump takes one file")
+    }
+    let c = driver.Compile.new(@a)
+    let files = driver.Files.on_disk(c.failure, @a)
+    let target = read_target(flags, @a)
+    -- The backend always writes an object file, but a dump only prints.
+    let output = backend.Output("/dev/null", None(), None(), [], false)
+    let options = to_options(flags, target, flags.stage, @a)
+    let result = compile(c, file, options, output, files, @a)
+    c.clock.stop()
+    match result {
+        case Err e:
+            let code = report_error(e, c)
+            host.exit(code.tag.to_int())
+        else: {}
+    }
+    let sw = StrWriter.new(65536, @a)
+    c.print_form(sw)
+    io.print(sw.as_str())
+    if flags.is_timed {
+        print_times(c)
+    }
+}

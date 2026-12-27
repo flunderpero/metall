@@ -1,0 +1,301 @@
+--- The machine that the compiler runs on: its environment, its files and its other programs. ---
+use std.ffi
+use std.ffi.Ptr
+use std.ffi.PtrMut
+use std.fs
+use std.fs.Path
+use std.io
+use std.list.List
+use std.os
+use std.os.Exited
+use std.os.Signaled
+use std.posix
+use tgt = metall.target
+
+extern("getenv") fun c_getenv(name Ptr<U8>) Ptr<U8>
+extern("setenv") fun c_setenv(name Ptr<U8>, value Ptr<U8>, overwrite I32) I32
+extern("getcwd") fun c_getcwd(buf PtrMut<U8>, size Int) Ptr<U8>
+extern("mkdtemp") fun c_mkdtemp(template PtrMut<U8>) Ptr<U8>
+extern("remove") fun c_remove(path Ptr<U8>) I32
+extern("access") fun c_access(path Ptr<U8>, mode I32) I32
+extern("realpath") fun c_realpath(path Ptr<U8>, resolved Ptr<U8>) Ptr<U8>
+extern("free") fun c_free(p Ptr<U8>) void
+extern("execvp") fun c_execvp(file Ptr<U8>, argv Ptr<Ptr<U8>>) I32
+extern("exit") fun c_exit(code I32) never
+extern("_exit") fun c_exit_child(code I32) never
+#if os.darwin
+extern fun _NSGetExecutablePath(buf PtrMut<U8>, size PtrMut<U32>) I32
+#end
+#if os.linux
+extern("readlink") fun c_readlink(path Ptr<U8>, buf PtrMut<U8>, size Int) Int
+#end
+
+--- The longest path that the system returns. ---
+let path_max = 4096
+
+--- These are the modes of `access`. They have the same values on macOS and Linux. ---
+let f_ok = I32(0)
+let x_ok = I32(1)
+let w_ok = I32(2)
+
+--- What a shell returns if it cannot start a program. ---
+let exit_cannot_start = 127
+
+--- Return the system that the compiler runs on. ---
+pub fun current_os() tgt.OS {
+    #if os.darwin
+    tgt.OS.darwin
+    #end
+    #if os.linux
+    tgt.OS.linux
+    #end
+}
+
+--- Return the CPU architecture that the compiler runs on. ---
+pub fun current_arch() tgt.Arch {
+    #if arch.aarch64
+    tgt.Arch.aarch64
+    #end
+    #if arch.x86_64
+    tgt.Arch.x86_64
+    #end
+}
+
+--- Return the value of an environment variable. ---
+pub fun env(name Str, @a Arena) ?Str {
+    let @local = Arena()
+    let value = unsafe c_getenv(ffi.cstr(name.as_bytes(), @local))
+    if value.is_null() {
+        return None()
+    }
+    Str.from_utf8_lossy(unsafe ffi.from_cstr(value), @a)
+}
+
+--- Set an environment variable of this program and of the programs that it starts. ---
+pub fun set_env(name Str, value Str) void {
+    let @local = Arena()
+    let status = unsafe c_setenv(ffi.cstr(name.as_bytes(), @local), ffi.cstr(value.as_bytes(), @local), 1)
+    if status != 0 {
+        panic(f"cannot set the environment variable {name}: {posix.errno()}".build(@local))
+    }
+}
+
+--- Return the current working directory. ---
+pub fun cwd(@a Arena) !Str {
+    let @local = Arena()
+    let buf = @local.slice(path_max, U8(0))
+    let path = unsafe c_getcwd(ffi.slice_ptr_mut(buf), buf.len)
+    if path.is_null() {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    Str.from_utf8_lossy(unsafe ffi.from_cstr(path), @a)
+}
+
+--- Return the path of the program that is running. ---
+pub fun executable(@a Arena) !Str {
+    let @local = Arena()
+    let buf = @local.slice(path_max, U8(0))
+    #if os.darwin
+    mut size = buf.len.to_u32_wrapping()
+    let status = unsafe _NSGetExecutablePath(ffi.slice_ptr_mut(buf), ffi.ref_ptr_mut(&mut size))
+    if status != 0 {
+        return io.IOErr.invalid_path
+    }
+    #end
+    #if os.linux
+    -- The last byte stays 0, so the path always ends.
+    let len = unsafe c_readlink(ffi.cstr(b"/proc/self/exe", @local), ffi.slice_ptr_mut(buf), buf.len - 1)
+    if len < 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    #end
+    Str.from_utf8_lossy(unsafe ffi.from_cstr(ffi.slice_ptr(buf)), @a)
+}
+
+--- Return the absolute path of a file that exists, with all links followed. ---
+pub fun real_path(path Str, @a Arena) !Str {
+    let @local = Arena()
+    let resolved = unsafe c_realpath(ffi.cstr(path.as_bytes(), @local), Ptr<U8>.null())
+    if resolved.is_null() {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    let text = Str.from_utf8_lossy(unsafe ffi.from_cstr(resolved), @a)
+    unsafe c_free(resolved)
+    text
+}
+
+--- Report whether each name in the end of a path is an entry of the directory that holds it, letter by letter.
+
+    A Mac opens a `Geo.met` for the path `geo.met`, and Linux does not. A link counts with its own name. ---
+pub fun has_exact_names(path Str, end Str) !Bool {
+    let @local = Arena()
+    mut dir = Path.from_str(path)
+    for name in end.rsplit("/") {
+        dir = dir.dir()
+        mut entries = try fs.read_dir(dir, @local)
+        defer { entries.close() }
+        mut is_there = false
+        for not is_there {
+            let entry = try entries.next() else { return false }
+            is_there = (try entry).name.as_bytes().eq(name.as_bytes())
+        }
+    }
+    true
+}
+
+pub fun is_dir(path Str) Bool {
+    let @local = Arena()
+    mut entries = try fs.read_dir(Path.from_str(path), @local) else { return false }
+    entries.close()
+    true
+}
+
+pub fun exists(path Str) Bool {
+    let @local = Arena()
+    let status = unsafe c_access(ffi.cstr(path.as_bytes(), @local), f_ok)
+    status == 0
+}
+
+--- Return an error if the linker could not write a file with this path.
+
+    The linker writes a new file beside the old one and renames it. So the old file may be
+    read-only, but the directory may not. ---
+pub fun check_output(path Str) !void {
+    -- A device is written as it is. This is the only one that is a common output.
+    if path == "/dev/null" {
+        return void
+    }
+    if is_dir(path) {
+        return io.IOErr.is_a_directory
+    }
+    let @local = Arena()
+    -- Without the "." a file in the place of the directory counts as one without permission.
+    let inside = Path.from_str(path).dir().join(Path.from_str("."), @local)
+    let status = unsafe c_access(ffi.cstr(inside.as_bytes(), @local), w_ok | x_ok)
+    if status != 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+}
+
+--- Return the directory for temporary files. An empty `$TMPDIR` counts as not set. ---
+pub fun temp_root(@a Arena) Str {
+    match env("TMPDIR", @a) {
+        case Str dir if not dir.is_empty(): dir
+        else: "/tmp"
+    }
+}
+
+--- Create a new directory with a unique name in `parent` and return its path. ---
+pub fun make_temp_dir(parent Str, @a Arena) !Str {
+    let @local = Arena()
+    let template = f"{parent.rtrim(['/'][..])}/metallc.XXXXXX".build(@local)
+    let path = unsafe c_mkdtemp(ffi.cstr_mut(template.as_bytes(), @local))
+    if path.is_null() {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    Str.from_utf8_lossy(unsafe ffi.from_cstr(path), @a)
+}
+
+--- Delete a file or an empty directory. ---
+pub fun remove(path Str) !void {
+    let @local = Arena()
+    let status = unsafe c_remove(ffi.cstr(path.as_bytes(), @local))
+    if status != 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+}
+
+--- Delete a directory with everything in it. ---
+pub fun remove_dir(path Str) !void {
+    let @local = Arena()
+    _ = try os.run(["rm", "-rf", path][..], @local)
+}
+
+--- Put `s` in quotes, so that the shell takes it as one word. ---
+pub fun quote(s Str, @a Arena) Str {
+    let sw = StrWriter.new(s.bytes_len() + 16, @a)
+    sw.write("'")
+    for part, i in s.lsplit("'") {
+        if i > 0 {
+            sw.write("'\\''")
+        }
+        sw.write(part)
+    }
+    sw.write("'")
+    sw.as_str()
+}
+
+--- Say what went wrong, like "permission denied". ---
+pub fun error_text(err Err, @a Arena) Str {
+    let name = err.debug_name
+    let start = match name.rfind(".") {
+        case Range dot: dot.end
+        case None: 0
+    }
+    let sw = StrWriter.new(32, @a)
+    for word, i in name.substr(start).lsplit("_") {
+        if i > 0 {
+            sw.write(" ")
+        }
+        sw.write(word)
+    }
+    sw.as_str()
+}
+
+--- Run a program and return its exit code.
+
+    The first element of `command` names the program. It is looked up in `$PATH`
+    if it has no "/". The program writes to the same output as this one. The code
+    is 255 if a signal killed the program, and 127 if it cannot start. ---
+pub fun run(command []Str) !Int {
+    let child = try os.fork(fun[command]() { exec(command) })
+    match try child.wait() {
+        case Exited e: e.code
+        case Signaled: 255
+    }
+}
+
+pub struct Output {
+    --- The exit code, as `run` returns it. ---
+    pub code Int
+    --- What the program wrote to stdout. ---
+    pub text Str
+}
+
+--- Do the same as `run`, and return what the program writes to stdout. ---
+pub fun run_output(command []Str, @a Arena) !Output {
+    let @local = Arena()
+    mut pipe = try os.pipe()
+    defer { _ = pipe.reader.close() }
+    defer { _ = pipe.writer.close() }
+    let writer = &pipe.writer
+    let child = try os.fork(fun[command, writer]() {
+        try writer.redirect(1)
+        exec(command)
+    })
+    try pipe.writer.close()
+    let bytes = try io.read_all(&mut pipe.reader, -1, @local)
+    let code = match try child.wait() {
+        case Exited e: e.code
+        case Signaled: 255
+    }
+    Output(code, Str.from_utf8_lossy(bytes, @a))
+}
+
+--- Turn this process into another program. ---
+fun exec(command []Str) never {
+    let @local = Arena()
+    -- The list ends with a null pointer.
+    let argv = @local.slice(command.len + 1, Ptr<U8>.null())
+    for arg, i in command {
+        argv[i] = ffi.cstr(arg.as_bytes(), @local)
+    }
+    _ = unsafe c_execvp(argv[0], ffi.slice_ptr(argv))
+    let message = f"cannot start {command[0]}: {posix.errno()}".build(@local)
+    DebugIntern.print_str(message, 2)
+    unsafe c_exit_child(exit_cannot_start.to_i32_wrapping())
+}
+
+pub fun exit(code Int) never {
+    unsafe c_exit(code.to_i32_wrapping())
+}

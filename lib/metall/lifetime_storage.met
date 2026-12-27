@@ -1,0 +1,1294 @@
+--- The storage that a function can name, and what the pointers in it may point at.
+
+    A struct and a union are trees. Their parts are storages of their own, and only the leaves hold pointers. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.lifetime_facts
+use metall.lifetime_targets
+pub use metall.lifetime_targets.StorageId
+use metall.mir
+use typ = metall.types
+
+--- How many pointers behind a parameter get a storage of their own.
+
+    The last one stands for everything behind it. ---
+pub let max_links = 8
+
+--- From this many pointers behind a parameter on, a storage does not tell its parts apart.
+
+    Without this, a loop through a tree makes a storage for each way through the fields. With four fields these
+    are 65536 at the eighth pointer. ---
+let first_whole_link = 2
+
+--- A piece of memory, or the value of a statement. ---
+pub struct Storage {
+    --- The block with which it dies. It is `None` if it outlives the function. ---
+    pub dies ?mir.BlockId
+    --- It is `None` if nobody can see it, for example behind a `PtrMut<void>`.
+
+        It is never an array, because all elements of an array are one storage. ---
+    pub type_ ?&typ.Type
+    --- The struct or the union that this is a part of. ---
+    parent ?StorageId
+    --- The fields of a struct or the variants of a union.
+
+        The list is empty if nothing tells the parts apart. Then the storage stands for each of them. ---
+    parts []&typ.Type
+    --- The storage of each part, as far as something has asked for it. ---
+    children []mut ?StorageId
+    --- How a caller finds this storage. It is `None` if a caller cannot do that. ---
+    pub name ?Name
+    --- How many pointers lead from a parameter to this storage. It is `None` if no parameter leads here. ---
+    pub links ?Int
+    --- What the caller had put here before the call, as far as something has asked for it. ---
+    given ?StorageId
+    --- What the function puts here. The pointer to a target can be in any part of the storage. ---
+    pub targets lifetime_targets.Targets
+    --- The types with a union in them whose values the function writes here. ---
+    pub retags []mut &typ.Type
+    --- The types of the functions that the function expects here and calls. ---
+    pub calls []mut &typ.Type
+    --- Whether something can be stored here. Nothing is stored in an arena itself, in a function or in a constant.
+
+        What goes into foreign memory is not remembered, but foreign code has a pointer to it from then on. ---
+    takes_stores Bool
+    --- Whether all that is read here is this storage again. ---
+    is_opaque Bool
+    --- Whether a raw pointer can get from each part to every other one. This is set for the whole struct or union. ---
+    pub is_one_piece Bool
+    --- Whether foreign code can have a pointer to it. This is set for the whole struct or union. ---
+    pub is_handed_out Bool
+    --- The value of the call, if this is one of the two storages of a `View`. ---
+    view_of ?StorageId
+    --- The facts that have read something here, one bit each. This is set for the whole struct or union.
+
+        The list is empty until a fact does that. ---
+    read_by []mut U64
+}
+
+--- What a `noescape` result points at besides its real targets. It dies with the block that the result cannot leave.
+
+    So the rule for every other pointer also keeps the result in its block, and all that is read through it. ---
+pub struct View {
+    --- What the result itself points at. ---
+    pub outer StorageId
+    --- What is behind `outer`, no matter how many pointers a read goes through. ---
+    pub inner StorageId
+}
+
+--- A way to reach a storage from outside of the function.
+
+    A parameter itself has a name too, but it dies with the function. So does what is in an arena of the function. ---
+pub union Name = Program | Argument | CapturesOf | Behind | FieldOf | AllocatedIn
+
+--- Return the storage that the name goes on from. It is `None` if the name begins here. ---
+pub fun Name.from(name Name) ?StorageId {
+    match name {
+        case Behind x: x.from
+        case FieldOf x: x.parent
+        case AllocatedIn x: x.arena
+        case Program or Argument or CapturesOf: None()
+    }
+}
+
+--- Something that is the same in every function of the program. ---
+pub struct Program {
+    pub part ProgramPart
+}
+
+--- A constant is a part only if it leads to a function. All that is behind another constant lives forever. ---
+pub union ProgramPart = typ.FunId | typ.StaticId | Foreign
+
+--- The memory of foreign code. All of it is one storage. ---
+pub struct Foreign {}
+
+--- The argument for a parameter. ---
+pub struct Argument {
+    pub param Int
+}
+
+--- The captures of a closure that a parameter leads to.
+
+    All captures of the same type behind a parameter are one storage, also if they are captured in each other. A
+    function can hand itself a closure around its own parameter, and that nests without an end. ---
+pub struct CapturesOf {
+    pub param Int
+    --- Each function literal has a type of its own for its captures. ---
+    pub type_ &typ.Type
+}
+
+--- What the pointers in a storage point at when the function starts.
+
+    For the last of the `max_links` pointers this is all that can be reached from there. ---
+pub struct Behind {
+    pub from StorageId
+}
+
+--- A field of a struct or a variant of a union. ---
+pub struct FieldOf {
+    pub parent StorageId
+    pub part Int
+}
+
+--- New memory in an arena. ---
+pub struct AllocatedIn {
+    pub arena StorageId
+    --- The statement that allocates. It can be in another function. ---
+    pub maker Position
+    --- The call that the memory came through. It is `maker` itself if there was none.
+
+        It is also `maker` if the last call on the way is inside of a recursion, see `lifetime_call.Call.add_step`. ---
+    pub site Position
+}
+
+pub fun AllocatedIn.eq(a AllocatedIn, b AllocatedIn) Bool {
+    a.arena.index == b.arena.index and a.maker.eq(b.maker) and a.site.eq(b.site)
+}
+
+pub fun AllocatedIn.hash(a AllocatedIn) U64 {
+    let place = (a.arena.index.hash() ^ a.maker.hash()).hash()
+    (place ^ a.site.hash()).hash()
+}
+
+--- A statement of the program. ---
+pub struct Position {
+    pub fun_ typ.FunId
+    pub stmt mir.StmtId
+}
+
+pub fun Position.eq(p Position, other Position) Bool {
+    p.fun_.index == other.fun_.index and p.stmt.index == other.stmt.index
+}
+
+pub fun Position.hash(p Position) U64 {
+    p.fun_.index.hash().hash() ^ p.stmt.index.hash()
+}
+
+--- The way from a parameter to something that the caller had. It is the same one in every analysis of the function. ---
+pub struct Slot {
+    pub param Int
+    --- The steps from the end back to the parameter. ---
+    steps []SlotStep
+}
+
+union SlotStep = PartStep | PointerStep | CapturesStep
+
+--- A field of a struct or a variant of a union. ---
+struct PartStep {
+    part Int
+}
+
+--- What the pointers in a storage point at. ---
+struct PointerStep {}
+
+--- The captures of a closure, see `CapturesOf`. This is always the last step, because that name begins there. ---
+struct CapturesStep {
+    type_ &typ.Type
+}
+
+pub fun Slot.eq(a Slot, b Slot) Bool {
+    if a.param != b.param or a.steps.len != b.steps.len {
+        return false
+    }
+    for step, i in a.steps {
+        match step {
+            case PartStep x:
+                let y = try b.steps[i] is PartStep else { return false }
+                if x.part != y.part {
+                    return false
+                }
+            case PointerStep: _ = try b.steps[i] is PointerStep else { return false }
+            case CapturesStep x:
+                let y = try b.steps[i] is CapturesStep else { return false }
+                if x.type_.id != y.type_.id {
+                    return false
+                }
+        }
+    }
+    true
+}
+
+--- A pointer that a read of `holder` can find. ---
+pub struct Pointer {
+    pub holder StorageId
+    pub target StorageId
+}
+
+pub fun Pointer.eq(p Pointer, other Pointer) Bool {
+    p.holder.index == other.holder.index and p.target.index == other.target.index
+}
+
+pub fun Pointer.hash(p Pointer) U64 {
+    p.holder.index.hash().hash() ^ p.target.index.hash()
+}
+
+--- The set of targets of a storage grew. ---
+pub struct Addition {
+    pub into StorageId
+    --- All that the storage holds from then on. ---
+    pub held lifetime_targets.Targets
+    --- The fact that did it. This is an index into `lifetime_facts.Facts.facts`. ---
+    pub fact Int
+    --- The run of the function in which it was. The runs of all functions are counted together.
+
+        A function finds out in its run what the ones that it calls have done in earlier runs. ---
+    pub run Int
+}
+
+--- All storages of one function. ---
+pub struct Storages {
+    program &mir.Program
+    pub facts &lifetime_facts.Facts
+    --- Functions that can call each other have the same number. ---
+    pub group Int
+    pub types typ.Types
+    pub all &mut List<Storage>
+    --- The sets of targets of all functions. ---
+    pub pool &mut lifetime_targets.Pool
+    --- The storage of each local. A `typ.LocalId` is an index into this list. ---
+    locals []mut ?StorageId
+    --- What the function returns. ---
+    pub result StorageId
+    --- The values that point at something, by the index of their statement. ---
+    values &mut Map<Int, StorageId>
+    --- What a statement makes in its block, by the index of the statement. ---
+    made &mut Map<Int, StorageId>
+    --- The views of the `noescape` results, by the index of the call. ---
+    views &mut Map<Int, View>
+    --- Each storage with the name `CapturesOf`. ---
+    captures &mut List<StorageId>
+    --- What is in the arenas. ---
+    allocated &mut Map<AllocatedIn, StorageId>
+    --- The memory of foreign code. ---
+    pub foreign StorageId
+    --- The functions of the program that something here points at, by their index. ---
+    functions &mut Map<Int, StorageId>
+    --- The constants that lead to a function, by their index, as far as something points at them. ---
+    constants &mut Map<Int, StorageId>
+    --- What `leading_to_functions` returns. ---
+    leads_to_function []Bool
+    --- The block around each block but the body. ---
+    around &mut Map<Int, mir.BlockId>
+    --- Whether some storage holds more than when this was set to false. ---
+    pub has_grown Bool
+    --- All additions so far, the oldest first. ---
+    pub additions &mut List<Addition>
+    --- The fact that reads the storages and puts something into them now, see `Addition`. ---
+    pub fact Int
+    --- The run that goes on now, see `Addition`. ---
+    pub run Int
+    --- The facts that have to run, one bit each, see `bit`. A fact waits if something that it has read has changed. ---
+    pub waiting []mut U64
+    --- For each fact, whether `put` has left out a pointer for it. ---
+    pub refused []mut Bool
+    @a Arena
+}
+
+--- How many facts are in one word of `Storages.waiting` and of `Storage.read_by`. ---
+pub let word_bits = 64
+
+--- Return the bit of a fact in its word. ---
+pub fun bit(fact Int) U64 {
+    let index = fact % word_bits
+    U64(1) << index.to_u64_wrapping()
+}
+
+--- Report for each constant whether something in it is a function, or leads to one through other constants. ---
+pub fun leading_to_functions(program &mir.Program, @a Arena) []Bool {
+    let known = @a.slice.<Bool>(program.statics.len, false)
+    for static, i in program.statics {
+        -- A constant refers only to those that stand in front of it.
+        known[i] = leads_to_function(static.value, known)
+    }
+    known
+}
+
+fun leads_to_function(value mir.StaticValue, known []Bool) Bool {
+    match value {
+        case mir.StaticFun: true
+        case mir.StaticAddress x: is_known(x.place, known)
+        case mir.StaticSlice x: is_known(x.place, known)
+        case mir.StaticStruct x:
+            for field in x.fields {
+                if leads_to_function(field, known) {
+                    return true
+                }
+            }
+            false
+        case mir.StaticArray x:
+            for elem in x.elems {
+                if leads_to_function(elem, known) {
+                    return true
+                }
+            }
+            false
+        case mir.StaticFill x: leads_to_function(x.value.*, known)
+        case mir.StaticUnion x: leads_to_function(x.value.*, known)
+        case mir.Const: false
+    }
+}
+
+fun is_known(place mir.Place, known []Bool) Bool {
+    let id = try place.root is typ.StaticId else { panic("a constant refers only to constants") }
+    known[id.index]
+}
+
+--- Return the storages of the locals. They hold nothing yet, and all facts wait. ---
+pub fun Storages.new(
+    program &mir.Program, facts &lifetime_facts.Facts, group Int, leads_to_function []Bool,
+    pool &mut lifetime_targets.Pool, @a Arena,
+) Storages {
+    let f = facts.fun_
+    let all = List<Storage>.new(64, @a)
+    let locals = @a.slice.<?StorageId>(f.locals.len, None())
+    let values = Map<Int, StorageId>.new(64, @a)
+    let made = Map<Int, StorageId>.new(8, @a)
+    let views = Map<Int, View>.new(1, @a)
+    let captures = List<StorageId>.new(1, @a)
+    let allocated = Map<AllocatedIn, StorageId>.new(8, @a)
+    let functions = Map<Int, StorageId>.new(8, @a)
+    let constants = Map<Int, StorageId>.new(8, @a)
+    let around = Map<Int, mir.BlockId>.new(16, @a)
+    let additions = List<Addition>.new(8, @a)
+    let waiting = @a.slice(facts.facts.len / word_bits + 1, ~U64(0))
+    let refused = @a.slice.<Bool>(facts.facts.len, false)
+    let first = StorageId(0)
+    mut s = Storages(
+        program, facts, group, program.types, all, pool, locals, first, values, made, views, captures, allocated,
+        first, functions, constants, leads_to_function, around, false, additions, 0, 0, waiting, refused, @a,
+    )
+    s.result = s.make(f.result, None(), None(), true)
+    s.foreign = s.make(None(), None(), Name(Program(Foreign())), false)
+    s.all.get_ref_mut(s.foreign.index).is_opaque = true
+    for nested in facts.blocks {
+        let block = nested.block
+        match nested.around {
+            case mir.BlockId id: s.around.set(block.id.index, id)
+            case None: {}
+        }
+        for id in block.locals {
+            let local = f.locals[id.index]
+            if s.types.is_captures(local.type_) {
+                s.locals[id.index] = s.make(local.type_, block.id, None(), true)
+            }
+        }
+    }
+    -- An error names the first storage that dies too early. If the captures of a closure do, and something in them
+    -- too, the error is about the captures. So their storages stand in front of all others.
+    for nested in facts.blocks {
+        for id in nested.block.locals {
+            let local = f.locals[id.index]
+            if s.locals[id.index].is_none() {
+                let name ?Name = if id.index < f.param_count { Name(Argument(id.index)) } else { None() }
+                s.locals[id.index] = s.make(local.type_, nested.block.id, name, true)
+            }
+        }
+    }
+    s
+}
+
+--- Let captures of the type come in through a parameter. ---
+pub fun Storages.add_captures(s &mut Storages, param Int, type_ &typ.Type) void {
+    if s.captures_of(param, type_).is_none() {
+        s.captures.push(s.make(type_, None(), Name(CapturesOf(param, type_)), true))
+    }
+}
+
+fun Storages.captures_of(s &Storages, param Int, type_ &typ.Type) ?StorageId {
+    for id in s.captures.iter() {
+        let name = try s.all.get_ref(id.index).name else { panic("captures that came in have a name") }
+        let known = try name is CapturesOf else { panic("captures that came in have this name") }
+        if known.param == param and known.type_.id == type_.id {
+            return id
+        }
+    }
+    None()
+}
+
+--- Return the captures of the type that a function value with a pointer to `target` has.
+
+    It is `None` if the pointer leads to something else, for example to the captures of another closure. If the value
+    came in through a parameter, it points at a storage without a type. ---
+pub fun Storages.captures_at(s &Storages, target StorageId, type_ &typ.Type) ?StorageId {
+    match s.all.get_ref(target.index).type_ {
+        case &typ.Type known: return if known.id == type_.id { target } else { None() }
+        case None: {}
+    }
+    if s.captures.len == 0 or not s.is_given(target) {
+        return None()
+    }
+    let param = try s.param_before(target) else { return None() }
+    s.captures_of(param, type_)
+}
+
+--- Return the kind of the captures on the frame that the storage is in.
+
+    It is `None` for everything else. Captures in an arena are ordinary memory, and they die with the arena. ---
+pub fun Storages.frame_captures(s &Storages, id StorageId) ?typ.CapturesKind {
+    let whole = s.all.get_ref(s.outermost(id).index)
+    if whole.name.is_some() {
+        return None()
+    }
+    s.types.captures_kind(try whole.type_ else { return None() })
+}
+
+--- Return the parameter that leads to a storage. It is `None` for a part of the program. ---
+pub fun Storages.param_before(s &Storages, id StorageId) ?Int {
+    mut place = id
+    for {
+        match try s.all.get_ref(place.index).name else { panic("a storage on the way from a parameter has a name") } {
+            case Argument x: return x.param
+            case CapturesOf x: return x.param
+            case Program: return None()
+            case Behind x: place = x.from
+            case FieldOf x: place = x.parent
+            case AllocatedIn x: place = x.arena
+        }
+    }
+}
+
+fun Storages.make(
+    s &mut Storages, type_ ?&typ.Type, dies ?mir.BlockId, name ?Name, takes_stores Bool,
+) StorageId {
+    let links ?Int = match name {
+        case Name n:
+            match n {
+                case Argument: 0
+                case CapturesOf: 1
+                case Behind x: s.links(x.from) + 1
+                case FieldOf x: s.all.get_ref(x.parent.index).links
+                case Program or AllocatedIn: None()
+            }
+        case None: None()
+    }
+    let elem ?&typ.Type = match type_ {
+        case &typ.Type x: without_arrays(x)
+        case None: None()
+    }
+    let parts []&typ.Type = match elem {
+        case &typ.Type x if links.or_default(0) < first_whole_link: s.types.parts(x, s.@a)
+        case &typ.Type or None: []
+    }
+    let children = s.@a.slice.<?StorageId>(parts.len, None())
+    let id = StorageId(s.all.len)
+    s.all.push(
+        Storage(
+            dies, elem, None(), parts, children, name, links, None(), lifetime_targets.none(), [], [], takes_stores,
+            false, false, false, None(), [],
+        ),
+    )
+    id
+}
+
+--- Return the storage of something that is the same in every function. ---
+pub fun Storages.shared(s &mut Storages, part ProgramPart) StorageId {
+    match part {
+        case Foreign: s.foreign
+        case typ.FunId id:
+            match s.functions.get(id.index) {
+                case StorageId known: known
+                case None:
+                    let made = s.make(None(), None(), Name(Program(id)), false)
+                    s.functions.set(id.index, made)
+                    made
+            }
+        case typ.StaticId id:
+            match s.constants.get(id.index) {
+                case StorageId known: known
+                case None:
+                    let static = s.program.statics[id.index]
+                    let made = s.make(static.type_, None(), Name(Program(id)), false)
+                    s.constants.set(id.index, made)
+                    s.fill(made, static.value)
+                    made
+            }
+    }
+}
+
+--- Let the storage of a constant, or a part of it, hold the functions in the value and what leads to functions. ---
+fun Storages.fill(s &mut Storages, id StorageId, value mir.StaticValue) void {
+    match value {
+        case mir.StaticFun x:
+            let type_ = try s.all.get_ref(id.index).type_ else { panic("a constant knows its parts") }
+            let fun_ = lifetime_facts.behind_wrapper(s.program, x.fun_, type_)
+            let function = s.shared(fun_)
+            s.hold(id, s.pool.single(function))
+        case mir.StaticAddress x: s.hold(id, s.at(x.place))
+        case mir.StaticSlice x: s.hold(id, s.at(x.place))
+        case mir.StaticStruct x:
+            for field, i in x.fields {
+                s.fill(s.child(id, i), field)
+            }
+        case mir.StaticArray x:
+            for elem in x.elems {
+                s.fill(id, elem)
+            }
+        case mir.StaticFill x: s.fill(id, x.value.*)
+        case mir.StaticUnion x: s.fill(s.child(id, x.variant), x.value.*)
+        case mir.Const: {}
+    }
+}
+
+--- Return how many pointers lead from a parameter to the storage. ---
+fun Storages.links(s &Storages, id StorageId) Int {
+    try s.all.get_ref(id.index).links else { panic("no parameter leads to this storage") }
+}
+
+--- Return the type of the elements of an array. Every other type is returned as it is. ---
+fun without_arrays(type_ &typ.Type) &typ.Type {
+    mut elem = type_
+    for elem.is_array() {
+        elem = try elem.elem() else { panic("an array has a type for its elements") }
+    }
+    elem
+}
+
+--- Return the storage of a field or a variant. It is the whole storage if nothing tells its parts apart. ---
+pub fun Storages.child(s &mut Storages, id StorageId, part Int) StorageId {
+    let whole_id = s.whole(id)
+    let whole = s.all.get_ref_mut(whole_id.index)
+    if whole.is_one_piece or whole.parts.len == 0 {
+        return whole_id
+    }
+    match whole.children[part] {
+        case StorageId child: child
+        case None:
+            let name ?Name = if whole.name.is_some() { Name(FieldOf(whole_id, part)) } else { None() }
+            let child = s.make(whole.parts[part], whole.dies, name, whole.takes_stores)
+            s.all.get_ref_mut(child.index).parent = whole_id
+            whole.children[part] = child
+            child
+    }
+}
+
+--- Return the outermost struct or union around a storage if that is one piece, and otherwise the storage itself. ---
+fun Storages.whole(s &Storages, id StorageId) StorageId {
+    let outermost = s.outermost(id)
+    if s.all.get_ref(outermost.index).is_one_piece { outermost } else { id }
+}
+
+pub fun Storages.outermost(s &Storages, id StorageId) StorageId {
+    mut outermost = id
+    for {
+        outermost = try s.all.get_ref(outermost.index).parent else { return outermost }
+    }
+}
+
+--- Let a fact run again. ---
+pub fun Storages.wake(s &mut Storages, fact Int) void {
+    let word = fact / word_bits
+    s.waiting[word] = s.waiting[word] | bit(fact)
+}
+
+--- Let `first` and all facts behind it run again. ---
+fun Storages.wake_from(s &mut Storages, first Int) void {
+    let word = first / word_bits
+    -- The bits of the facts in front of `first` are the lower ones.
+    s.waiting[word] = s.waiting[word] | ~(bit(first) - U64(1))
+    for i in word + 1..s.waiting.len {
+        s.waiting[i] = ~U64(0)
+    }
+}
+
+--- Let a raw pointer get from each part of the outermost struct or union around a storage to every other part. ---
+pub fun Storages.make_one_piece(s &mut Storages, id StorageId) void {
+    let outermost = s.all.get_ref_mut(s.outermost(id).index)
+    if not outermost.is_one_piece {
+        outermost.is_one_piece = true
+        s.has_grown = true
+        -- This also changes where a fact puts something, and nobody notes that.
+        s.wake_from(0)
+    }
+}
+
+--- Let foreign code have a pointer to each of the targets. It can also reach all that the function puts there. ---
+pub fun Storages.hand_out(s &mut Storages, targets lifetime_targets.Targets) void {
+    for target in targets.iter() {
+        let id = s.outermost(target)
+        let storage = s.all.get_ref_mut(id.index)
+        if storage.is_handed_out {
+            continue
+        }
+        storage.is_handed_out = true
+        s.has_grown = true
+        let @local = Arena()
+        mut stored = lifetime_targets.Collector.new(s.pool, @local)
+        s.add_stored(id, &mut stored)
+        s.hand_out(stored.targets())
+    }
+}
+
+--- Return the way to each pointer in a value of the type. A way is the index of a part for each level. ---
+pub fun Storages.leaves(s &Storages, type_ &typ.Type, @a Arena) [][]Int {
+    let @local = Arena()
+    let leaves = List<[]Int>.new(4, @local)
+    s.add_leaves(type_, List<Int>.new(4, @local), leaves, @a)
+    leaves.to_slice(@a)
+}
+
+fun Storages.add_leaves(s &Storages, type_ &typ.Type, way &mut List<Int>, leaves &mut List<[]Int>, @a Arena) void {
+    match type_.kind {
+        case typ.RefType or typ.SliceType or typ.PtrType or typ.ArenaType or typ.FunType: leaves.push(way.to_slice(@a))
+        case typ.ArrayType x: s.add_leaves(x.elem, way, leaves, @a)
+        case typ.StructType or typ.UnionType:
+            let @local = Arena()
+            for part, i in s.types.parts(type_, @local) {
+                way.push(i)
+                s.add_leaves(part, way, leaves, @a)
+                way.len -= 1
+            }
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.EnumType or
+            typ.ParamType or typ.ValueType: {}
+    }
+}
+
+--- Return the part of a storage at the end of a way through the type of a pointer that leads to the storage.
+
+    A pointer can say too little about its target, and then the types differ. It can come from a cast, or from a
+    function that did not tell the parts apart. So the part can be anywhere in the storage. ---
+pub fun Storages.part(s &mut Storages, id StorageId, type_ &typ.Type, way []Int) StorageId {
+    let is_same = match s.all.get_ref(id.index).type_ {
+        case &typ.Type known: known.id == without_arrays(type_).id
+        case None: false
+    }
+    if not is_same {
+        return s.whole(id)
+    }
+    mut part = id
+    for step in way {
+        part = s.child(part, step)
+    }
+    part
+}
+
+--- Return what the pointers in a storage may point at. ---
+pub fun Storages.held(s &mut Storages, id StorageId) lifetime_targets.Targets {
+    let @local = Arena()
+    mut held = lifetime_targets.Collector.new(s.pool, @local)
+    s.add_held(id, &mut held)
+    held.targets()
+}
+
+--- Add what the pointers in a storage may point at, and note that the fact of now has read it.
+
+    Every fact reads the targets of a storage through this function, so none can forget the note. ---
+pub fun Storages.add_held(s &mut Storages, id StorageId, held &mut lifetime_targets.Collector) void {
+    let outermost = s.all.get_ref_mut(s.outermost(id).index)
+    if outermost.read_by.len == 0 {
+        outermost.read_by = s.@a.slice(s.waiting.len, U64(0))
+    }
+    let word = s.fact / word_bits
+    outermost.read_by[word] = outermost.read_by[word] | bit(s.fact)
+    let whole = s.whole(id)
+    s.add_given(whole, held)
+    mut around = s.all.get_ref(whole.index).parent
+    for {
+        let outer = s.all.get((try around else { break }).index)
+        held.add_all(outer.targets)
+        around = outer.parent
+    }
+    s.add_stored(whole, held)
+}
+
+--- Add what the pointers in a storage may point at before the function puts anything there. ---
+fun Storages.add_given(s &mut Storages, id StorageId, held &mut lifetime_targets.Collector) void {
+    let storage = s.all.get_ref(id.index)
+    if storage.is_opaque {
+        held.add(id)
+        return void
+    }
+    if storage.is_one_piece {
+        s.add_given_of_parts(id, held)
+    }
+    match storage.type_ {
+        case &typ.Type type_ if storage.parts.len > 0 and not storage.is_one_piece:
+            let @local = Arena()
+            for way in s.leaves(type_, @local) {
+                let leaf = s.part(id, type_, way)
+                held.add(try s.given(leaf) else { continue })
+            }
+        case &typ.Type or None: held.add(try s.given(id) else { return void })
+    }
+}
+
+--- Add what the caller had put into the parts of a struct or a union that is one piece by now.
+
+    The parts have names for it if something has read them before that. Such a pointer still points there, so the
+    piece has to hold these names too. ---
+fun Storages.add_given_of_parts(s &Storages, id StorageId, held &mut lifetime_targets.Collector) void {
+    for child in s.all.get_ref(id.index).children {
+        let part = try child else { continue }
+        match s.all.get_ref(part.index).given {
+            case StorageId given: held.add(given)
+            case None: {}
+        }
+        s.add_given_of_parts(part, held)
+    }
+}
+
+--- Add what the function has put into a storage and its parts. ---
+pub fun Storages.add_stored(s &Storages, id StorageId, held &mut lifetime_targets.Collector) void {
+    let storage = s.all.get(id.index)
+    held.add_all(storage.targets)
+    for child in storage.children {
+        s.add_stored(try child else { continue }, held)
+    }
+}
+
+--- Return what the caller had put into a storage that is not told apart. It is `None` if no parameter leads there. ---
+fun Storages.given(s &mut Storages, id StorageId) ?StorageId {
+    let storage = s.all.get_ref(id.index)
+    let links = try storage.links else { return None() }
+    if not storage.takes_stores {
+        return None()
+    }
+    if links == max_links {
+        return id
+    }
+    match storage.given {
+        case StorageId given: return given
+        case None: {}
+    }
+    let type_ ?&typ.Type = if storage.is_one_piece { None() } else { storage.type_ }
+    let target ?&typ.Type = match type_ {
+        case &typ.Type x:
+            let @local = Arena()
+            if s.leaves(x, @local).len == 0 {
+                return None()
+            }
+            -- From here on the storage stands for all of its parts, and their pointers have many types.
+            if links >= first_whole_link { None() } else { pointee(x) }
+        case None: None()
+    }
+    let is_arena = match target {
+        case &typ.Type x: x.is_arena()
+        case None: false
+    }
+    let given = s.make(target, None(), Name(Behind(id)), not is_arena)
+    s.all.get_ref_mut(id.index).given = given
+    given
+}
+
+--- Return the type of what a pointer points at. For an arena it is the arena.
+
+    It is `None` if the type does not say what is there, as for a `Ptr<void>` or a function. ---
+pub fun pointee(type_ &typ.Type) ?&typ.Type {
+    let elem = match type_.kind {
+        case typ.RefType r: r.elem
+        case typ.SliceType x: x.elem
+        case typ.PtrType p: p.elem
+        case typ.ArenaType: type_
+        case typ.FunType: return None()
+        case typ.StructType or typ.UnionType or typ.ArrayType or typ.VoidType or typ.NeverType or typ.BoolType or
+            typ.IntType or typ.FloatType or typ.EnumType or typ.ParamType or typ.ValueType:
+            panic("this is no pointer")
+    }
+    match elem.kind {
+        case typ.VoidType: None()
+        else: elem
+    }
+}
+
+--- Let the pointers in a storage also point at those of the targets that may be stored there. ---
+pub fun Storages.put(s &mut Storages, id StorageId, targets lifetime_targets.Targets) void {
+    let held = s.all.get_ref(s.whole(id).index).targets
+    if held.number == targets.number {
+        return void
+    }
+    let @local = Arena()
+    mut new = lifetime_targets.Collector.new(s.pool, @local)
+    for target in targets.without(held) {
+        -- Without a target that dies too early, one mistake is one error and not many.
+        if s.can_hold(id, target) { new.add(target) } else { s.refused[s.fact] = true }
+    }
+    s.add(id, new.targets())
+}
+
+--- Return the first of the targets, in the order of the storages, that `put` leaves out because it dies too early.
+
+    What was read through a `noescape` result can go back into the object of the result. `put` leaves it out too, but
+    that is no mistake. ---
+pub fun Storages.left_out(s &mut Storages, id StorageId, targets lifetime_targets.Targets) ?StorageId {
+    for target in targets.without(s.all.get_ref(s.whole(id).index).targets) {
+        -- Foreign memory never holds what is put there, but it can hold everything.
+        if not s.can_hold(id, target) and not s.goes_back(id, target) {
+            return target
+        }
+    }
+    None()
+}
+
+--- Report whether the target was read through a `noescape` result and `id` is in the object of that result.
+
+    A view stands for the object of its own result. Then one of the two objects has to lie in the other one.
+
+    One storage can stand for many objects. So the target can also go into another object than the one it was read
+    from. ---
+fun Storages.goes_back(s &mut Storages, id StorageId, target StorageId) Bool {
+    let inner = s.all.get_ref(target.index)
+    let value = try inner.view_of else { return false }
+    -- The result itself is no part of the object.
+    if not inner.is_opaque {
+        return false
+    }
+    let object = s.object(value)
+    let into = match s.all.get_ref(id.index).view_of {
+        case StorageId other: s.object(other)
+        case None: s.pool.single(id)
+    }
+    s.lies_in(into, object) or s.lies_in(object, into)
+}
+
+--- Return the object of a `noescape` result. These are all storages that its value leads to, without its own view. ---
+fun Storages.object(s &mut Storages, value StorageId) lifetime_targets.Targets {
+    let @local = Arena()
+    let known = Set<Int>.new(16, @local)
+    let reached = List<StorageId>.new(16, @local)
+    reached.push(value)
+    mut object = lifetime_targets.Collector.new(s.pool, @local)
+    mut i = 0
+    for i < reached.len {
+        for target in s.held(reached.get(i)).iter() {
+            let is_own = match s.all.get_ref(target.index).view_of {
+                case StorageId other: other.index == value.index
+                case None: false
+            }
+            if not is_own and known.add(target.index) {
+                object.add(target)
+                reached.push(target)
+            }
+        }
+        i += 1
+    }
+    object.targets()
+}
+
+--- Report whether each of the storages is one of `others`, or a part of one, or has one as its part.
+
+    Nothing lies nowhere, so this is false if there are no storages. ---
+fun Storages.lies_in(s &Storages, storages lifetime_targets.Targets, others lifetime_targets.Targets) Bool {
+    for id in storages.iter() {
+        mut is_there = false
+        for other in others.iter() {
+            is_there = is_there or s.reads(other, id)
+        }
+        if not is_there {
+            return false
+        }
+    }
+    storages.len() > 0
+}
+
+--- Let the pointers in a storage also point at the targets. ---
+pub fun Storages.add(s &mut Storages, id StorageId, targets lifetime_targets.Targets) void {
+    let into = s.whole(id)
+    when {
+        case s.all.get_ref(into.index).takes_stores: s.hold(into, targets)
+        case into.index == s.foreign.index: s.hand_out(targets)
+        else: {}
+    }
+}
+
+--- Do the same as `add` for a storage that need not take stores and that is no part of one piece. ---
+fun Storages.hold(s &mut Storages, id StorageId, targets lifetime_targets.Targets) void {
+    let @local = Arena()
+    let storage = s.all.get_ref_mut(id.index)
+    mut all = lifetime_targets.Collector.new(s.pool, @local)
+    all.add_all(s.all.get(id.index).targets)
+    all.add_all(targets)
+    let held = all.targets()
+    if held.number != storage.targets.number {
+        storage.targets = held
+        s.additions.push(Addition(id, held, s.fact, s.run))
+        s.has_grown = true
+        let outermost = s.all.get_ref(s.outermost(id).index)
+        for word, i in outermost.read_by {
+            s.waiting[i] = s.waiting[i] | word
+        }
+        if outermost.is_handed_out {
+            s.hand_out(held)
+        }
+    }
+}
+
+--- Remember that a value of the type is written into a storage. The type has a union in it. ---
+pub fun Storages.retag(s &mut Storages, id StorageId, type_ &typ.Type) void {
+    let storage = s.all.get_ref_mut(id.index)
+    for old in storage.retags {
+        if old.id == type_.id {
+            return void
+        }
+    }
+    storage.retags = s.@a.grow(storage.retags, storage.retags.len + 1, type_)
+    s.has_grown = true
+}
+
+--- Remember that a function of the type is called that the caller had put into a storage. ---
+pub fun Storages.call(s &mut Storages, id StorageId, type_ &typ.Type) void {
+    let storage = s.all.get_ref_mut(id.index)
+    for old in storage.calls {
+        if old.id == type_.id {
+            return void
+        }
+    }
+    storage.calls = s.@a.grow(storage.calls, storage.calls.len + 1, type_)
+    s.has_grown = true
+}
+
+--- Return the way from a parameter to a storage that was there before the function was called. ---
+pub fun Storages.slot(s &Storages, id StorageId, @a Arena) Slot {
+    let @local = Arena()
+    let steps = List<SlotStep>.new(8, @local)
+    mut place = id
+    for {
+        match try s.all.get(place.index).name else { panic("a parameter leads to this storage") } {
+            case Argument x: return Slot(x.param, steps.to_slice(@a))
+            case CapturesOf x:
+                steps.push(CapturesStep(x.type_))
+                return Slot(x.param, steps.to_slice(@a))
+            case Behind x:
+                steps.push(PointerStep())
+                place = x.from
+            case FieldOf x:
+                steps.push(PartStep(x.part))
+                place = x.parent
+            case Program or AllocatedIn: panic("a parameter leads to this storage")
+        }
+    }
+}
+
+--- Report whether the storage was there before the function was called. A parameter leads to it. ---
+pub fun Storages.is_given(s &Storages, id StorageId) Bool {
+    let storage = s.all.get_ref(id.index)
+    storage.links.is_some() and storage.dies.is_none()
+}
+
+--- Report whether a write to one of two storages can change the other one. ---
+pub fun Storages.overlap(s &Storages, a StorageId, b StorageId) Bool {
+    let whole = s.outermost(a)
+    if whole.index == s.outermost(b).index {
+        -- A view is no memory. A pointer to it also points at the real targets, and those tell their parts apart.
+        let is_view = s.all.get_ref(whole.index).view_of.is_some()
+        return not is_view and (s.is_part_of(a, b) or s.is_part_of(b, a))
+    }
+    -- A caller can pass a pointer to the same memory in two arguments.
+    s.is_given(a) and s.is_given(b)
+}
+
+--- Report whether a read of a storage also finds what is in `other`. ---
+pub fun Storages.reads(s &Storages, id StorageId, other StorageId) Bool {
+    let whole = s.whole(id)
+    s.is_part_of(other, whole) or s.is_part_of(whole, other)
+}
+
+--- Return each storage whose read also finds what is in `id`. ---
+pub fun Storages.readers(s &Storages, id StorageId, @a Arena) []StorageId {
+    let @local = Arena()
+    let readers = List<StorageId>.new(8, @local)
+    let whole = s.whole(id)
+    mut around = s.all.get_ref(whole.index).parent
+    for {
+        let outer = try around else { break }
+        readers.push(outer)
+        around = s.all.get_ref(outer.index).parent
+    }
+    mut i = readers.len
+    readers.push(whole)
+    for i < readers.len {
+        for child in s.all.get_ref(readers.get(i).index).children {
+            readers.push(try child else { continue })
+        }
+        i += 1
+    }
+    readers.to_slice(@a)
+}
+
+--- Report whether two storages are the same, or parts of the same piece. ---
+pub fun Storages.is_same(s &Storages, a StorageId, b StorageId) Bool {
+    s.whole(a).index == s.whole(b).index
+}
+
+--- Report whether one of the targets is the same as the storage. ---
+pub fun Storages.has(s &Storages, targets lifetime_targets.Targets, id StorageId) Bool {
+    let whole = s.whole(id)
+    if s.all.get_ref(whole.index).is_one_piece { s.has_part(targets, whole) } else { targets.has(id) }
+}
+
+--- Report whether one of the targets is the storage or a part of it. ---
+fun Storages.has_part(s &Storages, targets lifetime_targets.Targets, id StorageId) Bool {
+    if targets.has(id) {
+        return true
+    }
+    for child in s.all.get_ref(id.index).children {
+        if s.has_part(targets, try child else { continue }) {
+            return true
+        }
+    }
+    false
+}
+
+--- Return the first addition that brought a pointer to its holder, as an index into `additions`.
+
+    It is `None` if the function has not put it there. ---
+pub fun Storages.added(s &Storages, pointer Pointer) ?Int {
+    for i in 0..s.additions.len {
+        let addition = s.additions.get_ref(i)
+        if s.reads(pointer.holder, addition.into) and s.has(addition.held, pointer.target) {
+            return i
+        }
+    }
+    None()
+}
+
+--- Report whether a pointer was in its holder before the function put anything there. ---
+pub fun Storages.is_first(s &mut Storages, pointer Pointer) Bool {
+    let holder = s.whole(pointer.holder)
+    if not s.all.get_ref(holder.index).takes_stores {
+        return true
+    }
+    let @local = Arena()
+    mut given = lifetime_targets.Collector.new(s.pool, @local)
+    s.add_given(holder, &mut given)
+    s.has(given.targets(), pointer.target)
+}
+
+--- Report whether a storage is a part of `whole`, or `whole` itself. ---
+fun Storages.is_part_of(s &Storages, id StorageId, whole StorageId) Bool {
+    mut part = id
+    for part.index != whole.index {
+        part = try s.all.get_ref(part.index).parent else { return false }
+    }
+    true
+}
+
+--- Return what a pointer to new memory in `arena` may point at. It is `None` if that is no arena. ---
+pub fun Storages.allocate(
+    s &mut Storages, arena StorageId, maker Position, site Position, type_ &typ.Type,
+) ?StorageId {
+    let around = s.all.get_ref(arena.index)
+    if around.is_opaque {
+        return arena
+    }
+    let is_arena = match around.type_ {
+        case &typ.Type x: x.is_arena()
+        -- Nobody can see what is there. It can be an arena, but no function.
+        case None: around.takes_stores
+    }
+    if not is_arena {
+        return None()
+    }
+    -- A function can make an arena in its parameter and call itself with that one. So what a statement makes
+    -- somewhere inside of its own memory counts as that memory.
+    mut parent = arena
+    mut inner = arena
+    for {
+        let name = try s.all.get_ref(inner.index).name else { break }
+        let memory = try name is AllocatedIn else { break }
+        if memory.maker.eq(maker) {
+            parent = memory.arena
+        }
+        inner = memory.arena
+    }
+    let memory = AllocatedIn(parent, maker, site)
+    match s.allocated.get(memory) {
+        case StorageId id: id
+        case None:
+            let id = s.make(type_, around.dies, Name(memory), not type_.is_arena())
+            s.allocated.set(memory, id)
+            id
+    }
+}
+
+--- Return the new memory that a statement allocates, once for each arena that the handle may point at. ---
+pub fun Storages.new_memory(
+    s &mut Storages, stmt &mir.Stmt, arena mir.StmtId, type_ &typ.Type,
+) lifetime_targets.Targets {
+    let handle = try s.value(arena) else { return lifetime_targets.none() }
+    let @local = Arena()
+    mut memory = lifetime_targets.Collector.new(s.pool, @local)
+    let place = Position(s.facts.fun_.id, stmt.id)
+    for target in s.held(handle).iter() {
+        memory.add(try s.allocate(target, place, place, type_) else { continue })
+    }
+    memory.targets()
+}
+
+--- Return what the pointers at the end of a way through new memory point at from the start. ---
+pub fun Storages.first_held(
+    s &mut Storages, a lifetime_facts.Allocate, type_ &typ.Type, way []Int,
+) lifetime_targets.Targets {
+    let @local = Arena()
+    mut held = lifetime_targets.Collector.new(s.pool, @local)
+    match a.grown {
+        case mir.Place slice:
+            for old in s.elems(slice).iter() {
+                let part = s.part(old, type_, way)
+                s.add_held(part, &mut held)
+            }
+        case None: {}
+    }
+    match a.value {
+        case mir.StmtId id:
+            match s.value(id) {
+                case StorageId value:
+                    let part = s.part(value, type_, way)
+                    s.add_held(part, &mut held)
+                case None: {}
+            }
+        case None: {}
+    }
+    held.targets()
+}
+
+--- Return the elements of the slice in a place. ---
+pub fun Storages.elems(s &mut Storages, slice mir.Place) lifetime_targets.Targets {
+    let @local = Arena()
+    mut elems = lifetime_targets.Collector.new(s.pool, @local)
+    for place in s.at(slice).iter() {
+        s.add_held(place, &mut elems)
+    }
+    elems.targets()
+}
+
+--- Return the storages that a place can be.
+
+    There is none if the place is in a constant that leads to no function. Nothing in it dies, and nothing is stored
+    in it. ---
+pub fun Storages.at(s &mut Storages, place mir.Place) lifetime_targets.Targets {
+    let root = try s.root(place) else { return lifetime_targets.none() }
+    mut type_ = s.root_type(place)
+    mut storages = s.pool.single(root)
+    for step in place.steps {
+        let @local = Arena()
+        mut next = lifetime_targets.Collector.new(s.pool, @local)
+        for id in storages.iter() {
+            s.add_step(id, type_, step, &mut next)
+        }
+        type_ = step.target(type_, s.types)
+        storages = next.targets()
+    }
+    storages
+}
+
+--- Return the storage that a place begins at. It is `None` for a constant that leads to no function. ---
+pub fun Storages.root(s &mut Storages, place mir.Place) ?StorageId {
+    match place.root {
+        case typ.LocalId id: try s.locals[id.index] else { panic("the local of a place is in no block") }
+        case typ.StaticId id: if s.leads_to_function[id.index] { s.shared(id) } else { None() }
+    }
+}
+
+--- Return the type of what a place begins at. ---
+pub fun Storages.root_type(s &Storages, place mir.Place) &typ.Type {
+    match place.root {
+        case typ.LocalId id: s.facts.fun_.locals[id.index].type_
+        case typ.StaticId id: s.program.statics[id.index].type_
+    }
+}
+
+--- Add where a step of a place leads to. In front of it is the storage `id` with a value of the type. ---
+pub fun Storages.add_step(
+    s &mut Storages, id StorageId, type_ &typ.Type, step mir.Step, to &mut lifetime_targets.Collector,
+) void {
+    match step {
+        case mir.FieldStep x: to.add(s.part(id, type_, [x.index][..]))
+        case mir.VariantStep x: to.add(s.part(id, type_, [x.index][..]))
+        case mir.DerefStep: s.add_held(id, to)
+        case mir.IndexStep: if type_.is_slice() { s.add_held(id, to) } else { to.add(id) }
+        -- A slice and the raw pointer to its elements point at the same storage.
+        case mir.PtrStep or mir.SubsetStep: to.add(id)
+        -- A number points at nothing.
+        case mir.LenStep or mir.TagStep: {}
+    }
+}
+
+--- Return the storage of the value of a statement. ---
+pub fun Storages.new_value(s &mut Storages, stmt &mir.Stmt) StorageId {
+    match s.value(stmt.id) {
+        case StorageId id: id
+        case None:
+            let id = s.make(stmt.type_, None(), None(), true)
+            s.values.set(stmt.id.index, id)
+            -- A fact that needs the value has done nothing so far. There was no storage that could note it.
+            s.wake_from(s.fact + 1)
+            id
+    }
+}
+
+--- Return the storage of the value of a statement, or `None` if no fact has given it one. ---
+pub fun Storages.value(s &Storages, stmt mir.StmtId) ?StorageId {
+    s.values.get(stmt.index)
+}
+
+--- Return the storage that a statement makes and that dies with the block. It is an arena if the value is one. ---
+pub fun Storages.made_in(s &mut Storages, block mir.BlockId, stmt &mir.Stmt) StorageId {
+    match s.made.get(stmt.id.index) {
+        case StorageId id: id
+        case None:
+            let type_ = stmt.type_.behind_ref()
+            let id = s.make(type_, block, None(), not type_.is_arena())
+            s.made.set(stmt.id.index, id)
+            id
+    }
+}
+
+--- Return the view of a `noescape` result. `block` is the one that the result cannot leave. ---
+pub fun Storages.new_view(s &mut Storages, block mir.BlockId, call &mir.Stmt) View {
+    match s.view(call.id) {
+        case View view: return view
+        case None: {}
+    }
+    let value = s.new_value(call)
+    let outer = s.make(None(), block, None(), true)
+    let inner = s.make(None(), block, None(), true)
+    s.all.get_ref_mut(outer.index).view_of = value
+    s.all.get_ref_mut(inner.index).view_of = value
+    s.all.get_ref_mut(inner.index).is_opaque = true
+    s.add(outer, s.pool.single(inner))
+    let view = View(outer, inner)
+    s.views.set(call.id.index, view)
+    view
+}
+
+--- Return the view of a `noescape` result, or `None` if the call has no such result or runs nothing. ---
+pub fun Storages.view(s &Storages, call mir.StmtId) ?View {
+    s.views.get(call.index)
+}
+
+--- Return the part of a new value that a `Join` fills. ---
+pub fun Storages.joined_part(s &mut Storages, value StorageId, join lifetime_facts.Join) StorageId {
+    match try join.part else { return value } {
+        case mir.FieldStep x: s.child(value, x.index)
+        case mir.VariantStep x: s.child(value, x.index)
+    }
+}
+
+--- Return the type of a storage that a part of the program shows. ---
+pub fun Storages.type_of(s &Storages, id StorageId) &typ.Type {
+    try s.all.get(id.index).type_ else { panic("nobody can see the type of this storage") }
+}
+
+--- Return the block with which a storage dies. It is `None` if it outlives the function. ---
+pub fun Storages.dies(s &Storages, id StorageId) ?mir.BlockId {
+    s.all.get_ref(id.index).dies
+}
+
+--- Report whether a pointer to the target can be put into a storage. The storage must not live longer. ---
+pub fun Storages.can_hold(s &Storages, id StorageId, target StorageId) Bool {
+    if not s.all.get_ref(id.index).takes_stores {
+        return true
+    }
+    let last = try s.dies(target) else { return true }
+    let first = try s.dies(id) else { return false }
+    s.is_inside(first, last)
+}
+
+--- Report whether a block is inside of `outer`, or `outer` itself. ---
+pub fun Storages.is_inside(s &Storages, block mir.BlockId, outer mir.BlockId) Bool {
+    mut inner = block
+    for inner.index != outer.index {
+        inner = try s.around.get(inner.index) else { return false }
+    }
+    true
+}

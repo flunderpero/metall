@@ -1,0 +1,311 @@
+--- Put the files of a program together: follow the `use` lines. ---
+use std.list.List
+use std.set.Set
+use dia = metall.diag
+use src = metall.source
+use syn = metall.syntax
+use tgt = metall.target
+
+pub enum Prelude U8 =
+    --- Only what is built in or at the core of the language. ---
+    | minimal = 1
+    | full = 2
+
+--- Why there is no program, although no file is wrong. ---
+pub enum LoadErr Err =
+    | no_minimal_prelude
+    | no_full_prelude
+    | no_arena
+    | no_entry
+    | no_wasmalloc
+    | no_errors
+
+--- A file and a name of its module. ---
+struct NamedFile {
+    name Str
+    file &syn.File
+}
+
+--- A module that the program starts with, or one that a `use` line reached. ---
+struct Visit {
+    --- The index in the list of all visits. ---
+    id Int
+    name Str
+    file &syn.File
+    --- The index of the declaration that is looked at next. ---
+    next Int
+    --- How many imports were in the list when this module was opened. ---
+    first_import Int
+    --- The index in the program, or `None` while the imports are not all done. ---
+    index ?Int
+}
+
+--- An import of a module that is still open. The module that it names may be open too. ---
+struct PendingImport {
+    span src.Span
+    name Str
+    --- The index of the imported module in the list of all visits. ---
+    visit Int
+    symbol ?syn.Name
+    is_pub Bool
+}
+
+--- Collect the entry file, the runtime and every module that they need.
+
+    `provide` returns the syntax tree of a module like `std.list` or `local.shapes`,
+    or None if there is no such module. It returns the same tree for every name of a
+    file. If it returns an error, that error stops the compile.
+
+    A file of the prelude or of the runtime that `provide` does not have is a `LoadErr`, and `report`
+    stays empty. ---
+pub fun load(
+    entry &syn.File, entry_name Str, prelude Prelude, provide fun(Str) !?&syn.File, env &tgt.Env,
+    report &mut dia.Report, @a Arena,
+) !&syn.Program {
+    let @local = Arena()
+    let prelude_files = List<&syn.File>.new(2, @local)
+    let minimal = try (try provide("prelude.prelude_min")) else { return LoadErr.no_minimal_prelude }
+    prelude_files.push(minimal)
+    if prelude == Prelude.full {
+        let full = try (try provide("prelude.prelude")) else { return LoadErr.no_full_prelude }
+        prelude_files.push(full)
+    }
+    for file in prelude_files.iter() {
+        for d in file.decls {
+            _ = try d.kind is &syn.UseDecl else { continue }
+            return report.reject(d.span, "the prelude cannot import a module")
+        }
+    }
+
+    -- Every module has its name in here. The first ones are the roots, which no `use` line has to name.
+    let named = List<NamedFile>.new(64, @local)
+    named.push(NamedFile(entry_name, entry))
+    let arena = try (try provide("runtime.arena")) else { return LoadErr.no_arena }
+    named.push(NamedFile("runtime.arena", arena))
+    let start = try (try provide("runtime.entry")) else { return LoadErr.no_entry }
+    named.push(NamedFile("runtime.entry", start))
+    if env.get("os", "wasm").eq(true) {
+        let wasmalloc = try (try provide("runtime.wasmalloc")) else { return LoadErr.no_wasmalloc }
+        named.push(NamedFile("runtime.wasmalloc", wasmalloc))
+    }
+    if env.get("flags", "errtrace").eq(true) {
+        let errors = try (try provide("std.errors")) else { return LoadErr.no_errors }
+        named.push(NamedFile("std.errors", errors))
+    }
+    let root_count = named.len
+    mut next_root = 0
+
+    -- Every module and every file along the path of a `use` line, under the name that a `use` line writes.
+    -- A file is in here once for each `use` line.
+    let to_check = List<NamedFile>.new(64, @local)
+    let entry_part = entry_name.rsplit(".").next().or_default(entry_name)
+    to_check.push(NamedFile(f"local.{entry_part}".build(@local), entry))
+    for i in 1..root_count {
+        to_check.push(named.get(i))
+    }
+
+    let visits = List<&mut Visit>.new(64, @local)
+    -- The modules whose imports are not all done. Each one is imported by the one before it.
+    let open = List<&mut Visit>.new(16, @local)
+    -- The imports of the open modules. The ones of the last open module are at the end.
+    let imports = List<PendingImport>.new(64, @local)
+    let modules = List<&syn.Module>.new(64, @local)
+    for {
+        if open.len == 0 {
+            if next_root == root_count {
+                break
+            }
+            let root = named.get(next_root)
+            next_root += 1
+            -- The entry can import one of the other roots, or be one.
+            if find_file(visits, root.file).is_none() {
+                let new = @local.new(Visit(visits.len, root.name, root.file, 0, 0, None()))
+                visits.push(new)
+                open.push(new)
+            }
+            continue
+        }
+        let v = open.get(open.len - 1)
+        if v.next == v.file.decls.len {
+            let decls = List<&syn.Decl>.new(64, @local)
+            for d in v.file.decls {
+                _ = try d.kind is &syn.UseDecl else {
+                    decls.push(d)
+                    continue
+                }
+            }
+            let resolved = List<syn.Import>.new(16, @local)
+            for i in v.first_import..imports.len {
+                let p = imports.get(i)
+                let module = try visits.get(p.visit).index else { panic("a module is closed after the ones that it imports") }
+                resolved.push(syn.Import(p.span, p.name, module, p.symbol, p.is_pub))
+            }
+            let file = @a.new(syn.File(v.file.source, decls.to_slice(@a)))
+            let module = @a.new(syn.Module(v.name, resolved.to_slice(@a), file))
+            v.index = modules.len
+            modules.push(module)
+            imports.len = v.first_import
+            open.len -= 1
+            continue
+        }
+        let index = v.next
+        v.next += 1
+        let decl = v.file.decls[index]
+        let use_ = try decl.kind is &syn.UseDecl else { continue }
+        let path = use_.path
+        let written = join(path, @local)
+        let name = local_name(use_)
+        for d in v.file.decls[..index] {
+            let before = try d.kind is &syn.UseDecl else { continue }
+            if join(before.path, @local) == written {
+                return report.reject(decl.span, f"duplicate import: {written}")
+            }
+            if local_name(before) == name {
+                return report.reject(decl.span, f"import name `{name}` already used")
+            }
+        }
+
+        -- The path is a module, or a module and one of its symbols. No module has an upper case letter in its
+        -- name, so a last part with one is a symbol. In `local.Geo` it is none, because `local` is no module.
+        let last = path.len - 1
+        let min_len = if path[0].text == "local" { 2 } else { 1 }
+        let ends_with_symbol = path.len > min_len and has_upper(path[last].text)
+        let module_parts = if ends_with_symbol { path[..last] } else { path }
+        for part in module_parts {
+            if has_upper(part.text) {
+                return report.reject(decl.span, f"a module name cannot have an upper case letter: {written}")
+            }
+        }
+        let whole ?&syn.File = if ends_with_symbol { None() } else { try provide(written) }
+        let is_symbol = whole.is_none() and path.len > 1
+        let module_path = if is_symbol { path[..last] } else { path }
+        let written_module = join(module_path, @local)
+        let found = if is_symbol { try provide(written_module) } else { whole }
+        let file = try found else {
+            return report.reject(decl.span, f"module not found: {written}")
+        }
+        for i in min_len..module_path.len {
+            let outer_name = join(module_path[..i], @local)
+            let outer = try (try provide(outer_name)) else { continue }
+            to_check.push(NamedFile(outer_name, outer))
+        }
+        to_check.push(NamedFile(written_module, file))
+        if module_path[module_path.len - 1].text.ends_with("_macro") {
+            return report.not_supported(decl.span, "macros")
+        }
+        if not is_symbol {
+            if decl.is_pub {
+                return report.reject(decl.span, "cannot re-export a module; only symbols can be re-exported")
+            }
+            if name.as_bytes()[0].is_upper() {
+                return report.reject(decl.span, f"a module imported as `{name}` must not be capitalized")
+            }
+        }
+
+        let module = match find_file(visits, file) {
+            case &mut Visit known:
+                if known.index.is_none() {
+                    return report.reject(decl.span, f"circular import: {written_module}")
+                }
+                known
+            case None:
+                let full_name = module_name(module_path, entry_name, @a)
+                if full_name == "prelude.prelude" or full_name == "prelude.prelude_min" {
+                    return report.reject(decl.span, "cannot import the prelude")
+                }
+                for other in named.iter() {
+                    if other.name == full_name and other.file.source.file_name != file.source.file_name {
+                        let files = f"{other.file.source.file_name} and {file.source.file_name}"
+                        return report.reject(decl.span, f#"ambiguous module name "#{full_name}": #{files} resolve to it from different roots"#)
+                    }
+                }
+                named.push(NamedFile(full_name, file))
+                -- The import of the module itself is added below, and it belongs to `v`.
+                let new = @local.new(Visit(visits.len, full_name, file, 0, imports.len + 1, None()))
+                visits.push(new)
+                open.push(new)
+                new
+        }
+        let symbol ?syn.Name = if is_symbol { path[last] } else { None() }
+        imports.push(PendingImport(decl.span, name, module.id, symbol, decl.is_pub))
+    }
+
+    -- A module cannot have a public name that is also the name of a module below it. A `use` line could mean both.
+    let checked = Set<Str>.new(64, @local)
+    for outer in to_check.iter() {
+        if not checked.add(outer.name) {
+            continue
+        }
+        for d in outer.file.decls {
+            let name = match d.kind {
+                case &syn.FunDecl f if f.owner.is_none(): f.name
+                case &syn.LetDecl l if l.owner.is_none(): l.name
+                case &syn.UseDecl u: syn.Name(local_name(u), d.span)
+                else: continue
+            }
+            if not d.is_pub or has_upper(name.text) {
+                continue
+            }
+            let inner = f"{outer.name}.{name.text}".build(@local)
+            if (try provide(inner)).is_some() {
+                return report.reject(name.span, f"`{name.text}` cannot shadow the module {inner}")
+            }
+        }
+    }
+
+    let entry_index = try visits.get(0).index else { panic("the entry is the first root") }
+    @a.new(syn.Program(prelude_files.to_slice(@a), modules.to_slice(@a), entry_index))
+}
+
+--- Return the name that a file uses for what the `use` line imports. ---
+fun local_name(use_ &syn.UseDecl) Str {
+    use_.alias.or_default(use_.path[use_.path.len - 1]).text
+}
+
+fun has_upper(name Str) Bool {
+    for b in name.as_bytes() {
+        if b.is_upper() {
+            return true
+        }
+    }
+    false
+}
+
+--- Return the module that was made from this file.
+
+    Two files never have the same path. ---
+fun find_file(visits &List<&mut Visit>, file &syn.File) ?&mut Visit {
+    for v in visits.iter() {
+        if v.file.source.file_name == file.source.file_name {
+            return v
+        }
+    }
+    None()
+}
+
+--- Return the full name of a module.
+
+    `local` stands for the place of the entry module, so `local.b` is `a.b` if the
+    entry module is `a.main`. ---
+fun module_name(path []syn.Name, entry_name Str, @a Arena) Str {
+    if path[0].text != "local" or path.len == 1 {
+        return join(path, @a)
+    }
+    let rest = join(path[1..], @a)
+    let entry = entry_name.as_bytes()
+    let dot = try entry.rfind(b".") else { return rest }
+    let place = unsafe entry[..dot.end].as_str()
+    f"{place}{rest}".build(@a)
+}
+
+--- Return a path as the program writes it, like `std.list`. ---
+fun join(names []syn.Name, @a Arena) Str {
+    let sw = StrWriter.new(32, @a)
+    for n, i in names {
+        if i > 0 {
+            sw.write(".")
+        }
+        sw.write(n.text)
+    }
+    sw.as_str()
+}

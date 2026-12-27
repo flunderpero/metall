@@ -1,0 +1,530 @@
+--- Find out what every pointer of a function may point at.
+
+    Nothing is judged here. The order of the statements says nothing, so a pointer may point at all that
+    anything puts there.
+
+    A function that calls one of its parameters does something else for each function that it gets. So it has an
+    analysis for each set of functions that is handed in. Inside of a recursion it has only one, see `Frames.frame`. ---
+use std.cmp
+use std.list.List
+use metall.lifetime_call
+use metall.lifetime_facts
+use metall.lifetime_groups
+use metall.lifetime_storage
+use metall.lifetime_targets
+use metall.mir
+use typ = metall.types
+
+--- One analysis of a function. ---
+pub struct Frame {
+    pub id lifetime_call.FrameId
+    --- The frame through which a call came into the recursion. It is the frame itself for a call from outside. ---
+    pub entry lifetime_call.FrameId
+    --- What the call handed in that made the frame. ---
+    pub came_in []lifetime_call.Handed
+    --- The functions that callers hand in and that are called. Most frames have none.
+
+        Inside of a recursion there can be more than in `came_in`, see `Frames.frame`. ---
+    pub handed []lifetime_call.Handed
+    pub storages &mut lifetime_storage.Storages
+    pub effects lifetime_call.Effects
+    --- The facts that call this frame. ---
+    callers &mut List<Caller>
+    --- Whether the frame waits for its next run. ---
+    is_waiting Bool
+}
+
+--- A fact that calls a frame. ---
+struct Caller {
+    --- The frame of the function around the call. ---
+    frame lifetime_call.FrameId
+    --- This is an index into `lifetime_facts.Facts.facts`. ---
+    fact Int
+}
+
+--- The analyses of the functions of a program. ---
+pub struct Frames {
+    program &mir.Program
+    --- A `lifetime_call.FrameId` is an index into this list. ---
+    pub all &mut List<&mut Frame>
+    --- The frames of each function. If it has code, the first one is for the calls that hand nothing in. ---
+    pub of_funs &mut List<&mut List<lifetime_call.FrameId>>
+    --- One for each function. It is `None` for one without code. ---
+    facts []?&lifetime_facts.Facts
+    pub groups lifetime_groups.Groups
+    --- No frame waits in a group with a lower index. ---
+    lowest Int
+    --- How many runs of all frames there were so far. ---
+    runs Int
+    --- What `lifetime_storage.leading_to_functions` returns. ---
+    leads_to_function []Bool
+    --- The sets of targets of all frames. ---
+    pool &mut lifetime_targets.Pool
+    @a Arena
+}
+
+--- What one call in the program can run. ---
+pub struct Calls {
+    --- The functions that have code. `Frames.call` returns what the call does in each of them. ---
+    pub known []typ.FunId
+    --- Whether it can be foreign code. Then the result points at foreign memory. ---
+    pub is_foreign Bool
+}
+
+--- Return a frame for each function that has code. Nothing is handed to it, and it waits for its first run. ---
+pub fun Frames.new(program &mir.Program, @a Arena) Frames {
+    let all = List<&mut Frame>.new(program.funs.len, @a)
+    let of_funs = List<&mut List<lifetime_call.FrameId>>.new(program.funs.len, @a)
+    let facts = @a.slice.<?&lifetime_facts.Facts>(program.funs.len, None())
+    for f, i in program.funs {
+        of_funs.push(List<lifetime_call.FrameId>.new(1, @a))
+        match f.body {
+            case mir.Code: facts[i] = @a.new(lifetime_facts.Facts.new(program, f, @a))
+            case mir.Runtime or mir.Extern: {}
+        }
+    }
+    let groups = lifetime_groups.Groups.new(facts, @a)
+    let leads_to_function = lifetime_storage.leading_to_functions(program, @a)
+    let pool = @a.new(lifetime_targets.Pool.new(@a))
+    mut f = Frames(program, all, of_funs, facts, groups, 0, 0, leads_to_function, pool, @a)
+    for fun_ in program.funs {
+        if facts[fun_.id.index].is_some() {
+            _ = f.new_frame(fun_.id, [])
+        }
+    }
+    -- Nobody knows yet which function of a group is called from outside. So these frames are one recursion.
+    for group in groups.all {
+        let entry = f.of_funs.get(group[0].index).get(0)
+        for fun_ in group {
+            f.get(f.of_funs.get(fun_.index).get(0)).entry = entry
+        }
+    }
+    for caller in f.all.iter() {
+        for fact, i in caller.storages.facts.facts {
+            let call = try fact.kind is lifetime_facts.CallFact else { continue }
+            let callee = try call.callee is typ.FunId else { continue }
+            if facts[callee.index].is_some() {
+                f.get(f.of_funs.get(callee.index).get(0)).callers.push(Caller(caller.id, i))
+            }
+        }
+    }
+    f
+}
+
+pub fun Frames.get(f &Frames, id lifetime_call.FrameId) &mut Frame {
+    f.all.get(id.index)
+}
+
+--- Run the frames until none waits. What a frame calls is finished in front of it, as far as this is possible. ---
+pub fun Frames.solve(f &mut Frames) void {
+    for f.lowest < f.groups.all.len {
+        let group = f.groups.all[f.lowest]
+        -- From here on, a frame that has to wait lowers the index again.
+        f.lowest += 1
+        for fun_ in group {
+            for id in f.of_funs.get(fun_.index).iter() {
+                let frame = f.get(id)
+                if frame.is_waiting {
+                    f.run(frame)
+                }
+            }
+        }
+    }
+}
+
+fun Frames.wait(f &mut Frames, frame &mut Frame) void {
+    frame.is_waiting = true
+    f.lowest = cmp.min(f.lowest, frame.storages.group)
+}
+
+--- Return the frame of a function for what a call in `caller` hands in.
+
+    A call from outside of a recursion gets the frame for exactly these functions. Inside of the recursion the
+    function has only one frame, and what is handed in joins the others there. So each of them counts for all calls
+    inside, also where the program never brings the two together. This refuses some right programs.
+
+    It is a decision for now. Functions that call each other and hand closures around have so many sets of
+    functions that the solver does not end with a frame for each set. ---
+fun Frames.frame(
+    f &mut Frames, caller &Frame, fun_ typ.FunId, handed []lifetime_call.Handed,
+) lifetime_call.FrameId {
+    let of_fun = f.of_funs.get(fun_.index)
+    if handed.len == 0 {
+        return of_fun.get(0)
+    }
+    -- Only a call that can get back to where the recursion began is inside of it.
+    let group = f.get(caller.entry).storages.group
+    mut is_inside = f.groups.of_funs[fun_.index] == group
+    for h in handed {
+        let handed_fun = try h.fun_ else { continue }
+        is_inside = is_inside or f.groups.of_funs[handed_fun.index] == group
+    }
+    for id in of_fun.iter() {
+        let frame = f.get(id)
+        let entry = if is_inside { caller.entry } else { id }
+        mut is_found = frame.entry.index == entry.index
+        if not is_inside {
+            -- No list has an entry twice, so the order does not matter.
+            is_found = is_found and frame.came_in.len == handed.len
+            for h in handed {
+                is_found = is_found and h.is_in(frame.came_in)
+            }
+        }
+        if is_found {
+            f.hand_in(frame, handed)
+            return id
+        }
+    }
+    let frame = f.new_frame(fun_, handed)
+    if is_inside {
+        frame.entry = caller.entry
+    }
+    frame.id
+}
+
+--- Return a new frame of a function. It is its own entry, and it waits for its first run. ---
+fun Frames.new_frame(f &mut Frames, fun_ typ.FunId, came_in []lifetime_call.Handed) &mut Frame {
+    let facts = try f.facts[fun_.index] else { panic("only a function with code has a frame") }
+    let group = f.groups.of_funs[fun_.index]
+    let storages = f.@a.new(
+        lifetime_storage.Storages.new(f.program, facts, group, f.leads_to_function, f.pool, f.@a),
+    )
+    let effects = lifetime_call.Effects.new(storages, f.@a)
+    let id = lifetime_call.FrameId(f.all.len)
+    let callers = List<Caller>.new(4, f.@a)
+    let frame = f.@a.new(Frame(id, id, came_in.copy(f.@a), [], storages, effects, callers, false))
+    f.all.push(frame)
+    f.of_funs.get(fun_.index).push(id)
+    f.hand_in(frame, came_in)
+    f.wait(frame)
+    frame
+}
+
+--- Add functions to those of a frame. If one is new, the frame has to run again. ---
+fun Frames.hand_in(f &mut Frames, frame &mut Frame, handed []lifetime_call.Handed) void {
+    let @local = Arena()
+    let all = List<lifetime_call.Handed>.from_slice(frame.handed, @local)
+    for h in handed {
+        if h.is_in(frame.handed) {
+            continue
+        }
+        all.push(h)
+        let handed_fun = try h.fun_ else { continue }
+        let closure = f.program.funs[handed_fun.index]
+        if closure.takes_captures {
+            let type_ = closure.locals[0].type_.behind_ref()
+            if f.program.types.is_captures(type_) {
+                frame.storages.add_captures(h.slot.param, type_)
+            }
+        }
+    }
+    if all.len > frame.handed.len {
+        frame.handed = all.to_slice(f.@a)
+        for fact, i in frame.storages.facts.facts {
+            _ = try fact.kind is lifetime_facts.CallFact else { continue }
+            frame.storages.wake(i)
+        }
+        f.wait(frame)
+    }
+}
+
+--- Return what the call of a fact can run. `frame` is the one of the function around the call. ---
+pub fun Frames.calls(f &Frames, frame &mut Frame, call lifetime_facts.CallFact, @a Arena) Calls {
+    let @local = Arena()
+    let s = frame.storages
+    let funs = List<?typ.FunId>.new(4, @local)
+    match call.callee {
+        case typ.FunId id: funs.push(id)
+        case mir.StmtId id:
+            let value = try s.value(id) else { return Calls([], false) }
+            for target in s.held(value).iter() {
+                f.add_functions(frame, target, s.facts.stmts[id.index].type_, funs)
+            }
+    }
+    let known = List<typ.FunId>.new(4, @local)
+    mut is_foreign = false
+    for fun_ in funs.to_slice(@local) {
+        let id = try fun_ else {
+            is_foreign = true
+            continue
+        }
+        match f.program.funs[id.index].body {
+            case mir.Code: known.push(id)
+            case mir.Extern: is_foreign = true
+            case mir.Runtime: {}
+        }
+    }
+    Calls(known.to_slice(@a), is_foreign)
+}
+
+--- Add the functions that a pointer to the storage can stand for in a call. `type_` is the type of the function.
+
+    If the caller of the frame had the storage, it knows the functions. `None` stands for foreign code. ---
+fun Frames.add_functions(
+    f &Frames, frame &mut Frame, id lifetime_storage.StorageId, type_ &typ.Type, funs &mut List<?typ.FunId>,
+) void {
+    let @local = Arena()
+    let s = frame.storages
+    let found = List<?typ.FunId>.new(4, @local)
+    if s.is_given(id) {
+        s.call(id, type_)
+        let slot = s.slot(id, @local)
+        for h in frame.handed {
+            if h.slot.eq(slot) {
+                found.push(h.fun_)
+            }
+        }
+    } else {
+        let name = try s.all.get_ref(id.index).name else { return void }
+        let shared = try name is lifetime_storage.Program else { return void }
+        match shared.part {
+            case typ.FunId known: found.push(known)
+            case lifetime_storage.Foreign: found.push(None())
+            case typ.StaticId: {}
+        }
+    }
+    for fun_ in found.to_slice(@local) {
+        -- A storage that does not tell its parts apart can have functions of several types.
+        mut is_new = match fun_ {
+            case typ.FunId known: lifetime_facts.has_type(f.program.funs[known.index], type_)
+            case None: true
+        }
+        for other in funs.to_slice(@local) {
+            is_new = is_new and not other.eq(fun_)
+        }
+        if is_new {
+            funs.push(fun_)
+        }
+    }
+}
+
+--- Return the call of a function that has code. It is in the frame for all that the call hands in. ---
+pub fun Frames.call(
+    f &mut Frames, caller &mut Frame, fact &lifetime_facts.Fact, call lifetime_facts.CallFact, fun_ typ.FunId,
+    @a Arena,
+) lifetime_call.Call {
+    let @local = Arena()
+    mut handed []lifetime_call.Handed = []
+    let is_by_name = match call.callee {
+        case typ.FunId: true
+        case mir.StmtId: false
+    }
+    for {
+        let id = f.frame(caller, fun_, handed)
+        let callee = f.get(id)
+        -- `Frames.new` has done this for a call by name that hands nothing in.
+        if handed.len > 0 or not is_by_name {
+            f.add_caller(callee, Caller(caller.id, caller.storages.fact))
+        }
+        mut c = lifetime_call.Call.new(id, fact, call, handed, &callee.effects, @a)
+        -- What was handed in stays. A function that calls itself asks for its own frame, which is not finished.
+        let all = List<lifetime_call.Handed>.from_slice(handed, @local)
+        for open in callee.effects.open_calls {
+            let funs = List<?typ.FunId>.new(4, @local)
+            for target in c.stands_for(caller.storages, open.from).iter() {
+                f.add_functions(caller, target, open.type_, funs)
+            }
+            for handed_fun in funs.to_slice(@local) {
+                -- A slot has one open call for each type, and foreign code comes for each of them.
+                let h = lifetime_call.Handed(open.slot, handed_fun, fact.stmt)
+                if not h.is_in(all.to_slice(@local)) {
+                    all.push(h)
+                }
+            }
+        }
+        if all.len == handed.len {
+            return c
+        }
+        handed = all.to_slice(@a)
+    }
+}
+
+--- Let the caller run again if the effects of the callee grow. ---
+fun Frames.add_caller(f &Frames, callee &mut Frame, caller Caller) void {
+    for known in callee.callers.iter() {
+        if known.frame.index == caller.frame.index and known.fact == caller.fact {
+            return void
+        }
+    }
+    callee.callers.push(caller)
+}
+
+--- Apply the facts of a function until nothing new comes out. If its effects grow, its callers have to run again.
+
+    A fact that does not wait has read nothing that has changed since it ran last. So it would do nothing. ---
+fun Frames.run(f &mut Frames, frame &mut Frame) void {
+    -- The function can call itself. Then its own run can make it wait again.
+    frame.is_waiting = false
+    f.runs += 1
+    let s = frame.storages
+    s.run = f.runs
+    s.has_grown = true
+    for s.has_grown {
+        s.has_grown = false
+        for &fact, i in s.facts.facts {
+            let word = i / lifetime_storage.word_bits
+            let bit = lifetime_storage.bit(i)
+            if s.waiting[word] & bit == U64(0) {
+                continue
+            }
+            -- A call can change what it has read itself. So this stands in front of `apply`.
+            s.waiting[word] = s.waiting[word] & ~bit
+            s.fact = i
+            f.apply(frame, fact)
+        }
+    }
+    let effects = lifetime_call.Effects.new(s, f.@a)
+    let has_grown = effects.len() > frame.effects.len()
+    frame.effects = effects
+    if has_grown {
+        for caller in frame.callers.iter() {
+            let from = f.get(caller.frame)
+            from.storages.wake(caller.fact)
+            f.wait(from)
+        }
+    }
+}
+
+--- Add what the fact says about what the storages hold now. ---
+fun Frames.apply(f &mut Frames, frame &mut Frame, fact &lifetime_facts.Fact) void {
+    let @local = Arena()
+    let s = frame.storages
+    let stmt = fact.stmt
+    match fact.kind {
+        case lifetime_facts.Point p:
+            let value = s.new_value(stmt)
+            s.add(value, s.at(p.place))
+        case lifetime_facts.Load l:
+            let value = s.new_value(stmt)
+            let places = s.at(l.place)
+            for way in s.leaves(stmt.type_, @local) {
+                mut held = lifetime_targets.Collector.new(s.pool, @local)
+                for place in places.iter() {
+                    s.add_held(s.part(place, stmt.type_, way), &mut held)
+                }
+                s.add(s.part(value, stmt.type_, way), held.targets())
+            }
+        case lifetime_facts.Join j:
+            -- A value that points at nothing has no storage.
+            let from = try s.value(j.from) else { return void }
+            let part = s.joined_part(s.new_value(stmt), j)
+            let type_ = s.type_of(from)
+            for way in s.leaves(type_, @local) {
+                let held = s.held(s.part(from, type_, way))
+                s.add(s.part(part, type_, way), held)
+            }
+        case lifetime_facts.Put p:
+            let value = try s.value(stmt.id) else { return void }
+            let places = s.at(p.place)
+            for way in s.leaves(stmt.type_, @local) {
+                let held = s.held(s.part(value, stmt.type_, way))
+                for place in places.iter() {
+                    s.put(s.part(place, stmt.type_, way), held)
+                }
+            }
+        case lifetime_facts.Fill x:
+            let value = try s.value(stmt.id) else { return void }
+            for place in s.at(x.place).iter() {
+                for way in s.leaves(stmt.type_, @local) {
+                    let held = s.held(s.part(value, stmt.type_, way))
+                    s.add(s.part(place, stmt.type_, way), held)
+                }
+            }
+        case lifetime_facts.Within x:
+            mut mortal = lifetime_targets.Collector.new(s.pool, @local)
+            for place in s.at(x.place).iter() {
+                for target in s.held(place).iter() {
+                    if s.dies(target).is_some() {
+                        mortal.add(target)
+                    }
+                }
+            }
+            s.add(s.new_value(stmt), mortal.targets())
+        case lifetime_facts.Function x:
+            let function = s.shared(x.fun_)
+            s.add(s.new_value(stmt), s.pool.single(function))
+        case lifetime_facts.CallFact c:
+            let calls = f.calls(frame, c, @local)
+            if calls.is_foreign {
+                for arg in c.args {
+                    let handed = try s.value(try arg else { continue }) else { continue }
+                    s.hand_out(s.held(handed))
+                }
+                let value = s.new_value(stmt)
+                for way in s.leaves(stmt.type_, @local) {
+                    s.add(s.part(value, stmt.type_, way), s.pool.single(s.foreign))
+                }
+            }
+            for fun_ in calls.known {
+                mut call = f.call(frame, fact, c, fun_, @local)
+                call.make_pieces(s)
+                -- The function can return what it has stored.
+                for store in call.stores(s) {
+                    for place in store.into.iter() {
+                        s.put(place, store.targets)
+                    }
+                }
+                for id in call.effects.handed_out {
+                    s.hand_out(call.stands_for(s, id))
+                }
+                if c.is_literal {
+                    continue
+                }
+                for rewrite in call.rewrites(s) {
+                    s.retag(rewrite.into, rewrite.type_)
+                }
+                call.add_result(s)
+            }
+            match c.stays_in {
+                case mir.BlockId block if calls.is_foreign or calls.known.len > 0:
+                    let value = s.new_value(stmt)
+                    let view = s.new_view(block, stmt)
+                    for way in s.leaves(stmt.type_, @local) {
+                        s.add(s.part(value, stmt.type_, way), s.pool.single(view.outer))
+                    }
+                case mir.BlockId or None: {}
+            }
+        case lifetime_facts.Give g:
+            let value = try s.value(g.value) else { return void }
+            let type_ = s.type_of(value)
+            for way in s.leaves(type_, @local) {
+                let held = s.held(s.part(value, type_, way))
+                s.put(s.part(s.result, type_, way), held)
+            }
+        case lifetime_facts.HandOut h: s.hand_out(s.held(try s.value(h.value) else { return void }))
+        case lifetime_facts.Confine:
+            let storage = s.made_in(fact.block, stmt)
+            s.add(s.new_value(stmt), s.pool.single(storage))
+        case lifetime_facts.OnePiece:
+            let value = try s.value(stmt.id) else { return void }
+            for target in s.held(value).iter() {
+                s.make_one_piece(target)
+            }
+        case lifetime_facts.Retag r:
+            for place in s.at(r.place).iter() {
+                s.retag(place, r.type_)
+            }
+        -- These two say something only together with the order of the statements.
+        case lifetime_facts.Hold or lifetime_facts.Moved: {}
+        case lifetime_facts.Allocate a:
+            let value = s.new_value(stmt)
+            let arena = try a.arena else {
+                let storage = s.made_in(fact.block, stmt)
+                s.add(value, s.pool.single(storage))
+                return void
+            }
+            match a.grown {
+                case mir.Place slice: s.add(value, s.elems(slice))
+                case None: {}
+            }
+            let type_ = try lifetime_storage.pointee(stmt.type_) else { return void }
+            let memories = s.new_memory(stmt, arena, type_)
+            s.add(value, memories)
+            for way in s.leaves(type_, @local) {
+                let held = s.first_held(a, type_, way)
+                for memory in memories.iter() {
+                    s.put(s.part(memory, type_, way), held)
+                }
+            }
+    }
+}

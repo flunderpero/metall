@@ -1,0 +1,109 @@
+--- The calls of the functions that the library only declares. ---
+use std.list.List
+use metall.check_arenas
+use metall.check_known
+use metall.check_names
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Make the node for a call of a stub. `arg` is its first type argument or `void`, and `type_` is the type of the
+    result.
+
+    A call of `asm` needs its constants, so it is not one of these. ---
+pub fun new_call(
+    s &chk.State, b &mut chk.Body, stub check_known.Stub, arg &typ.Type, type_ &typ.Type, args []&cor.Expr,
+    origin src.Origin,
+) &cor.Expr {
+    match stub {
+        case check_known.FfiStub x: new_node(s, b, x, arg, type_, args, origin)
+        case check_known.ArenaStub x: check_arenas.new_node(s, b, x, type_, args, origin)
+        case check_known.SliceStub.address:
+            let reason = "`address` turns it into a number"
+            let made = src.Origin(origin.span, src.Made("the pointer to the first element", reason))
+            let ptr = b.new_expr(made, s.types.ptr(arg, false), cor.SlicePtr(args[0]), s.@a)
+            -- Only the prelude can call it, and it only compares the address.
+            b.new_expr(origin, type_, cor.PtrToInt(ptr, false), s.@a)
+        case check_known.AsmStub: panic("`asm` has a node of its own")
+        case check_known.LocationStub:
+            b.new_expr(origin, type_, cor.StrConst(f"{origin.span}".build(s.@a).as_bytes()), s.@a)
+    }
+}
+
+--- Return the function that does nothing but call a stub. The first call writes it. ---
+pub fun stub_fun(s &mut chk.State, stub &check_names.DeclaredStub, signature chk.Signature) typ.FunId {
+    match s.stub_funs.get(stub.index) {
+        case typ.FunId id: return id
+        case None: {}
+    }
+    let id = new_stub_fun(s, stub, signature, stub.fun_.name.span)
+    s.stub_funs.set(stub.index, id)
+    id
+}
+
+--- Write a function that does nothing but call a stub. The call stands at `span`. ---
+pub fun new_stub_fun(
+    s &mut chk.State, stub &check_names.DeclaredStub, signature chk.Signature, span src.Span,
+) typ.FunId {
+    let @local = Arena()
+    let decl = stub.fun_
+    let made = src.Made("a function that calls a stub", "a shape or a value needs a function")
+    let origin = src.Origin(span, made)
+    let id = s.names.new_fun_id()
+    let owner ?Str = match stub.owner {
+        case &check_names.DeclaredType d: d.name.name
+        case None: None()
+    }
+    let name = s.names.full_name(stub.scope, owner, decl.name.text)
+    let type_params = signature.type_params
+    let b = chk.Body.new(signature.scope, name, chk.FunCode(signature.result), type_params, @local)
+    let args = List<&cor.Expr>.new(4, @local)
+    for param, i in decl.params {
+        let declared = src.Origin(param.name.span, None())
+        let local = cor.Local(typ.LocalId(i), declared, param.name.text, signature.params[i], false)
+        b.locals.push(local)
+        args.push(b.new_expr(origin, local.type_, cor.LocalRef(local.id), s.@a))
+    }
+    let arg = if type_params.len > 0 { s.types.param(type_params[0]) } else { s.types.void() }
+    let call = new_call(s, b, stub.known, arg, signature.result, args.to_slice(@local), origin)
+    let body = cor.Code(b.new_expr(origin, call.type_, cor.Block([call][..].copy(s.@a)), s.@a))
+    let locals = b.locals.to_slice(s.@a)
+    s.funs.push(s.@a.new(cor.Fun(
+        id, origin, name, locals, locals.len, signature.result, signature.marks, false, body, None(), type_params, [],
+    )))
+    id
+}
+
+--- Make the node for a call of a function of `std.ffi`. ---
+fun new_node(
+    s &chk.State, b &mut chk.Body, stub check_known.FfiStub, arg &typ.Type, type_ &typ.Type, args []&cor.Expr,
+    origin src.Origin,
+) &cor.Expr {
+    let kind cor.ExprKind = match stub {
+        case check_known.FfiStub.is_null:
+            let reason = "a null pointer has the address 0"
+            let made = src.Origin(origin.span, src.Made("the address in the pointer", reason))
+            let u64 = s.types.int(64, false)
+            let address = b.new_expr(made, u64, cor.PtrToInt(args[0], false), s.@a)
+            let zero = b.new_expr(made, u64, cor.IntConst(false, 0), s.@a)
+            cor.Binary(cor.BinaryOp.equal, address, zero)
+        case check_known.FfiStub.as_u64: cor.PtrToInt(args[0], true)
+        case check_known.FfiStub.cast or check_known.FfiStub.cast_ptr or check_known.FfiStub.as_ptr or
+            check_known.FfiStub.ref_ptr: cor.Cast(args[0])
+        case check_known.FfiStub.null: cor.NullPtr()
+        case check_known.FfiStub.read:
+            -- The node around the place makes it a value. `(unsafe p.read()).x = 1` does not write to `p`.
+            let place = b.new_expr(origin, arg, cor.Deref(args[0]), s.@a)
+            cor.Steps([place][..].copy(s.@a))
+        case check_known.FfiStub.write:
+            let place = b.new_expr(origin, arg, cor.Deref(args[0]), s.@a)
+            cor.Assign(place, args[1])
+        case check_known.FfiStub.offset: cor.PtrOffset(args[0], args[1])
+        case check_known.FfiStub.as_slice: cor.PtrSlice(args[0], args[1])
+        case check_known.FfiStub.slice_ptr: cor.SlicePtr(args[0])
+        case check_known.FfiStub.sizeof: cor.SizeOf(arg)
+        case check_known.FfiStub.alignof: cor.AlignOf(arg)
+    }
+    b.new_expr(origin, type_, kind, s.@a)
+}

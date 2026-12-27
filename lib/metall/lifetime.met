@@ -1,0 +1,24 @@
+--- Judge whether a pointer can read something that is not there any more.
+
+    There are five rules. A pointer is stored only where it dies no later than its
+    target. What a function returns does not point at storage that dies with the
+    function. A union keeps its variant while a `match` reads its payload. A
+    function keeps the `noescape` and the `nostore` of its parameters. A value
+    leaves its place only if no pointer to the place is used behind that. ---
+use dia = metall.diag
+use metall.lifetime_explain
+use metall.lifetime_judge
+use metall.lifetime_solve
+use metall.mir
+
+--- Check the lifetimes in all functions. An error is in `report`, and what it needs lives in `@a`.
+
+    Nobody knows how long the memory lives that foreign code returns, so every use of it is accepted. Only a
+    `noescape` result of foreign code stays in the block of the call. ---
+pub fun lifetime(program &mir.Program, report &mut dia.Report, @a Arena) !void {
+    -- The frames refer to the program and to each other, so they live as long as the program.
+    mut frames = lifetime_solve.Frames.new(program, @a)
+    frames.solve()
+    let found = try lifetime_judge.first_mistake(&mut frames, @a) else { return void }
+    lifetime_explain.explain(found, program, &mut frames, report, @a)
+}

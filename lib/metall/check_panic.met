@@ -1,0 +1,31 @@
+--- The function `panic`, which has one parameter in the prelude and two in the builtin IR. ---
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Make the function as the builtin IR defines it: `panic(message Str, position Str) never`. ---
+pub fun panic_fun(s &chk.State) &cor.Fun {
+    let d = s.known.panic_
+    let origin = src.Origin(d.decl.span, src.Made("the runtime function `panic`", "the builtin IR defines it"))
+    let str_ = s.declared_type(s.known.str_)
+    let message = cor.Local(typ.LocalId(0), origin, "message", str_, false)
+    let position = cor.Local(typ.LocalId(1), origin, "position", str_, false)
+    let params = [message, position][..].copy(s.@a)
+    let marks = typ.FunMarks.none(2, s.@a)
+    s.@a.new(cor.Fun(d.id, origin, d.name, params, 2, s.types.never(), marks, false, cor.Runtime(), None(), [], []))
+}
+
+--- Make a call of `panic` that the program does not have. ---
+pub fun call(s &chk.State, b &mut chk.Body, message Str, origin src.Origin) &cor.Expr {
+    let text = b.new_expr(origin, s.declared_type(s.known.str_), cor.StrConst(message.as_bytes()), s.@a)
+    let where = position(s, b, origin.span)
+    b.new_expr(origin, s.types.never(), cor.Call(s.known.panic_.id, [text, where][..].copy(s.@a)), s.@a)
+}
+
+--- Make the argument that says where the program calls `panic`, like `main.met:3:5`. ---
+pub fun position(s &chk.State, b &mut chk.Body, span src.Span) &cor.Expr {
+    let origin = src.Origin(span, src.Made("the position of the call", "`panic` prints it"))
+    let text = f"{span}".build(s.@a)
+    b.new_expr(origin, s.declared_type(s.known.str_), cor.StrConst(text.as_bytes()), s.@a)
+}

@@ -1,0 +1,321 @@
+--- Find out how a type satisfies a shape.
+
+    A type has to satisfy a shape where it stands for a type parameter with a constraint. Nothing compares a
+    declaration with every shape.
+
+    Every kind of type goes through the same steps. Only `chk.State.find_member` knows where a type has its
+    functions. So a struct has its methods here, and a type parameter has the functions of its own shape. That is
+    why a type parameter with a bigger shape satisfies a smaller one, and no rule says so.
+
+    What the type parameters of the shape stand for follows from the functions of the type, and `check_infer.met`
+    finds it. A constraint like `Source<Int>` is compared with that at the end. ---
+use std.list.List
+use metall.check_ffi
+use metall.check_infer
+use metall.check_inside
+use metall.check_names
+use chk = metall.check_state
+use metall.check_types
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Return what a call of a function names, with the type arguments of the call.
+
+    This finds the function for each requirement, so it is an error if a type argument does not satisfy its
+    constraint. ---
+pub fun use_fun(s &mut chk.State, id typ.FunId, args []typ.TypeArg, span src.Span) !cor.Callee {
+    if args.len == 0 {
+        return cor.Callee(id)
+    }
+    let @local = Arena()
+    let types = List<&typ.Type>.new(4, @local)
+    mut count = 0
+    for arg in args {
+        let type_ = try arg.type_ else {
+            _ = try satisfy_all(s, args, span, @local)
+            panic("a type that satisfies its shape gives all associated types")
+        }
+        types.push(type_)
+        match arg.param.constraint {
+            case typ.Constraint c: count += s.names.shapes.get(c.shape_.index).funs.len
+            case None: {}
+        }
+    }
+    let key = chk.FunUseKey(id, types.to_slice(s.@a))
+    match s.fun_uses.get(key) {
+        case cor.FunUse known: return cor.Callee(known)
+        case None: {}
+    }
+    -- What satisfies a requirement can need this function with the same type arguments again.
+    let funs = s.@a.slice(count, cor.Callee(id))
+    let use_ = cor.FunUse(id, key.args, funs)
+    s.fun_uses.set(key, use_)
+    let found = try satisfy_all(s, args, span, @local)
+    for f, i in found {
+        funs[i] = f
+    }
+    cor.Callee(use_)
+}
+
+--- Return the type that a type expression stands for in a body. ---
+pub fun resolve(s &mut chk.State, scope &check_names.Scope, t &syn.TypeExpr) !&typ.Type {
+    let type_ = try check_types.read(s, scope, t)
+    try check_type(s, type_, t.span)
+    type_
+}
+
+--- Check a type that `check_types.read` has read in a body. The signatures of all functions must be known. ---
+pub fun check_type(s &mut chk.State, type_ &typ.Type, span src.Span) !void {
+    try check_written(s)
+    try check_inside.look_into(s, type_, span)
+    try check_marks(s)
+}
+
+--- Check the type arguments that the program wrote since the last call.
+
+    The signatures of all functions must be known. The types of the declarations have to be checked before, because
+    `Types.is_sync` would not end for a type that holds itself. ---
+pub fun check_written(s &mut chk.State) !void {
+    let @local = Arena()
+    for w in s.written.iter() {
+        let args = match w.what {
+            case &typ.Type instance:
+                check_inside.find_associated(s, instance)
+                s.types.type_args(instance, @local)
+            case typ.Constraint c: check_infer.constraint_args(s, c, @local)
+        }
+        _ = try satisfy_all(s, args, w.span, @local)
+    }
+    s.written.len = 0
+}
+
+--- Check the marks that the program wrote since the last call. Each one needs a type with a pointer in it.
+
+    The types of the declarations have to be checked before, because no value can hold itself then. ---
+pub fun check_marks(s &mut chk.State) !void {
+    for m in s.marked.iter() {
+        -- Nothing else looks into a type that stands only in a constraint.
+        try check_inside.look_into(s, m.type_, m.span)
+        if not s.types.holds_pointer(m.type_) {
+            return s.report.reject(m.span, f"{m.mark} is meaningless on a {m.noun} that cannot carry a reference")
+        }
+    }
+    s.marked.len = 0
+}
+
+--- Return the functions that satisfy the constraints of all type parameters, in the order of `args`.
+
+    An associated type can be missing if the type in front of it does not satisfy its shape. ---
+pub fun satisfy_all(s &mut chk.State, args []typ.TypeArg, span src.Span, @a Arena) ![]cor.Callee {
+    let @local = Arena()
+    let funs = List<cor.Callee>.new(8, @local)
+    for arg in args {
+        let type_ = try arg.type_ else { panic("a type that satisfies its shape gives all associated types") }
+        if arg.param.is_sync {
+            try check_inside.look_into(s, type_, span)
+            if not s.types.is_sync(type_) {
+                return s.report.reject(span, f"type argument {arg.param.name} must be sync, got {s.shown(type_)}")
+            }
+        }
+        let constraint = try arg.param.constraint else { continue }
+        funs.push_all(try satisfy(s, type_, constraint, args, span, @local))
+    }
+    funs.to_slice(@a)
+}
+
+--- Return the function of a type for each function of a shape, in the order of the shape.
+
+    `args` are the type arguments that the constraint can name. A constraint without type arguments asks only for the
+    functions. It is an error if the type does not satisfy the shape. ---
+pub fun satisfy(
+    s &mut chk.State, type_ &typ.Type, constraint typ.Constraint, args []typ.TypeArg, span src.Span, @a Arena,
+) ![]cor.Callee {
+    let @local = Arena()
+    let shape_args = check_infer.shape_args(s, type_, constraint.shape_)
+    let asked = check_infer.Inference.of(shape_args.copy(@local))
+    let matches = match compare(s, type_, constraint, asked, s.@a) {
+        case []Match all: all
+        case Fault f if f.is_mistake: return s.report.reject(span, f.text)
+        case Fault f: return s.report.not_supported(span, f.text)
+    }
+    let funs = List<cor.Callee>.new(8, @local)
+    for m in matches {
+        for arg in m.args {
+            let known = try arg.type_ else { continue }
+            try check_types.check_arg(s, arg, span)
+            try check_inside.look_into(s, known, span)
+        }
+        funs.push(match m.found.called {
+            case cor.Callee callee:
+                match callee {
+                    case typ.FunId id: try use_fun(s, id, m.args, span)
+                    case cor.FunUse or cor.Requirement: callee
+                }
+            case &check_names.DeclaredStub stub:
+                let id = check_ffi.stub_fun(s, stub, m.found.signature)
+                try use_fun(s, id, m.args, span)
+        })
+    }
+    let want = List<&typ.Type>.new(4, @local)
+    let got = List<&typ.Type>.new(4, @local)
+    mut is_same = true
+    for t, i in constraint.args {
+        let want_type = try s.types.replace(t, args) else { panic("the caller knows what a constraint names") }
+        let got_type = try asked.args[i].type_ else { panic("the functions of a shape name all its type parameters") }
+        is_same = is_same and want_type.id == got_type.id
+        want.push(want_type)
+        got.push(got_type)
+    }
+    if not is_same {
+        let want_shape = ShownShape(s.types, constraint.name, want.to_slice(@local))
+        let got_shape = ShownShape(s.types, constraint.name, got.to_slice(@local))
+        return s.report.reject(span, f"type mismatch: expected {want_shape}, got {got_shape}")
+    }
+    _ = try satisfy_all(s, asked.args, span, @local)
+    for type_, i in got.iter() {
+        try check_types.check_arg(s, asked.args[i], span)
+        try check_inside.look_into(s, type_, span)
+    }
+    funs.to_slice(@a)
+}
+
+--- Report whether a type has the functions of a shape. It is no error if it has not. ---
+pub fun has_funs(s &mut chk.State, type_ &typ.Type, constraint typ.Constraint) Bool {
+    let @local = Arena()
+    let shape_args = check_infer.shape_args(s, type_, constraint.shape_)
+    let asked = check_infer.Inference.of(shape_args.copy(@local))
+    match compare(s, type_, constraint, asked, @local) {
+        case []Match: true
+        case Fault: false
+    }
+}
+
+--- What a type has for each function of a shape, or why it does not satisfy the shape. ---
+union Comparison = []Match | Fault
+
+--- A function of a type that stands in for the one of a shape. ---
+struct Match {
+    found check_infer.Candidate
+    --- What the type parameters of the function stand for. An associated type can be missing. ---
+    args []typ.TypeArg
+}
+
+struct Fault {
+    --- The message, or the name of the feature that this compiler lacks. ---
+    text Str
+    is_mistake Bool
+}
+
+--- Compare the functions of a type with the ones of a shape, in the order of the shape.
+
+    This reports nothing. The functions also give the type parameters of the shape that are open in `asked`. ---
+fun compare(
+    s &mut chk.State, type_ &typ.Type, constraint typ.Constraint, asked check_infer.Inference, @a Arena,
+) Comparison {
+    match type_.kind {
+        case typ.ParamType p if p.param.constraint.is_none():
+            let shape_ = typ.ShownName(constraint.name)
+            let text = f"type parameter {p.param.name} without a constraint does not satisfy shape {shape_}"
+            return Fault(text.build(@a), true)
+        else: {}
+    }
+    let @local = Arena()
+    let matches = List<Match>.new(8, @local)
+    let shown = s.shown(type_, true)
+    let owner = s.owner(type_.behind_ref())
+    -- Nobody can write `pub` in a function, so the mark says nothing about a type that is declared there.
+    let is_in_function = match owner {
+        case &check_names.DeclaredType d: d.scope.inside.is_some()
+        case None: false
+    }
+    let around []&typ.TypeParam = match owner {
+        case &check_names.DeclaredType d: d.scope.params
+        case None: []
+    }
+    let asker = s.names.shapes.get(constraint.shape_.index)
+    let sees_private = match owner {
+        case &check_names.DeclaredType d: is_in_function or asker.scope.module.sees_private(d.scope.module)
+        case None: true
+    }
+    for f in asker.funs {
+        let name = f.fun_.name.text
+        let fault = f"type {shown} does not satisfy shape {constraint.name.name}:".build(@local)
+        let found = try check_infer.find_candidate(s, type_, constraint.shape_, f) else {
+            if s.is_enum_shape(constraint.shape_) {
+                return Fault(f"type {shown} does not satisfy Enum: not an enum type".build(@a), true)
+            }
+            return Fault(f"{fault} missing method {name}".build(@a), true)
+        }
+        if not f.decl.is_pub and not sees_private {
+            return Fault(f"{fault} its function {name} is private to the module of the shape".build(@a), true)
+        }
+        if not is_in_function and found.decl.is_pub != f.decl.is_pub {
+            let rule = if f.decl.is_pub { "must be public" } else { "must not be public" }
+            return Fault(f"{fault} method {name} {rule}".build(@a), true)
+        }
+        let got = found.signature
+        let want = s.shape_signature(constraint.shape_, f, type_, asked.args, @local)
+        let args = check_infer.match_signatures(s, type_, found, want, asked, @a)
+        if found.fun_.is_unsafe or not can_stand_in(s.types, got, args, want) {
+            let got_type = s.types.fun_type(got.params, got.result, found.fun_.is_unsafe, false, got.marks)
+            let known = typ.known_args(args, @local)
+            let instance = try s.types.replace(got_type, known) else {
+                panic("the open type parameters are not in the list")
+            }
+            let want_type = s.types.fun_type(want.params, want.result, false, false, want.marks)
+            let got_name = s.types.name(instance, typ.TypeStyle.message_with_module)
+            let want_name = s.types.name(want_type, typ.TypeStyle.message_with_module)
+            return Fault(f"{fault} method {name} has signature {got_name}, expected {want_name}".build(@a), true)
+        }
+        for arg in args {
+            if arg.type_.is_none() and arg.param.base.is_none() {
+                if arg.param.is_one_of(around) {
+                    let method = f"{s.shown(type_.behind_ref())}.{name}"
+                    let missing = f"`{method}` as the function of a shape for an enum in a generic function"
+                    return Fault(missing.build(@a), false)
+                }
+                let text = f"{fault} method {name} has a type parameter {arg.param.name} the contract does not determine"
+                return Fault(text.build(@a), true)
+            }
+        }
+        matches.push(Match(found, args))
+    }
+    matches.to_slice(@a)
+}
+
+--- Report whether a call with the types of `want` can reach a function whose type parameters stand for `args`.
+
+    Nobody can convert the arguments of such a call, or its result. ---
+fun can_stand_in(types typ.Types, got chk.Signature, args []typ.TypeArg, want chk.Signature) Bool {
+    if got.params.len != want.params.len or not want.marks.takes(got.marks) {
+        return false
+    }
+    for param, i in got.params {
+        let type_ = try types.replace(param, args) else { return false }
+        if not type_.takes(want.params[i]) {
+            return false
+        }
+    }
+    let result = try types.replace(got.result, args) else { return false }
+    result.id == want.result.id
+}
+
+--- A shape with its type arguments in a message, like `Source<Int>`. ---
+struct ShownShape {
+    types typ.Types
+    name typ.DeclName
+    args []&typ.Type
+}
+
+pub fun ShownShape.fmt(x ShownShape, sw &mut StrWriter) void {
+    sw.write(f"{x.name.name}<")
+    for arg, i in x.args {
+        if i > 0 {
+            sw.write(", ")
+        }
+        sw.write(x.types.name(arg, typ.TypeStyle.message))
+    }
+    sw.write(">")
+}

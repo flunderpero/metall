@@ -1,5 +1,7 @@
 # Release mechanism, modeled on ../cling-sync's `build.sh release`.
 #
+# It releases the Go compiler, so it is a recipe of go.justfile alone.
+#
 # A metall release is a self-contained bundle: the `metallc` binary (which
 # statically links LLVM + LLD, so it shells out to no toolchain) plus the `lib/`
 # stdlib it finds next to itself. The only runtime dependency is the host's
@@ -9,11 +11,11 @@
 # slices on this Apple Silicon host (x86_64 cross-compiled, run via Rosetta to
 # verify), the linux slices via podman.
 #
-#   just release build    build + verify the bundle into ./dist
-#   just release check    verify HEAD has a green CI build
-#   just release tag      tag HEAD with the next patch version
-#   just release upload   push the tag and publish ./dist
-#   just release all      check, tag, build, upload
+#   just -f go.justfile release build    build + verify the bundle into ./dist
+#   just -f go.justfile release check    verify HEAD has a green CI build
+#   just -f go.justfile release tag      tag HEAD with the next patch version
+#   just -f go.justfile release upload   push the tag and publish ./dist
+#   just -f go.justfile release all      check, tag, build, upload
 
 set positional-arguments
 
@@ -34,16 +36,16 @@ build:
     sha="$(git rev-parse --short HEAD)"
 
     echo ">>> macOS: aarch64 (native) + x86_64 (cross) on this host"
-    just llvm build
+    just -f go.justfile llvm build
     just -f release.justfile _bundle darwin arm64 "$version" "$sha"
-    just llvm build amd64
+    just -f go.justfile llvm build amd64
     just -f release.justfile _bundle darwin amd64 "$version" "$sha"
 
     echo ">>> Linux: aarch64 + x86_64 via podman"
-    just linux-aarch64 run llvm build
-    just linux-aarch64 run release _bundle linux arm64 "$version" "$sha"
-    just linux-x86_64 run llvm build
-    just linux-x86_64 run release _bundle linux amd64 "$version" "$sha"
+    just -f go.justfile linux-aarch64 run llvm build
+    just -f go.justfile linux-aarch64 run release _bundle linux arm64 "$version" "$sha"
+    just -f go.justfile linux-x86_64 run llvm build
+    just -f go.justfile linux-x86_64 run release _bundle linux amd64 "$version" "$sha"
 
     echo ">>> Built all release bundles:"
     ls -1 dist/*.tar.gz
@@ -74,6 +76,8 @@ _bundle goos goarch version sha:
     # -L dereferences symlinks (lib/prelude/*.met point into the source tree) so
     # the bundle ships real files, not links that dangle once extracted elsewhere.
     cp -RL lib "$dist/lib"
+    # The bundle has no lib/metall, because the Go compiler needs far too long to check it.
+    rm -r "$dist/lib/metall"
     cp LICENSE "$dist/LICENSE"
     cp doc/book.md "$dist/book.md"
     # Bundle compiler-rt (asan runtime + builtins) so the binary can link

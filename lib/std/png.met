@@ -1175,12 +1175,12 @@ fun write_text<W io.Writer<U8>>(w &mut W, text Text) !void {
     if data.len < 1 or data.len > 79 or after_space {
         return EncodeErr.invalid_keyword
     }
-    if text.text.data.contains(b"\0") {
+    if text.text.as_bytes().contains(b"\0") {
         return EncodeErr.invalid_text
     }
     -- The end of the keyword, no compression, no language and no translated keyword.
     try data.write(b"\0\0\0\0\0")
-    try data.write(text.text.data)
+    try data.write(text.text.as_bytes())
     try write_chunk(w, b"iTXt", data.to_slice(@local))
 }
 

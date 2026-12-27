@@ -180,8 +180,8 @@ fun arena_alloc(a &mut ArenaAllocator, requested_size Int) PtrMut<U8> {
 }
 
 fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size Int) PtrMut<U8> {
-    if new_size <= old_size {
-        panic("realloc can only grow: new_size must be greater than old_size")
+    if new_size < old_size {
+        panic("realloc cannot shrink: new_size is less than old_size")
     }
     if a.debug_enabled {
         debug(a, debug_realloc, old_size, new_size)

@@ -1,0 +1,285 @@
+--- Find out if something can still use a pointer to the place that a moved value has left. ---
+use std.list.List
+use std.set.Set
+use metall.lifetime_facts
+use metall.lifetime_storage
+use metall.lifetime_walk
+use metall.mir
+use src = metall.source
+use typ = metall.types
+
+--- A pointer to the place that a value has left, and something that can still use the pointer. ---
+pub struct Dangling {
+    --- The place that the value has left. It has only fields as its steps. ---
+    pub place mir.Place
+    --- The one of the `mir.Move`. ---
+    pub blame ?&typ.Blame
+    pub pointer lifetime_storage.Pointer
+    pub user User
+}
+
+pub union User = Itself | Held | Earlier | Later
+
+--- The value that moved leads to its old place. ---
+pub struct Itself {}
+
+--- An earlier part of the same expression leads to the place, and something uses this part behind the move. ---
+pub struct Held {
+    pub span src.Span
+}
+
+--- This is like `Held`, but the part is a name of the program or a reference to something in it. ---
+pub struct Earlier {
+    pub name Str
+    --- Where the expression has the name. ---
+    pub span src.Span
+}
+
+--- A statement behind the move uses a name of the program. ---
+pub struct Later {
+    pub name Str
+    --- Where the statement has the name. ---
+    pub span src.Span
+}
+
+--- The move that the questions are about. ---
+struct Leaving {
+    move mir.StmtId
+    place mir.Place
+    blame ?&typ.Blame
+    storage lifetime_storage.StorageId
+    --- The statements that give the place a new value, by their index. Behind them, the pointers to it are right. ---
+    refills &Set<Int>
+}
+
+--- A value that waits for the move. It leads to the place. ---
+struct Waiting {
+    --- The statement in front of the move that made the value. ---
+    value mir.StmtId
+    --- The statement behind the move that takes it. ---
+    taker mir.StmtId
+    pointer lifetime_storage.Pointer
+}
+
+--- A statement behind the move uses a local. The local leads to the place. ---
+struct Use {
+    local typ.LocalId
+    stmt mir.StmtId
+    pointer lifetime_storage.Pointer
+}
+
+--- Return the pointer that forbids the move of a `lifetime_facts.Moved`, or `None` if the move is right. ---
+pub fun dangling(s &mut lifetime_storage.Storages, stmt &mir.Stmt, place mir.Place) ?Dangling {
+    let @local = Arena()
+    let move = try stmt.kind is mir.Move else { panic("only a `mir.Move` takes a value out of a place") }
+    mut storages = s.at(place).iter()
+    let storage = try storages.next() else { panic("a value that moves is somewhere") }
+    match leads(s, storage, storage) {
+        case lifetime_storage.Pointer pointer: return Dangling(place, move.blame, pointer, Itself())
+        case None: {}
+    }
+    let refills = Set<Int>.new(8, @local)
+    add_new_values(refills, place, s.facts)
+    let leaving = Leaving(stmt.id, place, move.blame, storage, refills)
+    match held(s, &leaving) {
+        case Dangling d: d
+        case None: used_later(s, &leaving)
+    }
+}
+
+--- Return the first value that waits for the move and leads to the place. ---
+fun held(s &mut lifetime_storage.Storages, l &Leaving) ?Dangling {
+    let @local = Arena()
+    let facts = s.facts
+    let waiting = List<Waiting>.new(4, @local)
+    for fact in facts.facts {
+        let taker = fact.stmt.id
+        if taker.index <= l.move.index {
+            continue
+        }
+        for value in taken(fact.kind, @local) {
+            if value.index >= l.move.index {
+                continue
+            }
+            let from = try s.value(value) else { continue }
+            let pointer = try leads(s, from, l.storage) else { continue }
+            waiting.push(Waiting(value, taker, pointer))
+        }
+    }
+    if waiting.len == 0 {
+        return None()
+    }
+    mut first ?Waiting = None()
+    for stmt in lifetime_walk.behind(facts.blocks[0].block, l.move, l.refills, @local) {
+        for w in waiting.iter() {
+            let is_first = match first {
+                case Waiting other: w.value.index < other.value.index
+                case None: true
+            }
+            if is_first and w.taker.index == stmt.id.index {
+                first = w
+            }
+        }
+    }
+    let found = try first else { return None() }
+    let stmt = facts.stmts[found.value.index]
+    let part ?mir.Place = match stmt.kind {
+        case mir.Copy x if x.place.steps.len == 0: x.place
+        case mir.Move x if x.place.steps.len == 0: x.place
+        case mir.Address x: x.place
+        else: None()
+    }
+    let unnamed = Dangling(l.place, l.blame, found.pointer, Held(stmt.origin.span))
+    let place = try part else { return unnamed }
+    let name = try name_of(place, facts) else { return unnamed }
+    Dangling(l.place, l.blame, found.pointer, Earlier(name, place.origin.span))
+}
+
+--- Return the first use of a local behind the move, if the local still leads to the place there. ---
+fun used_later(s &mut lifetime_storage.Storages, l &Leaving) ?Dangling {
+    let @local = Arena()
+    let facts = s.facts
+    let body = facts.blocks[0].block
+    let locals = facts.fun_.locals
+    let uses = List<Use>.new(8, @local)
+    for nested in facts.blocks {
+        for id in nested.block.locals {
+            let whole = mir.Place(id, locals[id.index].origin, [])
+            let from = try s.root(whole) else { panic("a local has a storage") }
+            let pointer = try leads(s, from, l.storage) else { continue }
+            let ends = Set<Int>.new(8, @local)
+            add_new_values(ends, l.place, facts)
+            add_new_values(ends, whole, facts)
+            for stmt in lifetime_walk.behind(body, l.move, ends, @local) {
+                for place in used_places(stmt, ends, @local) {
+                    if is_around(whole, place) {
+                        uses.push(Use(id, stmt.id, pointer))
+                    }
+                }
+            }
+        }
+    }
+    if uses.len == 0 {
+        return None()
+    }
+    -- Every local had a walk of its own. This one knows which use comes first.
+    for stmt in lifetime_walk.behind(body, l.move, l.refills, @local) {
+        for place in used_places(stmt, l.refills, @local) {
+            let root = try place.root is typ.LocalId else { continue }
+            for use_ in uses.iter() {
+                if use_.local.index != root.index or use_.stmt.index != stmt.id.index {
+                    continue
+                }
+                let user User = match name_of(place, facts) {
+                    case Str name: Later(name, place.origin.span)
+                    case None: Held(locals[root.index].origin.span)
+                }
+                return Dangling(l.place, l.blame, use_.pointer, user)
+            }
+        }
+    }
+    None()
+}
+
+--- Go from pointer to pointer, and return the first one that points at `to`. It is `None` if no way leads there. ---
+fun leads(
+    s &mut lifetime_storage.Storages, from lifetime_storage.StorageId, to lifetime_storage.StorageId,
+) ?lifetime_storage.Pointer {
+    let @local = Arena()
+    let known = Set<Int>.new(16, @local)
+    let reached = List<lifetime_storage.StorageId>.new(16, @local)
+    reached.push(from)
+    mut i = 0
+    for i < reached.len {
+        let holder = reached.get(i)
+        for target in s.held(holder).iter() {
+            if s.overlap(target, to) {
+                return lifetime_storage.Pointer(holder, target)
+            }
+            if known.add(target.index) {
+                reached.push(target)
+            }
+        }
+        i += 1
+    }
+    None()
+}
+
+--- Return the values of earlier statements that a fact uses. An arena is not among them, because it leads nowhere. ---
+fun taken(kind lifetime_facts.FactKind, @a Arena) []mir.StmtId {
+    match kind {
+        case lifetime_facts.Join j: [j.from][..].copy(@a)
+        case lifetime_facts.Give g: [g.value][..].copy(@a)
+        case lifetime_facts.HandOut h: [h.value][..].copy(@a)
+        case lifetime_facts.Allocate a:
+            let value = try a.value else { return [] }
+            [value][..].copy(@a)
+        case lifetime_facts.CallFact c:
+            let @local = Arena()
+            let args = List<mir.StmtId>.new(8, @local)
+            for arg in c.args {
+                args.push(try arg else { continue })
+            }
+            args.to_slice(@a)
+        case lifetime_facts.Point or lifetime_facts.Load or lifetime_facts.Put or lifetime_facts.Fill or
+            lifetime_facts.Within or lifetime_facts.Function or lifetime_facts.Confine or lifetime_facts.OnePiece or
+            lifetime_facts.Hold or lifetime_facts.Retag or lifetime_facts.Moved: []
+    }
+}
+
+--- Return the places that a statement uses, in the order in which it does.
+
+    A target is used too, for example to find the field in it. If the statement is one of `ends`, it only gives
+    the target a new value. ---
+fun used_places(stmt &mir.Stmt, ends &Set<Int>, @a Arena) []mir.Place {
+    let @local = Arena()
+    let places = List<mir.Place>.new(2, @local)
+    match stmt.kind {
+        case mir.Copy x: places.push(x.place)
+        case mir.Move x: places.push(x.place)
+        case mir.Look x: places.push(x.place)
+        case mir.Address x: places.push(x.place)
+        case mir.SubSlice x: places.push(x.place)
+        case mir.ArenaGrow x: places.push(x.slice)
+        else: {}
+    }
+    match stmt.to {
+        case mir.Target to if not ends.has(stmt.id.index): places.push(to.place)
+        case mir.Target or None: {}
+    }
+    places.to_slice(@a)
+}
+
+--- Add the statements that give a new value to a place, or to something around it. ---
+fun add_new_values(stmts &mut Set<Int>, place mir.Place, facts &lifetime_facts.Facts) void {
+    for stmt in facts.stmts {
+        let to = try stmt.to else { continue }
+        if is_around(to.place, place) {
+            _ = stmts.add(stmt.id.index)
+        }
+    }
+}
+
+--- Report whether a place is `part` or has it as a field, also through other fields. ---
+fun is_around(whole mir.Place, part mir.Place) Bool {
+    let outer = try whole.root is typ.LocalId else { return false }
+    let inner = try part.root is typ.LocalId else { return false }
+    if outer.index != inner.index or whole.steps.len > part.steps.len {
+        return false
+    }
+    for step, i in whole.steps {
+        let x = try step is mir.FieldStep else { return false }
+        let y = try part.steps[i] is mir.FieldStep else { return false }
+        if x.index != y.index {
+            return false
+        }
+    }
+    true
+}
+
+--- Return the name of the local that the place begins at, or `None` if the program has no name for it. ---
+fun name_of(place mir.Place, facts &lifetime_facts.Facts) ?Str {
+    let root = try place.root is typ.LocalId else { return None() }
+    let local = facts.fun_.locals[root.index]
+    if local.origin.made.is_none() { local.name } else { None() }
+}

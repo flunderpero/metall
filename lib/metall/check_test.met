@@ -1,0 +1,139 @@
+use std.test
+use metall.arenas
+use metall.driver
+use metall.load
+use tgt = metall.target
+
+--- Compile a program up to the stage `check`. ---
+fun compile(c &mut driver.Compile, text Str, @a Arena) !void {
+    let disk = driver.Files.on_disk(c.failure, @a)
+    let files = driver.Files(@a.closure(fun[text, disk](path Str, name Str) !?[]U8 {
+        if path == "test.met" {
+            return Option<[]U8>(text.as_bytes())
+        }
+        disk.read(path, name)
+    }))
+    let target = tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", "")
+    let includes = ["lib/metall/override", "lib"][..]
+    let options = driver.Options(&target, tgt.OptLevel.none, [], false, load.Prelude.minimal, includes, "/", false, arenas.ArenaOptions.default(), true, driver.Stage.check)
+    c.run("test.met", "test", &options, files)
+}
+
+--- Return the message about a program that the compiler refuses. ---
+fun message_of(text Str, @a Arena) Str {
+    let c = driver.Compile.new(@a)
+    match compile(c, text, @a) {
+        case void: "no message"
+        case Err:
+            let diagnostic = try c.report.diagnostic else { panic("the compile failed without a diagnostic") }
+            diagnostic.message
+    }
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("check", @local)
+    suite.test("The search for a recursive type visits a struct once, however many fields lead to it", fun() {
+        let @a = Arena()
+        let sw = StrWriter.new(4096, @a)
+        sw.write("struct S0 { x Int }")
+        -- There are 2^60 ways from the last struct to the first one.
+        for i in 1..=60 {
+            sw.write(f#" struct S#{i} { a S#{i - 1} b S#{i - 1} }"#)
+        }
+        let c = driver.Compile.new(@a)
+        try compile(c, sw.as_str(), @a)
+    })
+    suite.test("A literal one past the largest number of its type is out of range", fun() {
+        let @a = Arena()
+        try test.eq("literal 128 out of range for I8", message_of("let n I8 = 128", @a))
+        try test.eq("literal 32768 out of range for I16", message_of("let n I16 = 32768", @a))
+        try test.eq("literal 2147483648 out of range for I32", message_of("let n I32 = 2147483648", @a))
+        try test.eq("literal 9223372036854775808 out of range for Int", message_of("let n Int = 9223372036854775808", @a))
+        try test.eq("literal 170141183460469231731687303715884105728 out of range for I128", message_of("let n I128 = 170141183460469231731687303715884105728", @a))
+        try test.eq("literal 256 out of range for U8", message_of("let n U8 = 256", @a))
+        try test.eq("literal 65536 out of range for U16", message_of("let n U16 = 65536", @a))
+        try test.eq("literal 4294967296 out of range for U32", message_of("let n U32 = 4294967296", @a))
+        try test.eq("literal 18446744073709551616 out of range for U64", message_of("let n U64 = 18446744073709551616", @a))
+        try test.eq("literal 340282366920938463463374607431768211456 out of range for U128", message_of("let n U128 = 340282366920938463463374607431768211456", @a))
+    })
+    suite.test("A literal one below the smallest number of its type is out of range", fun() {
+        let @a = Arena()
+        try test.eq("literal -129 out of range for I8", message_of("let n I8 = -129", @a))
+        try test.eq("literal -32769 out of range for I16", message_of("let n I16 = -32769", @a))
+        try test.eq("literal -2147483649 out of range for I32", message_of("let n I32 = -2147483649", @a))
+        try test.eq("literal -9223372036854775809 out of range for Int", message_of("let n Int = -9223372036854775809", @a))
+        try test.eq("literal -170141183460469231731687303715884105729 out of range for I128", message_of("let n I128 = -170141183460469231731687303715884105729", @a))
+        try test.eq("literal -1 out of range for U8", message_of("let n U8 = -1", @a))
+        try test.eq("literal -1 out of range for U16", message_of("let n U16 = -1", @a))
+        try test.eq("literal -1 out of range for U32", message_of("let n U32 = -1", @a))
+        try test.eq("literal -1 out of range for U64", message_of("let n U64 = -1", @a))
+        try test.eq("literal -1 out of range for U128", message_of("let n U128 = -1", @a))
+    })
+    suite.test("A `|`, a `^` and a shift do not take a `Bool`", fun() {
+        let @a = Arena()
+        try test.eq("type mismatch: binary operation '|' expects an integer, got Bool", message_of("let x = true | false", @a))
+        try test.eq("type mismatch: binary operation '^' expects an integer, got Bool", message_of("let x = true ^ false", @a))
+        try test.eq("type mismatch: binary operation '<<' expects an integer, got Bool", message_of("let x = true << false", @a))
+        try test.eq("type mismatch: binary operation '>>' expects an integer, got Bool", message_of("let x = true >> false", @a))
+    })
+    suite.test("A function of an associated type cannot be called without a value yet", fun() {
+        let @a = Arena()
+        let message = message_of(m#"
+            shape Zero { fun Zero.new() Zero }
+            shape Holder<Inner Zero> { fun Holder.inner(h Holder) Inner }
+            fun f<T Holder>() T.Inner { T.Inner.new() }
+            "#, @a)
+        try test.eq("not supported yet: an associated type in front of a function", message)
+    })
+    suite.test("A shape whose type parameter must satisfy the same shape is not supported", fun() {
+        let @a = Arena()
+        let message = message_of("shape Node<Next Node> { fun Node.next(n Node) Next }", @a)
+        try test.eq("not supported yet: a shape whose type parameters lead back to it", message)
+    })
+    suite.test("Two shapes whose type parameters must satisfy each other are not supported", fun() {
+        let @a = Arena()
+        let message = message_of(m#"
+            shape A<X B> { fun A.x(a A) X }
+            shape B<Y A> { fun B.y(b B) Y }
+            "#, @a)
+        try test.eq("not supported yet: a shape whose type parameters lead back to it", message)
+    })
+    suite.test("An enum in a generic function cannot satisfy a shape with a method of its own yet", fun() {
+        let @a = Arena()
+        let message = message_of(m#"
+            shape Show { fun Show.show(s Show) Int }
+            fun print<S Show>(s S) void {}
+            fun outer<T>(x T) void {
+                enum Side U8 = left | right
+                fun Side.show(s Side) Int { 3 }
+                print(Side.left)
+            }
+            "#, @a)
+        let missing = "`Side.show` as the function of a shape for an enum in a generic function"
+        try test.eq(f"not supported yet: {missing}".build(@a), message)
+    })
+    suite.test("The data of an enum in a generic function cannot depend on a type parameter yet", fun() {
+        let @a = Arena()
+        let message = message_of(m#"
+            fun one<T>() Int { 1 }
+            fun f<T>() void { enum Side(count fun() Int) U8 = left(one.<T>) }
+            "#, @a)
+        try test.eq("not supported yet: enum data that depends on a type parameter", message)
+    })
+    suite.test("`Slice<Int>` cannot stand for `[]Int` yet", fun() {
+        let @a = Arena()
+        let message = message_of("fun f(s Slice<Int>) void {}", @a)
+        try test.eq("not supported yet: `Slice` as a type", message)
+    })
+    -- The `None` of `nothing` is meant for the inner `Option`, and not for the outer one.
+    suite.test("A call without a type of its own cannot be the argument of an `Option` that holds an `Option` yet", fun() {
+        let @a = Arena()
+        let message = message_of(m#"
+            fun nothing<T>() ?T { None() }
+            fun f() void { let a ??U8 = Option(nothing()) }
+            "#, @a)
+        try test.eq("not supported yet: an argument of a new Option<Option<U8>> without a type of its own", message)
+    })
+    _ = suite.run()
+}

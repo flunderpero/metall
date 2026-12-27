@@ -1,0 +1,224 @@
+--- Sets of storages.
+
+    Many storages of a function hold the same targets. So each set is in memory only once, and two sets are the same
+    if they have the same number. ---
+use std.cmp
+use std.map.Map
+
+extern("llvm.cttz.i64") fun cttz(v U64, zero_is_poison Bool) U64
+
+extern("llvm.ctpop.i64") fun ctpop(v U64) U64
+
+let word_bits = 64
+
+--- This is an index into `lifetime_storage.Storages.all`. ---
+pub struct StorageId {
+    pub index Int
+}
+
+--- A set of storages of one function. It never changes after it is made. ---
+pub struct Targets {
+    --- Equal sets have the same number. ---
+    pub number Int
+    --- Each storage is one bit, and `bits.first` has the storages from `bits.first * 64` on. ---
+    bits Bits
+}
+
+--- The words of a set. The first one and the last one are not zero. ---
+struct Bits {
+    --- How many words of the whole row are in front of these. All of them are zero. ---
+    first Int
+    words []U64
+}
+
+pub fun Bits.eq(b Bits, other Bits) Bool {
+    b.first == other.first and b.words.eq(other.words)
+}
+
+pub fun Bits.hash(b Bits) U64 {
+    mut hash = b.first.hash()
+    for word in b.words {
+        hash = ((hash ^ (hash >> U64(29))) +% word).hash()
+    }
+    hash
+}
+
+--- Return a word of the whole row. ---
+fun Bits.word(b Bits, index Int) U64 {
+    let i = index - b.first
+    if i < 0 or i >= b.words.len { U64(0) } else { b.words[i] }
+}
+
+--- Return the set without anything in it. ---
+pub fun none() Targets {
+    Targets(0, Bits(0, []))
+}
+
+--- Return how many storages are in the set. ---
+pub fun Targets.len(t Targets) Int {
+    mut len = 0
+    for word in t.bits.words {
+        let count = unsafe ctpop(word)
+        len += count.to_int_wrapping()
+    }
+    len
+}
+
+pub fun Targets.has(t Targets, id StorageId) Bool {
+    t.bits.word(id.index / word_bits) & bit(id) != U64(0)
+}
+
+--- Go through the storages in their order. ---
+pub fun Targets.iter(t Targets) TargetsIter {
+    t.without(none())
+}
+
+--- Go through the storages that are not in `other`. ---
+pub fun Targets.without(t Targets, other Targets) TargetsIter {
+    TargetsIter(t.bits, other.bits, 0, U64(0))
+}
+
+pub struct TargetsIter {
+    bits Bits
+    without Bits
+    --- How many words of `bits` are done, or are in `rest`. ---
+    done Int
+    --- What is left of the word in front of `done`. ---
+    rest U64
+}
+
+pub fun TargetsIter.next(it &mut TargetsIter) ?StorageId {
+    for it.rest == U64(0) {
+        if it.done == it.bits.words.len {
+            return None()
+        }
+        it.rest = it.bits.words[it.done] & ~it.without.word(it.bits.first + it.done)
+        it.done += 1
+    }
+    let zeros = unsafe cttz(it.rest, true)
+    it.rest = it.rest & (it.rest -% U64(1))
+    let word = it.bits.first + it.done - 1
+    StorageId(word * word_bits + zeros.to_int_wrapping())
+}
+
+--- All sets that something has asked for, each one once. ---
+pub struct Pool {
+    known &mut Map<Bits, Targets>
+    --- The number of the last set. ---
+    last Int
+    @a Arena
+}
+
+pub fun Pool.new(@a Arena) Pool {
+    Pool(Map<Bits, Targets>.new(64, @a), none().number, @a)
+}
+
+--- Return the set with only one storage. ---
+pub fun Pool.single(p &mut Pool, id StorageId) Targets {
+    let word = [bit(id)]
+    p.get(id.index / word_bits, word[..])
+}
+
+fun bit(id StorageId) U64 {
+    let index = id.index % word_bits
+    U64(1) << index.to_u64_wrapping()
+}
+
+--- Return the set with these words. The first and the last ones can be zero. ---
+fun Pool.get(p &mut Pool, first Int, words []U64) Targets {
+    mut from = 0
+    mut to = words.len
+    for from < to and words[from] == U64(0) {
+        from += 1
+    }
+    for from < to and words[to - 1] == U64(0) {
+        to -= 1
+    }
+    if from == to {
+        return none()
+    }
+    let bits = Bits(first + from, words[from..to])
+    match p.known.get(bits) {
+        case Targets known: known
+        case None:
+            p.last += 1
+            let own = Bits(bits.first, bits.words.copy(p.@a))
+            let made = Targets(p.last, own)
+            p.known.set(own, made)
+            made
+    }
+}
+
+--- Puts a new set together. ---
+pub struct Collector {
+    pool &mut Pool
+    --- The only set that came in so far. It is `None` if nothing or something else came in. ---
+    only ?Targets
+    --- The number of the set that came in last. ---
+    last Int
+    --- All that came in, if `only` does not say it. ---
+    first Int
+    words []mut U64
+    @a Arena
+}
+
+--- Return a collector that uses `@a` only for its own work. ---
+pub fun Collector.new(pool &mut Pool, @a Arena) Collector {
+    Collector(pool, None(), none().number, 0, [], @a)
+}
+
+pub fun Collector.add(c &mut Collector, id StorageId) void {
+    let word = [bit(id)]
+    c.add_bits(Bits(id.index / word_bits, word[..]))
+}
+
+--- Add a whole set. Most reads find an empty set or the last one again, so these two cost nothing. ---
+pub fun Collector.add_all(c &mut Collector, targets Targets) void {
+    if targets.number == none().number or targets.number == c.last {
+        return void
+    }
+    c.last = targets.number
+    if c.only.is_none() and c.words.len == 0 {
+        c.only = targets
+        return void
+    }
+    c.add_bits(targets.bits)
+}
+
+fun Collector.add_bits(c &mut Collector, bits Bits) void {
+    match c.only {
+        case Targets only:
+            c.only = None()
+            c.add_bits(only.bits)
+        case None: {}
+    }
+    c.make_room(bits)
+    for word, i in bits.words {
+        let index = bits.first - c.first + i
+        c.words[index] = c.words[index] | word
+    }
+}
+
+fun Collector.make_room(c &mut Collector, bits Bits) void {
+    let end = bits.first + bits.words.len
+    let is_empty = c.words.len == 0
+    let first = if is_empty { bits.first } else { cmp.min(c.first, bits.first) }
+    let len = if is_empty { bits.words.len } else { cmp.max(c.first + c.words.len, end) - first }
+    if len == c.words.len {
+        return void
+    }
+    let words = c.@a.slice.<U64>(len, U64(0))
+    for word, i in c.words {
+        words[c.first - first + i] = word
+    }
+    c.first = first
+    c.words = words
+}
+
+--- Return the set of all that came in. ---
+pub fun Collector.targets(c &mut Collector) Targets {
+    match c.only {
+        case Targets only: only
+        case None: c.pool.get(c.first, c.words)
+    }
+}

@@ -1,0 +1,184 @@
+use std.test
+use dia = metall.diag
+use src = metall.source
+
+--- Return the first place where `marked` stands right behind `before`. ---
+fun find(source &src.Source, before Str, marked Str) src.Span {
+    let @local = Arena()
+    let context = f"{before}{marked}".build(@local)
+    let both = try source.text.lfind(context) else { panic("the text is not in the source") }
+    src.Span(source, both.start + before.bytes_len(), both.end)
+}
+
+fun shown(report &dia.Report, @a Arena) Str {
+    let diagnostic = try report.diagnostic else { panic("nothing was reported") }
+    f"{diagnostic}".build(@a)
+}
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("diag", @local)
+    suite.test("A span on one line is marked under each rune", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", m#"
+            {
+                let y = 123
+                &y
+            }
+            "#, @a)
+        let report = dia.Report.new(@a)
+        _ = report.reject(find(source, "", "&y"), "reference escaping its allocation scope (via block result)")
+        try test.eq(m#"
+            test.met:3:5: reference escaping its allocation scope (via block result)
+                    let y = 123
+                    &y
+                    ^^
+                }
+
+            "#, shown(report, @a))
+    })
+    suite.test("A span over several lines is marked under its first and its last rune", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", m#"
+            {
+                let c = true
+                if c {
+                    1
+                }
+            }
+            "#, @a)
+        let report = dia.Report.new(@a)
+        _ = report.reject(find(source, "", "if c {\n        1\n    }"), "if branch type mismatch: expected void, got Int")
+        try test.eq(m#"
+            test.met:3:5: if branch type mismatch: expected void, got Int
+                    let c = true
+                    if c {
+                    ^
+                        1
+                    }
+                    ^
+                }
+
+            "#, shown(report, @a))
+    })
+    suite.test("The first line of a file has no line before it", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", m#"
+            union Reading = Int | Celcius
+
+            fun total(r Reading) Int { 1 }
+            "#, @a)
+        let report = dia.Report.new(@a)
+        _ = report.reject(find(source, "Int | ", "Celcius"), "unknown type: Celcius")
+        try test.eq("test.met:1:23: unknown type: Celcius\n    union Reading = Int | Celcius\n                          ^^^^^^^\n    \n", shown(report, @a))
+    })
+    suite.test("The text of an error in the last line of a file ends with the marks", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", "let x I8 = 200", @a)
+        let report = dia.Report.new(@a)
+        _ = report.reject(find(source, "= ", "200"), "literal 200 out of range for I8")
+        try test.eq("test.met:1:12: literal 200 out of range for I8\n    let x I8 = 200\n               ^^^", shown(report, @a))
+    })
+    suite.test("An empty line in the excerpt becomes four spaces", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", "{\n    union Holder<T> = T | Bool\n\n    Holder(nope)\n}", @a)
+        let report = dia.Report.new(@a)
+        _ = report.reject(find(source, "Holder(", "nope"), "unknown identifier: nope")
+        try test.eq("test.met:4:12: unknown identifier: nope\n    \n        Holder(nope)\n               ^^^^\n    }\n", shown(report, @a))
+    })
+    suite.test("A note with a place shows an excerpt of its own", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", m#"
+            {
+                nocopy struct Handle { id Int }
+                let h = Handle(1)
+                let g = h
+                h.id + g.id
+            }
+            "#, @a)
+        let report = dia.Report.new(@a)
+        let notes = [dia.Note("moved here", find(source, "let g = ", "h"))]
+        _ = report.reject_with_notes(find(source, "let g = h\n    ", "h"), "`h` cannot be used: its value was moved", notes[..], [])
+        try test.eq(m#"
+            test.met:5:5: `h` cannot be used: its value was moved
+                    let g = h
+                    h.id + g.id
+                    ^
+                }
+                test.met:4:13: moved here
+                        let g = h
+                                ^
+
+            "#, shown(report, @a))
+    })
+    suite.test("The steps of a trace follow the notes", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", m#"
+            {
+                nocopy struct Conn { fd Int }
+                let conn = Conn(3)
+                let r = &conn
+                let moved = conn
+                r.fd + moved.fd
+            }
+            "#, @a)
+        let report = dia.Report.new(@a)
+        let notes = [dia.Note("used here", find(source, "let moved = conn\n    ", "r"))]
+        let trace = [
+            dia.Note("borrowed here", find(source, "let r = ", "&conn")),
+            dia.Note("stored into `r` here", find(source, "", "let r = &conn")),
+        ]
+        _ = report.reject_with_notes(find(source, "let moved = ", "conn"), "`conn` cannot be moved: `r` may point at it and is used afterwards", notes[..], trace[..])
+        try test.eq(m#"
+            test.met:5:17: `conn` cannot be moved: `r` may point at it and is used afterwards
+                    let r = &conn
+                    let moved = conn
+                                ^^^^
+                    r.fd + moved.fd
+                test.met:6:5: used here
+                        r.fd + moved.fd
+                        ^
+                trace:
+                  test.met:4:13: borrowed here
+                        let r = &conn
+                                ^^^^^
+                  test.met:4:5: stored into `r` here
+                        let r = &conn
+                        ^^^^^^^^^^^^^
+
+            "#, shown(report, @a))
+    })
+    suite.test("A note without a place is only its text", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", "a", @a)
+        let report = dia.Report.new(@a)
+        let place = src.Span(source, 0, 1)
+        _ = report.reject_with_notes(place, "wrong", [], [dia.Note("... 2 more steps", None())][..])
+        try test.eq("test.met:1:1: wrong\n    a\n    ^\n    trace:\n      ... 2 more steps\n", shown(report, @a))
+    })
+    suite.test("Columns and marks count runes and not bytes", fun() {
+        let @a = Arena()
+        let source = src.Source.new("test.met", "let ä = 'äöü' + b", @a)
+        let report = dia.Report.new(@a)
+        _ = report.reject(find(source, "", "'äöü'"), "wrong")
+        try test.eq("test.met:1:9: wrong\n    let ä = 'äöü' + b\n            ^^^^^", shown(report, @a))
+        _ = report.reject(find(source, "'ä", "öü"), "wrong")
+        try test.eq("test.met:1:11: wrong\n    let ä = 'äöü' + b\n              ^^", shown(report, @a))
+    })
+    suite.test("An empty span gets one mark", fun() {
+        let @a = Arena()
+        let report = dia.Report.new(@a)
+        _ = report.reject(src.Span(src.Source.new("test.met", "", @a), 0, 0), "wrong")
+        try test.eq("test.met:1:1: wrong\n    \n    ^", shown(report, @a))
+    })
+    suite.test("A wrong program and a missing feature are different errors", fun() {
+        let @a = Arena()
+        let report = dia.Report.new(@a)
+        let place = src.Span(src.Source.new("test.met", "a", @a), 0, 1)
+        try test.ok(report.reject(place, "wrong") == dia.CompileErr.rejected)
+        try test.ok(report.not_supported(place, "closures") == dia.CompileErr.not_supported)
+        try test.eq("test.met:1:1: not supported yet: closures\n    a\n    ^", shown(report, @a))
+    })
+    _ = suite.run()
+}

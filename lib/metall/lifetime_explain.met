@@ -1,0 +1,591 @@
+--- Tell how a pointer got to where it outlives what it points at. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use dia = metall.diag
+use metall.lifetime_call
+use metall.lifetime_facts
+use metall.lifetime_judge
+use metall.lifetime_moves
+use metall.lifetime_search
+use metall.lifetime_solve
+use metall.lifetime_storage
+use metall.mir
+use src = metall.source
+use typ = metall.types
+
+--- How many lines a trace has at most. ---
+let max_steps = 8
+
+--- How many steps from the end stay if a trace is too long. ---
+let last_steps = 3
+
+--- How many functions of a recursion a text names at most. If there are more, it counts all but the first two. ---
+let max_names = 3
+
+--- Tells what happens in one function. ---
+struct Explainer {
+    program &mir.Program
+    frames &mut lifetime_solve.Frames
+    --- The frame of the function. ---
+    frame &mut lifetime_solve.Frame
+    --- What `stored_steps` has returned so far. ---
+    known &mut Map<FramePointer, []dia.Note>
+    --- One note for each statement on the way whose memory counts as one in a recursion. ---
+    joined &mut List<dia.Note>
+    @a Arena
+}
+
+--- A pointer in the storages of a frame. ---
+struct FramePointer {
+    frame lifetime_call.FrameId
+    pointer lifetime_storage.Pointer
+}
+
+pub fun FramePointer.eq(p FramePointer, other FramePointer) Bool {
+    p.frame.index == other.frame.index and p.pointer.eq(other.pointer)
+}
+
+pub fun FramePointer.hash(p FramePointer) U64 {
+    p.frame.index.hash().hash() ^ p.pointer.hash()
+}
+
+--- Record the mistake with its trace, and return the error that stops the compile. The trace lives in `@a`. ---
+pub fun explain(
+    found lifetime_judge.Found, program &mir.Program, frames &mut lifetime_solve.Frames, report &mut dia.Report,
+    @a Arena,
+) Err {
+    let @local = Arena()
+    let known = Map<FramePointer, []dia.Note>.new(16, @local)
+    let joined = List<dia.Note>.new(4, @local)
+    let e = Explainer(program, frames, frames.get(found.frame), known, joined, @a)
+    let handed = List<dia.Note>.new(4, @local)
+    for i in 0..found.hand_overs.len {
+        -- The outermost call is the last one in the list.
+        let h = found.hand_overs[found.hand_overs.len - 1 - i]
+        handed.push(dia.Note(e.handed(h), h.call.origin.span))
+    }
+    if found.hand_overs.len == 0 {
+        -- No call led to the mistake. So this is the only place that says where the functions came from.
+        e.add_joined(e.frame, [], handed)
+    }
+    let notes = handed.to_slice(@a)
+    match found.mistake {
+        case lifetime_judge.Escape x: e.escape(x, notes, report)
+        case lifetime_judge.Reassigned x: e.reassigned(x, notes, report)
+        case lifetime_judge.Leaked x: e.leaked(x, notes, report)
+        case lifetime_judge.Kept x: e.kept(x, notes, report)
+        case lifetime_moves.Dangling x: e.dangling(x, notes, report)
+    }
+}
+
+--- Say which functions a call hands in, like "`main.id` is handed to `main.leak` here". ---
+fun Explainer.handed(e Explainer, h lifetime_judge.HandOver) Str {
+    let @local = Arena()
+    let to = e.frames.get(h.to).storages.facts.fun_
+    let known = Set<Int>.new(4, @local)
+    let names = List<Str>.new(4, @local)
+    mut unnamed = 0
+    for param in 0..to.param_count {
+        let of_param = List<Str>.new(4, @local)
+        for handed in h.handed {
+            let number = match handed.fun_ {
+                case typ.FunId id: id.index
+                -- All foreign code counts as one function.
+                case None: -1
+            }
+            if handed.slot.param != param or not known.add(number) {
+                continue
+            }
+            match e.name(handed.fun_) {
+                case Str name: of_param.push(name)
+                case None: unnamed += 1
+            }
+        }
+        of_param.sort_in_place(Str.cmp)
+        for name in of_param.iter() {
+            names.push(f"`{name}`".build(@local))
+        }
+    }
+    when {
+        case unnamed == 1: names.push("a fun value")
+        case unnamed > 1: names.push(f"{unnamed} fun values".build(@local))
+        else: {}
+    }
+    let list = listed(names, @local)
+    if is_literal(h.call) {
+        let captures = to.locals[0].type_.behind_ref()
+        return match try e.program.types.captures_kind(captures) else { panic("a literal makes captures") } {
+            case typ.CapturesKind.closure: f"a closure captures {list} here".build(e.@a)
+            case typ.CapturesKind.fstr: f"an f-string interpolates {list} here".build(e.@a)
+        }
+    }
+    let verb = if known.len() == 1 { "is" } else { "are" }
+    f"{list} {verb} handed to {e.callee(to.id)} here".build(e.@a)
+}
+
+--- Add a step for each function that other calls of a recursion hand in, see `lifetime_solve.Frames.frame`.
+
+    `handed` is what the call hands in that the trace is about. ---
+fun Explainer.add_joined(
+    e Explainer, callee &lifetime_solve.Frame, handed []lifetime_call.Handed, steps &mut List<dia.Note>,
+) void {
+    let to = callee.storages.facts.fun_
+    let group = e.frames.get(callee.entry).storages.group
+    for h in callee.handed {
+        if h.is_in(handed) {
+            continue
+        }
+        let @local = Arena()
+        let what = match e.name(h.fun_) {
+            case Str name: f"`{name}`".build(@local)
+            case None: "a fun value"
+        }
+        let how = if is_literal(h.call) {
+            let captures = to.locals[0].type_.behind_ref()
+            try e.captured(captures) else { panic("a literal makes captures") }
+        } else {
+            f"handed to {e.callee(to.id)} here".build(@local)
+        }
+        let recursion = e.recursion(group, @local)
+        let text = f"{what} is {how} and counts for every call in the recursion of {recursion}".build(e.@a)
+        add_new(steps, dia.Note(text, h.call.origin.span))
+    }
+}
+
+--- Return the names of the functions in a group, like "`main.even` and `main.odd`". ---
+fun Explainer.recursion(e Explainer, group Int, @a Arena) Str {
+    let @local = Arena()
+    let names = List<Str>.new(4, @local)
+    for fun_ in e.program.funs {
+        if e.frames.groups.of_funs[fun_.id.index] != group {
+            continue
+        }
+        match e.name(fun_.id) {
+            case Str name: names.push(f"`{name}`".build(@local))
+            case None: {}
+        }
+    }
+    when {
+        case names.len == 0: names.push("a fun value")
+        case names.len > max_names:
+            let others = names.len - (max_names - 1)
+            names.len = max_names - 1
+            names.push(f"{others} others".build(@local))
+        else: {}
+    }
+    listed(names, @a)
+}
+
+--- Return a list as a text, like "a, b and c". ---
+fun listed(names &List<Str>, @a Arena) Str {
+    let sw = StrWriter.new(64, @a)
+    for name, i in names.iter() {
+        let link = when {
+            case i == 0: ""
+            case i == names.len - 1: " and "
+            else: ", "
+        }
+        sw.write(f"{link}{name}")
+    }
+    sw.as_str()
+}
+
+--- Record a pointer that outlives its target. ---
+fun Explainer.escape(e Explainer, escape lifetime_judge.Escape, notes []dia.Note, report &mut dia.Report) Err {
+    let end = e.escape_span(escape)
+    let @local = Arena()
+    let way = lifetime_search.way(e.frames, e.frame, escape.pointer, escape.fact, @local)
+    -- A pointer into the variant of a `case` can outlive only the `case`. Then no `&` is to blame, and for captures
+    -- there is none.
+    let start = e.made_at(way).or_default(end)
+    let all = List<dia.Note>.new(16, @local)
+    let last = way.len - 1
+    for arrival in way[..last] {
+        e.add_arrival(arrival, all)
+    }
+    -- The last fact is the mistake. What it does is the last step.
+    e.add_led(way[last], all)
+    let steps = List<dia.Note>.new(16, @local)
+    for step in all.iter() {
+        add_new(steps, step)
+    }
+    add_new(steps, dia.Note("escapes here", end))
+    let s = e.frame.storages
+    let dies = try s.dies(escape.pointer.target) else { panic("what escapes dies with a block") }
+    let is_in_loop = dies.index != s.facts.blocks[0].block.id.index
+    let channel = escape.channel.text
+    let sw = StrWriter.new(128, @local)
+    match s.frame_captures(escape.pointer.target) {
+        case typ.CapturesKind kind:
+            match kind {
+                case typ.CapturesKind.closure:
+                    let scope = if is_in_loop { "iteration they live in" } else { "frame they live on" }
+                    sw.write(f"the captures of a closure cannot outlive the {scope} ({channel}): ")
+                    sw.write("box the closure with Arena.closure()")
+                case typ.CapturesKind.fstr:
+                    let scope = if is_in_loop { "loop iteration" } else { "function" }
+                    sw.write(f"an f-string cannot outlive the {scope} it is written in ({channel}): ")
+                    sw.write("build a Str from it with .build(@a)")
+            }
+        case None: sw.write(f"reference escaping its allocation scope ({channel})")
+    }
+    let all_notes = notes.concat([e.joined.to_slice(@local)][..], e.@a)
+    report.reject_with_notes(start, sw.as_str(), all_notes, trace(steps.to_slice(@local), start, e.@a))
+}
+
+--- Record that a value moves although something still uses a pointer to it.
+
+    The trace tells how the pointer got to where it is. If the value moves only because of a type argument, the error
+    is about the call that gave it. ---
+fun Explainer.dangling(e Explainer, d lifetime_moves.Dangling, handed []dia.Note, report &mut dia.Report) Err {
+    let @local = Arena()
+    let sw = StrWriter.new(64, @local)
+    let notes = List<dia.Note>.from_slice(handed, @local)
+    match d.user {
+        case lifetime_moves.Itself: sw.write("it may point at itself")
+        case lifetime_moves.Held h:
+            sw.write("an earlier part of the same expression may point at it")
+            notes.push(dia.Note("held here", h.span))
+        case lifetime_moves.Earlier x:
+            sw.write(f"`{x.name}` may point at it and is used earlier in the same expression")
+            notes.push(dia.Note("used here", x.span))
+        case lifetime_moves.Later x:
+            sw.write(f"`{x.name}` may point at it and is used afterwards")
+            notes.push(dia.Note("used here", x.span))
+    }
+    let steps = List<dia.Note>.new(16, @local)
+    for step in e.steps(d.pointer) {
+        add_new(steps, step)
+    }
+    notes.push_all(e.joined.to_slice(@local))
+    let start = d.place.span()
+    let trace_ = trace(steps.to_slice(@local), start, e.@a)
+    let moved = d.place.name(e.frame.storages.facts.fun_.locals, e.program.types, @local)
+    let message = f"`{moved}` cannot be moved: {sw.as_str()}".build(e.@a)
+    let blame = try d.blame else {
+        return report.reject_with_notes(start, message, notes.to_slice(e.@a), trace_)
+    }
+    -- The function is right for other types, so the call is wrong.
+    notes.ins(0, dia.Note(message, start))
+    let name = blame.fun_.text(@local)
+    let refusal = f"`{name}` cannot be used with a nocopy type"
+    report.reject_with_notes(blame.call, refusal, notes.to_slice(e.@a), trace_)
+}
+
+--- Record that a union changes while a `match` reads it. ---
+fun Explainer.reassigned(e Explainer, r lifetime_judge.Reassigned, notes []dia.Note, report &mut dia.Report) Err {
+    let stmt = r.fact.stmt
+    let span = match r.fact.kind {
+        case lifetime_facts.Retag:
+            let to = try stmt.to else { panic("only a statement with a target writes something") }
+            to.origin.span
+        else: stmt.origin.span
+    }
+    let name = try r.binding else {
+        return report.reject_with_notes(
+            span, "cannot reassign a union in a guard of a by-reference match on it", notes, [],
+        )
+    }
+    let message = f"cannot reassign a union whose variant is borrowed by `{name}` in a by-reference match arm"
+    report.reject_with_notes(span, message, notes, [])
+}
+
+--- Record that something gets out of a function although its parameter is `noescape`. ---
+fun Explainer.leaked(e Explainer, x lifetime_judge.Leaked, notes []dia.Note, report &mut dia.Report) Err {
+    let param = e.frame.storages.facts.fun_.locals[x.param]
+    let way = if x.is_returned { "the return value" } else { "other parameters" }
+    let message = f#"noescape parameter "#{param.name}" must not escape through #{way}"#
+    report.reject_with_notes(param.origin.span, message, notes, [])
+}
+
+--- Record that something is stored into what a `nostore` parameter leads to. ---
+fun Explainer.kept(e Explainer, x lifetime_judge.Kept, notes []dia.Note, report &mut dia.Report) Err {
+    let @local = Arena()
+    let facts = e.frame.storages.facts
+    let way = lifetime_search.way(e.frames, e.frame, x.pointer, None(), @local)
+    let last = way[way.len - 1]
+    let stmt = last.fact.stmt
+    let span = match last.fact.kind {
+        case lifetime_facts.Put:
+            let to = try stmt.to else { panic("only a statement with a target puts something") }
+            to.origin.span
+        case lifetime_facts.CallFact:
+            let call = try last.call else { panic("only a function stores something in a call") }
+            match call.arg {
+                case mir.StmtId arg: e.value_span(arg)
+                case None: stmt.origin.span
+            }
+        else: stmt.origin.span
+    }
+    let steps = List<dia.Note>.new(16, @local)
+    for step in e.stored_steps(x.pointer) {
+        add_new(steps, step)
+    }
+    let locals = facts.fun_.locals
+    let sw = StrWriter.new(128, @local)
+    if x.from == 0 and facts.fun_.takes_captures {
+        sw.write("what the closure captured")
+    } else {
+        sw.write(f#"what came in through parameter "#{locals[x.from].name}""#)
+    }
+    sw.write(f#" cannot be stored into nostore parameter "#{locals[x.into].name}""#)
+    let all_notes = notes.concat([e.joined.to_slice(@local)][..], e.@a)
+    report.reject_with_notes(span, sw.as_str(), all_notes, trace(steps.to_slice(@local), span, e.@a))
+}
+
+--- Return where the way of a pointer has the first `&`.
+
+    It is `None` if the program has none, as for a pointer into the variant of a `case` or for one to captures. ---
+fun Explainer.made_at(e Explainer, way []lifetime_search.Arrival) ?src.Span {
+    for arrival in way {
+        _ = try arrival.fact.kind is lifetime_facts.Point else { continue }
+        let stmt = arrival.fact.stmt
+        if not e.program.types.is_captures(stmt.type_.behind_ref()) {
+            return stmt.origin.span
+        }
+    }
+    None()
+}
+
+--- Return where the pointer leaves the part of the program that it was allowed in. ---
+fun Explainer.escape_span(e Explainer, escape lifetime_judge.Escape) src.Span {
+    let stmt = escape.fact.stmt
+    match escape.fact.kind {
+        case lifetime_facts.Give g: return e.value_span(g.value)
+        case lifetime_facts.CallFact or lifetime_facts.Allocate: return stmt.origin.span
+        case lifetime_facts.Put: {}
+        case lifetime_facts.Point or lifetime_facts.Load or lifetime_facts.Join or lifetime_facts.Fill or
+            lifetime_facts.Within or lifetime_facts.Function or lifetime_facts.HandOut or lifetime_facts.Confine or
+            lifetime_facts.OnePiece or lifetime_facts.Hold or lifetime_facts.Retag or lifetime_facts.Moved:
+            panic("this fact lets no pointer escape")
+    }
+    if escape.channel != lifetime_judge.Channel.block_result {
+        let to = try stmt.to else { panic("only a statement with a target puts something") }
+        return to.origin.span
+    }
+    -- The value of a block leaves with the last statement of the block. That one can be a whole `match`.
+    let s = e.frame.storages
+    let dies = try s.dies(escape.pointer.target) else { panic("what escapes dies with a block") }
+    mut span = stmt.origin.span
+    for nested in s.facts.blocks {
+        if nested.block.id.index != dies.index {
+            continue
+        }
+        for other in nested.block.stmts {
+            -- A statement counts in front of the ones inside of it.
+            if other.id.index <= stmt.id.index {
+                span = other.origin.span
+            }
+        }
+    }
+    span
+}
+
+--- Return where the program has the value of a statement. ---
+fun Explainer.value_span(e Explainer, stmt mir.StmtId) src.Span {
+    e.frame.storages.facts.stmts[stmt.index].origin.span
+}
+
+--- Return the steps on the way of a pointer to its holder, the oldest first.
+
+    There are none if the holder had the pointer before the function was called. ---
+fun Explainer.steps(e Explainer, pointer lifetime_storage.Pointer) []dia.Note {
+    if e.frame.storages.is_first(pointer) { [] } else { e.stored_steps(pointer) }
+}
+
+--- Do the same for a pointer that the function has stored, also if the holder had it before. ---
+fun Explainer.stored_steps(e Explainer, pointer lifetime_storage.Pointer) []dia.Note {
+    let question = FramePointer(e.frame.id, pointer)
+    match e.known.get(question) {
+        case []dia.Note known: return known
+        case None: {}
+    }
+    let @local = Arena()
+    let steps = List<dia.Note>.new(16, @local)
+    for arrival in lifetime_search.way(e.frames, e.frame, pointer, None(), @local) {
+        e.add_arrival(arrival, steps)
+    }
+    let all = steps.to_slice(e.@a)
+    e.known.set(question, all)
+    all
+}
+
+--- Add the steps of a fact that brought a pointer somewhere.
+
+    If the pointer is in memory that counts as one in a recursion, a note says so, see `lifetime_call.Call.add_step`. ---
+fun Explainer.add_arrival(e Explainer, arrival lifetime_search.Arrival, steps &mut List<dia.Note>) void {
+    e.add_led(arrival, steps)
+    match e.step(arrival, steps.len == 0) {
+        case dia.Note step: steps.push(step)
+        case None: {}
+    }
+    let s = e.frame.storages
+    let name = try s.all.get_ref(s.outermost(arrival.into).index).name else { return void }
+    let memory = try name is lifetime_storage.AllocatedIn else { return void }
+    let maker = memory.maker
+    -- What a function of the recursion allocates by itself has this name too, and that says nothing new.
+    if not memory.site.eq(maker) or e.frames.groups.of_funs[maker.fun_.index] == s.group {
+        return void
+    }
+    let @local = Arena()
+    let frame = e.frames.get(e.frames.of_funs.get(maker.fun_.index).get(0))
+    let recursion = e.recursion(s.group, @local)
+    let sw = StrWriter.new(128, e.@a)
+    sw.write(f"all memory that {e.callee(maker.fun_)} allocates here counts as one ")
+    sw.write(f"for every call in the recursion of {recursion}")
+    add_new(e.joined, dia.Note(sw.as_str(), frame.storages.facts.stmts[maker.stmt.index].origin.span))
+}
+
+--- Add the steps that led a fact to the pointer that it brought somewhere. ---
+fun Explainer.add_led(e Explainer, arrival lifetime_search.Arrival, steps &mut List<dia.Note>) void {
+    for i in 1..arrival.through.len {
+        let others = e.steps(arrival.through[i])
+        -- The first step made the other pointer. It says nothing about this one.
+        if others.len > 1 {
+            steps.push_all(others[1..])
+        }
+    }
+    let call = try arrival.call else { return void }
+    let callee = e.frames.get(call.frame)
+    let name = callee.storages.facts.fun_.id
+    match call.arg {
+        case mir.StmtId arg if not is_literal(arrival.fact.stmt):
+            steps.push(dia.Note(f"passed to {e.callee(name)} here".build(e.@a), e.value_span(arg)))
+        case mir.StmtId or None: {}
+    }
+    e.add_joined(callee, call.handed, steps)
+    let inside = Explainer(e.program, e.frames, callee, e.known, e.joined, e.@a)
+    match call.stored {
+        case lifetime_storage.Pointer stored: steps.push_all(inside.stored_steps(stored))
+        case None:
+            match call.returned {
+                -- The trace says nothing about the way inside of the function. This is only for the notes.
+                case lifetime_storage.Pointer returned: _ = inside.stored_steps(returned)
+                case None: {}
+            }
+            let link = if e.name(name).is_none() { "by" } else { "from" }
+            let text = f"returned {link} {e.callee(name)} here".build(e.@a)
+            steps.push(dia.Note(text, arrival.fact.stmt.origin.span))
+    }
+}
+
+--- Report whether a call is only the place where a closure is made, see `lifetime_facts.CallFact.is_literal`. ---
+fun is_literal(call &mir.Stmt) Bool {
+    _ = try call.kind is mir.FunValue else { return false }
+    true
+}
+
+--- Return the step that a fact adds to a trace, or `None` if it says nothing to the reader. ---
+fun Explainer.step(e Explainer, arrival lifetime_search.Arrival, is_first Bool) ?dia.Note {
+    let stmt = arrival.fact.stmt
+    match arrival.fact.kind {
+        case lifetime_facts.Point:
+            _ = try stmt.kind is mir.Address else { return None() }
+            if not is_first {
+                return None()
+            }
+            let text = e.captured(stmt.type_.behind_ref()).or_default("borrowed here")
+            dia.Note(text, stmt.origin.span)
+        case lifetime_facts.Join j:
+            match stmt.kind {
+                case mir.Union: dia.Note("wrapped into a union here", e.value_span(j.from))
+                case mir.Struct: dia.Note(try e.captured(stmt.type_) else { return None() }, stmt.origin.span)
+                else: None()
+            }
+        case lifetime_facts.Put p:
+            let to = try stmt.to else { panic("only a statement with a target puts something") }
+            let facts = e.frame.storages.facts
+            let place = lifetime_judge.written_place(facts, p.place)
+            let root = try place.root is typ.LocalId else { return None() }
+            let local = facts.fun_.locals[root.index]
+            let types = e.program.types
+            let captures = local.type_.behind_ref()
+            let name = when {
+                case local.origin.made.is_none(): local.name
+                -- The program knows what is in the captures by the name of the field.
+                case types.is_captures(captures):
+                    -- The first step goes from the parameter to the captures.
+                    let field = try place.steps[1] is mir.FieldStep else { panic("a closure writes one capture") }
+                    types.fields(captures)[field.index].name
+                else: return None()
+            }
+            -- A `let` and an assignment have more in them than the value. The binding of a `case` has the body as its
+            -- origin, which stands behind the value, and the one of a `for` has only the name.
+            let is_value_in = lifetime_judge.is_inside(stmt.origin.span, to.origin.span)
+            let is_more = not lifetime_judge.is_inside(to.origin.span, stmt.origin.span)
+            let verb = if is_value_in and is_more { "stored into" } else { "bound to" }
+            dia.Note(f"{verb} `{name}` here".build(e.@a), to.origin.span)
+        case lifetime_facts.Allocate a:
+            let s = e.frame.storages
+            let value = try s.value(stmt.id) else { panic("a statement that allocates has a value") }
+            when {
+                case a.arena.is_none(): dia.Note("arena created here", stmt.origin.span)
+                -- The value only points at the new memory. Nothing is stored for that.
+                case arrival.into.index == value.index: None()
+                else: dia.Note("stored into an arena allocation here", stmt.origin.span)
+            }
+        case lifetime_facts.Load or lifetime_facts.Fill or lifetime_facts.Within or lifetime_facts.Function or
+            lifetime_facts.CallFact or lifetime_facts.Confine or lifetime_facts.Give or lifetime_facts.HandOut or
+            lifetime_facts.OnePiece or lifetime_facts.Hold or lifetime_facts.Retag or lifetime_facts.Moved: None()
+    }
+}
+
+--- Return the step for something that gets into captures. It is `None` if the type is not one of captures. ---
+fun Explainer.captured(e Explainer, type_ &typ.Type) ?Str {
+    match try e.program.types.captures_kind(type_) else { return None() } {
+        case typ.CapturesKind.closure: "captured by a closure here"
+        case typ.CapturesKind.fstr: "interpolated into an f-string here"
+    }
+}
+
+--- Return the name of a function, or `None` if the program has none for it. A function that is `None` is foreign. ---
+fun Explainer.name(e Explainer, id ?typ.FunId) ?Str {
+    let known = try id else { return None() }
+    let fun_ = e.program.funs[known.index]
+    if fun_.takes_captures { None() } else { fun_.name.text(e.@a) }
+}
+
+--- Return what a text calls a function that is called. ---
+fun Explainer.callee(e Explainer, id typ.FunId) Str {
+    match e.name(id) {
+        case Str name: f"`{name}`".build(e.@a)
+        case None: "a called fun value"
+    }
+}
+
+--- Add a step if the trace does not have it yet. A pointer that goes round a loop makes the same steps again. ---
+fun add_new(steps &mut List<dia.Note>, step dia.Note) void {
+    let span = place_of(step)
+    for old in steps.iter() {
+        let place = place_of(old)
+        if old.text == step.text and place.start == span.start and place.end == span.end {
+            return void
+        }
+    }
+    steps.push(step)
+}
+
+fun place_of(step dia.Note) src.Span {
+    try step.span else { panic("a step has a place") }
+}
+
+--- Return the lines of a trace. There are none if all steps are in the line of the error. ---
+fun trace(steps []dia.Note, start src.Span, @a Arena) []dia.Note {
+    let row = start.source.position(start.start).row
+    mut is_far = false
+    for step in steps {
+        let span = place_of(step)
+        is_far = is_far or span.source.position(span.start).row != row
+    }
+    if not is_far {
+        return []
+    }
+    if steps.len <= max_steps {
+        return steps.copy(@a)
+    }
+    let first_steps = max_steps - last_steps - 1
+    let gap = f"... {steps.len - first_steps - last_steps} more steps".build(@a)
+    let end = steps[steps.len - last_steps..]
+    steps[..first_steps].concat([[dia.Note(gap, None())][..], end][..], @a)
+}

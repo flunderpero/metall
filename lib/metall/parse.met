@@ -1,0 +1,1949 @@
+--- Build the syntax tree of a file from its tokens.
+
+    This is recursive descent. Every function reads one construct from the
+    current token on. The first syntax error ends the file.
+
+    ## Notation
+
+    The grammar below is the reference for the syntax of the language. Its notation is the
+    one of the Go specification:
+
+        Name = a b .    A production. It reads `a` and then `b`.
+        a | b           Either of the two.
+        [ a ]           `a` or nothing.
+        { a }           `a` any number of times, or nothing.
+        ( a )           A group.
+        "fun"           This text.
+        ident           A kind of token. `metall.token` lists them, and `metall.lex` reads them.
+        keyword         Any token that is a word, except for an `ident`.
+
+    The function `parse_fun_head` reads `FunHead`, and the other productions have their
+    functions in the same way. A production without a function is read where it is used.
+    `parse_modifiers` reads the words in front of a declaration. `parse_expr` reads `AboveOr` too.
+
+    ## Declarations
+
+        File             = Decls eof .
+        Decls            = { ConditionalDecls | Decl } .
+        ConditionalDecls = "#if" CondOr Decls "#end" .
+        CondOr           = CondAnd { "or" CondAnd } .
+        CondAnd          = CondOperand { "and" CondOperand } .
+        CondOperand      = "not" CondOperand | "(" CondOr ")" | Name "." Name .
+
+        Decl         = [ "pub" ] ( LocalDecl | Extern | LetDecl | Use ) | Export .
+        LocalDecl    = [ "unsync" ] [ "unsafe" ] Fun
+                     | [ "nocopy" ] [ "unsafe" ] [ SyncMode ] ( Struct | Union )
+                     | Enum | Shape | OwnedLetDecl .
+        SyncMode     = "sync" | "unsync" .
+        LetDecl      = "let" Name [ Type ] "=" Expr .
+        OwnedLetDecl = "let" OwnedName [ Type ] "=" Expr .
+        Use          = "use" [ PathSegment "=" ] PathSegment { "." PathSegment } .
+        PathSegment  = Name | TypeName .
+        Export       = "export" Name "=" Expr .
+
+        Fun          = FunHead Block .
+        FunHead      = "fun" ( Name | OwnedName ) [ TypeParams ] Params MarkedType .
+        Extern       = "extern" [ "(" string ")" ]
+                       "fun" ( Name | OwnedName ) [ TypeParams ] ExternParams MarkedType .
+        Params       = "(" [ Param { "," Param } [ "," ] ] ")" .
+        ExternParams = "(" { Param "," } [ "..." ] { Param "," } [ Param ] ")" .
+        Param        = AnyName MarkedType [ Default ] .
+        Default      = "=" Expr .
+        TypeParams   = "<" TypeParam { "," TypeParam } ">" .
+        TypeParam    = [ "sync" ] TypeName [ NamedType | QualifiedType ] | Name Type .
+
+        Struct  = "struct" TypeName [ TypeParams ] "{" { Field } "}" .
+        Field   = [ "pub" ] AnyName Type .
+        Union   = "union" TypeName [ TypeParams ] "=" [ "|" ] Type "|" Type { "|" Type } .
+        Enum    = "enum" TypeName [ Params ] Type [ "=" [ "|" ] Variant { "|" Variant } ] .
+        Variant = Name [ "(" [ Args ] ")" ] [ "=" [ "-" ] number ] .
+        Shape   = "shape" TypeName [ TypeParams ] "{" { [ "pub" ] FunHead } "}" .
+
+        Name       = ident .
+        TypeName   = type_ident .
+        AnyName    = ident | allocator_ident .
+        OwnedName  = TypeName "." MemberName .
+        MemberName = ident | keyword .
+
+    ## Types
+
+        Type          = "void" | "never" | NamedType | QualifiedType | FunType
+                      | "[" "]" [ "mut" ] Type | "[" TypeArg "]" Type
+                      | "&" [ "mut" ] Type | "?" Type | "!" Type .
+        NamedType     = TypeName { "." TypeName } [ TypeArgs ] .
+        QualifiedType = Name "." TypeName [ TypeArgs ] .
+        TypeArgs      = "<" TypeArg { "," TypeArg } ">" .
+        TypeArg       = number | Name | Type .
+        FunType       = [ SyncMode ] "fun" "(" [ MarkedType { "," MarkedType } ] ")" MarkedType .
+        MarkedType    = [ Marks ] Type .
+        Marks         = "noescape" [ "nostore" ] | "nostore" .
+
+    ## Statements
+
+    An `Expr` can be a `Statement`. No other `Statement` has a value, so none of them can be an
+    `Expr`. This includes an `If` without `else`, and a `When` with neither an `else` nor a subject.
+
+        Block                 = "{" Statements "}" .
+        Statements            = { ConditionalStatements | Defer | Statement } .
+        ConditionalStatements = "#if" CondOr Statements "#end" .
+        Defer                 = "defer" Block .
+        CaseBody              = ":" { Statement } .
+
+        Statement  = LocalDecl | Let | For | If | When | Match
+                   | "break" | "continue" | "return" Expr | "_" "=" Expr | Assignment .
+        Let        = "let" allocator_ident "=" Expr | ( "let" | "mut" ) Name [ Type ] "=" Expr .
+        For        = "for" [ Expr ] Block | "for" Binding [ "," Name ] "in" Expr Block .
+        Assignment = Expr [ AssignOp Expr ] .
+        AssignOp   = "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "+%=" | "-%=" | "*%="
+                   | "&=" | "|=" | "^=" | "<<=" | ">>=" .
+
+    ## Expressions
+
+        Expr     = AboveOr { "or" AboveOr } [ RangeEnd ] .
+        AboveOr  = Unary { BinaryOp Unary } .
+        BinaryOp = "and"
+                 | "==" | "!=" | "<" | "<=" | ">" | ">="
+                 | "|"
+                 | "^"
+                 | "&"
+                 | "<<" | ">>"
+                 | "+" | "-" | "+%" | "-%"
+                 | "*" | "/" | "%" | "*%" .
+        RangeEnd = ".." [ Expr ] | ".." "=" Expr .
+        Unary    = { "not" | "~" | "-" | "&" [ "mut" ] } Postfix .
+        Postfix  = Primary { "(" [ Args ] ")" | Index | Member } .
+        Index    = "[" ( Expr | RangeEnd ) "]" .
+        Member   = "." ( "*" | AnyName | TypeName [ TypeArgs ] | TypeArgs ) .
+        Args     = ( Expr { "," Expr } { "," NamedArg } | NamedArg { "," NamedArg } ) [ "," ] .
+        NamedArg = Name "=" Expr .
+
+        Primary  = AnyName | TypeName [ TypeArgs ] | "(" Expr ")" | Block
+                 | number | float | "true" | "false" | string | rune | FString | Array
+                 | IfElse | WhenElse | "when" ValueWhen | Match | Try | Unsafe | FunLiteral .
+        Array    = "[" [ Expr { "," Expr } [ "," ] ] "]"
+                 | "[" ArrayLen ( "of" Expr | "uninit" Type ) "]" .
+        ArrayLen = [ "-" ] number | AnyName | TypeName | "(" ArrayLen ")" .
+        Unsafe   = "unsafe" Expr .
+
+        FunLiteral    = [ "unsync" ] "fun" [ Captures ] LiteralParams [ MarkedType ] Block .
+        Captures      = "[" [ Capture { "," Capture } ] "]" .
+        Capture       = [ CaptureMode ] AnyName .
+        CaptureMode   = "&" [ "mut" ] .
+        LiteralParams = "(" [ LiteralParam { "," LiteralParam } [ "," ] ] ")" .
+        LiteralParam  = AnyName [ MarkedType ] [ Default ] .
+
+        FString       = fstring_start { [ fstring_text ] Interpolation } [ fstring_text ] fstring_end .
+        Interpolation = fexpr_start Expr [ ":" Args ] fexpr_end .
+
+        If           = "if" Expr Block [ "else" Block ] .
+        IfElse       = "if" Expr Block "else" Block .
+        Try          = "try" { "try" } Expr [ "is" Type ] [ "else" [ Name ] Block ] .
+        When         = "when" ( "{" WhenCase { WhenCase } WhenEnd | ValueWhen ) .
+        WhenElse     = "when" "{" WhenCase { WhenCase } "else" CaseBody "}" .
+        WhenCase     = "case" Expr CaseBody .
+        ValueWhen    = Expr "{" ValueCase { ValueCase } WhenEnd .
+        ValueCase    = "case" ValuePattern { "or" ValuePattern } [ Guard ] CaseBody .
+        ValuePattern = AboveOr [ ".." [ "=" ] AboveOr ] .
+        WhenEnd      = [ "else" CaseBody ] "}" .
+        Match        = "match" Expr "{" ( MatchCase { MatchCase } [ MatchElse ] | MatchElse ) "}" .
+        MatchCase    = "case" MatchPattern [ Binding ] [ Guard ] CaseBody
+                     | "case" MatchPattern "or" MatchPattern { "or" MatchPattern } [ Binding ]
+                       CaseBody .
+        MatchPattern = Type [ "." Name ] .
+        MatchElse    = "else" [ Binding ] CaseBody .
+        Binding      = [ CaptureMode ] Name .
+        Guard        = "if" Expr .
+
+    ## What the productions do not say
+
+    Conditions:
+
+    - The parser works out each `CondOr`. What stands behind a false one is read and not kept.
+
+    Line breaks:
+
+    - A line break ends an `Expr`, an `AboveOr` and a `CondOr`. Their next operator, `(` or `[` has
+      to stand on the same line, and so has the `AssignOp` behind an `Expr`. Only a `.` at the start
+      of a line goes on with the line above.
+    - Between the parentheses around an `Expr`, a `CondOr` or `Args`, and in an `Index`, an `Array`
+      and an `Interpolation`, a line break means nothing. Between the braces of a `Block`, a `When`,
+      a `ValueWhen` or a `Match` inside of them it counts again.
+    - Everywhere else a line break means nothing. Two declarations or two statements can stand on
+      the same line, with nothing between them.
+
+    Operators:
+
+    - The lines of `BinaryOp` are its ranks. An `or` binds least, and each line binds tighter than
+      the one above it. Operators of the same rank bind from left to right.
+    - `>=`, `>>` and `>>=` are two or three tokens, and nothing can stand between them.
+    - A `-` is the sign of a number if the number is the whole operand. So `-5` is a number, and
+      `-5.abs()` negates the result of `5.abs()`.
+
+    Where two readings are possible, a part goes on as long as the next token fits. These rules
+    go first:
+
+    - An `If`, a `When` or a `Match` at the start of a `Statement` is the whole `Statement`. It ends
+      at its closing brace, also in front of a `.` or an operator.
+    - A `<` behind a `TypeName` or a `.` opens `TypeArgs`. Behind anything else it is "less than".
+    - An `else` with a `:` or with a name and a `:` behind it is never the one of an `If` or a `Try`.
+    - A `RangeEnd` leaves out its `Expr` in front of a `]` or a `{`, and nowhere else.
+    - A `{` right behind `for` or `when` is no `Expr`.
+    - A `for` with a `&`, or with a name and an `in` or a `,` behind it, has a `Binding`.
+    - `void` and `never` at the start of a `Type` are the whole type.
+
+    Names:
+
+    - `void`, `never`, `of`, `uninit` and `_` are an `ident`, and not a `keyword`. The first four
+      have a meaning only where a production spells them. `_` can be any `Name`, but no `Primary`.
+
+    What is refused although a production allows it:
+
+    - A `CondOperand` with two names that `metall.target.Env` does not know.
+    - A `Param` or `LiteralParam` without a default behind one that has a default.
+    - `TypeArgs` in a `Member` behind anything but a name that has none yet.
+    - An `Unsafe` whose `Expr` is not a call of a function or an `Array` with `uninit`.
+    - A `.` and a name behind the `is` and the `Type` of a `Try`.
+    - A `string`, a `rune` or an `FString` with a wrong prefix, escape or indentation.
+      `metall.literal` has these rules.
+    - A `string` in an `Extern` that is a bytes literal, is empty or has a NUL character in it.
+
+    A call of a macro between declarations is not supported yet, so it has no production. ---
+use std.list.List
+use dia = metall.diag
+use metall.literal
+use src = metall.source
+use syn = metall.syntax
+use tgt = metall.target
+use tok = metall.token
+
+struct Parser {
+    tokens []tok.Token
+    pos Int
+    --- The token that was read last. ---
+    last tok.Token
+    --- How many `(` and `[` are open. A line break means nothing between them. ---
+    open_brackets Int
+    --- The names that a condition can ask for. ---
+    env &tgt.Env
+    ids &mut syn.Ids
+    report &mut dia.Report
+    @a Arena
+}
+
+--- Read a whole file. ---
+pub fun parse(
+    tokens []tok.Token, source &src.Source, env &tgt.Env, ids &mut syn.Ids, report &mut dia.Report, @a Arena,
+) !&syn.File {
+    mut p = Parser(tokens, 0, tokens[0], 0, env, ids, report, @a)
+    let decls = try p.parse_decls()
+    if not p.at(tok.TokenKind.eof) {
+        return p.fail_expected("a declaration")
+    }
+    @a.new(syn.File(source, decls))
+}
+
+--- Read one statement, with nothing else behind it. ---
+pub fun parse_statement(
+    tokens []tok.Token, env &tgt.Env, ids &mut syn.Ids, report &mut dia.Report, @a Arena,
+) !&syn.Stmt {
+    mut p = Parser(tokens, 0, tokens[0], 0, env, ids, report, @a)
+    let statement = try p.parse_statement()
+    try p.expect(tok.TokenKind.eof)
+    statement
+}
+
+--- Return the token `n` tokens ahead without reading it. Line breaks do not count. ---
+fun Parser.peek(p &Parser, n Int = 0) tok.Token {
+    mut left = n
+    for t in p.tokens[p.pos..] {
+        if t.kind == tok.TokenKind.newline {
+            continue
+        }
+        if left == 0 {
+            return t
+        }
+        left -= 1
+    }
+    p.tokens[p.tokens.len - 1]
+}
+
+fun Parser.at(p &Parser, kind tok.TokenKind, n Int = 0) Bool {
+    p.peek(n).kind == kind
+}
+
+--- Read a token. The end of the file is read again and again. ---
+fun Parser.next(p &mut Parser) tok.Token {
+    for p.tokens[p.pos].kind == tok.TokenKind.newline {
+        p.pos += 1
+    }
+    p.last = p.tokens[p.pos]
+    if p.last.kind != tok.TokenKind.eof {
+        p.pos += 1
+    }
+    p.last
+}
+
+--- Read the token if it is of this kind, and return whether it was. ---
+fun Parser.accept(p &mut Parser, kind tok.TokenKind) Bool {
+    if not p.at(kind) {
+        return false
+    }
+    _ = p.next()
+    true
+}
+
+--- Read a token that must be of this kind. ---
+fun Parser.expect(p &mut Parser, kind tok.TokenKind) !void {
+    if not p.accept(kind) {
+        return p.fail_expected(kind.text)
+    }
+}
+
+--- Read a token that must be of this kind, and return it. ---
+fun Parser.expect_token(p &mut Parser, kind tok.TokenKind) !tok.Token {
+    try p.expect(kind)
+    p.last
+}
+
+--- Return whether a line break ends the current expression.
+
+    This is the whole newline rule. A line break ends an expression, except
+    between brackets and in front of a `.`, which goes on with the line above. ---
+fun Parser.is_line_over(p &Parser) Bool {
+    p.open_brackets == 0 and p.tokens[p.pos].kind == tok.TokenKind.newline and not p.at(tok.TokenKind.dot)
+}
+
+--- Return whether the `else` ahead belongs to the current expression.
+
+    This is the whole rule for `else`. An `else:` or `else name:` is a case, and
+    it belongs to the `match` or `when` around the expression. ---
+fun Parser.is_else_ahead(p &Parser) Bool {
+    let is_case = p.at(tok.TokenKind.colon, 1) or p.at(tok.TokenKind.ident, 1) and p.at(tok.TokenKind.colon, 2)
+    p.at(tok.TokenKind.kw_else) and not is_case
+}
+
+fun Parser.fail_expected(p &mut Parser, expected Str) Err {
+    let t = p.peek()
+    -- The end of the file is often an empty line, so the last token is shown instead.
+    let span = if t.kind == tok.TokenKind.eof { p.last.span } else { t.span }
+    p.report.reject(span, f"expected {expected}, got {t.kind.text}")
+}
+
+--- Return the span from the start of `first` to the token that was read last. ---
+fun Parser.span_from(p &Parser, first src.Span) src.Span {
+    first.to(p.last.span)
+}
+
+fun Parser.new_expr(p &mut Parser, first src.Span, kind syn.ExprKind) &syn.Expr {
+    p.@a.new(syn.Expr(p.ids.take(), p.span_from(first), kind))
+}
+
+fun Parser.new_stmt(p &mut Parser, first src.Span, kind syn.StmtKind) &syn.Stmt {
+    p.@a.new(syn.Stmt(p.span_from(first), kind))
+}
+
+fun Parser.new_type(p &mut Parser, first src.Span, kind syn.TypeExprKind) &syn.TypeExpr {
+    p.@a.new(syn.TypeExpr(p.ids.take(), p.span_from(first), kind))
+}
+
+fun Parser.new_decl(p &mut Parser, first src.Span, is_pub Bool, kind syn.DeclKind) &syn.Decl {
+    p.@a.new(syn.Decl(p.ids.take(), p.span_from(first), is_pub, kind))
+}
+
+fun to_name(t tok.Token) syn.Name {
+    syn.Name(t.text, t.span)
+}
+
+--- Read the next token as a name. The caller knows that it is one. ---
+fun Parser.next_name(p &mut Parser) syn.Name {
+    let t = p.next()
+    to_name(t)
+}
+
+fun Parser.parse_name(p &mut Parser) !syn.Name {
+    try p.expect(tok.TokenKind.ident)
+    to_name(p.last)
+}
+
+fun Parser.parse_type_name(p &mut Parser) !syn.Name {
+    try p.expect(tok.TokenKind.type_ident)
+    to_name(p.last)
+}
+
+--- Read the name of a member, which may be spelled like a keyword. ---
+fun Parser.parse_member_name(p &mut Parser) !syn.Name {
+    if not p.peek().kind.is_word {
+        return p.fail_expected(tok.TokenKind.ident.text)
+    }
+    p.next_name()
+}
+
+-- ---------------------------------------------------------------------------
+-- Declarations
+
+--- Read declarations up to the end of the file or an `#end`. ---
+fun Parser.parse_decls(p &mut Parser) ![]&syn.Decl {
+    let @local = Arena()
+    let decls = List<&syn.Decl>.new(32, @local)
+    for not p.at(tok.TokenKind.eof) and not p.at(tok.TokenKind.hash_end) {
+        if p.accept(tok.TokenKind.hash_if) {
+            let is_true = try p.parse_cond_or()
+            let inner = try p.parse_decls()
+            try p.expect(tok.TokenKind.hash_end)
+            if is_true {
+                decls.push_all(inner)
+            }
+            continue
+        }
+        let decl = try p.parse_decl(Place.module)
+        decls.push(decl)
+    }
+    decls.to_slice(p.@a)
+}
+
+--- Read the condition of an `#if`, which ends with the line, and return whether it is true.
+
+    Both sides of an `or` and an `and` are always read. ---
+fun Parser.parse_cond_or(p &mut Parser) !Bool {
+    mut is_true = try p.parse_cond_and()
+    for not p.is_line_over() and p.accept(tok.TokenKind.kw_or) {
+        let rhs = try p.parse_cond_and()
+        is_true = is_true or rhs
+    }
+    is_true
+}
+
+fun Parser.parse_cond_and(p &mut Parser) !Bool {
+    mut is_true = try p.parse_cond_operand()
+    for not p.is_line_over() and p.accept(tok.TokenKind.kw_and) {
+        let rhs = try p.parse_cond_operand()
+        is_true = is_true and rhs
+    }
+    is_true
+}
+
+--- Read a flag like `os.linux`, a `not`, or a condition in parentheses. ---
+fun Parser.parse_cond_operand(p &mut Parser) !Bool {
+    if p.accept(tok.TokenKind.kw_not) {
+        let operand = try p.parse_cond_operand()
+        return not operand
+    }
+    if p.accept(tok.TokenKind.lparen) {
+        p.open_brackets += 1
+        let is_true = try p.parse_cond_or()
+        try p.expect(tok.TokenKind.rparen)
+        p.open_brackets -= 1
+        return is_true
+    }
+    if not p.at(tok.TokenKind.ident) {
+        return p.fail_expected("a condition like `os.linux`")
+    }
+    let category = p.next_name()
+    try p.expect(tok.TokenKind.dot)
+    let key = try p.parse_name()
+    match p.env.get(category.text, key.text) {
+        case Bool is_true: is_true
+        case None: p.fail_unknown_flag(category, key)
+    }
+}
+
+--- Say which flags there are instead of the one in a condition. ---
+fun Parser.fail_unknown_flag(p &mut Parser, category syn.Name, key syn.Name) Err {
+    let @local = Arena()
+    let categories = List<Str>.new(8, @local)
+    let keys = List<Str>.new(8, @local)
+    -- Every name in this one exists, so the environment lists only those that are set.
+    categories.push("tag")
+    for n in p.env.names {
+        if n.group == category.text {
+            keys.push(n.name)
+        }
+        if n.group != categories.get(categories.len - 1) and n.group != "tag" {
+            categories.push(n.group)
+        }
+    }
+    if keys.len > 0 {
+        let available = sorted(keys, @local)
+        return p.report.reject(key.span, f#"unknown key "#{key.text}" in category "#{category.text}" (available: #{available})"#)
+    }
+    let available = sorted(categories, @local)
+    let span = category.span.to(key.span)
+    p.report.reject(span, f#"unknown compile-time category: "#{category.text}" (available: #{available})"#)
+}
+
+fun sorted(names &mut List<Str>, @a Arena) Str {
+    names.sort_in_place(fun(a Str, b Str) Ordering { a.cmp(b) })
+    let sw = StrWriter.new(64, @a)
+    for name, i in names.iter() {
+        if i > 0 {
+            sw.write(", ")
+        }
+        sw.write(name)
+    }
+    sw.as_str()
+}
+
+--- Where a declaration stands. The text goes into a diagnostic. ---
+enum Place(text Str) U8 =
+    | module("") = 1
+    | block(" in a block") = 2
+    | shape_(" in a shape") = 3
+    | literal(" in a function literal") = 4
+
+--- The words in front of a declaration. ---
+struct Modifiers {
+    is_pub Bool
+    is_nocopy Bool
+    is_unsafe Bool
+    sync_mode syn.SyncMode
+}
+
+--- Return which modifier of a declaration this is, counted from its start.
+
+    This is the whole list of the modifiers that a declaration can have, and of
+    their order. `None` means that the declaration cannot have the modifier.
+    `sync` and `unsync` have the same number, because they exclude each other. ---
+fun modifier_order(place Place, keyword tok.TokenKind, modifier tok.TokenKind) ?Int {
+    if modifier == tok.TokenKind.kw_pub {
+        let is_allowed = (place == Place.module or place == Place.shape_) and keyword != tok.TokenKind.kw_export
+        return if is_allowed { 0 } else { None() }
+    }
+    if place == Place.shape_ or (place == Place.literal and modifier != tok.TokenKind.kw_unsync) {
+        return None()
+    }
+    match keyword {
+        case tok.TokenKind.kw_fun:
+            match modifier {
+                case tok.TokenKind.kw_unsync: 1
+                case tok.TokenKind.kw_unsafe: 2
+                else: None()
+            }
+        case tok.TokenKind.kw_struct or tok.TokenKind.kw_union:
+            match modifier {
+                case tok.TokenKind.kw_nocopy: 1
+                case tok.TokenKind.kw_unsafe: 2
+                case tok.TokenKind.kw_sync or tok.TokenKind.kw_unsync: 3
+                else: None()
+            }
+        else: None()
+    }
+}
+
+fun is_modifier(kind tok.TokenKind) Bool {
+    match kind {
+        case tok.TokenKind.kw_pub or tok.TokenKind.kw_nocopy or tok.TokenKind.kw_unsafe or tok.TokenKind.kw_sync or tok.TokenKind.kw_unsync: true
+        else: false
+    }
+}
+
+--- Return whether a declaration that a block can hold is ahead.
+
+    A `fun` without a name is a function literal, which is a value. ---
+fun Parser.is_decl_ahead(p &Parser) Bool {
+    mut n = 0
+    for is_modifier(p.peek(n).kind) {
+        n += 1
+    }
+    match p.peek(n).kind {
+        case tok.TokenKind.kw_struct or tok.TokenKind.kw_union or tok.TokenKind.kw_enum or tok.TokenKind.kw_shape: true
+        case tok.TokenKind.kw_fun: not p.at(tok.TokenKind.lparen, n + 1) and not p.at(tok.TokenKind.lbracket, n + 1)
+        -- This is a constant of a type, like `let Point.origin = Point(0, 0)`.
+        case tok.TokenKind.kw_let: p.at(tok.TokenKind.type_ident, n + 1)
+        else: false
+    }
+}
+
+--- Return the first token that is not a modifier of a declaration. ---
+fun Parser.peek_decl_keyword(p &Parser) tok.TokenKind {
+    mut n = 0
+    for is_modifier(p.peek(n).kind) {
+        n += 1
+    }
+    p.peek(n).kind
+}
+
+fun Parser.parse_modifiers(p &mut Parser, place Place) !Modifiers {
+    let keyword = p.peek_decl_keyword()
+    mut modifiers = Modifiers(false, false, false, syn.SyncMode.inferred)
+    mut last_order = -1
+    for is_modifier(p.peek().kind) {
+        let before = p.last
+        let t = p.next()
+        let order = try modifier_order(place, keyword, t.kind) else {
+            return p.report.reject(t.span, f"{t.kind.text} cannot stand in front of {keyword.text}{place.text}")
+        }
+        if order <= last_order {
+            return p.report.reject(t.span, f"{t.kind.text} cannot stand behind {before.kind.text}")
+        }
+        last_order = order
+        match t.kind {
+            case tok.TokenKind.kw_pub: modifiers.is_pub = true
+            case tok.TokenKind.kw_nocopy: modifiers.is_nocopy = true
+            case tok.TokenKind.kw_unsafe: modifiers.is_unsafe = true
+            case tok.TokenKind.kw_sync: modifiers.sync_mode = syn.SyncMode.sync_
+            case tok.TokenKind.kw_unsync: modifiers.sync_mode = syn.SyncMode.unsync_
+            else: {}
+        }
+    }
+    modifiers
+}
+
+fun Parser.parse_decl(p &mut Parser, place Place) !&syn.Decl {
+    let modifiers = try p.parse_modifiers(place)
+    match p.peek().kind {
+        case tok.TokenKind.kw_fun: p.parse_fun(modifiers)
+        case tok.TokenKind.kw_struct: p.parse_struct(modifiers)
+        case tok.TokenKind.kw_union: p.parse_union(modifiers)
+        case tok.TokenKind.kw_enum: p.parse_enum(modifiers)
+        case tok.TokenKind.kw_shape: p.parse_shape(modifiers)
+        case tok.TokenKind.kw_extern: p.parse_extern(modifiers)
+        case tok.TokenKind.kw_let: p.parse_let_decl(modifiers)
+        case tok.TokenKind.kw_use: p.parse_use(modifiers)
+        case tok.TokenKind.kw_export: p.parse_export()
+        case tok.TokenKind.ident if p.at(tok.TokenKind.dot, 1) and p.at(tok.TokenKind.lparen, 3): p.report.not_supported(p.peek().span, "macros")
+        else: p.fail_expected("a declaration")
+    }
+}
+
+fun Parser.parse_sync_mode(p &mut Parser) syn.SyncMode {
+    when {
+        case p.accept(tok.TokenKind.kw_sync): syn.SyncMode.sync_
+        case p.accept(tok.TokenKind.kw_unsync): syn.SyncMode.unsync_
+        else: syn.SyncMode.inferred
+    }
+}
+
+--- Read `noescape` and `nostore` in front of a type, in this order. ---
+fun Parser.parse_marks(p &mut Parser) !syn.Marks {
+    let is_noescape = p.accept(tok.TokenKind.kw_noescape)
+    let is_nostore = p.accept(tok.TokenKind.kw_nostore)
+    if is_nostore and p.at(tok.TokenKind.kw_noescape) {
+        return p.report.reject(p.peek().span, "`noescape` cannot stand behind `nostore`")
+    }
+    syn.Marks(is_noescape, is_nostore)
+}
+
+--- Read `fun ... { ... }`. ---
+fun Parser.parse_fun(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let first = p.peek().span
+    let head = try p.parse_fun_head()
+    if head.variadic.is_some() {
+        return p.report.reject(head.name.span, "a function that is not extern cannot take `...`")
+    }
+    let body = try p.parse_block()
+    let decl = p.@a.new(syn.FunDecl(
+        head.owner, head.name, head.type_params, head.params, head.result, head.result_marks,
+        modifiers.is_unsafe, modifiers.sync_mode, body, None(),
+    ))
+    p.new_decl(first, modifiers.is_pub, decl)
+}
+
+--- Read `extern fun ...` or `extern("symbol") fun ...`, which has no body. ---
+fun Parser.parse_extern(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    try p.expect(tok.TokenKind.kw_extern)
+    let symbol ?Str = if p.accept(tok.TokenKind.lparen) {
+        let t = try p.expect_token(tok.TokenKind.string)
+        let value = try p.decode_string(t)
+        if value.is_bytes {
+            return p.report.reject(t.span, "the symbol of an `extern` function cannot be a bytes literal")
+        }
+        if value.value.len == 0 {
+            return p.report.reject(t.span, "the symbol of an `extern` function cannot be empty")
+        }
+        if value.value.contains(b"\0") {
+            return p.report.reject(t.span, "the symbol of an `extern` function cannot contain a NUL character")
+        }
+        try p.expect(tok.TokenKind.rparen)
+        unsafe value.value.as_str()
+    } else {
+        None()
+    }
+    let first = p.peek().span
+    let head = try p.parse_fun_head()
+    let extern_ = syn.Extern(symbol.or_default(head.name.text), head.variadic)
+    let decl = p.@a.new(syn.FunDecl(
+        head.owner, head.name, head.type_params, head.params, head.result, head.result_marks,
+        false, syn.SyncMode.inferred, None(), extern_,
+    ))
+    p.new_decl(first, modifiers.is_pub, decl)
+}
+
+--- What a function has in front of its body. ---
+struct FunHead {
+    owner ?syn.Name
+    name syn.Name
+    type_params []syn.TypeParam
+    params []syn.Param
+    variadic ?Int
+    result &syn.TypeExpr
+    result_marks syn.Marks
+}
+
+fun Parser.parse_fun_head(p &mut Parser) !FunHead {
+    try p.expect(tok.TokenKind.kw_fun)
+    let owner ?syn.Name = if p.at(tok.TokenKind.type_ident) {
+        let type_name = p.next_name()
+        try p.expect(tok.TokenKind.dot)
+        type_name
+    } else {
+        None()
+    }
+    let name = if owner.is_some() { try p.parse_member_name() } else { try p.parse_name() }
+    let type_params = try p.parse_type_params()
+    let params = try p.parse_params(false)
+    let result_marks = try p.parse_marks()
+    let result = try p.parse_type()
+    FunHead(owner, name, type_params, params.list, params.variadic, result, result_marks)
+}
+
+struct Params {
+    list []syn.Param
+    --- The index of the parameter that `...` stands in front of. ---
+    variadic ?Int
+}
+
+--- Read parameters with their parentheses. Only a function literal may leave out their types. ---
+fun Parser.parse_params(p &mut Parser, are_types_optional Bool) !Params {
+    let @local = Arena()
+    let list = List<syn.Param>.new(4, @local)
+    mut variadic ?Int = None()
+    mut has_default = false
+    try p.expect(tok.TokenKind.lparen)
+    for not p.accept(tok.TokenKind.rparen) {
+        if p.accept(tok.TokenKind.ellipsis) {
+            if variadic.is_some() {
+                return p.report.reject(p.last.span, "a parameter list cannot take `...` twice")
+            }
+            variadic = list.len
+            continue
+        }
+        if not p.at(tok.TokenKind.ident) and not p.at(tok.TokenKind.allocator_ident) {
+            return p.fail_expected("the name of a parameter or `)`")
+        }
+        let name = p.next_name()
+        let is_inferred = are_types_optional and (p.at(tok.TokenKind.comma) or p.at(tok.TokenKind.rparen) or p.at(tok.TokenKind.equal))
+        let marks = try p.parse_marks()
+        let type_ = if is_inferred { p.new_type(name.span, syn.InferredType()) } else { try p.parse_type() }
+        let default = try p.parse_default()
+        if has_default and default.is_none() {
+            return p.report.reject(name.span, "parameters with default values must be last")
+        }
+        has_default = default.is_some()
+        list.push(syn.Param(p.ids.take(), name, type_, marks, default))
+        try p.expect_comma_or(tok.TokenKind.rparen)
+    }
+    Params(list.to_slice(p.@a), variadic)
+}
+
+--- Read the `= value` behind a parameter, if there is one. ---
+fun Parser.parse_default(p &mut Parser) !?&syn.Expr {
+    if not p.accept(tok.TokenKind.equal) {
+        return Option<&syn.Expr>(None())
+    }
+    let value = try p.parse_expr()
+    Option(value)
+}
+
+--- Read the comma behind an element of a list. The last one does not need it. ---
+fun Parser.expect_comma_or(p &mut Parser, close tok.TokenKind) !void {
+    if not p.at(close) and not p.accept(tok.TokenKind.comma) {
+        let @local = Arena()
+        return p.fail_expected(f"`,` or {close.text}".build(@local))
+    }
+}
+
+--- Read `<T, U Shape, size Int>`, or nothing if there is no `<`. ---
+fun Parser.parse_type_params(p &mut Parser) ![]syn.TypeParam {
+    if not p.accept(tok.TokenKind.lt) {
+        let none []syn.TypeParam = []
+        return none
+    }
+    let open = p.last.span
+    let @local = Arena()
+    let list = List<syn.TypeParam>.new(4, @local)
+    if p.accept(tok.TokenKind.gt) {
+        return p.report.reject(p.span_from(open), "empty type parameter list")
+    }
+    for {
+        let is_sync = p.accept(tok.TokenKind.kw_sync)
+        let is_value = not is_sync and p.at(tok.TokenKind.ident)
+        if not is_value and not p.at(tok.TokenKind.type_ident) {
+            return p.fail_expected("a type parameter")
+        }
+        let name = p.next_name()
+        let has_constraint = is_value or p.at(tok.TokenKind.type_ident) or
+            p.at(tok.TokenKind.ident) and p.at(tok.TokenKind.dot, 1)
+        let constraint ?&syn.TypeExpr = if has_constraint { try p.parse_type() } else { None() }
+        list.push(syn.TypeParam(p.ids.take(), name, is_sync, is_value, constraint))
+        if p.accept(tok.TokenKind.gt) {
+            break
+        }
+        try p.expect_comma_or(tok.TokenKind.gt)
+    }
+    list.to_slice(p.@a)
+}
+
+fun Parser.parse_struct(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let @local = Arena()
+    let first = p.next().span
+    let name = try p.parse_type_name()
+    let type_params = try p.parse_type_params()
+    let fields = List<syn.Field>.new(8, @local)
+    try p.expect(tok.TokenKind.lcurly)
+    for not p.accept(tok.TokenKind.rcurly) {
+        let is_field_pub = p.accept(tok.TokenKind.kw_pub)
+        if not p.at(tok.TokenKind.ident) and not p.at(tok.TokenKind.allocator_ident) {
+            return p.fail_expected("the name of a field or `}`")
+        }
+        let field_name = p.next_name()
+        let type_ = try p.parse_type()
+        fields.push(syn.Field(field_name, type_, is_field_pub))
+    }
+    let decl = p.@a.new(syn.StructDecl(
+        name, type_params, fields.to_slice(p.@a), modifiers.is_nocopy, modifiers.is_unsafe, modifiers.sync_mode,
+    ))
+    p.new_decl(first, modifiers.is_pub, decl)
+}
+
+fun Parser.parse_union(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let @local = Arena()
+    let first = p.next().span
+    let name = try p.parse_type_name()
+    let type_params = try p.parse_type_params()
+    try p.expect(tok.TokenKind.equal)
+    _ = p.accept(tok.TokenKind.pipe)
+    let variants = List<&syn.TypeExpr>.new(4, @local)
+    for {
+        let variant = try p.parse_type()
+        variants.push(variant)
+        if not p.accept(tok.TokenKind.pipe) {
+            break
+        }
+    }
+    if variants.len < 2 {
+        return p.report.reject(p.last.span, "union requires at least 2 variants")
+    }
+    let decl = p.@a.new(syn.UnionDecl(
+        name, type_params, variants.to_slice(p.@a), modifiers.is_nocopy, modifiers.is_unsafe, modifiers.sync_mode,
+    ))
+    p.new_decl(first, modifiers.is_pub, decl)
+}
+
+fun Parser.parse_enum(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let first = p.next().span
+    let name = try p.parse_type_name()
+    if p.at(tok.TokenKind.lt) {
+        return p.report.reject(p.peek().span, "enums cannot be generic")
+    }
+    let params []syn.Param = if p.at(tok.TokenKind.lparen) {
+        let list = try p.parse_params(false)
+        if list.variadic.is_some() {
+            return p.report.reject(name.span, "the data of an enum variant cannot take `...`")
+        }
+        list.list
+    } else {
+        []
+    }
+    let backing = try p.parse_type()
+    let variants ?[]syn.Variant = if p.accept(tok.TokenKind.equal) {
+        let @local = Arena()
+        let list = List<syn.Variant>.new(8, @local)
+        _ = p.accept(tok.TokenKind.pipe)
+        if not p.at(tok.TokenKind.ident) {
+            return p.report.reject(p.last.span, f"enum {name.text}: expected at least one variant after '='")
+        }
+        for {
+            let variant = try p.parse_variant()
+            list.push(variant)
+            if not p.accept(tok.TokenKind.pipe) {
+                break
+            }
+        }
+        list.to_slice(p.@a)
+    } else {
+        None()
+    }
+    p.new_decl(first, modifiers.is_pub, p.@a.new(syn.EnumDecl(name, backing, params, variants)))
+}
+
+fun Parser.parse_variant(p &mut Parser) !syn.Variant {
+    let name = try p.parse_name()
+    let args []syn.Arg = if p.accept(tok.TokenKind.lparen) { try p.parse_args(tok.TokenKind.rparen) } else { [] }
+    let value ?&syn.Expr = if p.accept(tok.TokenKind.equal) {
+        -- This is a number and no expression, because the `|` behind it starts the next variant.
+        let first = p.peek().span
+        let is_negative = p.accept(tok.TokenKind.minus)
+        let t = try p.expect_token(tok.TokenKind.number)
+        p.new_expr(first, p.@a.new(syn.IntLit(is_negative, literal.decode_int(t.text))))
+    } else {
+        None()
+    }
+    syn.Variant(p.span_from(name.span), name, args, value)
+}
+
+fun Parser.parse_shape(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let @local = Arena()
+    let first = p.next().span
+    let name = try p.parse_type_name()
+    let type_params = try p.parse_type_params()
+    let funs = List<&syn.Decl>.new(4, @local)
+    try p.expect(tok.TokenKind.lcurly)
+    for not p.accept(tok.TokenKind.rcurly) {
+        let fun_modifiers = try p.parse_modifiers(Place.shape_)
+        if not p.at(tok.TokenKind.kw_fun) {
+            return p.fail_expected("`fun` or `}`")
+        }
+        let fun_first = p.peek().span
+        let head = try p.parse_fun_head()
+        if head.variadic.is_some() {
+            return p.report.reject(head.name.span, "a function that is not extern cannot take `...`")
+        }
+        let decl = p.@a.new(syn.FunDecl(
+            head.owner, head.name, head.type_params, head.params, head.result, head.result_marks,
+            false, syn.SyncMode.inferred, None(), None(),
+        ))
+        let fun_ = p.new_decl(fun_first, fun_modifiers.is_pub, decl)
+        funs.push(fun_)
+    }
+    p.new_decl(first, modifiers.is_pub, p.@a.new(syn.ShapeDecl(name, type_params, funs.to_slice(p.@a))))
+}
+
+--- Read `let name [type] = value` or `let Owner.name [type] = value`. ---
+fun Parser.parse_let_decl(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let first = p.next().span
+    if p.accept(tok.TokenKind.allocator_ident) {
+        return p.report.reject(p.span_from(first), "an @-identifier is only valid inside a function")
+    }
+    let owner ?syn.Name = if p.at(tok.TokenKind.type_ident) {
+        let type_name = p.next_name()
+        try p.expect(tok.TokenKind.dot)
+        type_name
+    } else {
+        None()
+    }
+    let name = if owner.is_some() { try p.parse_member_name() } else { try p.parse_name() }
+    let type_ ?&syn.TypeExpr = if p.at(tok.TokenKind.equal) { None() } else { try p.parse_type() }
+    try p.expect(tok.TokenKind.equal)
+    let value = try p.parse_expr()
+    p.new_decl(first, modifiers.is_pub, p.@a.new(syn.LetDecl(owner, name, type_, value)))
+}
+
+--- Read `use path.to.something` or `use alias = path.to.something`. ---
+fun Parser.parse_use(p &mut Parser, modifiers Modifiers) !&syn.Decl {
+    let @local = Arena()
+    let first = p.next().span
+    let alias ?syn.Name = if p.at(tok.TokenKind.equal, 1) {
+        let name = try p.parse_path_segment()
+        _ = p.next()
+        name
+    } else {
+        None()
+    }
+    let path = List<syn.Name>.new(4, @local)
+    for {
+        let segment = try p.parse_path_segment()
+        path.push(segment)
+        if not p.accept(tok.TokenKind.dot) {
+            break
+        }
+    }
+    p.new_decl(first, modifiers.is_pub, p.@a.new(syn.UseDecl(alias, path.to_slice(p.@a))))
+}
+
+--- Read the name of a module or, at the end of a path, of a symbol in it. ---
+fun Parser.parse_path_segment(p &mut Parser) !syn.Name {
+    if p.at(tok.TokenKind.type_ident) { p.parse_type_name() } else { p.parse_name() }
+}
+
+fun Parser.parse_export(p &mut Parser) !&syn.Decl {
+    let first = p.next().span
+    let name = try p.parse_name()
+    try p.expect(tok.TokenKind.equal)
+    let value = try p.parse_expr()
+    p.new_decl(first, false, p.@a.new(syn.ExportDecl(name, value)))
+}
+
+-- ---------------------------------------------------------------------------
+-- Types
+
+fun Parser.parse_type(p &mut Parser) !&syn.TypeExpr {
+    let t = p.peek()
+    match t.kind {
+        case tok.TokenKind.type_ident: p.parse_named_type()
+        case tok.TokenKind.ident:
+            -- `void` and `never` are the only types that are lowercase.
+            if t.text == "void" or t.text == "never" {
+                let name = p.next_name()
+                return p.new_type(t.span, syn.NamedType(name, []))
+            }
+            if not p.at(tok.TokenKind.dot, 1) {
+                return p.fail_expected("a type")
+            }
+            let module = p.next_name()
+            _ = p.next()
+            let name = try p.parse_type_name()
+            let args = try p.parse_type_args()
+            p.new_type(t.span, p.@a.new(syn.QualifiedType(module, name, args)))
+        case tok.TokenKind.lbracket:
+            _ = p.next()
+            if p.accept(tok.TokenKind.rbracket) {
+                let is_mut = p.accept(tok.TokenKind.kw_mut)
+                let elem = try p.parse_type()
+                return p.new_type(t.span, syn.SliceType(elem, is_mut))
+            }
+            let len = try p.parse_type_arg()
+            try p.expect(tok.TokenKind.rbracket)
+            let elem = try p.parse_type()
+            p.new_type(t.span, syn.ArrayType(elem, len))
+        case tok.TokenKind.amp:
+            _ = p.next()
+            let is_mut = p.accept(tok.TokenKind.kw_mut)
+            let elem = try p.parse_type()
+            p.new_type(t.span, syn.RefType(elem, is_mut))
+        case tok.TokenKind.question:
+            _ = p.next()
+            let elem = try p.parse_type()
+            p.new_type(t.span, syn.OptionType(elem))
+        case tok.TokenKind.excl:
+            _ = p.next()
+            let elem = try p.parse_type()
+            p.new_type(t.span, syn.ResultType(elem))
+        case tok.TokenKind.kw_fun or tok.TokenKind.kw_sync or tok.TokenKind.kw_unsync: p.parse_fun_type()
+        else: p.fail_expected("a type")
+    }
+}
+
+--- Read a type like `List<Int>` or `T.Item<Int>`. Type arguments end it. ---
+fun Parser.parse_named_type(p &mut Parser) !&syn.TypeExpr {
+    let first = p.peek().span
+    let name = try p.parse_type_name()
+    if not p.is_projection_ahead() {
+        let args = try p.parse_type_args()
+        return p.new_type(first, syn.NamedType(name, args))
+    }
+    mut type_ = p.new_type(first, syn.NamedType(name, []))
+    for p.is_projection_ahead() {
+        _ = p.next()
+        let member = try p.parse_type_name()
+        let args = try p.parse_type_args()
+        type_ = p.new_type(first, p.@a.new(syn.ProjectedType(type_, member, args)))
+        if args.len > 0 {
+            break
+        }
+    }
+    type_
+}
+
+--- Return whether a `.Name` follows. A `.name` belongs to somebody else, like in `Color.red`. ---
+fun Parser.is_projection_ahead(p &Parser) Bool {
+    p.at(tok.TokenKind.dot) and p.at(tok.TokenKind.type_ident, 1)
+}
+
+fun Parser.parse_fun_type(p &mut Parser) !&syn.TypeExpr {
+    let first = p.peek().span
+    let sync_mode = p.parse_sync_mode()
+    try p.expect(tok.TokenKind.kw_fun)
+    try p.expect(tok.TokenKind.lparen)
+    let @local = Arena()
+    let params = List<syn.FunTypeParam>.new(4, @local)
+    for not p.accept(tok.TokenKind.rparen) {
+        if params.len > 0 {
+            try p.expect_comma_or(tok.TokenKind.rparen)
+        }
+        let marks = try p.parse_marks()
+        let type_ = try p.parse_type()
+        params.push(syn.FunTypeParam(type_, marks))
+    }
+    let result_marks = try p.parse_marks()
+    let result = try p.parse_type()
+    p.new_type(first, syn.FunType(params.to_slice(p.@a), result, result_marks, sync_mode))
+}
+
+--- Read `<Int, 4>`, or nothing if there is no `<`. ---
+fun Parser.parse_type_args(p &mut Parser) ![]&syn.TypeExpr {
+    if not p.accept(tok.TokenKind.lt) {
+        let none []&syn.TypeExpr = []
+        return none
+    }
+    let open = p.last.span
+    if p.accept(tok.TokenKind.gt) {
+        return p.report.reject(p.span_from(open), "empty type argument list")
+    }
+    let @local = Arena()
+    let list = List<&syn.TypeExpr>.new(4, @local)
+    for {
+        let arg = try p.parse_type_arg()
+        list.push(arg)
+        if p.accept(tok.TokenKind.gt) {
+            break
+        }
+        try p.expect_comma_or(tok.TokenKind.gt)
+    }
+    list.to_slice(p.@a)
+}
+
+--- Read a type, a number, or the name of a value parameter.
+
+    The length of an array is one of these as well. ---
+fun Parser.parse_type_arg(p &mut Parser) !&syn.TypeExpr {
+    let t = p.peek()
+    if t.kind == tok.TokenKind.number {
+        _ = p.next()
+        return p.new_type(t.span, p.@a.new(syn.IntLit(false, literal.decode_int(t.text))))
+    }
+    if t.kind == tok.TokenKind.ident and not p.at(tok.TokenKind.dot, 1) {
+        let name = p.next_name()
+        return p.new_type(t.span, syn.NamedType(name, []))
+    }
+    p.parse_type()
+}
+
+-- ---------------------------------------------------------------------------
+-- Statements
+
+fun Parser.parse_block(p &mut Parser) !&syn.Expr {
+    let first = p.peek().span
+    try p.expect(tok.TokenKind.lcurly)
+    -- Line breaks count again, also in a block that is an argument of a call.
+    let outer_brackets = p.open_brackets
+    p.open_brackets = 0
+    let stmts = try p.parse_statements()
+    try p.expect(tok.TokenKind.rcurly)
+    p.open_brackets = outer_brackets
+    p.new_expr(first, syn.Block(stmts))
+}
+
+--- Read the statements of a block up to its `}`, or up to an `#end`. ---
+fun Parser.parse_statements(p &mut Parser) ![]&syn.Stmt {
+    let @local = Arena()
+    let stmts = List<&syn.Stmt>.new(8, @local)
+    for not p.at(tok.TokenKind.rcurly) and not p.at(tok.TokenKind.hash_end) and not p.at(tok.TokenKind.eof) {
+        if p.accept(tok.TokenKind.hash_if) {
+            let is_true = try p.parse_cond_or()
+            let inner = try p.parse_statements()
+            try p.expect(tok.TokenKind.hash_end)
+            if is_true {
+                stmts.push_all(inner)
+            }
+            continue
+        }
+        if p.accept(tok.TokenKind.kw_defer) {
+            let first = p.last.span
+            let body = try p.parse_block()
+            stmts.push(p.new_stmt(first, syn.Defer(body)))
+            continue
+        }
+        let statement = try p.parse_statement()
+        stmts.push(statement)
+    }
+    stmts.to_slice(p.@a)
+}
+
+--- Read a statement, which can be an expression.
+
+    Every other statement has no value, so it can only stand inside an expression with a
+    block around it. ---
+fun Parser.parse_statement(p &mut Parser) !&syn.Stmt {
+    let t = p.peek()
+    if p.is_decl_ahead() {
+        let decl = try p.parse_decl(Place.block)
+        return p.new_stmt(t.span, syn.LocalDecl(decl))
+    }
+    let keyword = p.peek_decl_keyword()
+    if keyword == tok.TokenKind.kw_let or keyword == tok.TokenKind.kw_mut {
+        -- A local has no modifiers, so this refuses each one.
+        _ = try p.parse_modifiers(Place.block)
+        return p.parse_let()
+    }
+    match t.kind {
+        case tok.TokenKind.kw_for: p.parse_for()
+        case tok.TokenKind.kw_if or tok.TokenKind.kw_when or tok.TokenKind.kw_match:
+            let expr = match t.kind {
+                case tok.TokenKind.kw_if: try p.parse_if()
+                case tok.TokenKind.kw_when: try p.parse_when()
+                else: try p.parse_match()
+            }
+            p.new_stmt(t.span, expr)
+        case tok.TokenKind.kw_break:
+            _ = p.next()
+            p.new_stmt(t.span, syn.Break())
+        case tok.TokenKind.kw_continue:
+            _ = p.next()
+            p.new_stmt(t.span, syn.Continue())
+        case tok.TokenKind.kw_return:
+            _ = p.next()
+            let value = try p.parse_expr()
+            p.new_stmt(t.span, syn.Return(value))
+        case tok.TokenKind.ident if t.text == "_" and p.at(tok.TokenKind.equal, 1):
+            _ = p.next()
+            _ = p.next()
+            let value = try p.parse_expr()
+            p.new_stmt(t.span, syn.Discard(value))
+        else: p.parse_assignment()
+    }
+}
+
+--- Read an expression, and the assignment to it if there is one on the same line. ---
+fun Parser.parse_assignment(p &mut Parser) !&syn.Stmt {
+    let expr = try p.parse_expr()
+    let alone = p.@a.new(syn.Stmt(expr.span, expr))
+    if p.is_line_over() {
+        return alone
+    }
+    if p.accept(tok.TokenKind.equal) {
+        let value = try p.parse_expr()
+        return p.new_stmt(expr.span, syn.Assign(expr, value, None()))
+    }
+    let operator = try p.peek_operator() else { return alone }
+    if not operator.is_assignment {
+        return alone
+    }
+    p.skip(operator.tokens)
+    let value = try p.parse_expr()
+    p.new_stmt(expr.span, syn.Assign(expr, value, operator.op))
+}
+
+--- Read the statements behind the `:` of a case, which end at the next case. ---
+fun Parser.parse_case_body(p &mut Parser) !&syn.Expr {
+    try p.expect(tok.TokenKind.colon)
+    let first = p.peek().span
+    let @local = Arena()
+    let stmts = List<&syn.Stmt>.new(4, @local)
+    for {
+        let is_at_end = p.at(tok.TokenKind.rcurly) or p.at(tok.TokenKind.kw_case) or
+            p.at(tok.TokenKind.kw_else) or p.at(tok.TokenKind.eof)
+        if is_at_end {
+            break
+        }
+        if p.at(tok.TokenKind.kw_defer) or p.at(tok.TokenKind.hash_if) {
+            let t = p.peek()
+            return p.report.reject(t.span, f"{t.kind.text} cannot stand in the body of a case")
+        }
+        let statement = try p.parse_statement()
+        stmts.push(statement)
+    }
+    if stmts.len == 0 {
+        return p.new_expr(p.last.span, syn.Block([]))
+    }
+    p.new_expr(first, syn.Block(stmts.to_slice(p.@a)))
+}
+
+fun Parser.parse_let(p &mut Parser) !&syn.Stmt {
+    let first = p.peek().span
+    let is_mut = p.next().kind == tok.TokenKind.kw_mut
+    if p.at(tok.TokenKind.allocator_ident) {
+        if is_mut {
+            return p.report.reject(p.peek().span, "allocator variables cannot be mutable")
+        }
+        let name = p.next_name()
+        try p.expect(tok.TokenKind.equal)
+        let value = try p.parse_expr()
+        return p.new_stmt(first, p.@a.new(syn.AllocatorLet(name, value)))
+    }
+    let name = try p.parse_name()
+    let type_ ?&syn.TypeExpr = if p.at(tok.TokenKind.equal) { None() } else { try p.parse_type() }
+    try p.expect(tok.TokenKind.equal)
+    let value = try p.parse_expr()
+    p.new_stmt(first, p.@a.new(syn.Let(name, type_, value, is_mut)))
+}
+
+-- ---------------------------------------------------------------------------
+-- Expressions
+
+--- Read an expression of operators that bind at least as tight as `min`. ---
+fun Parser.parse_expr(p &mut Parser, min Int = 0) !&syn.Expr {
+    let first = p.peek().span
+    mut lhs = try p.parse_unary()
+    for not p.is_line_over() {
+        if min == 0 and p.at(tok.TokenKind.dot_dot) {
+            let range = try p.parse_range_end(lhs)
+            return p.new_expr(first, range)
+        }
+        let operator = try p.peek_operator() else { break }
+        if operator.is_assignment or operator.op.precedence < min {
+            break
+        }
+        p.skip(operator.tokens)
+        let rhs = try p.parse_expr(operator.op.precedence + 1)
+        lhs = p.new_expr(first, syn.Binary(operator.op, lhs, rhs))
+    }
+    lhs
+}
+
+struct Operator {
+    op syn.BinaryOp
+    --- True for an operator like `+=`. ---
+    is_assignment Bool
+    --- The number of tokens that spell it. ---
+    tokens Int
+}
+
+--- Return the operator between two operands that is ahead, if there is one.
+
+    A `>` is a token of its own, so the tokens of `>=`, `>>` and `>>=` are put
+    together here. Nothing can stand between them. ---
+fun Parser.peek_operator(p &Parser) ?Operator {
+    match p.peek().kind {
+        case tok.TokenKind.plus: Operator(syn.BinaryOp.add, false, 1)
+        case tok.TokenKind.minus: Operator(syn.BinaryOp.sub, false, 1)
+        case tok.TokenKind.star: Operator(syn.BinaryOp.mul, false, 1)
+        case tok.TokenKind.slash: Operator(syn.BinaryOp.div, false, 1)
+        case tok.TokenKind.percent: Operator(syn.BinaryOp.mod, false, 1)
+        case tok.TokenKind.plus_percent: Operator(syn.BinaryOp.wrap_add, false, 1)
+        case tok.TokenKind.minus_percent: Operator(syn.BinaryOp.wrap_sub, false, 1)
+        case tok.TokenKind.star_percent: Operator(syn.BinaryOp.wrap_mul, false, 1)
+        case tok.TokenKind.equal_equal: Operator(syn.BinaryOp.equal, false, 1)
+        case tok.TokenKind.neq: Operator(syn.BinaryOp.not_equal, false, 1)
+        case tok.TokenKind.lt: Operator(syn.BinaryOp.less, false, 1)
+        case tok.TokenKind.lte: Operator(syn.BinaryOp.less_equal, false, 1)
+        case tok.TokenKind.kw_and: Operator(syn.BinaryOp.and_, false, 1)
+        case tok.TokenKind.kw_or: Operator(syn.BinaryOp.or_, false, 1)
+        case tok.TokenKind.amp: Operator(syn.BinaryOp.bit_and, false, 1)
+        case tok.TokenKind.pipe: Operator(syn.BinaryOp.bit_or, false, 1)
+        case tok.TokenKind.caret: Operator(syn.BinaryOp.bit_xor, false, 1)
+        case tok.TokenKind.lt_lt: Operator(syn.BinaryOp.shl, false, 1)
+        case tok.TokenKind.gt:
+            when {
+                case not p.is_joined(tok.TokenKind.gt, 1) and not p.is_joined(tok.TokenKind.equal, 1): Operator(syn.BinaryOp.greater, false, 1)
+                case p.is_joined(tok.TokenKind.equal, 1): Operator(syn.BinaryOp.greater_equal, false, 2)
+                case p.is_joined(tok.TokenKind.equal, 2): Operator(syn.BinaryOp.shr, true, 3)
+                else: Operator(syn.BinaryOp.shr, false, 2)
+            }
+        case tok.TokenKind.plus_eq: Operator(syn.BinaryOp.add, true, 1)
+        case tok.TokenKind.minus_eq: Operator(syn.BinaryOp.sub, true, 1)
+        case tok.TokenKind.star_eq: Operator(syn.BinaryOp.mul, true, 1)
+        case tok.TokenKind.slash_eq: Operator(syn.BinaryOp.div, true, 1)
+        case tok.TokenKind.percent_eq: Operator(syn.BinaryOp.mod, true, 1)
+        case tok.TokenKind.plus_percent_eq: Operator(syn.BinaryOp.wrap_add, true, 1)
+        case tok.TokenKind.minus_percent_eq: Operator(syn.BinaryOp.wrap_sub, true, 1)
+        case tok.TokenKind.star_percent_eq: Operator(syn.BinaryOp.wrap_mul, true, 1)
+        case tok.TokenKind.amp_eq: Operator(syn.BinaryOp.bit_and, true, 1)
+        case tok.TokenKind.pipe_eq: Operator(syn.BinaryOp.bit_or, true, 1)
+        case tok.TokenKind.caret_eq: Operator(syn.BinaryOp.bit_xor, true, 1)
+        case tok.TokenKind.lt_lt_eq: Operator(syn.BinaryOp.shl, true, 1)
+        else: None()
+    }
+}
+
+--- Return whether the token `n` tokens ahead is of this kind and touches the one before it. ---
+fun Parser.is_joined(p &Parser, kind tok.TokenKind, n Int) Bool {
+    let t = p.peek(n)
+    t.kind == kind and t.touches(p.peek(n - 1))
+}
+
+fun Parser.skip(p &mut Parser, n Int) void {
+    for _ in 0..n {
+        _ = p.next()
+    }
+}
+
+--- Read an operand with the operators in front of it.
+
+    A `-` is the sign of a number if the number is the whole operand. So `-5` is a number, but `-5.abs()`
+    negates the result of `5.abs()`. ---
+fun Parser.parse_unary(p &mut Parser) !&syn.Expr {
+    let first = p.peek()
+    let op = match first.kind {
+        case tok.TokenKind.kw_not: syn.UnaryOp.not_
+        case tok.TokenKind.tilde: syn.UnaryOp.bit_not
+        case tok.TokenKind.minus: syn.UnaryOp.neg
+        case tok.TokenKind.amp:
+            _ = p.next()
+            let is_mut = p.accept(tok.TokenKind.kw_mut)
+            let place = try p.parse_unary()
+            return p.new_expr(first.span, syn.Ref(place, is_mut))
+        else: return p.parse_postfix()
+    }
+    _ = p.next()
+    -- In `-(5)` the operand is a number too, but the `-` is not its sign.
+    let is_number_behind = p.at(tok.TokenKind.number) or p.at(tok.TokenKind.float)
+    let operand = try p.parse_unary()
+    if op == syn.UnaryOp.neg and is_number_behind {
+        match operand.kind {
+            case &syn.IntLit i: return p.new_expr(first.span, p.@a.new(syn.IntLit(true, i.magnitude)))
+            case syn.FloatLit f: return p.new_expr(first.span, syn.FloatLit(f"-{f.text}".build(p.@a)))
+            else: {}
+        }
+    }
+    p.new_expr(first.span, syn.Unary(op, operand))
+}
+
+--- Read the `..hi` or `..=hi` of a range. ---
+fun Parser.parse_range_end(p &mut Parser, lo ?&syn.Expr) !syn.RangeLit {
+    let dots = try p.expect_token(tok.TokenKind.dot_dot)
+    let is_inclusive = p.accept(tok.TokenKind.equal)
+    let is_open = p.at(tok.TokenKind.rbracket) or p.at(tok.TokenKind.lcurly)
+    let hi ?&syn.Expr = if is_open { None() } else { try p.parse_expr() }
+    if is_inclusive and hi.is_none() {
+        return p.report.reject(dots.span, "inclusive range (..=) requires an upper bound")
+    }
+    syn.RangeLit(lo, hi, is_inclusive)
+}
+
+--- Read an operand with the calls, members and indices behind it.
+
+    They have to start on the same line. Only a `.` may start the next one. ---
+fun Parser.parse_postfix(p &mut Parser) !&syn.Expr {
+    let first = p.peek().span
+    mut expr = try p.parse_primary()
+    for p.at(tok.TokenKind.dot) or not p.is_line_over() {
+        match p.peek().kind {
+            case tok.TokenKind.lparen:
+                _ = p.next()
+                let args = try p.parse_args(tok.TokenKind.rparen)
+                if is_type_name(expr) {
+                    expr = p.new_expr(first, syn.Construct(expr, args))
+                } else {
+                    expr = p.new_expr(first, syn.Call(expr, args, false))
+                }
+            case tok.TokenKind.lbracket: expr = try p.parse_index(first, expr)
+            case tok.TokenKind.dot: expr = try p.parse_member(first, expr)
+            else: break
+        }
+    }
+    expr
+}
+
+--- Return whether a `(` behind the expression constructs a type and calls no function.
+
+    A type is `Point` or `geometry.Point`. ---
+fun is_type_name(expr &syn.Expr) Bool {
+    let ident = try expr.kind is syn.Ident else {
+        let f = try expr.kind is &syn.FieldAccess else { return false }
+        _ = try f.subject.kind is syn.Ident else { return false }
+        return f.name.text.as_bytes()[0].is_upper()
+    }
+    ident.name.as_bytes()[0].is_upper()
+}
+
+--- Read `[i]` or `[lo..hi]`. ---
+fun Parser.parse_index(p &mut Parser, first src.Span, subject &syn.Expr) !&syn.Expr {
+    try p.expect(tok.TokenKind.lbracket)
+    p.open_brackets += 1
+    if p.at(tok.TokenKind.dot_dot) {
+        let range = try p.parse_range_end(None())
+        try p.expect(tok.TokenKind.rbracket)
+        p.open_brackets -= 1
+        return p.new_expr(first, syn.SubSlice(subject, p.@a.new(range)))
+    }
+    let index = try p.parse_expr()
+    try p.expect(tok.TokenKind.rbracket)
+    p.open_brackets -= 1
+    let range = try index.kind is syn.RangeLit else { return p.new_expr(first, syn.Index(subject, index)) }
+    p.new_expr(first, syn.SubSlice(subject, p.@a.new(range)))
+}
+
+--- Read what follows a `.`: a member, a `*`, or type arguments for the name in front of it. ---
+fun Parser.parse_member(p &mut Parser, first src.Span, subject &syn.Expr) !&syn.Expr {
+    try p.expect(tok.TokenKind.dot)
+    match p.peek().kind {
+        case tok.TokenKind.star:
+            _ = p.next()
+            p.new_expr(first, syn.Deref(subject))
+        case tok.TokenKind.lt:
+            let open = p.peek().span
+            let args = try p.parse_type_args()
+            let misplaced = "type arguments must directly follow a name"
+            let ident = try subject.kind is syn.Ident else {
+                let f = try subject.kind is &syn.FieldAccess else { return p.report.reject(open, misplaced) }
+                if f.type_args.len > 0 {
+                    return p.report.reject(open, misplaced)
+                }
+                return p.new_expr(first, p.@a.new(syn.FieldAccess(f.subject, f.name, args)))
+            }
+            if ident.type_args.len > 0 {
+                return p.report.reject(open, misplaced)
+            }
+            p.new_expr(first, syn.Ident(ident.name, args))
+        case tok.TokenKind.ident or tok.TokenKind.allocator_ident:
+            let name = p.next_name()
+            p.new_expr(first, p.@a.new(syn.FieldAccess(subject, name, [])))
+        case tok.TokenKind.type_ident:
+            let name = p.next_name()
+            let args = try p.parse_type_args()
+            p.new_expr(first, p.@a.new(syn.FieldAccess(subject, name, args)))
+        else: p.fail_expected("the name of a member")
+    }
+}
+
+--- Read arguments like `1, name = 2` up to and including the token that closes them. ---
+fun Parser.parse_args(p &mut Parser, close tok.TokenKind) ![]syn.Arg {
+    let @local = Arena()
+    let args = List<syn.Arg>.new(4, @local)
+    p.open_brackets += 1
+    mut has_names = false
+    for not p.accept(close) {
+        let has_name = p.at(tok.TokenKind.ident) and p.at(tok.TokenKind.equal, 1)
+        if has_names and not has_name {
+            return p.report.reject(p.peek().span, "positional argument after named argument")
+        }
+        has_names = has_name
+        let name ?syn.Name = if has_name {
+            let param_name = p.next_name()
+            try p.expect(tok.TokenKind.equal)
+            param_name
+        } else {
+            None()
+        }
+        let value = try p.parse_expr()
+        args.push(syn.Arg(name, value))
+        try p.expect_comma_or(close)
+    }
+    p.open_brackets -= 1
+    args.to_slice(p.@a)
+}
+
+fun Parser.parse_primary(p &mut Parser) !&syn.Expr {
+    let t = p.peek()
+    if p.is_decl_ahead() {
+        return p.report.reject(t.span, "a declaration cannot be a value")
+    }
+    if p.peek_decl_keyword() == tok.TokenKind.kw_fun {
+        return p.parse_fun_literal()
+    }
+    match t.kind {
+        case tok.TokenKind.ident if t.text == "_": p.report.reject(t.span, "`_` cannot be a value")
+        case tok.TokenKind.ident or tok.TokenKind.allocator_ident:
+            _ = p.next()
+            p.new_expr(t.span, syn.Ident(t.text, []))
+        case tok.TokenKind.type_ident:
+            _ = p.next()
+            let args = try p.parse_type_args()
+            p.new_expr(t.span, syn.Ident(t.text, args))
+        case tok.TokenKind.number:
+            _ = p.next()
+            p.new_expr(t.span, p.@a.new(syn.IntLit(false, literal.decode_int(t.text))))
+        case tok.TokenKind.float:
+            _ = p.next()
+            p.new_expr(t.span, syn.FloatLit(t.text))
+        case tok.TokenKind.kw_true or tok.TokenKind.kw_false:
+            _ = p.next()
+            p.new_expr(t.span, syn.BoolLit(t.kind == tok.TokenKind.kw_true))
+        case tok.TokenKind.string:
+            _ = p.next()
+            let value = try p.decode_string(t)
+            p.new_expr(t.span, value)
+        case tok.TokenKind.rune:
+            _ = p.next()
+            let value = try literal.decode_rune(t.text, t.span, p.report)
+            p.new_expr(t.span, syn.RuneLit(value))
+        case tok.TokenKind.fstring_start: p.parse_fstring()
+        case tok.TokenKind.lparen:
+            _ = p.next()
+            p.open_brackets += 1
+            let expr = try p.parse_expr()
+            try p.expect(tok.TokenKind.rparen)
+            p.open_brackets -= 1
+            expr
+        case tok.TokenKind.lbracket: p.parse_array()
+        case tok.TokenKind.lcurly: p.parse_block()
+        case tok.TokenKind.kw_if or tok.TokenKind.kw_when:
+            let expr = if t.kind == tok.TokenKind.kw_if { try p.parse_if() } else { try p.parse_when() }
+            let is_value = match expr.kind {
+                case syn.If i: i.else_.is_some()
+                case syn.When w: w.else_.is_some()
+                -- A `when` with a subject can cover every value without an `else`.
+                else: true
+            }
+            if not is_value {
+                return p.report.reject(t.span, f"{t.kind.text} without `else` cannot be a value")
+            }
+            expr
+        case tok.TokenKind.kw_match: p.parse_match()
+        case tok.TokenKind.kw_try: p.parse_try(true)
+        case tok.TokenKind.kw_unsafe: p.parse_unsafe()
+        case tok.TokenKind.kw_let or tok.TokenKind.kw_mut or tok.TokenKind.kw_for or tok.TokenKind.kw_break or
+            tok.TokenKind.kw_continue or tok.TokenKind.kw_return or tok.TokenKind.kw_defer:
+            p.report.reject(t.span, f"{t.kind.text} cannot be a value")
+        else: p.fail_expected("an expression")
+    }
+}
+
+--- Read `[]`, `[1, 2]`, `[4 of 0]` or `[4 uninit Int]`.
+
+    `of` and `uninit` are plain names anywhere else. ---
+fun Parser.parse_array(p &mut Parser) !&syn.Expr {
+    let first = p.next().span
+    if p.accept(tok.TokenKind.rbracket) {
+        return p.new_expr(first, syn.EmptySlice())
+    }
+    p.open_brackets += 1
+    let elem = try p.parse_expr()
+    let ahead = p.peek()
+    let word = if ahead.kind == tok.TokenKind.ident { ahead.text } else { "" }
+    let kind = when word {
+        case "of":
+            _ = p.next()
+            let len = try p.to_array_len(elem)
+            let value = try p.parse_expr()
+            syn.ExprKind(syn.ArrayFill(len, value))
+        case "uninit":
+            _ = p.next()
+            let len = try p.to_array_len(elem)
+            let type_ = try p.parse_type()
+            syn.ExprKind(syn.ArrayUninit(len, type_, false))
+        else:
+            let @local = Arena()
+            let elems = List<&syn.Expr>.new(8, @local)
+            elems.push(elem)
+            for not p.at(tok.TokenKind.rbracket) {
+                try p.expect_comma_or(tok.TokenKind.rbracket)
+                if not p.at(tok.TokenKind.rbracket) {
+                    let next = try p.parse_expr()
+                    elems.push(next)
+                }
+            }
+            syn.ExprKind(syn.ArrayLit(elems.to_slice(p.@a)))
+    }
+    try p.expect(tok.TokenKind.rbracket)
+    p.open_brackets -= 1
+    p.new_expr(first, kind)
+}
+
+--- Turn the expression in front of `of` or `uninit` into the length of an array type. ---
+fun Parser.to_array_len(p &mut Parser, expr &syn.Expr) !&syn.TypeExpr {
+    let wrong = "array length must be an integer literal or a value parameter"
+    let number = try expr.kind is &syn.IntLit else {
+        let ident = try expr.kind is syn.Ident else { return p.report.reject(expr.span, wrong) }
+        if ident.type_args.len > 0 {
+            return p.report.reject(expr.span, wrong)
+        }
+        return p.@a.new(syn.TypeExpr(expr.id, expr.span, syn.NamedType(syn.Name(ident.name, expr.span), [])))
+    }
+    p.@a.new(syn.TypeExpr(expr.id, expr.span, number))
+}
+
+--- Read `unsafe` and the call or the array it stands for. ---
+fun Parser.parse_unsafe(p &mut Parser) !&syn.Expr {
+    let first = p.next().span
+    let expr = try p.parse_expr()
+    let call = try expr.kind is syn.Call else {
+        let array = try expr.kind is syn.ArrayUninit else {
+            _ = try expr.kind is syn.ArrayFill else {
+                return p.report.reject(first, "`unsafe` cannot stand in front of an expression that is not a function call")
+            }
+            return p.report.reject(expr.span, "unsafe applies only to an uninitialized array [N uninit T]")
+        }
+        return p.@a.new(syn.Expr(expr.id, expr.span, syn.ArrayUninit(array.len, array.elem, true)))
+    }
+    p.@a.new(syn.Expr(expr.id, expr.span, syn.Call(call.callee, call.args, true)))
+}
+
+fun Parser.parse_fun_literal(p &mut Parser) !&syn.Expr {
+    let first = p.peek().span
+    let modifiers = try p.parse_modifiers(Place.literal)
+    try p.expect(tok.TokenKind.kw_fun)
+    let captures = try p.parse_captures()
+    let params = try p.parse_params(true)
+    if params.variadic.is_some() {
+        return p.report.reject(first, "a function that is not extern cannot take `...`")
+    }
+    let is_inferred = p.at(tok.TokenKind.lcurly)
+    let result_marks = try p.parse_marks()
+    let result = if is_inferred { p.new_type(p.last.span, syn.InferredType()) } else { try p.parse_type() }
+    let body = try p.parse_block()
+    p.new_expr(first, p.@a.new(syn.FunLit(captures, params.list, result, result_marks, modifiers.sync_mode, body)))
+}
+
+--- Read captures like `[a, &b, &mut c]`, or nothing if there is no `[`. ---
+fun Parser.parse_captures(p &mut Parser) ![]syn.Capture {
+    if not p.accept(tok.TokenKind.lbracket) {
+        let none []syn.Capture = []
+        return none
+    }
+    let @local = Arena()
+    let captures = List<syn.Capture>.new(4, @local)
+    for not p.accept(tok.TokenKind.rbracket) {
+        if captures.len > 0 {
+            try p.expect_comma_or(tok.TokenKind.rbracket)
+        }
+        let first = p.peek().span
+        let mode = p.parse_capture_mode()
+        let name = if p.at(tok.TokenKind.allocator_ident) { p.next_name() } else { try p.parse_name() }
+        captures.push(syn.Capture(first.to(name.span), name, mode))
+    }
+    captures.to_slice(p.@a)
+}
+
+--- Read the `&` or `&mut` in front of a name, if there is one. ---
+fun Parser.parse_capture_mode(p &mut Parser) syn.CaptureMode {
+    when {
+        case not p.accept(tok.TokenKind.amp): syn.CaptureMode.by_value
+        case p.accept(tok.TokenKind.kw_mut): syn.CaptureMode.by_mut_ref
+        else: syn.CaptureMode.by_ref
+    }
+}
+
+fun Parser.parse_if(p &mut Parser) !&syn.Expr {
+    let first = p.next().span
+    let cond = try p.parse_expr()
+    let then = try p.parse_block()
+    let else_ ?&syn.Expr = if p.is_else_ahead() {
+        _ = p.next()
+        try p.parse_block()
+    } else {
+        None()
+    }
+    p.new_expr(first, syn.If(cond, then, else_))
+}
+
+--- Read a `when` with or without a subject. ---
+fun Parser.parse_when(p &mut Parser) !&syn.Expr {
+    let first = p.next().span
+    if not p.at(tok.TokenKind.lcurly) {
+        return p.parse_value_when(first)
+    }
+    _ = p.next()
+    -- Line breaks count again, like in a block.
+    let outer_brackets = p.open_brackets
+    p.open_brackets = 0
+    let @local = Arena()
+    let cases = List<syn.WhenCase>.new(8, @local)
+    for p.accept(tok.TokenKind.kw_case) {
+        let cond = try p.parse_expr()
+        let body = try p.parse_case_body()
+        cases.push(syn.WhenCase(cond, body))
+    }
+    let else_ = try p.parse_when_end(first, cases.len)
+    p.open_brackets = outer_brackets
+    p.new_expr(first, syn.When(cases.to_slice(p.@a), else_))
+}
+
+fun Parser.parse_value_when(p &mut Parser, first src.Span) !&syn.Expr {
+    let subject = try p.parse_expr()
+    try p.expect(tok.TokenKind.lcurly)
+    -- Line breaks count again, like in a block.
+    let outer_brackets = p.open_brackets
+    p.open_brackets = 0
+    let @local = Arena()
+    let cases = List<syn.ValueCase>.new(8, @local)
+    for p.accept(tok.TokenKind.kw_case) {
+        let patterns = List<syn.ValuePattern>.new(2, @local)
+        for {
+            let pattern = try p.parse_value_pattern()
+            patterns.push(pattern)
+            if not p.accept(tok.TokenKind.kw_or) {
+                break
+            }
+        }
+        let guard = try p.parse_guard()
+        let body = try p.parse_case_body()
+        cases.push(syn.ValueCase(patterns.to_slice(p.@a), guard, body))
+    }
+    let else_ = try p.parse_when_end(first, cases.len)
+    p.open_brackets = outer_brackets
+    p.new_expr(first, syn.ValueWhen(subject, cases.to_slice(p.@a), else_))
+}
+
+--- Read the `else` of a `when`, if there is one, and the closing brace. ---
+fun Parser.parse_when_end(p &mut Parser, first src.Span, cases_len Int) !?&syn.Expr {
+    let else_ ?&syn.Expr = if p.accept(tok.TokenKind.kw_else) { try p.parse_case_body() } else { None() }
+    if not p.accept(tok.TokenKind.rcurly) {
+        return p.fail_expected(if else_.is_none() { "`case`, `else` or `}`" } else { "`}`" })
+    }
+    if cases_len == 0 {
+        return p.report.reject(first, "when requires at least one case")
+    }
+    else_
+}
+
+--- Read a value or a range. An `or` behind it starts the next pattern. ---
+fun Parser.parse_value_pattern(p &mut Parser) !syn.ValuePattern {
+    let above_or = syn.BinaryOp.or_.precedence + 1
+    let lo = try p.parse_expr(above_or)
+    if not p.accept(tok.TokenKind.dot_dot) {
+        return syn.ValuePattern(lo, None(), false)
+    }
+    let is_inclusive = p.accept(tok.TokenKind.equal)
+    let hi = try p.parse_expr(above_or)
+    syn.ValuePattern(lo, hi, is_inclusive)
+}
+
+--- Read the `if cond` behind a pattern, if there is one. ---
+fun Parser.parse_guard(p &mut Parser) !?&syn.Expr {
+    if not p.accept(tok.TokenKind.kw_if) {
+        return Option<&syn.Expr>(None())
+    }
+    let cond = try p.parse_expr()
+    Option(cond)
+}
+
+fun Parser.parse_match(p &mut Parser) !&syn.Expr {
+    let first = p.next().span
+    let subject = try p.parse_expr()
+    try p.expect(tok.TokenKind.lcurly)
+    -- Line breaks count again, like in a block.
+    let outer_brackets = p.open_brackets
+    p.open_brackets = 0
+    let @local = Arena()
+    let cases = List<syn.MatchCase>.new(8, @local)
+    for p.accept(tok.TokenKind.kw_case) {
+        let patterns = List<syn.MatchPattern>.new(2, @local)
+        for {
+            let pattern = try p.parse_match_pattern()
+            patterns.push(pattern)
+            if not p.accept(tok.TokenKind.kw_or) {
+                break
+            }
+        }
+        let binding = try p.parse_binding()
+        let guard = try p.parse_guard()
+        match guard {
+            case &syn.Expr g if patterns.len > 1: return p.report.reject(g.span, "a guard cannot be combined with an or-pattern")
+            else: {}
+        }
+        let body = try p.parse_case_body()
+        cases.push(syn.MatchCase(patterns.to_slice(p.@a), binding, guard, body))
+    }
+    let else_ ?&syn.MatchElse = if p.accept(tok.TokenKind.kw_else) {
+        let binding = try p.parse_binding()
+        let guard = try p.parse_guard()
+        match guard {
+            case &syn.Expr g: return p.report.reject(g.span, "else arm cannot have a guard condition")
+            case None: {}
+        }
+        let body = try p.parse_case_body()
+        p.@a.new(syn.MatchElse(binding, body))
+    } else {
+        None()
+    }
+    if not p.accept(tok.TokenKind.rcurly) {
+        return p.fail_expected(if else_.is_none() { "`case`, `else` or `}`" } else { "`}`" })
+    }
+    if cases.len == 0 and else_.is_none() {
+        return p.report.reject(first, "match requires at least one arm")
+    }
+    p.open_brackets = outer_brackets
+    p.new_expr(first, syn.Match(subject, cases.to_slice(p.@a), else_))
+}
+
+fun Parser.parse_match_pattern(p &mut Parser) !syn.MatchPattern {
+    let type_ = try p.parse_type()
+    let variant ?syn.Name = if p.accept(tok.TokenKind.dot) { try p.parse_name() } else { None() }
+    syn.MatchPattern(type_, variant)
+}
+
+--- Read a name like `x`, `&x` or `&mut x`, or nothing if there is none. ---
+fun Parser.parse_binding(p &mut Parser) !?syn.Binding {
+    if not p.at(tok.TokenKind.amp) and not p.at(tok.TokenKind.ident) {
+        return Option<syn.Binding>(None())
+    }
+    let mode = p.parse_capture_mode()
+    let name = try p.parse_name()
+    Option(syn.Binding(p.ids.take(), name, mode))
+}
+
+--- Read a `try` with its `is` and `else`.
+
+    Of several `try` in a row only the first one has them, so `has_tail` is
+    false for the others. ---
+fun Parser.parse_try(p &mut Parser, has_tail Bool) !&syn.Expr {
+    let first = p.next().span
+    let value = if p.at(tok.TokenKind.kw_try) { try p.parse_try(false) } else { try p.parse_expr() }
+    if not has_tail {
+        return p.new_expr(first, syn.Try(value, None(), None()))
+    }
+    let pattern ?&syn.TypeExpr = if p.accept(tok.TokenKind.kw_is) { try p.parse_type() } else { None() }
+    if pattern.is_some() and p.at(tok.TokenKind.dot) and p.at(tok.TokenKind.ident, 1) {
+        return p.report.reject(p.last.span, "`try ... is` expects a whole enum subset, not a qualified variant")
+    }
+    let else_ ?&syn.TryElse = if p.is_else_ahead() {
+        _ = p.next()
+        let binding ?syn.Binding = if p.at(tok.TokenKind.lcurly) {
+            None()
+        } else {
+            let name = try p.parse_name()
+            syn.Binding(p.ids.take(), name, syn.CaptureMode.by_value)
+        }
+        let body = try p.parse_block()
+        p.@a.new(syn.TryElse(binding, body))
+    } else {
+        None()
+    }
+    p.new_expr(first, syn.Try(value, pattern, else_))
+}
+
+--- Read `for {}`, `for cond {}` or `for x, i in xs {}`. ---
+fun Parser.parse_for(p &mut Parser) !&syn.Stmt {
+    let first = p.next().span
+    let has_elem = p.at(tok.TokenKind.amp) or (p.at(tok.TokenKind.ident) and (p.at(tok.TokenKind.kw_in, 1) or p.at(tok.TokenKind.comma, 1)))
+    if not has_elem {
+        let cond ?&syn.Expr = if p.at(tok.TokenKind.lcurly) { None() } else { try p.parse_expr() }
+        let body = try p.parse_block()
+        return p.new_stmt(first, syn.For(cond, body))
+    }
+    let mode = p.parse_capture_mode()
+    let name = try p.parse_name()
+    let elem = syn.Binding(p.ids.take(), name, mode)
+    let index ?syn.Binding = if p.accept(tok.TokenKind.comma) {
+        let index_name = try p.parse_name()
+        syn.Binding(p.ids.take(), index_name, syn.CaptureMode.by_value)
+    } else {
+        None()
+    }
+    try p.expect(tok.TokenKind.kw_in)
+    let iterable = try p.parse_expr()
+    let body = try p.parse_block()
+    p.new_stmt(first, p.@a.new(syn.ForIn(elem, index, iterable, body)))
+}
+
+-- ---------------------------------------------------------------------------
+-- Strings
+
+fun Parser.decode_string(p &mut Parser, t tok.Token) !syn.StrLit {
+    let text = [t.text.as_bytes()]
+    let string = try literal.decode_string(text[..], t.span, p.report, p.@a)
+    syn.StrLit(string.pieces[0], string.is_bytes)
+}
+
+--- Read a format string.
+
+    The text between its interpolations is decoded as a whole, because the
+    indentation of a multi-line one is a matter of all its lines. ---
+fun Parser.parse_fstring(p &mut Parser) !&syn.Expr {
+    let @local = Arena()
+    let start = p.next()
+    let pieces = List<[]U8>.new(8, @local)
+    let interpolations = List<syn.Interpolation>.new(8, @local)
+    for {
+        let text = if p.accept(tok.TokenKind.fstring_text) { p.last.text } else { "" }
+        pieces.push(text.as_bytes())
+        if p.accept(tok.TokenKind.fstring_end) {
+            break
+        }
+        let interpolation = try p.parse_interpolation()
+        interpolations.push(interpolation)
+    }
+    let string = try literal.decode_string(pieces.to_slice(@local), start.span, p.report, p.@a)
+    let parts = List<syn.FStrPart>.new(16, @local)
+    for piece, i in string.pieces {
+        if i > 0 {
+            parts.push(interpolations.get(i - 1))
+        }
+        if piece.len > 0 {
+            parts.push(syn.FStrText(piece))
+        }
+    }
+    p.new_expr(start.span, syn.FStrLit(parts.to_slice(p.@a), string.is_bytes))
+}
+
+--- Read `{value}` or `{value:width=3}`. ---
+fun Parser.parse_interpolation(p &mut Parser) !syn.Interpolation {
+    try p.expect(tok.TokenKind.fexpr_start)
+    if p.at(tok.TokenKind.fexpr_end) {
+        return p.report.reject(p.last.span, "empty interpolation in format string")
+    }
+    p.open_brackets += 1
+    let value = try p.parse_expr()
+    let args []syn.Arg = if p.accept(tok.TokenKind.colon) {
+        if p.at(tok.TokenKind.fexpr_end) {
+            return p.report.reject(p.last.span, "empty format specifier")
+        }
+        try p.parse_args(tok.TokenKind.fexpr_end)
+    } else {
+        try p.expect(tok.TokenKind.fexpr_end)
+        []
+    }
+    p.open_brackets -= 1
+    syn.Interpolation(value, args)
+}

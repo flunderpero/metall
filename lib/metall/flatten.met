@@ -1,0 +1,1143 @@
+--- Turn core into MIR: a nested expression becomes a row of statements.
+
+    The order of evaluation is the order of the statements, and every block says
+    which locals die with it.
+
+    The checks at run time become statements here too. An operation whose check fails ends in a
+    call of `panic`. ---
+use std.list.List
+use cor = metall.core
+use metall.mir
+use src = metall.source
+use tgt = metall.target
+use typ = metall.types
+
+--- The function that is built. ---
+struct Flattener {
+    types typ.Types
+    statics []&cor.Static
+    opt tgt.OptLevel
+    checks_alignment Bool
+    --- The runtime function that a failed check calls. ---
+    panic_ &cor.Fun
+    name typ.DeclName
+    --- The locals of the function in core, and behind them the temporaries so far. ---
+    locals &mut List<mir.Local>
+    --- The loops around the current expression. ---
+    loops &mut List<OpenLoop>
+    next_block Int
+    next_stmt Int
+    @a Arena
+}
+
+struct OpenLoop {
+    id cor.LoopId
+    body mir.BlockId
+    --- Whether a `break` leaves the loop so far. ---
+    has_break Bool
+}
+
+--- What happens at the ends of the blocks of an expression.
+
+    A block of MIR has no value. So what stands last in each block writes it to a place. ---
+struct Join {
+    --- The place that gets the value, if the expression has one. ---
+    to ?mir.Target
+    --- The body of the loop that a block leaves with a `break` at its end, if there is one. ---
+    loop_ ?mir.BlockId
+    --- Whether control gets to the end of a block so far. Without one, nothing runs behind the expression. ---
+    is_reached Bool
+}
+
+--- The block that gets the next statement, and the block that gets the next local.
+
+    They differ inside of a side of an `if` that is no `cor.Block`. Its statements need a block, but its locals
+    live as long as the scope around it. ---
+struct OpenBlock {
+    locals &mut List<typ.LocalId>
+    stmts &mut List<&mir.Stmt>
+    --- The locals that live as long as the current turn of the innermost loop, or as the function without a loop. ---
+    turn_locals &mut List<typ.LocalId>
+}
+
+--- Build the MIR of a program.
+
+    At the opt level `fast` nothing checks for an overflow or for the count of a shift. A
+    division by zero, a result that is no rune and the length of a new slice are always checked.
+
+    With `checks_alignment`, a read or a write through a raw pointer checks the address, at every
+    opt level. ---
+pub fun flatten(program &cor.Program, opt tgt.OptLevel, checks_alignment Bool, @a Arena) &mir.Program {
+    let @local = Arena()
+    let statics = List<&mir.Static>.new(64, @local)
+    for s in program.statics {
+        let value = static_value(program.types, s.value, @a)
+        statics.push(@a.new(mir.Static(s.id, s.origin, s.name, s.type_, value)))
+    }
+    let funs = List<&mir.Fun>.new(64, @local)
+    for fun_ in program.funs {
+        let flat = flatten_fun(program, fun_, opt, checks_alignment, @a)
+        funs.push(flat)
+    }
+    @a.new(mir.Program(program.types, statics.to_slice(@a), funs.to_slice(@a), program.entry, program.arena_funs))
+}
+
+--- Turn the value of a static into data. ---
+fun static_value(types typ.Types, e &cor.Expr, @a Arena) mir.StaticValue {
+    match e.kind {
+        case cor.EnumConst c: mir.Const(e.type_, types.variant(e.type_, c.variant).number)
+        case cor.IntConst c: mir.Const(e.type_, c)
+        case cor.FloatConst c: mir.Const(e.type_, c)
+        case cor.BoolConst c: mir.Const(e.type_, c)
+        case cor.StrConst c: mir.Const(e.type_, c)
+        case cor.EmptySlice c: mir.Const(e.type_, c)
+        case cor.Struct s:
+            let @local = Arena()
+            let fields = List<mir.StaticValue>.new(8, @local)
+            for field in s.fields {
+                let value = static_value(types, field, @a)
+                fields.push(value)
+            }
+            mir.StaticStruct(e.type_, fields.to_slice(@a))
+        case cor.Array a:
+            let @local = Arena()
+            let elems = List<mir.StaticValue>.new(8, @local)
+            for elem in a.elems {
+                let value = static_value(types, elem, @a)
+                elems.push(value)
+            }
+            mir.StaticArray(e.type_, elems.to_slice(@a))
+        case cor.ArrayFill f:
+            let value = static_value(types, f.value, @a)
+            mir.StaticFill(e.type_, @a.new(value))
+        case cor.Wrap w:
+            let value = static_value(types, w.value, @a)
+            mir.StaticUnion(e.type_, w.variant, @a.new(value))
+        case cor.Borrow r: mir.StaticAddress(static_place(r.subject, @a))
+        case cor.SubSlice x:
+            let start = static_bound(x.lo)
+            mir.StaticSlice(e.type_, static_place(x.subject, @a), start, static_bound(x.hi) - start)
+        case cor.FunValue f:
+            let id = try f.fun_ is typ.FunId else { panic("a generic function is a value") }
+            mir.StaticFun(id)
+        case cor.VoidConst or cor.FunName or cor.ParamValue or cor.LocalRef or cor.StaticRef or cor.FieldRef or
+            cor.Index or cor.Len or cor.Deref or cor.ArrayUninit or cor.Cast or cor.SlicePtr or cor.PtrSlice or cor.PtrOffset or
+            cor.PtrToInt or cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.Negate or cor.Binary or
+            cor.Call or cor.CallValue or cor.Block or cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or
+            cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or cor.NewArena or
+            cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena:
+            panic("the value of a static is no data")
+    }
+}
+
+--- Return the place in a static that a reference or a slice in another static points at. ---
+fun static_place(e &cor.Expr, @a Arena) mir.Place {
+    match e.kind {
+        case cor.StaticRef r: mir.Place(r.static_, e.origin, [])
+        case cor.FieldRef r:
+            let subject = static_place(r.subject, @a)
+            subject.then(mir.FieldStep(r.field, e.origin), @a)
+        case cor.Index x:
+            let index = try x.index.kind is cor.IntConst else { panic("an index in a static is a number") }
+            let subject = static_place(x.subject, @a)
+            subject.then(mir.IndexStep(mir.Const(x.index.type_, index)), @a)
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or
+            cor.EnumConst or cor.LocalRef or cor.Len or cor.Deref or cor.Borrow or cor.Struct or cor.Array or
+            cor.ArrayFill or cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.Cast or cor.SlicePtr or
+            cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.NullPtr or cor.SizeOf or cor.AlignOf or
+            cor.Asm or cor.Wrap or cor.Negate or cor.Binary or cor.Call or cor.FunValue or cor.CallValue or cor.Block or
+            cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or
+            cor.Continue or cor.Return or cor.Defer or cor.NewArena or cor.SubArena or cor.ArenaNew or
+            cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena or cor.FunName or cor.ParamValue:
+            panic("a static refers to something that is no static")
+    }
+}
+
+--- Return the bound of a slice in a static. ---
+fun static_bound(bound ?&cor.Expr) Int {
+    let e = try bound else { panic("a slice in a static has both bounds") }
+    let number = try e.kind is cor.IntConst else { panic("a bound in a static is a number") }
+    number.magnitude.to_int_wrapping()
+}
+
+fun flatten_fun(program &cor.Program, fun_ &cor.Fun, opt tgt.OptLevel, checks_alignment Bool, @a Arena) &mir.Fun {
+    let @local = Arena()
+    let locals = List<mir.Local>.new(16, @local)
+    for l in fun_.locals {
+        locals.push(mir.Local(l.id, l.origin, l.name, l.type_, l.is_mut))
+    }
+    let body mir.FunBody = match fun_.body {
+        case cor.Code c:
+            let core_block = try c.body.kind is cor.Block else { panic("the body of a function is not a block") }
+            let panic_ = program.funs[program.panic_.index]
+            let loops = List<OpenLoop>.new(8, @local)
+            let body_locals = List<typ.LocalId>.new(16, @local)
+            mut b = OpenBlock(body_locals, List<&mir.Stmt>.new(64, @local), body_locals)
+            mut f = Flattener(
+                program.types, program.statics, opt, checks_alignment, panic_, fun_.name, locals, loops, 1, 0, @a,
+            )
+            for l in fun_.locals[..fun_.param_count] {
+                b.locals.push(l.id)
+            }
+            match f.exprs(&mut b, core_block.exprs, None()) {
+                case mir.Operand result:
+                    let made = src.Made("the end of the function", "the program has no `return` there")
+                    let end = src.Origin(c.body.origin.span, made)
+                    let id = mir.StmtId(f.next_stmt)
+                    b.stmts.push(@a.new(mir.Stmt(id, end, program.types.void(), None(), mir.Return(result))))
+                case None: {}
+            }
+            let block = @a.new(mir.Block(mir.BlockId(0), true, b.locals.to_slice(@a), b.stmts.to_slice(@a)))
+            mir.Code(block)
+        case cor.Runtime: mir.Runtime()
+        case cor.Extern x: x
+    }
+    @a.new(mir.Fun(
+        fun_.id, fun_.origin, fun_.name, locals.to_slice(@a), fun_.param_count, fun_.result, fun_.marks,
+        fun_.takes_captures, body, fun_.export_,
+    ))
+}
+
+--- Add a statement without a target that comes from `e`. The rest is as for `Flattener.give`. ---
+fun Flattener.push(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, type_ &typ.Type, kind mir.StmtKind) mir.Operand {
+    f.give(b, e, type_, None(), kind)
+}
+
+--- Add a statement that comes from `e` and gives its value to `to`.
+
+    The result is `void` if there is a target or if the statement makes no value. ---
+fun Flattener.give(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, type_ &typ.Type, to ?mir.Target, kind mir.StmtKind,
+) mir.Operand {
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, type_, to, kind)))
+    if to.is_some() or not type_.has_result() {
+        return f.void()
+    }
+    mir.StmtResult(id)
+}
+
+--- Give the value of `e`, which exists already, to `to`. Without a target, return it. ---
+fun Flattener.put(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, value mir.Operand,
+) mir.Operand {
+    if to.is_none() {
+        return value
+    }
+    f.give(b, e, e.type_, to, mir.Use(value))
+}
+
+fun Flattener.void(f &Flattener) mir.Operand {
+    mir.Const(f.types.void(), mir.VoidConst())
+}
+
+--- Add the statements of expressions that run in order. The value of the last one goes to `to`.
+
+    The result is the one of the last expression, as for `Flattener.expr`. ---
+fun Flattener.exprs(
+    f &mut Flattener, b &mut OpenBlock, exprs []&cor.Expr, to ?mir.Target,
+) ?mir.Operand {
+    if exprs.len == 0 {
+        return f.void()
+    }
+    for e in exprs[..exprs.len - 1] {
+        _ = try f.expr(b, e, None()) else { return None() }
+    }
+    f.expr(b, exprs[exprs.len - 1], to)
+}
+
+--- Add the statements of an expression, whose value goes to `to`. Without a target, return the value.
+
+    Only the statement that stands last writes to the target. So everything in `e` still reads what
+    the place had before.
+
+    The result is `void` if there is a target. It is `None` if control does not get behind the
+    expression. Then `b` is complete, and nothing can follow. ---
+fun Flattener.expr(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target) ?mir.Operand {
+    if to.is_some() and not e.type_.has_result() {
+        let nothing = try f.expr(b, e, None()) else { return None() }
+        return f.put(b, e, to, nothing)
+    }
+    if to.is_none() and e.type_.has_result() {
+        match e.kind {
+            case cor.Block or cor.If or cor.Match:
+                let temporary = f.temporary(b, e, e.type_, "it holds the value of a block")
+                _ = try f.expr(b, e, temporary) else { return None() }
+                return f.push(b, e, e.type_, f.read(temporary.place, e.type_, e.blame))
+            else: {}
+        }
+    }
+    let is_new = match to {
+        case mir.Target t: t.is_new
+        case None: true
+    }
+    let result ?mir.Operand = match e.kind {
+        case cor.IntConst c: f.constant(b, e, to, c)
+        case cor.FloatConst c: f.constant(b, e, to, c)
+        case cor.BoolConst c: f.constant(b, e, to, c)
+        case cor.StrConst c: f.constant(b, e, to, c)
+        case cor.EmptySlice c: f.constant(b, e, to, c)
+        case cor.VoidConst c: f.constant(b, e, to, c)
+        case cor.NullPtr c: f.constant(b, e, to, c)
+        case cor.SizeOf c: f.constant(b, e, to, c)
+        case cor.AlignOf c: f.constant(b, e, to, c)
+        case cor.EnumConst c: f.constant(b, e, to, f.types.variant(e.type_, c.variant).number)
+        case cor.FunName: f.constant(b, e, to, typ.StrConst(f.name.text(f.@a).as_bytes()))
+        case cor.ParamValue: panic("`mono` puts a number in the place of a value parameter")
+        case cor.LocalRef or cor.StaticRef or cor.FieldRef or cor.Index or cor.Deref:
+            let place = try f.place(b, e) else { return None() }
+            f.give(b, e, e.type_, to, f.read(place, e.type_, e.blame))
+        case cor.Len l:
+            let array = try l.subject.type_.kind is typ.ArrayType else {
+                let slice = try f.place(b, l.subject) else { return None() }
+                return f.give(b, e, e.type_, to, mir.Copy(slice.then(mir.LenStep(), f.@a)))
+            }
+            _ = try f.drop(b, l.subject) else { return None() }
+            f.constant(b, e, to, typ.IntConst(false, array.count().to_u128_wrapping()))
+        case cor.Borrow r:
+            let place = try f.place(b, r.subject) else { return None() }
+            f.give(b, e, e.type_, to, mir.Address(place))
+        case cor.Struct s:
+            let fields = try f.operands(b, s.fields) else { return None() }
+            f.give(b, e, e.type_, to, mir.Struct(fields))
+        case cor.Array a:
+            let elems = try f.operands(b, a.elems) else { return None() }
+            f.give(b, e, e.type_, to, mir.Array(elems))
+        case cor.ArrayFill x:
+            let value = try f.expr(b, x.value, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.ArrayFill(value, x.value.blame))
+        case cor.ArrayUninit: f.give(b, e, e.type_, to, mir.ArrayUninit())
+        case cor.SubSlice x: f.sub_slice(b, e, to, x)
+        case cor.Cast c:
+            let value = try f.expr(b, c.value, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.Cast(value))
+        case cor.SlicePtr x:
+            let slice = try f.place(b, x.slice) else { return None() }
+            f.give(b, e, e.type_, to, mir.Copy(slice.then(mir.PtrStep(e.type_), f.@a)))
+        case cor.PtrSlice x:
+            let ptr = try f.expr(b, x.ptr, None()) else { return None() }
+            let len = try f.expr(b, x.len, None()) else { return None() }
+            f.check_new_len(b, e, len)
+            f.give(b, e, e.type_, to, mir.PtrSlice(ptr, len))
+        case cor.PtrOffset o:
+            let ptr = try f.expr(b, o.ptr, None()) else { return None() }
+            let count = try f.expr(b, o.count, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.PtrOffset(ptr, count))
+        case cor.PtrToInt i:
+            let ptr = try f.expr(b, i.ptr, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.PtrToInt(ptr, i.is_handed_out))
+        case cor.Asm a:
+            let values = try f.expr(b, a.values, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.Asm(a.code, values, a.scratch))
+        case cor.Wrap w:
+            let value = try f.expr(b, w.value, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.Union(w.variant, value))
+        case cor.Call or cor.CallValue:
+            if is_new {
+                f.call(b, e, to)
+            } else {
+                -- The function can still read the old value of the place, for example through a reference.
+                let value = try f.call(b, e, None()) else { return None() }
+                f.put(b, e, to, value)
+            }
+        case cor.FunValue x:
+            let id = try x.fun_ is typ.FunId else { panic("a generic function is a value") }
+            let captures = try f.expr(b, x.captures, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.FunValue(id, captures))
+        case cor.Steps s: f.exprs(b, s.exprs, to)
+        case cor.Block: f.nested_block(b, e, to)
+        case cor.If i: f.if_(b, e, to, i)
+        case cor.Match m if not is_new and m.subject.type_.is_ref():
+            -- A case can bind a reference into the place, so the place keeps its old value until the case is over.
+            let value = try f.expr(b, e, None()) else { return None() }
+            f.put(b, e, to, value)
+        case cor.Match m: f.match_(b, e, to, m)
+        case cor.Loop l: f.loop_(b, e, l)
+        case cor.Break x:
+            let loop_ = f.loops.get_ref_mut(f.loop_index(x.loop_))
+            loop_.has_break = true
+            _ = f.push(b, e, f.types.void(), mir.Break(loop_.body))
+            None()
+        case cor.Continue x:
+            let loop_ = f.loops.get(f.loop_index(x.loop_))
+            _ = f.push(b, e, f.types.void(), mir.Continue(loop_.body))
+            None()
+        case cor.Return r:
+            let value = try f.expr(b, r.value, None()) else { return None() }
+            _ = f.push(b, e, f.types.void(), mir.Return(value))
+            None()
+        case cor.Negate n:
+            let value = try f.expr(b, n.value, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.Negate(value))
+        case cor.Binary o:
+            let lhs = try f.expr(b, o.lhs, None()) else { return None() }
+            let rhs = try f.expr(b, o.rhs, None()) else { return None() }
+            let op = mir.Binary(o.op, lhs, rhs)
+            if not e.type_.is_rune() {
+                return f.binary(b, e, to, op)
+            }
+            let rune = f.binary(b, e, None(), op)
+            f.check_rune(b, e, rune)
+            f.put(b, e, to, rune)
+        case cor.Let l:
+            let is_captures = f.types.is_captures(f.locals.get(l.local.index).type_)
+            if is_captures { b.turn_locals.push(l.local) } else { b.locals.push(l.local) }
+            f.expr(b, l.value, mir.Target(mir.Place(l.local, e.origin, []), e.origin, true))
+        case cor.Assign a:
+            let place = try f.place(b, a.place) else { return None() }
+            let fixed = f.fixed(b, a.place, place)
+            f.expr(b, a.value, mir.Target(fixed, e.origin, false))
+        case cor.Discard d: f.drop(b, d.value)
+        case cor.NewArena: f.give(b, e, e.type_, to, mir.NewArena())
+        case cor.SubArena a:
+            let parent = try f.expr(b, a.parent, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.SubArena(parent))
+        case cor.ArenaNew n:
+            let arena = try f.expr(b, n.arena, None()) else { return None() }
+            let value = try f.expr(b, n.value, None()) else { return None() }
+            f.give(b, e, e.type_, to, mir.ArenaNew(arena, value))
+        case cor.ArenaSlice s:
+            let arena = try f.expr(b, s.arena, None()) else { return None() }
+            let len = try f.expr(b, s.len, None()) else { return None() }
+            let fill ?mir.Operand = match s.fill {
+                case &cor.Expr value: try f.expr(b, value, None()) else { return None() }
+                case None: None()
+            }
+            f.check_new_len(b, e, len)
+            f.give(b, e, e.type_, to, mir.ArenaSlice(arena, len, fill, blame_of(s.fill)))
+        case cor.ArenaGrow g:
+            let arena = try f.expr(b, g.arena, None()) else { return None() }
+            let old = f.temporary(b, e, g.slice.type_, "it holds the slice that grows")
+            _ = try f.expr(b, g.slice, old) else { return None() }
+            let len = try f.expr(b, g.len, None()) else { return None() }
+            let fill ?mir.Operand = match g.fill {
+                case &cor.Expr value: try f.expr(b, value, None()) else { return None() }
+                case None: None()
+            }
+            f.check_new_len(b, e, len)
+            let old_len = f.length(b, e, g.slice.type_, old.place)
+            let is_shorter = f.push(b, e, f.types.bool(), mir.Binary(typ.BinaryOp.less, len, old_len))
+            f.panic_if(b, e, is_shorter, "a slice cannot shrink")
+            f.give(b, e, e.type_, to, mir.ArenaGrow(arena, old.place, len, fill, blame_of(g.fill)))
+        case cor.DestroyArena d:
+            let arena = f.push(b, e, f.locals.get(d.arena.index).type_, mir.Copy(mir.Place(d.arena, e.origin, [])))
+            f.push(b, e, e.type_, mir.DestroyArena(arena))
+        case cor.Defer: panic("a `defer` is left")
+    }
+    _ = try result else { return None() }
+    if e.type_.is_never() {
+        -- Nothing gets behind a call or a read of the type `never`.
+        _ = f.push(b, e, f.types.void(), mir.Unreachable())
+        return None()
+    }
+    result
+}
+
+--- Add the statements of an expression whose value nobody reads. The result is `None` as for `Flattener.expr`. ---
+fun Flattener.drop(f &mut Flattener, b &mut OpenBlock, e &cor.Expr) ?mir.Operand {
+    -- A place has nothing to run, but the way to it can have a call.
+    if e.is_place() {
+        _ = try f.place(b, e) else { return None() }
+    } else {
+        _ = try f.expr(b, e, None()) else { return None() }
+    }
+    f.void()
+}
+
+--- Return how the program reads a value of the type `type_` out of a place.
+
+    A value that cannot be copied is moved, and the stage `moves` decides if the place can give it away. The
+    code around a raw pointer is `unsafe`, so what is behind one is always copied. ---
+fun Flattener.read(f &Flattener, place mir.Place, type_ &typ.Type, blame ?&typ.Blame) mir.StmtKind {
+    if f.types.is_copyable(type_) {
+        return mir.Copy(place)
+    }
+    mut from = match place.root {
+        case typ.LocalId id: f.locals.get(id.index).type_
+        case typ.StaticId id: f.statics[id.index].type_
+    }
+    mut is_raw = false
+    for step in place.steps {
+        match step {
+            case mir.DerefStep: is_raw = from.is_ptr()
+            case mir.FieldStep or mir.IndexStep or mir.LenStep or mir.PtrStep or mir.TagStep or mir.VariantStep or
+                mir.SubsetStep: {}
+        }
+        from = step.target(from, f.types)
+    }
+    if is_raw { mir.Copy(place) } else { mir.Move(place, blame) }
+}
+
+--- Return the type argument that keeps the value of a fill from being copied. Not every new slice has a fill. ---
+fun blame_of(fill ?&cor.Expr) ?&typ.Blame {
+    let value = try fill else { return None() }
+    value.blame
+}
+
+--- Return the place that an expression names. A value without storage goes into a temporary.
+
+    The temporary dies with the innermost scope around the expression.
+    It is `None` if control does not get behind the expression. ---
+fun Flattener.place(f &mut Flattener, b &mut OpenBlock, e &cor.Expr) ?mir.Place {
+    match e.kind {
+        case cor.LocalRef l: mir.Place(l.local, e.origin, [])
+        case cor.StaticRef r: mir.Place(r.static_, e.origin, [])
+        case cor.FieldRef r:
+            let subject = try f.place(b, r.subject) else { return None() }
+            subject.then(mir.FieldStep(r.field, e.origin), f.@a)
+        case cor.Index x:
+            let subject = try f.place(b, x.subject) else { return None() }
+            let is_constant = match x.index.kind {
+                case cor.IntConst: true
+                else: false
+            }
+            let list = if is_constant { subject } else { f.fixed(b, x.subject, subject) }
+            let index = try f.bound(b, x.index) else { return None() }
+            -- The checker has compared a constant with the length of an array.
+            if not is_constant or x.subject.type_.is_slice() {
+                let len = f.length(b, e, x.subject.type_, list)
+                f.check_index(b, e, index, len)
+            }
+            list.then(mir.IndexStep(index), f.@a)
+        case cor.Deref d:
+            let ref = try f.place(b, d.ref) else { return None() }
+            if f.checks_alignment and d.ref.type_.is_ptr() {
+                f.check_alignment(b, e, d.ref.type_, ref)
+            }
+            ref.then(mir.DerefStep(), f.@a)
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or
+            cor.EnumConst or cor.FunName or cor.Len or cor.Borrow or cor.Struct or cor.Array or cor.ArrayFill or
+            cor.ArrayUninit or cor.EmptySlice or cor.SubSlice or cor.Cast or cor.SlicePtr or cor.PtrSlice or
+            cor.PtrOffset or cor.PtrToInt or cor.NullPtr or cor.SizeOf or cor.AlignOf or cor.Asm or cor.Wrap or
+            cor.Negate or cor.Binary or cor.Call or cor.FunValue or cor.CallValue or cor.Block or cor.Steps or
+            cor.Let or cor.Assign or cor.Discard or cor.If or cor.Match or cor.Loop or cor.Break or cor.Continue or
+            cor.Return or cor.Defer or cor.NewArena or cor.SubArena or cor.ArenaNew or cor.ArenaSlice or
+            cor.ArenaGrow or cor.DestroyArena or cor.ParamValue:
+            let temporary = f.temporary(b, e, e.type_, "it gives a value storage")
+            _ = try f.expr(b, e, temporary) else { return None() }
+            temporary.place
+    }
+}
+
+--- Return the place of `e` in a form that the code behind it cannot change.
+
+    That code can change a pointer in a `mut` local, and one that is itself behind a pointer. It would then
+    lead to another place, so the address of the place is taken now. A pointer here is a reference, a slice or
+    a raw pointer. ---
+fun Flattener.fixed(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, place mir.Place) mir.Place {
+    -- Nothing changes a static or what it refers to.
+    let root = try place.root is typ.LocalId else { return place }
+    let local = f.locals.get(root.index)
+    mut can_change = local.is_mut
+    mut is_fixed = true
+    mut type_ = local.type_
+    for step in place.steps {
+        if type_.is_ref() or type_.is_slice() or type_.is_ptr() {
+            is_fixed = is_fixed and not can_change
+            -- The next pointer is behind this one.
+            can_change = true
+        }
+        type_ = step.target(type_, f.types)
+    }
+    if is_fixed {
+        return place
+    }
+    let ref = f.types.ref(e.type_, not e.kind.is_behind_shared())
+    let temporary = f.temporary(b, e, ref, "it holds the address of a place that is used later")
+    _ = f.give(b, e, ref, temporary, mir.Address(place))
+    temporary.place.then(mir.DerefStep(), f.@a)
+}
+
+--- Return the value of an index or of a bound of a sub-slice.
+
+    It is a constant only if the checker worked it out. Then it is inside of an array, because the checker has
+    compared it with the length. Any other number is the result of a statement, also if it is known here, like
+    `a.len` or the size of a type. It can be outside, and then the program panics in front of its use. ---
+fun Flattener.bound(f &mut Flattener, b &mut OpenBlock, e &cor.Expr) ?mir.Operand {
+    let value = try f.expr(b, e, None()) else { return None() }
+    match e.kind {
+        case cor.IntConst: return value
+        else: {}
+    }
+    match value {
+        case mir.StmtResult: value
+        case mir.Const:
+            let number = f.temporary(b, e, e.type_, "it holds a number that the checker did not compare")
+            _ = f.put(b, e, number, value)
+            f.push(b, e, e.type_, mir.Copy(number.place))
+    }
+}
+
+--- Return the length of the array or the slice at `place`, which has the type `type_`. ---
+fun Flattener.length(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, type_ &typ.Type, place mir.Place,
+) mir.Operand {
+    let int = f.types.int(64, true)
+    let array = try type_.kind is typ.ArrayType else {
+        return f.push(b, e, int, mir.Copy(place.then(mir.LenStep(), f.@a)))
+    }
+    mir.Const(int, typ.IntConst(false, array.count().to_u128_wrapping()))
+}
+
+--- Add a slice behind the check of its bounds, which are right if `0 <= lo <= hi <= len`. ---
+fun Flattener.sub_slice(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, x cor.SubSlice,
+) ?mir.Operand {
+    let int = f.types.int(64, true)
+    let zero = mir.Const(int, typ.IntConst(false, 0))
+    let subject = try f.place(b, x.subject) else { return None() }
+    let list = f.fixed(b, x.subject, subject)
+    -- The numbers that have to be in order. A bound that is left out cannot be wrong, so it is not here.
+    let @local = Arena()
+    let row = List<mir.Operand>.new(3, @local)
+    let start mir.Operand = match x.lo {
+        case &cor.Expr lo:
+            let value = try f.bound(b, lo) else { return None() }
+            row.push(value)
+            value
+        case None: zero
+    }
+    let given_end ?mir.Operand = match x.hi {
+        case &cor.Expr hi:
+            let value = try f.bound(b, hi) else { return None() }
+            row.push(value)
+            value
+        case None: None()
+    }
+    let len = f.length(b, e, x.subject.type_, list)
+    let end = given_end.or_default(len)
+    if row.len > 0 {
+        row.push(len)
+        f.check_order(b, e, row.to_slice(@local))
+    }
+    let count mir.Operand = match distance(start, end) {
+        case typ.IntConst known: mir.Const(int, known)
+        case None if x.lo.is_none(): end
+        case None: f.push(b, e, int, mir.Binary(typ.BinaryOp.wrap_sub, end, start))
+    }
+    f.give(b, e, e.type_, to, mir.SubSlice(list, start, count))
+}
+
+fun Flattener.constant(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, value mir.ConstValue,
+) mir.Operand {
+    f.put(b, e, to, mir.Const(e.type_, value))
+}
+
+--- Add an operation, with the checks that the opt level asks for. ---
+fun Flattener.binary(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, o mir.Binary,
+) mir.Operand {
+    -- An operation on floats always has a result, which can be infinite or a NaN.
+    if e.type_.is_float() {
+        return f.give(b, e, e.type_, to, o)
+    }
+    match o.op {
+        case typ.BinaryOp.add: return f.arithmetic(b, e, to, o, typ.BinaryOp.wrap_add)
+        case typ.BinaryOp.sub: return f.arithmetic(b, e, to, o, typ.BinaryOp.wrap_sub)
+        case typ.BinaryOp.mul: return f.arithmetic(b, e, to, o, typ.BinaryOp.wrap_mul)
+        case typ.BinaryOp.div or typ.BinaryOp.mod: f.check_division(b, e, o)
+        case typ.BinaryOp.shl or typ.BinaryOp.shr: f.check_shift(b, e, o)
+        case typ.BinaryOp.wrap_add or typ.BinaryOp.wrap_sub or typ.BinaryOp.wrap_mul or typ.BinaryOp.equal or
+            typ.BinaryOp.not_equal or typ.BinaryOp.less or typ.BinaryOp.less_equal or typ.BinaryOp.greater or
+            typ.BinaryOp.greater_equal or typ.BinaryOp.bit_and or typ.BinaryOp.bit_or or typ.BinaryOp.bit_xor: {}
+    }
+    f.give(b, e, e.type_, to, o)
+}
+
+--- Add an operation that can overflow. `wrapping` is the same one without the check. ---
+fun Flattener.arithmetic(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, o mir.Binary, wrapping typ.BinaryOp,
+) mir.Operand {
+    if f.opt == tgt.OptLevel.fast {
+        return f.give(b, e, e.type_, to, mir.Binary(wrapping, o.lhs, o.rhs))
+    }
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    let overflow = f.panic_block(b, e, "integer overflow")
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, e.type_, to, mir.Checked(o.op, o.lhs, o.rhs, overflow))))
+    if to.is_some() { f.void() } else { mir.StmtResult(id) }
+}
+
+fun Flattener.check_division(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, o mir.Binary) void {
+    let bool = f.types.bool()
+    let int = try e.type_.kind is typ.IntType else { panic("a division of something that is no integer") }
+    let zero = mir.Const(e.type_, typ.IntConst(false, 0))
+    let is_zero = f.push(b, e, bool, mir.Binary(typ.BinaryOp.equal, o.rhs, zero))
+    f.panic_if(b, e, is_zero, "division by zero")
+    if not int.is_signed or f.opt == tgt.OptLevel.fast {
+        return void
+    }
+    -- The smallest number has no positive counterpart, so this one division overflows.
+    let smallest = mir.Const(e.type_, typ.IntConst(true, U128(1) << (int.bits - 1).to_u128_wrapping()))
+    let minus_one = mir.Const(e.type_, typ.IntConst(true, 1))
+    let is_smallest = f.push(b, e, bool, mir.Binary(typ.BinaryOp.equal, o.lhs, smallest))
+    let is_minus_one = f.push(b, e, bool, mir.Binary(typ.BinaryOp.equal, o.rhs, minus_one))
+    let is_overflow = f.push(b, e, bool, mir.Binary(typ.BinaryOp.bit_and, is_smallest, is_minus_one))
+    f.panic_if(b, e, is_overflow, "integer overflow")
+}
+
+--- Check that a shift is by less bits than the type has. ---
+fun Flattener.check_shift(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, o mir.Binary) void {
+    if f.opt == tgt.OptLevel.fast {
+        return void
+    }
+    let bool = f.types.bool()
+    let int = try e.type_.kind is typ.IntType else { panic("a shift of something that is no integer") }
+    let bits = mir.Const(e.type_, typ.IntConst(false, int.bits.to_u128_wrapping()))
+    let is_too_large = f.push(b, e, bool, mir.Binary(typ.BinaryOp.greater_equal, o.rhs, bits))
+    if not int.is_signed {
+        f.panic_if(b, e, is_too_large, "shift count out of range")
+        return void
+    }
+    let zero = mir.Const(e.type_, typ.IntConst(false, 0))
+    let is_negative = f.push(b, e, bool, mir.Binary(typ.BinaryOp.less, o.rhs, zero))
+    let is_outside = f.push(b, e, bool, mir.Binary(typ.BinaryOp.bit_or, is_too_large, is_negative))
+    f.panic_if(b, e, is_outside, "shift count out of range")
+}
+
+--- Check that `e` has an index inside of its array or slice, which has `len` elements.
+
+    The length is never negative. Without a sign, a negative index is above it, so one comparison is enough. ---
+fun Flattener.check_index(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, index mir.Operand, len mir.Operand) void {
+    let is_outside = f.push(b, e, f.types.bool(), mir.Unsigned(typ.BinaryOp.greater_equal, index, len))
+    f.panic_if(b, e, is_outside, "index out of bounds")
+}
+
+--- Check the length of the new slice `e`. It is not negative, and an `Int` can hold the size of all elements.
+
+    Every other check trusts the length of a slice, so this one is there at every opt level. ---
+fun Flattener.check_new_len(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, len mir.Operand) void {
+    let message = "slice length out of range"
+    let int = f.types.int(64, true)
+    let zero = mir.Const(int, typ.IntConst(false, 0))
+    let is_negative = f.push(b, e, f.types.bool(), mir.Binary(typ.BinaryOp.less, len, zero))
+    f.panic_if(b, e, is_negative, message)
+    let elem = try e.type_.elem() else { panic("a new slice has elements") }
+    let elem_size = mir.Const(int, typ.SizeOf(elem))
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    let overflow = f.panic_block(b, e, message)
+    -- Nobody reads the result.
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, int, None(), mir.Checked(typ.BinaryOp.mul, len, elem_size, overflow))))
+}
+
+--- Check that the raw pointer in `ptr`, which has the type `type_`, is aligned for what it points at. ---
+fun Flattener.check_alignment(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, type_ &typ.Type, ptr mir.Place) void {
+    let u64 = f.types.int(64, false)
+    let value = f.push(b, e, type_, mir.Copy(ptr))
+    let address = f.push(b, e, u64, mir.PtrToInt(value, false))
+    let align = mir.Const(u64, typ.AlignOf(e.type_))
+    let rest = f.push(b, e, u64, mir.Binary(typ.BinaryOp.mod, address, align))
+    let zero = mir.Const(u64, typ.IntConst(false, 0))
+    let is_misaligned = f.push(b, e, f.types.bool(), mir.Binary(typ.BinaryOp.not_equal, rest, zero))
+    f.panic_if(b, e, is_misaligned, "misaligned pointer")
+}
+
+--- Check that no number of `row` is negative or above the next one.
+
+    These are the bounds of the slice `e`. The last number is a length, which is never negative. Without a sign, a
+    negative number is above every number that is not negative. So one comparison for each pair is enough. ---
+fun Flattener.check_order(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, row []mir.Operand) void {
+    let bool = f.types.bool()
+    mut is_outside ?mir.Operand = None()
+    for next, i in row[1..] {
+        if distance(row[i], next).is_some() {
+            continue
+        }
+        let is_wrong = f.push(b, e, bool, mir.Unsigned(typ.BinaryOp.greater, row[i], next))
+        is_outside = match is_outside {
+            case mir.Operand before: f.push(b, e, bool, mir.Binary(typ.BinaryOp.bit_or, before, is_wrong))
+            case None: is_wrong
+        }
+    }
+    match is_outside {
+        case mir.Operand cond: f.panic_if(b, e, cond, "slice out of bounds")
+        case None: {}
+    }
+}
+
+--- Return how far the second number is above the first one.
+
+    It is `None` if only the running program knows that, and if they are not in the order `0 <= first <= second`. ---
+fun distance(first mir.Operand, second mir.Operand) ?typ.IntConst {
+    let a = try first is mir.Const else { return None() }
+    let b = try second is mir.Const else { return None() }
+    let low = try a.value is typ.IntConst else { panic("a bound of a slice is no integer") }
+    let high = try b.value is typ.IntConst else { panic("a bound of a slice is no integer") }
+    if low.is_negative or high.is_less(low) {
+        return None()
+    }
+    typ.IntConst(false, high.magnitude - low.magnitude)
+}
+
+--- Check that the result of an operation on runes is a rune.
+
+    It is not one above 0x10FFFF, and not from 0xD800 to 0xDFFF, which UTF-16 uses for the halves of a pair. ---
+fun Flattener.check_rune(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, result mir.Operand) void {
+    let bool = f.types.bool()
+    let largest = mir.Const(e.type_, typ.IntConst(false, 0x10FFFF))
+    let first_half = mir.Const(e.type_, typ.IntConst(false, 0xD800))
+    let last_half = mir.Const(e.type_, typ.IntConst(false, 0xDFFF))
+    let is_too_large = f.push(b, e, bool, mir.Binary(typ.BinaryOp.greater, result, largest))
+    let is_from_first = f.push(b, e, bool, mir.Binary(typ.BinaryOp.greater_equal, result, first_half))
+    let is_to_last = f.push(b, e, bool, mir.Binary(typ.BinaryOp.less_equal, result, last_half))
+    let is_half = f.push(b, e, bool, mir.Binary(typ.BinaryOp.bit_and, is_from_first, is_to_last))
+    let is_illegal = f.push(b, e, bool, mir.Binary(typ.BinaryOp.bit_or, is_too_large, is_half))
+    f.panic_if(b, e, is_illegal, "illegal rune")
+}
+
+--- Add an `if` that panics at the position of `e`. ---
+fun Flattener.panic_if(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, cond mir.Operand, message Str) void {
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    let then = f.panic_block(b, e, message)
+    let else_ = f.empty_block()
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, f.types.void(), None(), mir.If(cond, then, else_))))
+}
+
+--- Build a block that panics at the position of `e`. ---
+fun Flattener.panic_block(f &mut Flattener, around &mut OpenBlock, e &cor.Expr, message Str) &mir.Block {
+    let id = mir.BlockId(f.next_block)
+    f.next_block += 1
+    let @local = Arena()
+    mut b = OpenBlock(List<typ.LocalId>.new(1, @local), List<&mir.Stmt>.new(2, @local), around.turn_locals)
+    let str_ = f.panic_.locals[0].type_
+    let position = f"{e.origin.span}".build(f.@a)
+    let args = List<mir.Operand>.new(2, @local)
+    args.push(mir.Const(str_, typ.StrConst(message.as_bytes())))
+    args.push(mir.Const(str_, typ.StrConst(position.as_bytes())))
+    _ = f.push(&mut b, e, f.panic_.result, mir.Call(f.panic_.id, args.to_slice(f.@a)))
+    _ = f.push(&mut b, e, f.types.void(), mir.Unreachable())
+    f.@a.new(mir.Block(id, false, [], b.stmts.to_slice(f.@a)))
+}
+
+--- Add the statements of a `cor.Call` or a `cor.CallValue`. ---
+fun Flattener.call(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target) ?mir.Operand {
+    let kind mir.StmtKind = match e.kind {
+        case cor.Call c:
+            let callee = try c.fun_ is typ.FunId else { panic("a generic function is called") }
+            mir.Call(callee, try f.operands(b, c.args) else { return None() })
+        case cor.CallValue c:
+            let callee = try f.expr(b, c.callee, None()) else { return None() }
+            mir.CallValue(callee, try f.operands(b, c.args) else { return None() })
+        else: panic("the caller has a call")
+    }
+    f.give(b, e, e.type_, to, kind)
+}
+
+--- Add the statements of expressions that run in order, and return the value of each one.
+
+    The result is `None` as for `Flattener.expr`. ---
+fun Flattener.operands(f &mut Flattener, b &mut OpenBlock, exprs []&cor.Expr) ?[]mir.Operand {
+    let @local = Arena()
+    let values = List<mir.Operand>.new(8, @local)
+    for e in exprs {
+        let value = try f.expr(b, e, None()) else { return None() }
+        values.push(value)
+    }
+    values.to_slice(f.@a)
+}
+
+--- Declare storage in `b` for a value of the type `type_` that `e` needs, and return it as a target. ---
+fun Flattener.temporary(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, type_ &typ.Type, reason Str) mir.Target {
+    let id = typ.LocalId(f.locals.len)
+    let origin = src.Origin(e.origin.span, src.Made("temporary", reason))
+    f.locals.push(mir.Local(id, origin, "temp", type_, false))
+    b.locals.push(id)
+    mir.Target(mir.Place(id, e.origin, []), e.origin, true)
+}
+
+--- Build a block with the statements of `e`, which stands inside of `b`. The statements of `first` are in front.
+
+    If `e` is no `cor.Block`, the block has no locals, and the ones that `e` needs go to `b`. The rest is as
+    for `Flattener.body`. ---
+fun Flattener.block(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, join &mut Join, first []&mir.Stmt,
+) &mir.Block {
+    let id = mir.BlockId(f.next_block)
+    f.next_block += 1
+    let @local = Arena()
+    let locals = List<typ.LocalId>.new(16, @local)
+    let stmts = List<&mir.Stmt>.new(64, @local)
+    stmts.push_all(first)
+    let is_program_block = match e.kind {
+        case cor.Block: true
+        else: false
+    }
+    if is_program_block {
+        mut inner = OpenBlock(locals, stmts, b.turn_locals)
+        f.body(&mut inner, e, join)
+    } else {
+        mut inner = OpenBlock(b.locals, stmts, b.turn_locals)
+        f.body(&mut inner, e, join)
+    }
+    f.@a.new(mir.Block(id, is_program_block, locals.to_slice(f.@a), stmts.to_slice(f.@a)))
+}
+
+--- Add the statements of `e` at the end of `b`, also if `e` is a `cor.Block`, and do what `join` says. ---
+fun Flattener.body(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, join &mut Join) void {
+    let result = match e.kind {
+        case cor.Block block: f.exprs(b, block.exprs, join.to)
+        else: f.expr(b, e, join.to)
+    }
+    _ = try result else { return void }
+    join.is_reached = true
+    match join.loop_ {
+        case mir.BlockId id: _ = f.push(b, e, f.types.void(), mir.Break(id))
+        case None: {}
+    }
+}
+
+--- Add a block inside of `b`. ---
+fun Flattener.nested_block(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target,
+) ?mir.Operand {
+    mut join = Join(to, None(), false)
+    -- The block is a statement in front of the ones inside it, so it takes its number first.
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    let block = f.block(b, e, &mut join, [])
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, f.types.void(), None(), block)))
+    f.joined(b, e, join)
+}
+
+fun Flattener.if_(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, i cor.If) ?mir.Operand {
+    let cond = try f.expr(b, i.cond, None()) else { return None() }
+    mut join = Join(to, None(), false)
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    let then = f.block(b, i.then, &mut join, [])
+    let else_ = f.block(b, i.else_, &mut join, [])
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, f.types.void(), None(), mir.If(cond, then, else_))))
+    f.joined(b, e, join)
+}
+
+--- Add a `match`, which is one `switch` if no case has a guard.
+
+    With a guard it is a loop that runs once. A guarded case is a `switch` of its own, and so are the cases
+    between two guarded ones. A body ends with a `break`. If a guard is false, control gets to the next
+    `switch`. ---
+fun Flattener.match_(
+    f &mut Flattener, b &mut OpenBlock, e &cor.Expr, to ?mir.Target, m cor.Match,
+) ?mir.Operand {
+    let @local = Arena()
+    let ref = m.subject.type_
+    let matched = ref.behind_ref()
+    mut has_guard = false
+    for c in m.cases {
+        has_guard = has_guard or c.guard.is_some()
+    }
+    let subject = if has_guard {
+        -- A guard can change the subject, but the cases behind it still get the old one.
+        let temporary = f.temporary(b, m.subject, ref, "it holds the subject of a `match`")
+        if m.subject.is_place() {
+            let place = try f.place(b, m.subject) else { return None() }
+            let read = f.read(place, ref, m.subject.blame)
+            let kind mir.StmtKind = match read {
+                -- Only a case whose guard is true takes something out of the place.
+                case mir.Move: mir.Look(place)
+                else: read
+            }
+            _ = f.give(b, m.subject, ref, temporary, kind)
+        } else {
+            _ = try f.expr(b, m.subject, temporary) else { return None() }
+        }
+        temporary.place
+    } else {
+        try f.place(b, m.subject) else { return None() }
+    }
+    let matched_place = if ref.is_ref() { subject.then(mir.DerefStep(), f.@a) } else { subject }
+    -- An enum is the number of its variant itself, and a union has the number in its tag.
+    let number_type = if matched.is_union() { f.types.int(64, true) } else { matched }
+    let number_place = if matched.is_union() { matched_place.then(mir.TagStep(), f.@a) } else { matched_place }
+    let variant = if has_guard and ref.is_ref() {
+        let temporary = f.temporary(b, m.subject, number_type, "it holds the variant that a `match` is on")
+        _ = f.give(b, m.subject, number_type, temporary, mir.Copy(number_place))
+        temporary.place
+    } else {
+        number_place
+    }
+    let loop_stmt = mir.StmtId(f.next_stmt)
+    let loop_block = mir.BlockId(f.next_block)
+    if has_guard {
+        f.next_stmt += 1
+        f.next_block += 1
+    }
+    mut join = Join(to, if has_guard { loop_block } else { None() }, false)
+    mut switches = OpenBlock(List<typ.LocalId>.new(1, @local), List<&mir.Stmt>.new(16, @local), b.turn_locals)
+    mut next = 0
+    for next < m.cases.len {
+        let first = next
+        next += 1
+        if m.cases[first].guard.is_none() {
+            for next < m.cases.len and m.cases[next].guard.is_none() {
+                next += 1
+            }
+        }
+        let value = f.push(&mut switches, m.subject, number_type, mir.Copy(variant))
+        let id = mir.StmtId(f.next_stmt)
+        f.next_stmt += 1
+        let cases = List<mir.SwitchCase>.new(16, @local)
+        mut else_ ?&mir.Block = None()
+        for c in m.cases[first..next] {
+            let body = f.case_(b, c, m.subject, subject, &mut join)
+            if c.patterns.len == 0 {
+                else_ = body
+                continue
+            }
+            let numbers = List<typ.IntConst>.new(4, @local)
+            for p in c.patterns {
+                let number = match p {
+                    case cor.EnumPattern x: f.types.enum_def(x.enum_).variants[x.variant].number
+                    case cor.UnionPattern u: typ.IntConst(false, u.variant.to_u128_wrapping())
+                }
+                numbers.push(number)
+            }
+            cases.push(mir.SwitchCase(numbers.to_slice(f.@a), body))
+        }
+        if next < m.cases.len {
+            else_ = f.empty_block()
+        }
+        let switch_ = mir.Switch(value, cases.to_slice(f.@a), else_)
+        switches.stmts.push(f.@a.new(mir.Stmt(id, e.origin, f.types.void(), None(), switch_)))
+    }
+    if has_guard {
+        _ = f.push(&mut switches, e, f.types.void(), mir.Unreachable())
+        let body = f.@a.new(mir.Block(loop_block, false, switches.locals.to_slice(f.@a), switches.stmts.to_slice(f.@a)))
+        b.stmts.push(f.@a.new(mir.Stmt(loop_stmt, e.origin, f.types.void(), None(), mir.Loop(body))))
+    } else {
+        b.stmts.push_all(switches.stmts.to_slice(@local))
+    }
+    f.joined(b, e, join)
+}
+
+--- Build the block of a case. `from` is the place of `subject`, and the rest is as for `Flattener.body`. ---
+fun Flattener.case_(
+    f &mut Flattener, around &mut OpenBlock, c cor.Case, subject &cor.Expr, from mir.Place, join &mut Join,
+) &mir.Block {
+    let id = mir.BlockId(f.next_block)
+    f.next_block += 1
+    let @local = Arena()
+    mut b = OpenBlock(List<typ.LocalId>.new(16, @local), List<&mir.Stmt>.new(64, @local), around.turn_locals)
+    -- What the case takes out of the subject when its guard is true.
+    mut taken ?mir.Move = None()
+    match c.binding {
+        case cor.Binding x:
+            b.locals.push(x.local)
+            let local = f.locals.get(x.local.index)
+            let is_by_ref = x.is_by_ref(subject.type_, local.type_, f.types)
+            -- A reference to the whole of what the subject refers to is the subject itself.
+            let is_subject = x.variant.is_none() and not x.is_subset and is_by_ref == subject.type_.is_ref()
+            let type_ = if is_subject { subject.type_ } else { local.type_ }
+            let read mir.StmtKind = if is_subject {
+                f.read(from, type_, subject.blame)
+            } else {
+                let matched_place = if subject.type_.is_ref() { from.then(mir.DerefStep(), f.@a) } else { from }
+                let whole = match x.variant {
+                    case Int variant: matched_place.then(mir.VariantStep(variant), f.@a)
+                    case None: matched_place
+                }
+                let held = if x.is_subset { whole.then(mir.SubsetStep(type_.behind_ref()), f.@a) } else { whole }
+                if type_.is_never() {
+                    -- Nothing gets behind the read of the value, so the guard and the body have no code.
+                    _ = f.push(&mut b, subject, type_, mir.Copy(held))
+                    _ = f.push(&mut b, subject, f.types.void(), mir.Unreachable())
+                    return f.@a.new(mir.Block(id, c.guard.is_none(), b.locals.to_slice(f.@a), b.stmts.to_slice(f.@a)))
+                }
+                when {
+                    case is_by_ref: mir.Address(held)
+                    case type_.has_result(): f.read(held, type_, subject.blame)
+                    -- The variant holds `void`, and there is nothing to copy.
+                    else: mir.Use(f.void())
+                }
+            }
+            let kind mir.StmtKind = match read {
+                case mir.Move m if c.guard.is_some():
+                    taken = m
+                    mir.Look(m.place)
+                else: read
+            }
+            let origin = match kind {
+                case mir.Address: subject.origin
+                else: local.origin
+            }
+            let to = mir.Target(mir.Place(x.local, local.origin, []), c.body.origin, true)
+            let bind = mir.StmtId(f.next_stmt)
+            f.next_stmt += 1
+            b.stmts.push(f.@a.new(mir.Stmt(bind, origin, type_, to, kind)))
+        case None: {}
+    }
+    match c.guard {
+        case &cor.Expr guard:
+            match f.expr(&mut b, guard, None()) {
+                case mir.Operand cond:
+                    let if_ = mir.StmtId(f.next_stmt)
+                    f.next_stmt += 1
+                    let first = List<&mir.Stmt>.new(1, @local)
+                    match taken {
+                        case mir.Move m:
+                            let look = b.stmts.get(0)
+                            let id = mir.StmtId(f.next_stmt)
+                            f.next_stmt += 1
+                            first.push(f.@a.new(mir.Stmt(id, look.origin, look.type_, look.to, m)))
+                        case None: {}
+                    }
+                    let then = f.block(&mut b, c.body, join, first.to_slice(@local))
+                    let else_ = f.empty_block()
+                    b.stmts.push(f.@a.new(mir.Stmt(if_, guard.origin, f.types.void(), None(), mir.If(cond, then, else_))))
+                case None: {}
+            }
+        case None: f.body(&mut b, c.body, join)
+    }
+    f.@a.new(mir.Block(id, c.guard.is_none(), b.locals.to_slice(f.@a), b.stmts.to_slice(f.@a)))
+}
+
+fun Flattener.empty_block(f &mut Flattener) &mir.Block {
+    let id = mir.BlockId(f.next_block)
+    f.next_block += 1
+    f.@a.new(mir.Block(id, false, [], []))
+}
+
+--- Go on behind the blocks of `e`. The result is `None` or `void`, as for `Flattener.expr` with a target. ---
+fun Flattener.joined(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, join Join) ?mir.Operand {
+    if not join.is_reached {
+        _ = f.push(b, e, f.types.void(), mir.Unreachable())
+        return None()
+    }
+    f.void()
+}
+
+fun Flattener.loop_(f &mut Flattener, b &mut OpenBlock, e &cor.Expr, l cor.Loop) ?mir.Operand {
+    let id = mir.StmtId(f.next_stmt)
+    f.next_stmt += 1
+    let body_id = mir.BlockId(f.next_block)
+    f.next_block += 1
+    let @local = Arena()
+    let turn_locals = List<typ.LocalId>.new(16, @local)
+    mut turn = OpenBlock(turn_locals, List<&mir.Stmt>.new(64, @local), turn_locals)
+    f.loops.push(OpenLoop(l.id, body_id, false))
+    -- The end of the body is not the end of the loop, so nothing asks this whether it is reached.
+    mut iteration = Join(None(), None(), false)
+    f.body(&mut turn, l.body, &mut iteration)
+    let has_break = f.loops.get(f.loops.len - 1).has_break
+    f.loops.len -= 1
+    let body = f.@a.new(mir.Block(body_id, true, turn.locals.to_slice(f.@a), turn.stmts.to_slice(f.@a)))
+    b.stmts.push(f.@a.new(mir.Stmt(id, e.origin, f.types.void(), None(), mir.Loop(body))))
+    if not has_break {
+        _ = f.push(b, e, f.types.void(), mir.Unreachable())
+        return None()
+    }
+    f.void()
+}
+
+--- Return the position in `loops` of a loop around the current expression. ---
+fun Flattener.loop_index(f &Flattener, id cor.LoopId) Int {
+    for l, i in f.loops.iter() {
+        if l.id.index == id.index {
+            return i
+        }
+    }
+    panic("a `break` or a `continue` without its loop")
+}

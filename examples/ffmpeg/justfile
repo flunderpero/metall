@@ -1,4 +1,11 @@
-metallc := "go run ../../metallc"
+# go.justfile names itself here, and then the Go compiler builds the program:
+#   METALL_JUSTFILE=go.justfile just build
+main := env("METALL_JUSTFILE", "justfile")
+bin := env("METALL_BIN", if os() == "macos" { ".tmp" } else { ".tmp/" + os() + "-" + arch() })
+metallc := if main == "go.justfile" { "go run ../../metallc" } else { "../../" + bin + "/metallc" }
+
+# The Go compiler cannot read the files in `override`, so they are not in `lib`.
+includes := if main == "go.justfile" { "-I ../../lib" } else { "-I ../../lib/metall/override -I ../../lib" }
 
 native := `just -f ffmpeg.justfile dir native`
 wasm32 := `just -f ffmpeg.justfile dir wasm32`
@@ -8,10 +15,14 @@ wasi_sdk := `just -f ffmpeg.justfile wasi-sdk-dir`
 libs := "-lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lopenh264 -lbz2 -lz"
 
 shim := ".build/shim-" + os() + "-" + arch() + ".o"
-flags := "-I src -I ../../lib --opt safe --link '" + shim + " -L" + native + "/lib " + libs + "'"
-wasm_flags := "-I src -I ../../lib --opt safe --target wasm32 --link .build/ffmpeg-wasm.o"
+flags := "-I src " + includes + " --opt safe --link '" + shim + " -L" + native + "/lib " + libs + "'"
+wasm_flags := "-I src " + includes + " --opt safe --target wasm32 --link .build/ffmpeg-wasm.o"
 
 default: test
+
+# Build the compiler if it is missing.
+_compiler:
+    @just -f ../../{{main}} _build-if-missing
 
 _native:
     just -f ffmpeg.justfile build native
@@ -25,7 +36,7 @@ run *args:
     just -f {{justfile()}} build
     {{justfile_directory()}}/thumbnail {{args}}
 
-build: _native
+build: _native _compiler
     {{metallc}} build {{flags}} -o thumbnail src/main.met
 
 # Download the clips of test/video/found.txt.
@@ -33,7 +44,7 @@ found:
     test/video/fetch_found.sh
 
 # Make a thumbnail of every video and check it.
-test: _native found
+test: _native found _compiler
     {{metallc}} run {{flags}} src/check_videos.met
 
 # Put FFmpeg, the shim and a C library into one object file. Only the functions
@@ -57,7 +68,7 @@ _wasm-object:
     node wasm/hide_symbols.mts .build/ffmpeg-wasm-all.o .build/ffmpeg-wasm.o $functions
 
 # Write thumbnail.wasm, and thumbnail.ts with the code that loads it.
-build-wasm: _wasm-object
+build-wasm: _wasm-object _compiler
     {{metallc}} build {{wasm_flags}} --emit-typescript -o thumbnail.wasm src/wasm.met
 
 # The same as `run`, but with the wasm module in Node.

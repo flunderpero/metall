@@ -101,7 +101,7 @@ struct Items {
     pos Int
 }
 
-fun Items.next(it &mut Items) ?json.Value {
+pub fun Items.next(it &mut Items) ?json.Value {
     let i = it.pos
     it.pos += 1
     match it.v {

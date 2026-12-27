@@ -96,9 +96,17 @@ fun Feature.bit(f Feature) U64 {
 extern fun __cpu_features_get() U64
 extern fun __cpu_features_set(features U64) void
 
--- The compiler calls this before `main`.
+--- The bit of the features that says that `init` has run. No `Feature` has the tag 0. ---
+let detected = U64(1)
+
+-- The compiler calls this before `main`, and at the start of every exported function. Two threads
+-- that come here at the same time both store the same number.
 fun init() void {
-    unsafe __cpu_features_set(detect())
+    let found = unsafe __cpu_features_get()
+    if found & detected != 0 {
+        return void
+    }
+    unsafe __cpu_features_set(detect() | detected)
 }
 #end
 

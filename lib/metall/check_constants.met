@@ -1,0 +1,109 @@
+--- What the language calls a constant. ---
+use metall.check_names
+use chk = metall.check_state
+use syn = metall.syntax
+use typ = metall.types
+
+--- Report whether the value of a checked expression is known when the program is compiled.
+
+    It is a rule about how the expression is written, and not about what it can become. ---
+pub fun is_constant(s &chk.State, b &chk.Body, e &syn.Expr) Bool {
+    match e.kind {
+        case &syn.IntLit or syn.FloatLit or syn.BoolLit or syn.StrLit or syn.RuneLit or &syn.FunLit or
+            syn.EmptySlice: true
+        case syn.Ident i:
+            match b.find(i.name) {
+                case Int index:
+                    match b.visible.get(index).meaning {
+                        case typ.StaticId: return true
+                        else: {}
+                    }
+                case None: {}
+            }
+            let binding = try b.find_binding(&s.names, i.name) else { return false }
+            match binding.meaning {
+                case &check_names.DeclaredConst or &check_names.DeclaredFun or &check_names.DeclaredStub: true
+                else: false
+            }
+        case &syn.FieldAccess f:
+            if is_constant(s, b, f.subject) {
+                return true
+            }
+            let i = try f.subject.kind is syn.Ident else { return false }
+            -- This is the name of a module or a type with a constant or a function in it. A local is not found.
+            b.find_binding(&s.names, i.name).is_some()
+        case syn.Unary u: is_constant(s, b, u.operand)
+        case syn.Binary o: is_constant(s, b, o.lhs) and is_constant(s, b, o.rhs)
+        case syn.Ref r: not r.is_mut and is_constant(s, b, r.place)
+        case syn.Construct c:
+            for arg in c.args {
+                if not is_constant(s, b, arg.value) {
+                    return false
+                }
+            }
+            true
+        case syn.ArrayLit l:
+            for elem in l.elems {
+                if not is_constant(s, b, elem) {
+                    return false
+                }
+            }
+            true
+        case syn.ArrayFill f:
+            -- The checker calculates the value. It cannot do that with a length that only the instance has.
+            _ = try f.len.kind is &syn.IntLit else { return false }
+            is_constant(s, b, f.value)
+        case syn.Index x: is_constant(s, b, x.subject) and is_constant(s, b, x.index)
+        case syn.SubSlice x: has_constant_bounds(s, b, x.range.*) and is_constant(s, b, x.subject)
+        case syn.RangeLit r: has_constant_bounds(s, b, r)
+        case syn.Deref d: is_constant(s, b, d.subject)
+        case syn.If i:
+            let else_ = try i.else_ else { return false }
+            is_constant(s, b, i.cond) and has_constant_value(s, b, i.then) and has_constant_value(s, b, else_)
+        case syn.When w:
+            for c in w.cases {
+                if not is_constant(s, b, c.cond) or not has_constant_value(s, b, c.body) {
+                    return false
+                }
+            }
+            has_constant_value(s, b, try w.else_ else { return false })
+        case syn.ValueWhen w:
+            for c in w.cases {
+                -- The patterns are always constants.
+                let has_constant_guard = match c.guard {
+                    case &syn.Expr g: is_constant(s, b, g)
+                    case None: true
+                }
+                if not has_constant_guard or not has_constant_value(s, b, c.body) {
+                    return false
+                }
+            }
+            let has_constant_else = match w.else_ {
+                case &syn.Expr e: has_constant_value(s, b, e)
+                case None: true
+            }
+            has_constant_else and is_constant(s, b, w.subject)
+        case syn.Call or syn.FStrLit or syn.ArrayUninit or syn.Block or syn.Match or syn.Try: false
+    }
+}
+
+--- Report whether one side of an `if` or a `when` is a single constant expression. It can stand in a block. ---
+fun has_constant_value(s &chk.State, b &chk.Body, side &syn.Expr) Bool {
+    let block = try side.kind is syn.Block else { return is_constant(s, b, side) }
+    if block.stmts.len != 1 {
+        return false
+    }
+    let e = try block.stmts[0].kind is &syn.Expr else { return false }
+    -- The parser puts a block around the body of a `case`, so `case 5: { 1 }` has a block in a block.
+    has_constant_value(s, b, e)
+}
+
+fun has_constant_bounds(s &chk.State, b &chk.Body, r syn.RangeLit) Bool {
+    for given in [r.lo, r.hi] {
+        let bound = try given else { continue }
+        if not is_constant(s, b, bound) {
+            return false
+        }
+    }
+    true
+}

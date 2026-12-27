@@ -1,0 +1,63 @@
+use std.fs
+use std.fs.Path
+use std.list.List
+use std.test
+use metall.check_export
+
+--- Return every line of the builtin IR that defines or declares a function. ---
+fun function_lines(@a Arena) ![]Str {
+    let @local = Arena()
+    let lines = List<Str>.new(256, @local)
+    for name in ["builtins", "builtins_posix", "builtins_wasm", "builtins_wasm32", "builtins_wasm64"] {
+        let path = f"lib/metall/{name}.ll".build(@local)
+        let bytes = try fs.read_file(Path.from_str(path), @a)
+        let text = unsafe bytes.as_str()
+        for line in text.lsplit("\n") {
+            if line.starts_with("define ") or line.starts_with("declare ") {
+                lines.push(line)
+            }
+        }
+    }
+    lines.to_slice(@a)
+}
+
+--- Return the name between the `@` and the `(` of a line. ---
+fun symbol(line Str) Str {
+    let at = try line.lfind("@") else { panic("a function of the builtin IR has no symbol") }
+    let rest = line.substr(at.end)
+    let paren = try rest.lfind("(") else { panic("a function of the builtin IR has no parameters") }
+    unsafe rest.as_bytes()[..paren.start].as_str()
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("check_export", @local)
+    suite.test("No export can have the symbol of a function in the builtin IR", fun() {
+        let @a = Arena()
+        let allowed = List<Str>.new(8, @a)
+        for line in try function_lines(@a) {
+            let name = symbol(line)
+            -- No export has a dot in its name.
+            if not name.contains(".") and not check_export.is_runtime_symbol(name) {
+                allowed.push(name)
+            }
+        }
+        -- The prelude declares `panic`, so another rule refuses it.
+        try test.eq(["panic"][..], allowed.to_slice(@a))
+    })
+    suite.test("Two libraries in one C program can both have the builtin IR", fun() {
+        let @a = Arena()
+        let visible = List<Str>.new(8, @a)
+        for line in try function_lines(@a) {
+            if line.starts_with("define ") and not line.starts_with("define internal ") {
+                visible.push(symbol(line))
+            }
+        }
+        -- All of them are for wasm.
+        let wanted = [
+            "__multi3", "strlen", "wcslen", "__metall_ret128_addr", "strlen", "wcslen", "__metall_ret128_addr",
+        ][..]
+        try test.eq(wanted, visible.to_slice(@a))
+    })
+    _ = suite.run()
+}

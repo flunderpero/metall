@@ -1,0 +1,247 @@
+--- The names of the library that the compiler knows.
+
+    Only phase 1 of the checker reads these lists. After it, nothing finds a type or a
+    function of the library by its name. ---
+use syn = metall.syntax
+use typ = metall.types
+
+--- What the compiler knows about the names in a file. ---
+pub enum KnownFile U8 =
+    --- It knows none of them. ---
+    | none = 0
+    --- The minimal prelude. ---
+    | prelude = 1
+    --- The module `std.ffi`. ---
+    | ffi = 2
+    --- The module `std.asm`. ---
+    | asm = 3
+    --- The module `std.debug`. ---
+    | debug = 4
+
+--- The module with the raw pointers. ---
+pub let ffi_module = "std.ffi"
+
+--- The module with the inline assembly. ---
+pub let asm_module = "std.asm"
+
+--- The module with the function that returns the place of its call. ---
+pub let debug_module = "std.debug"
+
+--- The module with the functions that `ArenaFuns` names. ---
+pub let arena_module = "runtime.arena"
+pub let arena_create = "arena_create"
+pub let arena_sub = "arena_sub"
+pub let arena_alloc = "arena_alloc"
+pub let arena_realloc = "arena_realloc"
+pub let arena_destroy = "arena_destroy"
+
+--- The module with the function that runs before `main`. ---
+pub let entry_module = "runtime.entry"
+pub let entry_start = "start"
+
+--- The module with the function that finds out what the CPU can do. ---
+pub let cpu_module = "std.cpu"
+pub let cpu_init = "init"
+
+--- The module with the function that returns the arguments of the program. Its code is in the builtin IR. ---
+pub let os_module = "std.os"
+pub let os_args = "args"
+
+--- The module with the functions that `TraceFuns` names. ---
+pub let errors_module = "std.errors"
+pub let errors_record_frame = "record_frame"
+pub let errors_restart_trace = "restart_trace"
+pub let errors_dump = "dump"
+
+pub struct Known {
+    --- The name in the declaration, like `Ptr.read`. Some are not allowed there, like `void`. ---
+    pub declared Str
+    --- The name that a program uses. The name of a method has no type in front. ---
+    pub name Str
+    pub meaning KnownMeaning
+}
+
+pub union KnownMeaning =
+    | BuiltinType
+    | RawPtr
+    | SliceMethods
+    | FfiStub
+    | ArenaStub
+    | SliceStub
+    | AsmStub
+    | LocationStub
+    | UsedDecl
+
+--- A type of the language. The declaration is only a place for its methods. ---
+pub union BuiltinType =
+    | typ.VoidType
+    | typ.NeverType
+    | typ.BoolType
+    | typ.IntType
+    | typ.FloatType
+    | typ.ArenaType
+
+--- `ffi.Ptr`, or `ffi.PtrMut` if it is mutable. The declaration is only a place for the methods. ---
+pub struct RawPtr {
+    pub is_mut Bool
+}
+
+--- The struct `Slice` of the prelude. The declaration is only a place for the methods of all slices. ---
+pub struct SliceMethods {}
+
+--- A function that the library only declares. The compiler puts a node of core where the program calls it. ---
+pub union Stub = FfiStub | ArenaStub | SliceStub | AsmStub | LocationStub
+
+--- A method of `Arena`. ---
+pub enum ArenaStub U8 =
+    | new = 1
+    | slice = 2
+    | slice_uninit = 3
+    | grow = 4
+    | grow_uninit = 5
+    | closure = 6
+
+--- A method of `Slice`. ---
+pub enum SliceStub U8 =
+    | address = 1
+
+--- The function `asm` of `std.asm`. ---
+pub struct AsmStub {}
+
+--- The function `location` of `std.debug`. ---
+pub struct LocationStub {}
+
+--- A function of `std.ffi`. ---
+pub enum FfiStub U8 =
+    | is_null = 1
+    | as_u64 = 2
+    | cast = 3
+    | cast_ptr = 4
+    | as_ptr = 5
+    | null = 6
+    | read = 7
+    | write = 8
+    | offset = 9
+    | as_slice = 10
+    | ref_ptr = 11
+    | slice_ptr = 12
+    | sizeof = 13
+    | alignof = 14
+
+--- A declaration that the checker itself uses, like the struct that a string literal makes. ---
+pub struct UsedDecl {}
+
+--- The names of `std.ffi` that the compiler does not check like every other declaration. ---
+let ffi = [
+    Known("Ptr", "Ptr", RawPtr(false)),
+    Known("Ptr.is_null", "is_null", FfiStub.is_null),
+    Known("Ptr.as_u64", "as_u64", FfiStub.as_u64),
+    Known("Ptr.cast", "cast", FfiStub.cast),
+    Known("Ptr.cast_ptr", "cast_ptr", FfiStub.cast_ptr),
+    Known("Ptr.null", "null", FfiStub.null),
+    Known("Ptr.read", "read", FfiStub.read),
+    Known("Ptr.offset", "offset", FfiStub.offset),
+    Known("Ptr.as_slice", "as_slice", FfiStub.as_slice),
+    Known("PtrMut", "PtrMut", RawPtr(true)),
+    Known("PtrMut.is_null", "is_null", FfiStub.is_null),
+    Known("PtrMut.as_u64", "as_u64", FfiStub.as_u64),
+    Known("PtrMut.cast", "cast", FfiStub.cast),
+    Known("PtrMut.cast_ptr", "cast_ptr", FfiStub.cast_ptr),
+    Known("PtrMut.as_ptr", "as_ptr", FfiStub.as_ptr),
+    Known("PtrMut.null", "null", FfiStub.null),
+    Known("PtrMut.read", "read", FfiStub.read),
+    Known("PtrMut.write", "write", FfiStub.write),
+    Known("PtrMut.offset", "offset", FfiStub.offset),
+    Known("PtrMut.as_slice", "as_slice", FfiStub.as_slice),
+    Known("ref_ptr", "ref_ptr", FfiStub.ref_ptr),
+    Known("ref_ptr_mut", "ref_ptr_mut", FfiStub.ref_ptr),
+    Known("slice_ptr", "slice_ptr", FfiStub.slice_ptr),
+    Known("slice_ptr_mut", "slice_ptr_mut", FfiStub.slice_ptr),
+    Known("sizeof", "sizeof", FfiStub.sizeof),
+    Known("alignof", "alignof", FfiStub.alignof),
+]
+
+--- The names of `std.asm` that the compiler does not check like every other declaration. ---
+let asm = [Known("asm", "asm", AsmStub())]
+
+--- The names of `std.debug` that the compiler does not check like every other declaration. ---
+let debug = [Known("location", "location", LocationStub())]
+
+--- The names of the minimal prelude, which has to declare each of them. ---
+pub let prelude = [
+    Known("Void_", "void", BuiltinType(typ.VoidType())),
+    Known("Never_", "never", BuiltinType(typ.NeverType())),
+    Known("Bool", "Bool", BuiltinType(typ.BoolType())),
+    Known("I8", "I8", BuiltinType(typ.IntType(8, true, false))),
+    Known("I16", "I16", BuiltinType(typ.IntType(16, true, false))),
+    Known("I32", "I32", BuiltinType(typ.IntType(32, true, false))),
+    Known("Int", "Int", BuiltinType(typ.IntType(64, true, false))),
+    Known("I128", "I128", BuiltinType(typ.IntType(128, true, false))),
+    Known("U8", "U8", BuiltinType(typ.IntType(8, false, false))),
+    Known("U16", "U16", BuiltinType(typ.IntType(16, false, false))),
+    Known("U32", "U32", BuiltinType(typ.IntType(32, false, false))),
+    Known("U64", "U64", BuiltinType(typ.IntType(64, false, false))),
+    Known("U128", "U128", BuiltinType(typ.IntType(128, false, false))),
+    Known("Rune", "Rune", BuiltinType(typ.IntType(32, false, true))),
+    Known("Float", "Float", BuiltinType(typ.FloatType(64))),
+    Known("F32", "F32", BuiltinType(typ.FloatType(32))),
+    Known("Arena", "Arena", BuiltinType(typ.ArenaType())),
+    Known("Arena.new", "new", ArenaStub.new),
+    Known("Arena.slice", "slice", ArenaStub.slice),
+    Known("Arena.slice_uninit", "slice_uninit", ArenaStub.slice_uninit),
+    Known("Arena.grow", "grow", ArenaStub.grow),
+    Known("Arena.grow_uninit", "grow_uninit", ArenaStub.grow_uninit),
+    Known("Arena.closure", "closure", ArenaStub.closure),
+    Known("Str", "Str", UsedDecl()),
+    Known("None", "None", UsedDecl()),
+    Known("Option_", "Option", UsedDecl()),
+    Known("Err", "Err", UsedDecl()),
+    Known("Result_", "Result", UsedDecl()),
+    Known("panic_", "panic", UsedDecl()),
+    Known("Range", "Range", UsedDecl()),
+    Known("DebugIntern", "DebugIntern", UsedDecl()),
+    Known("Enum", "Enum", UsedDecl()),
+    Known("Iter", "Iter", UsedDecl()),
+    Known("ChunkedIter", "ChunkedIter", UsedDecl()),
+    Known("StrWriter", "StrWriter", UsedDecl()),
+    Known("FStr", "FStr", UsedDecl()),
+    Known("FBStr", "FBStr", UsedDecl()),
+    Known("Slice_", "Slice", SliceMethods()),
+    Known("Slice.address", "address", SliceStub.address),
+]
+
+--- Return what the compiler knows about a declaration of a file. ---
+pub fun find(file KnownFile, d &syn.Decl) ?Known {
+    let names []Known = match file {
+        case KnownFile.none: return None()
+        case KnownFile.prelude: prelude[..]
+        case KnownFile.ffi: ffi[..]
+        case KnownFile.asm: asm[..]
+        case KnownFile.debug: debug[..]
+    }
+    let @local = Arena()
+    let name = match d.kind {
+        case &syn.FunDecl f: declared_name(f.owner, f.name, @local)
+        case &syn.StructDecl s: s.name.text
+        case &syn.UnionDecl u: u.name.text
+        case &syn.EnumDecl e: e.name.text
+        case &syn.ShapeDecl s: s.name.text
+        case &syn.LetDecl l: declared_name(l.owner, l.name, @local)
+        case &syn.ExportDecl: return None()
+        case &syn.UseDecl: panic("`load` leaves no such declaration in a program")
+    }
+    for k in names {
+        if k.declared == name {
+            return k
+        }
+    }
+    None()
+}
+
+--- Return the name of a function or a constant with its type in front, like `Ptr.read`. ---
+fun declared_name(owner ?syn.Name, name syn.Name, @a Arena) Str {
+    match owner {
+        case syn.Name type_: f"{type_.text}.{name.text}".build(@a)
+        case None: name.text
+    }
+}

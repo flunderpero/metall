@@ -1,0 +1,321 @@
+--- Whether a value can go to a place, and the value that goes there.
+
+    A place is an argument, a field of a new struct, a `let` with a type, a local that is
+    assigned, a default, the data of an enum, a condition or the result of a function. Its
+    type goes down the tree to where the value is made.
+
+    Like any other type, `never` fits a `never` and a union that has it as a variant. Only two places
+    take it everywhere, because control never gets there: the end of a function, and a side of an `if`. ---
+use std.list.List
+use chk = metall.check_state
+use cor = metall.core
+use metall.literal
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Return the value as it goes to a place of the type `want`.
+
+    This is the only function that knows which value goes where. `span` is what a
+    message points at, and `problem` is how it starts. ---
+pub fun fits(
+    s &mut chk.State, b &mut chk.Body, value &cor.Expr, want &typ.Type, span src.Span, problem Str = "type mismatch",
+) !&cor.Expr {
+    let got = value.type_
+    if want.takes(got) {
+        return value
+    }
+    match try wrap(s, b, value, want, span) {
+        case &cor.Expr wrapped: wrapped
+        case None: s.report.reject(span, f"{problem}: {s.mismatch(want, got)}")
+    }
+}
+
+--- Make a union of the type `want` that holds the value, or return `None` if it cannot hold it.
+
+    The narrowest variant that takes the value holds it. With the variants `&Int` and `&mut Int`, a
+    `&mut Int` stays one. If no variant takes the value, it can go through a variant that is a union
+    itself. ---
+pub fun wrap(s &mut chk.State, b &mut chk.Body, value &cor.Expr, want &typ.Type, span src.Span) !?&cor.Expr {
+    let got = value.type_
+    if not holds(s, want, got) {
+        return Option<&cor.Expr>(None())
+    }
+    let variants = s.types.variants(want)
+    mut narrowest ?Int = None()
+    for v, i in variants {
+        let is_narrower = match narrowest {
+            case Int n: variants[n].takes(v)
+            case None: true
+        }
+        if v.takes(got) and is_narrower {
+            narrowest = i
+        }
+    }
+    match narrowest {
+        case Int n: return Option<&cor.Expr>(b.new_expr(value.origin, want, cor.Wrap(n, value), s.@a))
+        case None: {}
+    }
+    mut through ?cor.Wrap = None()
+    for v, i in variants {
+        let inner = try try wrap(s, b, value, v, span) else { continue }
+        match through {
+            case cor.Wrap other:
+                let first = s.shown(variants[other.variant])
+                let second = s.shown(v)
+                let message = f"cannot wrap {s.shown(got)} in {s.shown(want)}: {first} and {second} both take it"
+                return s.report.reject(span, message)
+            case None: through = cor.Wrap(i, inner)
+        }
+    }
+    let outer = try through else { panic("`holds` finds a variant for the value") }
+    Option<&cor.Expr>(b.new_expr(value.origin, want, outer, s.@a))
+}
+
+--- Report whether the type is a union that can hold a value of the type `got`.
+
+    A variant takes the value, or a variant is a union that can hold it. ---
+fun holds(s &chk.State, want &typ.Type, got &typ.Type) Bool {
+    if not want.is_union() {
+        return false
+    }
+    for v in s.types.variants(want) {
+        if v.takes(got) or holds(s, v, got) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether a union of the same declaration as `other` is a variant of the type, or of a union in it. ---
+pub fun holds_same_kind(s &chk.State, type_ &typ.Type, other &typ.Type) Bool {
+    if not type_.is_union() {
+        return false
+    }
+    for v in s.types.variants(type_) {
+        if v.is_made_like(other) or holds_same_kind(s, v, other) {
+            return true
+        }
+    }
+    false
+}
+
+--- Return the type that a place of the type `want` gives to a value that does not know its type.
+
+    `guess` is the type that the value has if nobody tells it one. A union gives the variant of the same kind, so
+    a `?U8` gives a `U8` to a 5. Without a guess, the value gets the type of the place. A place whose type nobody
+    knows yet gives none. ---
+pub fun kind_want(s &chk.State, want ?&typ.Type, guess ?&typ.Type) ?&typ.Type {
+    let place = try want else { return None() }
+    if place.id == s.open.id {
+        return None()
+    }
+    let got = try guess else { return place }
+    if not place.is_union() {
+        return place
+    }
+    match got.kind {
+        case typ.ArrayType array: array_want(s, place, array.len)
+        else: find_want(s, place, fun[got](v &typ.Type) Bool {
+            (got.is_float() and v.is_float()) or (got.is_int() and v.is_int()) or v.is_made_like(got)
+        })
+    }
+}
+
+--- Return the type that a place of the type `want` gives to a literal that is a number.
+
+    `guess` is the type of the literal if nobody tells it one. ---
+pub fun number_want(s &chk.State, b &mut chk.Body, want ?&typ.Type, guess &typ.Type) ?&typ.Type {
+    let found = kind_want(s, want, guess)
+    if found.is_none() {
+        b.is_untold = true
+    }
+    found
+}
+
+--- Report that nothing says the type of a value. The error goes away if somebody tells the value its type. ---
+pub fun cannot_infer<M HasFmt>(s &mut chk.State, b &mut chk.Body, span src.Span, message M) Err {
+    b.is_untold = true
+    s.report.reject(span, message)
+}
+
+--- Return the type that a place of the type `want` gives to the elements of a new array.
+
+    A slice has the type too, although a new array is no slice. A message then names the array that was meant.
+    A union gives the type from its array variant with the same length. ---
+pub fun elem_want(s &chk.State, want ?&typ.Type, len &typ.Type) ?&typ.Type {
+    let type_ = try want else { return None() }
+    if not type_.is_union() {
+        return type_.elem()
+    }
+    let array = try array_want(s, want, len) else { return None() }
+    array.elem()
+}
+
+--- Return the array type that a place of the type `want` gives to an array with the length `len`. ---
+pub fun array_want(s &chk.State, want ?&typ.Type, len &typ.Type) ?&typ.Type {
+    let open = s.open
+    find_want(s, want, fun[len, open](v &typ.Type) Bool {
+        let a = try v.kind is typ.ArrayType else { return false }
+        a.len.id == len.id or a.len.id == open.id
+    })
+}
+
+--- Return the slice type that a place of the type `want` gives to a `[]` and to a sub-slice. ---
+pub fun slice_want(s &chk.State, want ?&typ.Type) ?&typ.Type {
+    find_want(s, want, fun(v &typ.Type) Bool { v.is_slice() })
+}
+
+--- Return the type that a place of the type `want` gives to a value, or `None` if it gives none.
+
+    `can_be` says which types the value can have. A union gives its variant with such a type. If it has none, the
+    unions in it give theirs. If two variants could give the type, nothing is known. ---
+pub fun find_want(s &chk.State, want ?&typ.Type, can_be fun(&typ.Type) Bool) ?&typ.Type {
+    let type_ = try want else { return None() }
+    let @local = Arena()
+    mut level = [type_][..].copy(@local)
+    for level.len > 0 {
+        let next = List<&typ.Type>.new(8, @local)
+        mut found ?&typ.Type = None()
+        for t in level {
+            if can_be(t) {
+                if found.is_some() {
+                    return None()
+                }
+                found = t
+            }
+            if t.is_union() {
+                next.push_all(s.types.variants(t))
+            }
+        }
+        if found.is_some() {
+            return found
+        }
+        level = next.to_slice(@local)
+    }
+    None()
+}
+
+--- Return the type that some values have together, or `None` if there is none.
+
+    It is the type of the value that all the others fit. So a `&mut Int` and a `&Int` are a `&Int`, and an `Int`
+    and a union that holds it are the union. If there is no such value, subsets of one enum are that enum.
+
+    A value of the type `never` does not count, unless all values are. The order of the values changes nothing. ---
+pub fun together(s &chk.State, types []&typ.Type) ?&typ.Type {
+    for type_ in types {
+        if takes_all(s, type_, types) {
+            return type_
+        }
+    }
+    for type_ in types {
+        let e = try type_.kind is typ.EnumType else { continue }
+        let whole = s.declared_type(s.enums.get(e.root.index))
+        return if takes_all(s, whole, types) { whole } else { None() }
+    }
+    None()
+}
+
+--- Report whether values of all these types can go to a place of the type `want`, or never arrive there. ---
+pub fun takes_all(s &chk.State, want &typ.Type, types []&typ.Type) Bool {
+    for got in types {
+        if not got.is_never() and not want.takes(got) and not holds(s, want, got) {
+            return false
+        }
+    }
+    true
+}
+
+--- Give the sides of an expression the type that all of them have together, and return that type.
+
+    A side that never arrives stays as it is. If the sides have no type together, the message names the first
+    one and the first one that does not fit it. It points at `span`, or at the side if there is none. `noun` is
+    what it calls a side. ---
+pub fun fit_sides(s &mut chk.State, b &mut chk.Body, sides []mut &cor.Expr, noun Str, span ?src.Span) !&typ.Type {
+    let @local = Arena()
+    let types = List<&typ.Type>.new(sides.len, @local)
+    for side in sides {
+        types.push(side.type_)
+    }
+    let common = together(s, types.to_slice(@local))
+    let problem = f"{noun} type mismatch".build(@local)
+    mut result = common.or_default(s.types.never())
+    for side, i in sides {
+        if side.type_.is_never() {
+            continue
+        }
+        if result.is_never() {
+            result = side.type_
+        }
+        sides[i] = try fits(s, b, side, result, span.or_default(side.origin.span), problem)
+    }
+    result
+}
+
+--- Make the constant of an integer literal. It has the type `want` if that is an integer. ---
+pub fun int_literal(s &mut chk.State, b &mut chk.Body, number &syn.IntLit, want ?&typ.Type, span src.Span) !&cor.Expr {
+    let int = s.types.int(64, true)
+    let type_ = match want {
+        case &typ.Type t:
+            match t.kind {
+                case typ.IntType: t
+                case typ.VoidType or typ.NeverType or typ.BoolType or typ.FloatType or typ.StructType or typ.EnumType or
+                    typ.UnionType or typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or
+                    typ.ArenaType or typ.ParamType or typ.ValueType: int
+            }
+        case None: int
+    }
+    let i = try type_.kind is typ.IntType else { panic("the type of an integer literal is an integer") }
+    let magnitude = try number.magnitude else {
+        -- The tree has no value for such a number, so the message shows it as it is written.
+        return s.report.reject(span, f"literal {span.text()} out of range for {s.shown(type_)}")
+    }
+    let constant = cor.IntConst(number.is_negative and magnitude != 0, magnitude)
+    if not i.holds(constant) or (i.is_rune and not constant.is_rune()) {
+        return s.report.reject(span, f"literal {constant} out of range for {s.shown(type_)}")
+    }
+    b.new_expr(src.Origin(span, None()), type_, constant, s.@a)
+}
+
+--- Make the constant of a float literal.
+
+    Where an `F32` is wanted, the literal is one. Otherwise, and if the number is too large for an `F32`, it
+    is a `Float`. ---
+pub fun float_literal(s &mut chk.State, b &mut chk.Body, text Str, want ?&typ.Type, span src.Span) !&cor.Expr {
+    let origin = src.Origin(span, None())
+    let f32 = s.types.float(32)
+    let wants_f32 = match want {
+        case &typ.Type t: t.id == f32.id
+        case None: false
+    }
+    if wants_f32 {
+        match literal.decode_f32(text) {
+            case F32 value: return b.new_expr(origin, f32, cor.FloatConst(value.to_float()), s.@a)
+            case None: {}
+        }
+    }
+    let value = try literal.decode_float(text) else {
+        return s.report.reject(span, f"invalid float literal: {text}")
+    }
+    b.new_expr(origin, s.types.float(64), cor.FloatConst(value), s.@a)
+}
+
+--- Make the constant of a rune literal.
+
+    Where an integer is wanted, the literal is the number of the rune. Otherwise, and if the number does not
+    fit there, it is a `Rune`. ---
+pub fun rune_literal(s &chk.State, b &mut chk.Body, rune Rune, want ?&typ.Type, span src.Span) &cor.Expr {
+    let number = rune.to_u32().to_u128()
+    let type_ = match want {
+        case &typ.Type t:
+            match t.kind {
+                case typ.IntType i if number <= i.max(): t
+                case typ.IntType: s.types.rune()
+                case typ.VoidType or typ.NeverType or typ.BoolType or typ.FloatType or typ.StructType or typ.EnumType or
+                    typ.UnionType or typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or
+                    typ.ArenaType or typ.ParamType or typ.ValueType: s.types.rune()
+            }
+        case None: s.types.rune()
+    }
+    b.new_expr(src.Origin(span, None()), type_, cor.IntConst(false, number), s.@a)
+}

@@ -2925,18 +2925,9 @@ func (lw *mirLowerer) lowerBuiltinCall(e *hir.Call, kind check.BuiltinKind) Expr
 		default:
 			isConst = false
 		}
-		problem := ""
-		if !isConst {
-			problem = "the code and the scratch registers of `asm` must be literals or module-level constants"
-		}
-		for line := range strings.SplitSeq(out.Code, "\n") {
-			// On aarch64, `;` separates instructions on Linux but starts a comment on macOS.
-			if instruction, _, _ := strings.Cut(line, "//"); strings.Contains(instruction, ";") {
-				problem = "assembly code cannot contain `;` outside of a comment, write one instruction per line"
-			}
-		}
-		if problem != "" && !lw.abstract {
-			lw.diags = append(lw.diags, *base.NewDiagnostic(e.Origin().Span, "%s", problem))
+		if !isConst && !lw.abstract {
+			lw.diags = append(lw.diags, *base.NewDiagnostic(e.Origin().Span,
+				"the code and the scratch registers of `asm` must be literals or module-level constants"))
 		}
 		return out
 	case check.BuiltinEnumVariants:

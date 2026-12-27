@@ -5,6 +5,10 @@
 # have. So a test that passes here shows that the code asks for every CPU
 # feature that it uses.
 
+# The justfile of the compiler that builds the test. go.justfile hands its own
+# name on.
+main := env("METALL_JUSTFILE", "justfile")
+
 image := "metall-qemu"
 
 # Default: list available recipes.
@@ -45,7 +49,7 @@ run arch cpu opt file: _build_image
     set -uo pipefail
     bin=".tmp/qemu/{{arch}}/$(basename "{{file}}" .met)"
     mkdir -p ".tmp/qemu/{{arch}}"
-    just linux-{{arch}} run metallc build --opt {{opt}} \
+    just -f {{main}} linux-{{arch}} run metallc build --opt {{opt}} \
         --cpu {{ if arch == "x86_64" { "x86-64" } else { "generic" } }} -o "$bin" "{{file}}" || exit 1
     echo ">>> Running {{file}} (qemu-{{arch}} -cpu {{cpu}})"
     # Without the limit QEMU writes a core file of 11 MB for every case of

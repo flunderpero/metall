@@ -1,0 +1,2090 @@
+--- The types of a program, and what else core and MIR have in common. ---
+use std.cmp
+use std.list.List
+use std.map.Map
+use std.set.Set
+use src = metall.source
+
+--- A type of the program.
+
+    Types are interned, so equal types are one value with one id. Two types are
+    compared by their ids. ---
+pub struct Type {
+    pub id Int
+    pub kind TypeKind
+    --- How many types are around the innermost one. It is 0 for `Int`, and 2 for `&[]Int` and `Box<&Int>`. ---
+    pub nesting Int
+}
+
+--- How deep a type can nest in a program.
+
+    A program has a fixed number of declarations. So it can only have functions or types without end if a type
+    argument nests without end. ---
+pub let max_nesting = 64
+
+pub union TypeKind =
+    | VoidType
+    | NeverType
+    | BoolType
+    | IntType
+    | FloatType
+    | StructType
+    | EnumType
+    | UnionType
+    | ArrayType
+    | SliceType
+    | RefType
+    | PtrType
+    | FunType
+    | ArenaType
+    | ParamType
+    | ValueType
+
+pub struct VoidType {}
+
+pub struct NeverType {}
+
+pub struct BoolType {}
+
+pub struct IntType {
+    pub bits Int
+    pub is_signed Bool
+    --- True for `Rune`, which is a `U32` that holds a character. ---
+    pub is_rune Bool
+}
+
+--- Return the largest number of the type. ---
+pub fun IntType.max(i IntType) U128 {
+    let value_bits = if i.is_signed { i.bits - 1 } else { i.bits }
+    U128.max_value >> (128 - value_bits).to_u128_wrapping()
+}
+
+pub fun IntType.fmt(i IntType, sw &mut StrWriter) void {
+    when {
+        case i.is_rune: sw.write("Rune")
+        case not i.is_signed: sw.write(f"U{i.bits}")
+        case i.bits == 64: sw.write("Int")
+        else: sw.write(f"I{i.bits}")
+    }
+}
+
+--- `Float` has 64 bits, and `F32` has 32. ---
+pub struct FloatType {
+    pub bits Int
+}
+
+pub fun FloatType.fmt(f FloatType, sw &mut StrWriter) void {
+    sw.write(if f.bits == 64 { "Float" } else { "F32" })
+}
+
+--- A struct, or an instance of a generic one like `Box<Int>`. ---
+pub struct StructType {
+    pub struct_ StructId
+    --- One for each type parameter that the declaration writes. `Types.type_args` has the associated types too. ---
+    pub args []&Type
+}
+
+pub struct EnumType {
+    pub enum_ EnumId
+    --- The enum that this one is a subset of, or the enum itself. ---
+    pub root EnumId
+}
+
+--- A union, or an instance of a generic one like `Option<Int>`, which is `?Int`. ---
+pub struct UnionType {
+    pub union_ UnionId
+    --- One for each type parameter that the declaration writes. `Types.type_args` has the associated types too. ---
+    pub args []&Type
+}
+
+pub struct ArrayType {
+    pub elem &Type
+    --- The number of elements as a `ValueType` that fits an `Int`. In front of `mono` it can be a type parameter. ---
+    pub len &Type
+}
+
+--- Return the number of elements. As long as it is a type parameter nobody knows it, and then this panics. ---
+pub fun ArrayType.count(a ArrayType) Int {
+    let number = try a.len.kind is ValueType else { panic("only an instance knows how many elements an array has") }
+    number.value.magnitude.to_int_wrapping()
+}
+
+--- Return how many elements the array has in every instance. It is 0 as long as the number is a type parameter. ---
+pub fun ArrayType.min_count(a ArrayType) Int {
+    if a.len.is_param() { 0 } else { a.count() }
+}
+
+--- Return how many elements the array can have in an instance. As long as the number is a type parameter it is the
+    largest `Int`. ---
+pub fun ArrayType.max_count(a ArrayType) Int {
+    if a.len.is_param() { Int.max_value } else { a.count() }
+}
+
+pub struct SliceType {
+    pub elem &Type
+    pub is_mut Bool
+}
+
+pub struct RefType {
+    pub elem &Type
+    pub is_mut Bool
+}
+
+--- `ffi.Ptr<T>`, or `ffi.PtrMut<T>` if it is mutable. It can be null. ---
+pub struct PtrType {
+    pub elem &Type
+    pub is_mut Bool
+}
+
+--- A function that is a value, like `fun(Int, Str) Bool`. ---
+pub struct FunType {
+    pub params []&Type
+    pub result &Type
+    pub marks FunMarks
+    --- Whether a call needs `unsafe`. No program can write this in a type. ---
+    pub is_unsafe Bool
+    --- Whether another thread may call it. ---
+    pub is_sync Bool
+}
+
+--- The `noescape` and the `nostore` of a function, which are a contract with its callers.
+
+    They change nothing when the program runs. ---
+pub struct FunMarks {
+    --- One for each parameter. ---
+    pub params []ParamMarks
+    --- Whether the caller promises not to keep the result. ---
+    pub is_result_noescape Bool
+}
+
+pub struct ParamMarks {
+    --- Whether the function promises that no reference leaves it through this parameter. ---
+    pub is_noescape Bool
+    --- Whether the function promises to store nothing into what this parameter points at. ---
+    pub is_nostore Bool
+}
+
+--- Return the marks of a function that promises nothing and asks for nothing. ---
+pub fun FunMarks.none(param_count Int, @a Arena) FunMarks {
+    FunMarks(@a.slice(param_count, ParamMarks(false, false)), false)
+}
+
+--- Report whether a function with the marks `got` can go where the callers know only the marks `want`.
+
+    A function may promise more about a parameter than its callers need. It may not ask for more about its result
+    than they know. Both have equally many parameters. ---
+pub fun FunMarks.takes(want FunMarks, got FunMarks) Bool {
+    for param, i in want.params {
+        let promised = got.params[i]
+        if (param.is_noescape and not promised.is_noescape) or (param.is_nostore and not promised.is_nostore) {
+            return false
+        }
+    }
+    want.is_result_noescape or not got.is_result_noescape
+}
+
+--- Report whether two functions with equally many parameters have the same marks. ---
+pub fun FunMarks.eq(m FunMarks, other FunMarks) Bool {
+    m.takes(other) and other.takes(m)
+}
+
+--- The handle of an arena. ---
+pub struct ArenaType {}
+
+--- A type parameter, like the `T` of `fun first<T>(xs []T) T` or of `struct Box<T>`.
+
+    The stage `mono` replaces it, so no later stage meets one. ---
+pub struct ParamType {
+    pub param &TypeParam
+}
+
+--- A number in the place of a type, like the 4 of `[4]Int`. No value has this type. ---
+pub struct ValueType {
+    pub value IntConst
+}
+
+--- The declaration of a type parameter.
+
+    Two functions with a `T` have two of them. A method of `Box<T>` has the one of the struct.
+
+    An associated type like `S.Item` is one too. The program does not write it: with a `shape Source<Item>`, the
+    checker reads `<S Source>` as `<S Source<S.Item>, S.Item>`. ---
+pub struct TypeParam {
+    pub id ParamId
+    pub origin src.Origin
+    pub name Str
+    --- The shape that a type has to satisfy to stand for it, or `None` if every type can. ---
+    pub constraint ?Constraint
+    --- The integer type of a value parameter, like the `Int` of `<size Int>`. A number stands for such a parameter. ---
+    pub number ?&Type
+    --- The type parameter that an associated type belongs to, like the `S` of `S.Item` and of `S.Item.Value`.
+
+        It is `None` for a type parameter that the program writes. ---
+    pub base ?&TypeParam
+    --- Whether only a `sync` type can stand for it. ---
+    pub is_sync Bool
+}
+
+--- The shape behind the name of a type parameter, like the `Show` of `<T Show>`. ---
+pub struct Constraint {
+    pub shape_ ShapeId
+    --- The full name of the shape. ---
+    pub name DeclName
+    --- One for each type parameter that the shape writes. ---
+    pub args []&Type
+}
+
+--- The index of a shape in the list of the checker. No later stage knows what a shape asks for. ---
+pub struct ShapeId {
+    pub index Int
+}
+
+--- What a type parameter stands for in a call or in an instance. ---
+pub struct TypeArg {
+    pub param &TypeParam
+    --- It is `None` as long as nothing in the call has given the type. ---
+    pub type_ ?&Type
+}
+
+--- Return the types inside of a type.
+
+    These are the element of an array, a slice, a reference or a pointer, the length of an array, the
+    arguments of a struct or a union, and the parameters and the result of a function. ---
+pub fun Type.inside(t &Type, @a Arena) []&Type {
+    match t.kind {
+        case StructType s: s.args
+        case UnionType u: u.args
+        case ArrayType a: [a.elem, a.len][..].copy(@a)
+        case SliceType s: [s.elem][..].copy(@a)
+        case RefType r: [r.elem][..].copy(@a)
+        case PtrType p: [p.elem][..].copy(@a)
+        case FunType f:
+            let types = @a.slice(f.params.len + 1, f.result)
+            for param, i in f.params {
+                types[i] = param
+            }
+            types
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or ArenaType or ParamType or
+            ValueType: []
+    }
+}
+
+--- Report whether two types are made in the same way, like `[]Int` and `[]mut Str`.
+
+    Two structs are if they are instances of one declaration, and two functions are if they have equally many
+    parameters. Such types have equally many types inside. ---
+pub fun Type.is_made_like(t &Type, other &Type) Bool {
+    match t.kind {
+        case StructType a:
+            let b = try other.kind is StructType else { return false }
+            a.struct_.index == b.struct_.index
+        case UnionType a:
+            let b = try other.kind is UnionType else { return false }
+            a.union_.index == b.union_.index
+        case ArrayType: other.is_array()
+        case SliceType: other.is_slice()
+        case RefType: other.is_ref()
+        case PtrType: other.is_ptr()
+        case FunType a:
+            let b = try other.kind is FunType else { return false }
+            a.params.len == b.params.len
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or ArenaType or ParamType or
+            ValueType: t.id == other.id
+    }
+}
+
+pub struct ParamId {
+    pub index Int
+}
+
+pub fun ParamId.eq(id ParamId, other ParamId) Bool {
+    id.index == other.index
+}
+
+pub struct StructId {
+    pub index Int
+}
+
+pub struct EnumId {
+    pub index Int
+}
+
+pub struct UnionId {
+    pub index Int
+}
+
+pub struct FunId {
+    pub index Int
+}
+
+pub fun FunId.eq(id FunId, other FunId) Bool {
+    id.index == other.index
+}
+
+pub struct StaticId {
+    pub index Int
+}
+
+--- This is the index of a parameter or a local in the list of its function. ---
+pub struct LocalId {
+    pub index Int
+}
+
+--- Report whether an expression of this type has a result.
+
+    One of type `void` or `never` has none. The value `void` says nothing, so it is
+    no result. ---
+pub fun Type.has_result(t &Type) Bool {
+    match t.kind {
+        case VoidType: false
+        case NeverType: false
+        case BoolType: true
+        case IntType: true
+        case FloatType: true
+        case StructType: true
+        case EnumType: true
+        case UnionType: true
+        case ArrayType: true
+        case SliceType: true
+        case RefType: true
+        case PtrType: true
+        case FunType: true
+        case ArenaType: true
+        case ParamType: true
+        case ValueType: panic("no expression has a number as its type")
+    }
+}
+
+--- Report whether an expression of this type never arrives, like a call of `panic`. ---
+pub fun Type.is_never(t &Type) Bool {
+    match t.kind {
+        case NeverType: true
+        case VoidType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+--- Report whether the type is an integer that can be negative. ---
+pub fun Type.is_signed(t &Type) Bool {
+    match t.kind {
+        case IntType i: i.is_signed
+        case VoidType or NeverType or BoolType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_int(t &Type) Bool {
+    match t.kind {
+        case IntType: true
+        case VoidType or NeverType or BoolType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+--- Report whether the type is `Int`, the type of an index and of a length. ---
+pub fun Type.is_index(t &Type) Bool {
+    match t.kind {
+        case IntType i: i.bits == 64 and i.is_signed
+        case VoidType or NeverType or BoolType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+--- Report whether the type is `U64`, the type of an address. ---
+pub fun Type.is_address(t &Type) Bool {
+    match t.kind {
+        case IntType i: i.bits == 64 and not i.is_signed
+        case VoidType or NeverType or BoolType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_float(t &Type) Bool {
+    match t.kind {
+        case FloatType: true
+        case VoidType or NeverType or BoolType or IntType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_enum(t &Type) Bool {
+    match t.kind {
+        case EnumType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+--- Report whether the type is an enum that is a subset of the enum `root`. ---
+pub fun Type.is_subset_of(t &Type, root &Type) Bool {
+    let part = try t.kind is EnumType else { return false }
+    let whole = try root.kind is EnumType else { return false }
+    part.enum_.index != whole.enum_.index and part.root.index == whole.enum_.index
+}
+
+--- Report whether both types are enums, and the same one or subsets of the same one. `==` compares their values. ---
+pub fun Type.shares_root(t &Type, other &Type) Bool {
+    let a = try t.kind is EnumType else { return false }
+    let b = try other.kind is EnumType else { return false }
+    a.root.index == b.root.index
+}
+
+pub fun Type.is_struct(t &Type) Bool {
+    match t.kind {
+        case StructType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_union(t &Type) Bool {
+    match t.kind {
+        case UnionType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_rune(t &Type) Bool {
+    match t.kind {
+        case IntType i: i.is_rune
+        case VoidType or NeverType or BoolType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_ref(t &Type) Bool {
+    match t.kind {
+        case RefType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or SliceType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_ptr(t &Type) Bool {
+    match t.kind {
+        case PtrType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or SliceType or RefType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_arena(t &Type) Bool {
+    match t.kind {
+        case ArenaType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or SliceType or RefType or PtrType or FunType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_param(t &Type) Bool {
+    match t.kind {
+        case ParamType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or SliceType or RefType or PtrType or FunType or ArenaType or ValueType: false
+    }
+}
+
+--- Report whether the type is a number, or a type parameter that stands for one. ---
+pub fun Type.is_number(t &Type) Bool {
+    match t.kind {
+        case ValueType: true
+        case ParamType p: p.param.number.is_some()
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or SliceType or RefType or PtrType or FunType or ArenaType: false
+    }
+}
+
+--- Return the type that a reference points at. Any other type is returned as it is. ---
+pub fun Type.behind_ref(t &Type) &Type {
+    match t.kind {
+        case RefType r: r.elem
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or SliceType or PtrType or FunType or ArenaType or ParamType or ValueType: t
+    }
+}
+
+--- Report whether a value of the type can be used to write to what it points at. ---
+pub fun Type.is_mut(t &Type) Bool {
+    match t.kind {
+        case RefType r: r.is_mut
+        case SliceType s: s.is_mut
+        case PtrType p: p.is_mut
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+--- Report whether a place of this type takes a value of the type `got`.
+
+    A place can be stricter in a `mut`: a `&Int` takes a `&mut Int`, and a `&&Int` takes a `&mut &mut Int`.
+    A place with a `mut` takes only its own type. A `&mut &Int` that points at a `&mut Int` could store a
+    `&Int` there.
+
+    An enum takes its subsets, which have the same numbers. So a `&Err` takes a `&mut IOErr`.
+
+    A function has to have the same parameters and the same result. A place without `sync` takes a `sync` one, and
+    a place with `unsafe` takes one without it. `FunMarks.takes` has the rule for `noescape` and `nostore`. ---
+pub fun Type.takes(want &Type, got &Type) Bool {
+    if want.id == got.id {
+        return true
+    }
+    match want.kind {
+        case RefType to:
+            let from = try got.kind is RefType else { return false }
+            if to.is_mut {
+                return false
+            }
+            to.elem.takes(from.elem)
+        case SliceType to:
+            let from = try got.kind is SliceType else { return false }
+            if to.is_mut {
+                return false
+            }
+            to.elem.takes(from.elem)
+        case EnumType: got.is_subset_of(want)
+        case FunType to:
+            let from = try got.kind is FunType else { return false }
+            if to.params.len != from.params.len or not are_equal(to.params, from.params) {
+                return false
+            }
+            if to.result.id != from.result.id or not to.marks.takes(from.marks) {
+                return false
+            }
+            (to.is_unsafe or not from.is_unsafe) and (from.is_sync or not to.is_sync)
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or UnionType or ArrayType or
+            PtrType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_slice(t &Type) Bool {
+    match t.kind {
+        case SliceType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+--- Return the type of the elements of an array or a slice. Any other type has none. ---
+pub fun Type.elem(t &Type) ?&Type {
+    match t.kind {
+        case ArrayType a: a.elem
+        case SliceType s: s.elem
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            RefType or PtrType or FunType or ArenaType or ParamType or ValueType: None()
+    }
+}
+
+--- Report whether the type is a `[]U8`, the type of the constant `b"abc"`. ---
+pub fun Type.is_bytes(t &Type) Bool {
+    let slice = try t.kind is SliceType else { return false }
+    let elem = try slice.elem.kind is IntType else { return false }
+    not slice.is_mut and elem.bits == 8 and not elem.is_signed
+}
+
+pub fun Type.is_array(t &Type) Bool {
+    match t.kind {
+        case ArrayType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun Type.is_bool(t &Type) Bool {
+    match t.kind {
+        case BoolType: true
+        case VoidType or NeverType or IntType or FloatType or StructType or EnumType or UnionType or ArrayType or
+            SliceType or RefType or PtrType or FunType or ArenaType or ParamType or ValueType: false
+    }
+}
+
+pub fun TypeKind.eq(k TypeKind, other TypeKind) Bool {
+    match k {
+        case VoidType:
+            _ = try other is VoidType else { return false }
+            true
+        case NeverType:
+            _ = try other is NeverType else { return false }
+            true
+        case BoolType:
+            _ = try other is BoolType else { return false }
+            true
+        case IntType a:
+            let b = try other is IntType else { return false }
+            a.bits == b.bits and a.is_signed == b.is_signed and a.is_rune == b.is_rune
+        case FloatType a:
+            let b = try other is FloatType else { return false }
+            a.bits == b.bits
+        case StructType a:
+            let b = try other is StructType else { return false }
+            a.struct_.index == b.struct_.index and are_equal(a.args, b.args)
+        case EnumType a:
+            let b = try other is EnumType else { return false }
+            a.enum_.index == b.enum_.index
+        case UnionType a:
+            let b = try other is UnionType else { return false }
+            a.union_.index == b.union_.index and are_equal(a.args, b.args)
+        case ArrayType a:
+            let b = try other is ArrayType else { return false }
+            a.elem.id == b.elem.id and a.len.id == b.len.id
+        case SliceType a:
+            let b = try other is SliceType else { return false }
+            a.elem.id == b.elem.id and a.is_mut == b.is_mut
+        case RefType a:
+            let b = try other is RefType else { return false }
+            a.elem.id == b.elem.id and a.is_mut == b.is_mut
+        case PtrType a:
+            let b = try other is PtrType else { return false }
+            a.elem.id == b.elem.id and a.is_mut == b.is_mut
+        case FunType a:
+            let b = try other is FunType else { return false }
+            if a.params.len != b.params.len or not are_equal(a.params, b.params) {
+                return false
+            }
+            a.result.id == b.result.id and a.is_unsafe == b.is_unsafe and a.is_sync == b.is_sync and a.marks.eq(b.marks)
+        case ArenaType:
+            _ = try other is ArenaType else { return false }
+            true
+        case ParamType a:
+            let b = try other is ParamType else { return false }
+            a.param.id.eq(b.param.id)
+        case ValueType a:
+            let b = try other is ValueType else { return false }
+            a.value.eq(b.value)
+    }
+}
+
+--- Report whether two lists of equal length have the same types. ---
+pub fun are_equal(types []&Type, other []&Type) Bool {
+    for type_, i in types {
+        if type_.id != other[i].id {
+            return false
+        }
+    }
+    true
+}
+
+--- Return the hash of a list of types, starting with the hash of something else. ---
+pub fun hash_types(start U64, types []&Type) U64 {
+    mut hash = start
+    for type_ in types {
+        hash = (hash ^ type_.id.hash()).hash()
+    }
+    hash
+}
+
+pub fun TypeKind.hash(k TypeKind) U64 {
+    match k {
+        case VoidType: Int(1).hash()
+        case NeverType: Int(2).hash()
+        case BoolType: Int(3).hash()
+        case IntType i: i.bits.hash()
+        case FloatType f: f.bits.hash()
+        case StructType s: hash_types(s.struct_.index.hash(), s.args)
+        case EnumType e: e.enum_.index.hash()
+        case UnionType u: hash_types(u.union_.index.hash(), u.args)
+        case ArrayType a: a.elem.id.hash()
+        case SliceType s: s.elem.id.hash()
+        case RefType r: r.elem.id.hash()
+        case PtrType p: p.elem.id.hash()
+        case FunType f: hash_types(f.result.id.hash(), f.params)
+        case ArenaType: Int(4).hash()
+        case ParamType p: p.param.id.index.hash()
+        case ValueType v: v.value.magnitude.hash()
+    }
+}
+
+pub struct StructDef {
+    --- The struct itself. For a generic one it is the instance with its own type parameters, like `Box<T>`. ---
+    pub type_ &Type
+    pub origin src.Origin
+    pub name DeclName
+    --- The type parameters of the function around the declaration, and then the ones that the declaration writes. ---
+    pub params []&TypeParam
+    --- The associated types that the constraints of these add. ---
+    pub associated []&TypeParam
+    --- The fields in the order of the declaration, with the type parameters in them.
+
+        The list is empty until `Types.set_fields`. `Types.fields` returns the ones of an instance. ---
+    pub fields []Field
+    pub has_fields Bool
+    --- Whether the declaration says `nocopy`. ---
+    pub is_nocopy Bool
+    --- Whose captures the struct holds. It is `None` for a struct that the program declares. ---
+    pub captures ?CapturesKind
+    --- True for `sync` and false for `unsync`. It is `None` if the declaration says neither. ---
+    pub is_sync ?Bool
+}
+
+--- What the compiler makes a struct of captures for. ---
+pub enum CapturesKind U8 =
+    --- A function literal. ---
+    | closure = 1
+    --- An f-string, which writes its text later. ---
+    | fstr = 2
+
+pub struct Field {
+    pub name Str
+    pub type_ &Type
+}
+
+pub struct EnumDef {
+    --- The id of the enum and of its root. ---
+    pub kind EnumType
+    pub origin src.Origin
+    pub name DeclName
+    --- The integer type that stores the number of a variant. It is `void` until `Types.set_variants`. ---
+    pub backing &Type
+    --- The variants in the order of the declaration. The list is empty until `Types.set_variants`.
+
+        It stays empty for an enum that others extend. Its variants are the ones of its subsets. ---
+    pub variants []EnumVariant
+}
+
+pub struct EnumVariant {
+    pub name Str
+    pub number IntConst
+}
+
+pub struct UnionDef {
+    --- The union itself. For a generic one it is the instance with its own type parameters, like `Option<T>`. ---
+    pub type_ &Type
+    pub origin src.Origin
+    pub name DeclName
+    --- The type parameters of the function around the declaration, and then the ones that the declaration writes. ---
+    pub params []&TypeParam
+    --- The associated types that the constraints of these add. ---
+    pub associated []&TypeParam
+    --- The variants in the order of the declaration, with the type parameters in them.
+
+        The list is empty until `Types.set_union_variants`. `Types.variants` returns the ones of an instance. ---
+    pub variants []&Type
+    --- Whether the declaration says `nocopy`. ---
+    pub is_nocopy Bool
+    --- True for `sync` and false for `unsync`. It is `None` if the declaration says neither. ---
+    pub is_sync ?Bool
+}
+
+--- Report whether other enums add the variants of this one, like `enum Err U32`. ---
+pub fun EnumDef.is_open(d &EnumDef) Bool {
+    d.variants.len == 0
+}
+
+--- Return the position of the variant with this name. ---
+pub fun EnumDef.find(d &EnumDef, name Str) ?Int {
+    for variant, i in d.variants {
+        if variant.name == name {
+            return i
+        }
+    }
+    None()
+}
+
+--- The full name of a declared thing. ---
+pub struct DeclName {
+    --- The module, like `std.list`, or an empty string for the prelude. ---
+    pub module Str
+    --- The function around a declaration in a body, like `f` or `Point.sum`. ---
+    pub inside ?Str
+    --- The type in front of the name of a method. ---
+    pub owner ?Str
+    pub name Str
+    --- Tells declarations with the same name apart, and counts from 1.
+
+        Two blocks of a function can declare the same name. ---
+    pub count Int
+    --- The type arguments of an instance, like the `Int` of `first<Int>`. ---
+    pub args []TypeName
+}
+
+--- Return the name of the first declaration outside of a function that is called this. ---
+pub fun DeclName.new(module Str, owner ?Str, name Str) DeclName {
+    DeclName(module, None(), owner, name, 1, [])
+}
+
+--- Return the name of an instance of what `n` names. ---
+pub fun DeclName.with_args(n DeclName, args []TypeName) DeclName {
+    DeclName(n.module, n.inside, n.owner, n.name, n.count, args)
+}
+
+--- Return the name without the module. A declaration in the body of the function has it in front of its own. ---
+pub fun DeclName.path(n DeclName, @a Arena) Str {
+    f"{DeclName("", n.inside, n.owner, n.name, n.count, n.args)}".build(@a)
+}
+
+--- Return the name as a message and the trace of an error show it, like `std.list.List.push` or `main.first<Point>`.
+
+    The types in it have no module. ---
+pub fun DeclName.text(n DeclName, @a Arena) Str {
+    let @local = Arena()
+    let args = List<TypeName>.new(4, @local)
+    for arg in n.args {
+        args.push(TypeName(arg.types, arg.type_, TypeStyle.message))
+    }
+    let path = DeclName("", n.inside, n.owner, n.name, n.count, args.to_slice(@local))
+    if n.module.is_empty() { f"{path}".build(@a) } else { f"{n.module}.{path}".build(@a) }
+}
+
+--- Write the name as the linker knows it, like `std$list.List.push`, `main.f.helper@2` or `main.first<main.Point>`.
+
+    A dot inside the module name is a `$`. With a dot there, the method `B.go` of
+    the module `a` and the function `go` of the module `a.B` would share a name. ---
+pub fun DeclName.fmt(n DeclName, sw &mut StrWriter) void {
+    if not n.module.is_empty() {
+        for part, i in n.module.lsplit(".") {
+            if i > 0 {
+                sw.write("$")
+            }
+            sw.write(part)
+        }
+        sw.write(".")
+    }
+    match n.inside {
+        case Str inside: sw.write(f"{inside}.")
+        case None: {}
+    }
+    match n.owner {
+        case Str owner: sw.write(f"{owner}.")
+        case None: {}
+    }
+    sw.write(n.name)
+    if n.count > 1 {
+        sw.write(f"@{n.count}")
+    }
+    if n.args.len == 0 {
+        return void
+    }
+    for arg, i in n.args {
+        sw.write(if i == 0 { "<" } else { ", " })
+        sw.write(arg)
+    }
+    sw.write(">")
+}
+
+--- The full name of a type in a message, like `std.list.List`.
+
+    A type of the prelude and one of a block have no module in front. ---
+pub struct ShownName {
+    pub name DeclName
+}
+
+pub fun ShownName.fmt(n ShownName, sw &mut StrWriter) void {
+    if not n.name.module.is_empty() and n.name.inside.is_none() {
+        sw.write(n.name.module)
+        sw.write(".")
+    }
+    sw.write(n.name.name)
+}
+
+--- The type argument that keeps an instance from copying a value, and the call that gave it. ---
+pub struct Blame {
+    pub call src.Span
+    --- The instance that the call asked for, like `twice<Conn>`. ---
+    pub fun_ DeclName
+    --- The type parameter that the type argument stands for, like `T` or `S.Item`. ---
+    pub param Str
+    pub type_ &Type
+    --- Where the function hands the type on. It is `None` if the copy is in the function itself. ---
+    pub handed_on ?src.Span
+}
+
+--- The body of a function that another language defines. The linker finds the function. ---
+pub struct Extern {
+    --- The name for the linker. ---
+    pub symbol Str
+    --- The index of the first parameter behind `...`. ---
+    pub variadic ?Int
+}
+
+--- The functions of `runtime/arena.met` that the compiler calls. ---
+pub struct ArenaFuns {
+    pub create FunId
+    pub sub FunId
+    pub alloc FunId
+    pub realloc FunId
+    pub destroy FunId
+}
+
+--- All types of a program.
+
+    A copy of this struct holds the same types. A type that is added to one copy is in
+    all of them. ---
+pub struct Types {
+    --- The definitions in the order they were made. A `StructId` is an index into this list. ---
+    pub structs &mut List<&mut StructDef>
+    --- The definitions in the order they were made. An `EnumId` is an index into this list. ---
+    enums &mut List<&mut EnumDef>
+    --- The definitions in the order they were made. A `UnionId` is an index into this list. ---
+    pub unions &mut List<&mut UnionDef>
+    --- The type parameters in the order they were made. A `ParamId` is an index into this list. ---
+    params &mut List<&mut TypeParam>
+    interned &mut Map<TypeKind, &Type>
+    --- The associated types of the instances so far, by the id of the instance.
+
+        They follow from the type arguments, so they are no part of what makes two types the same. For a
+        `Peek<S Source>` the `S.Item` of a `Peek<Counter>` is what `Counter` says. The checker finds them, and
+        `Types.replace` keeps them. ---
+    associated_args &mut Map<Int, []&Type>
+    --- The fields that `Types.fill` has worked out, by the id of the instance. ---
+    instance_fields &mut Map<Int, []Field>
+    --- The variants that `Types.fill` has worked out, by the id of the instance. ---
+    instance_variants &mut Map<Int, []&Type>
+    --- What `Types.is_copyable` has worked out, by the id of the type. ---
+    copyable &mut Map<Int, Bool>
+    --- What `Types.holds_pointer` has worked out, by the id of the type. ---
+    with_pointer &mut Map<Int, Bool>
+    @a Arena
+}
+
+pub fun Types.new(@a Arena) Types {
+    let structs = List<&mut StructDef>.new(64, @a)
+    let enums = List<&mut EnumDef>.new(64, @a)
+    let unions = List<&mut UnionDef>.new(64, @a)
+    let params = List<&mut TypeParam>.new(64, @a)
+    let interned = Map<TypeKind, &Type>.new(256, @a)
+    let associated_args = Map<Int, []&Type>.new(64, @a)
+    let instance_fields = Map<Int, []Field>.new(64, @a)
+    let instance_variants = Map<Int, []&Type>.new(64, @a)
+    let copyable = Map<Int, Bool>.new(256, @a)
+    let with_pointer = Map<Int, Bool>.new(256, @a)
+    Types(
+        structs, enums, unions, params, interned, associated_args, instance_fields, instance_variants, copyable,
+        with_pointer, @a,
+    )
+}
+
+pub fun Types.void(t Types) &Type {
+    t.intern(VoidType())
+}
+
+pub fun Types.never(t Types) &Type {
+    t.intern(NeverType())
+}
+
+pub fun Types.bool(t Types) &Type {
+    t.intern(BoolType())
+}
+
+pub fun Types.int(t Types, bits Int, is_signed Bool) &Type {
+    t.intern(IntType(bits, is_signed, false))
+}
+
+pub fun Types.float(t Types, bits Int) &Type {
+    t.intern(FloatType(bits))
+}
+
+pub fun Types.rune(t Types) &Type {
+    t.intern(IntType(32, false, true))
+}
+
+pub fun Types.array(t Types, elem &Type, count Int) &Type {
+    t.array_of(elem, t.count(count))
+}
+
+--- Return the type of an array whose length is a `ValueType` or a type parameter. ---
+pub fun Types.array_of(t Types, elem &Type, len &Type) &Type {
+    t.intern(ArrayType(elem, len))
+}
+
+--- Return the length of an array with this many elements. ---
+pub fun Types.count(t Types, count Int) &Type {
+    t.value(IntConst(false, count.to_u128_wrapping()))
+}
+
+--- Return a number in the place of a type. ---
+pub fun Types.value(t Types, value IntConst) &Type {
+    t.intern(ValueType(value))
+}
+
+pub fun Types.slice(t Types, elem &Type, is_mut Bool) &Type {
+    t.intern(SliceType(elem, is_mut))
+}
+
+pub fun Types.ref(t Types, elem &Type, is_mut Bool) &Type {
+    t.intern(RefType(elem, is_mut))
+}
+
+pub fun Types.ptr(t Types, elem &Type, is_mut Bool) &Type {
+    t.intern(PtrType(elem, is_mut))
+}
+
+--- Return the type of a function. Without `marks` the function promises nothing and asks for nothing. ---
+pub fun Types.fun_type(
+    t Types, params []&Type, result &Type, is_unsafe Bool, is_sync Bool, marks ?FunMarks = None(),
+) &Type {
+    let @local = Arena()
+    let own = match marks {
+        case FunMarks m: m
+        case None: FunMarks(@local.slice(params.len, ParamMarks(false, false)), false)
+    }
+    match t.interned.get(FunType(params, result, own, is_unsafe, is_sync)) {
+        case &Type known: return known
+        case None: {}
+    }
+    -- The caller can have the lists in an arena that ends.
+    let kept = FunMarks(own.params.copy(t.@a), own.is_result_noescape)
+    t.intern(FunType(params.copy(t.@a), result, kept, is_unsafe, is_sync))
+}
+
+pub fun Types.arena(t Types) &Type {
+    t.intern(ArenaType())
+}
+
+pub fun Types.param(t Types, param &TypeParam) &Type {
+    t.intern(ParamType(param))
+}
+
+--- Declare a type parameter. ---
+pub fun Types.new_param(
+    t Types, origin src.Origin, name Str, constraint ?Constraint = None(), number ?&Type = None(),
+    base ?&TypeParam = None(), is_sync Bool = false,
+) &TypeParam {
+    let param = t.@a.new(TypeParam(ParamId(t.params.len), origin, name, constraint, number, base, is_sync))
+    t.params.push(param)
+    param
+}
+
+--- Set the constraint of a type parameter that `new_param` made.
+
+    A constraint like `Source<S.Item>` has type parameters in it that are made after the one it belongs to. ---
+pub fun Types.set_constraint(t Types, param &TypeParam, constraint Constraint) void {
+    t.params.get(param.id.index).constraint = constraint
+}
+
+--- Return the type parameters that the program writes. The others are associated types. ---
+pub fun written_params(params []&TypeParam, @a Arena) []&TypeParam {
+    let @local = Arena()
+    let written = List<&TypeParam>.new(4, @local)
+    for param in params {
+        if param.base.is_none() {
+            written.push(param)
+        }
+    }
+    written.to_slice(@a)
+}
+
+--- Return the type with the argument of each type parameter in its place.
+
+    It is `None` if the argument of a parameter in the type is not known. A parameter that is not in the list
+    stays, and so do the ones inside of an argument. ---
+pub fun Types.replace(t Types, type_ &Type, args []TypeArg) ?&Type {
+    if args.len == 0 {
+        return type_
+    }
+    let @local = Arena()
+    t.replace_known(type_, args, Map<Int, &Type>.new(16, @local))
+}
+
+--- Do the same as `replace` for one of many types that have the same arguments.
+
+    `replaced` has the answers so far, by the id of the type. A type like `Two<Two<T, T>, Two<T, T>>` has the
+    same type in it many times, and this replaces it once. ---
+pub fun Types.replace_known(t Types, type_ &Type, args []TypeArg, replaced &mut Map<Int, &Type>) ?&Type {
+    match replaced.get(type_.id) {
+        case &Type known: return known
+        case None: {}
+    }
+    let new = match type_.kind {
+        case ParamType p:
+            let arg = try find_arg(args, p.param) else { return type_ }
+            try arg.type_ else { return None() }
+        case StructType s:
+            let @local = Arena()
+            let inside = try t.replace_all(s.args, args, replaced, @local) else { return None() }
+            return t.replace_associated(type_, t.struct_type(s.struct_, inside), args, replaced)
+        case UnionType u:
+            let @local = Arena()
+            let inside = try t.replace_all(u.args, args, replaced, @local) else { return None() }
+            return t.replace_associated(type_, t.union_type(u.union_, inside), args, replaced)
+        case ArrayType a:
+            let elem = try t.replace_known(a.elem, args, replaced) else { return None() }
+            let len = try t.replace_known(a.len, args, replaced) else { return None() }
+            t.array_of(elem, len)
+        case SliceType s:
+            let elem = try t.replace_known(s.elem, args, replaced) else { return None() }
+            t.slice(elem, s.is_mut)
+        case RefType r:
+            let elem = try t.replace_known(r.elem, args, replaced) else { return None() }
+            t.ref(elem, r.is_mut)
+        case PtrType p:
+            let elem = try t.replace_known(p.elem, args, replaced) else { return None() }
+            t.ptr(elem, p.is_mut)
+        case FunType f:
+            let @local = Arena()
+            let params = try t.replace_all(f.params, args, replaced, @local) else { return None() }
+            let result = try t.replace_known(f.result, args, replaced) else { return None() }
+            t.fun_type(params, result, f.is_unsafe, f.is_sync, f.marks)
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or ArenaType or ValueType: type_
+    }
+    replaced.set(type_.id, new)
+    new
+}
+
+--- Give the instance `new` the associated types of `old` with the arguments in them, and return it.
+
+    `new` is what `old` becomes. As long as nobody has found the ones of `old`, the instance has none either. ---
+fun Types.replace_associated(
+    t Types, old &Type, new &Type, args []TypeArg, replaced &mut Map<Int, &Type>,
+) ?&Type {
+    -- An associated type can have the instance itself in it.
+    replaced.set(old.id, new)
+    let types = try t.associated_args.get(old.id) else { return new }
+    if not t.associated_args.has(new.id) {
+        let found = try t.replace_all(types, args, replaced, t.@a) else { return None() }
+        t.associated_args.set(new.id, found)
+    }
+    new
+}
+
+--- Replace the type parameters in each type of a list. ---
+fun Types.replace_all(
+    t Types, types []&Type, args []TypeArg, replaced &mut Map<Int, &Type>, @a Arena,
+) ?[]&Type {
+    let new = types.copy(@a)
+    for type_, i in types {
+        new[i] = try t.replace_known(type_, args, replaced) else { return None() }
+    }
+    new
+}
+
+--- Return what the list says about a type parameter, or `None` if it is not in the list. ---
+pub fun find_arg(args []TypeArg, param &TypeParam) ?TypeArg {
+    for arg in args {
+        if arg.param.id.eq(param.id) {
+            return arg
+        }
+    }
+    None()
+}
+
+--- Return the type arguments that are known. ---
+pub fun known_args(args []TypeArg, @a Arena) []TypeArg {
+    let @local = Arena()
+    let known = List<TypeArg>.new(4, @local)
+    for arg in args {
+        if arg.type_.is_some() {
+            known.push(arg)
+        }
+    }
+    known.to_slice(@a)
+}
+
+--- Report whether a type parameter is in the list. ---
+pub fun TypeParam.is_one_of(p &TypeParam, params []&TypeParam) Bool {
+    for param in params {
+        if param.id.eq(p.id) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether the type has this type parameter in it. ---
+pub fun Type.mentions(t &Type, param &TypeParam) Bool {
+    match t.kind {
+        case ParamType p: return p.param.id.eq(param.id)
+        else: {}
+    }
+    let @local = Arena()
+    for inner in t.inside(@local) {
+        if inner.mentions(param) {
+            return true
+        }
+    }
+    false
+}
+
+--- Return the type parameters in some types and in the constraints of these, each one once. ---
+pub fun params_in(types []&Type, @a Arena) []&TypeParam {
+    let @local = Arena()
+    let params = List<&TypeParam>.new(4, @local)
+    let pending = List<&Type>.new(8, @local)
+    pending.push_all(types)
+    for {
+        let next = try pending.pop() else { break }
+        match next.kind {
+            case ParamType p:
+                if p.param.is_one_of(params.to_slice(@local)) {
+                    continue
+                }
+                params.push(p.param)
+                match p.param.constraint {
+                    case Constraint c: pending.push_all(c.args)
+                    case None: {}
+                }
+            else: pending.push_all(next.inside(@local))
+        }
+    }
+    params.to_slice(@a)
+}
+
+--- Report whether the type has a type parameter in it that is none of `known`. ---
+pub fun Type.has_param(t &Type, known []&TypeParam) Bool {
+    match t.kind {
+        case ParamType p: return not p.param.is_one_of(known)
+        else: {}
+    }
+    let @local = Arena()
+    for inner in t.inside(@local) {
+        if inner.has_param(known) {
+            return true
+        }
+    }
+    false
+}
+
+--- Return what the type parameters of the declaration stand for in a type.
+
+    These are `T = Int` for `Box<Int>`. A type without type arguments has none. The associated types come last,
+    and each one is `None` as long as nobody has found it. ---
+pub fun Types.type_args(t Types, type_ &Type, @a Arena) []TypeArg {
+    let params = match type_.kind {
+        case StructType s: t.struct_def(s.struct_).params
+        case UnionType u: t.union_def(u.union_).params
+        else: return []
+    }
+    let @local = Arena()
+    let args = List<TypeArg>.new(4, @local)
+    for inner, i in type_.inside(@local) {
+        args.push(TypeArg(params[i], inner))
+    }
+    let found = t.associated_args.get(type_.id)
+    for param, i in t.associated(type_) {
+        let associated ?&Type = match found {
+            case []&Type types: types[i]
+            case None: None()
+        }
+        args.push(TypeArg(param, associated))
+    }
+    args.to_slice(@a)
+}
+
+--- Return the associated types that the declaration of a type adds to its type parameters. ---
+pub fun Types.associated(t &Types, type_ &Type) []&TypeParam {
+    match type_.kind {
+        case StructType s: t.struct_def(s.struct_).associated
+        case UnionType u: t.union_def(u.union_).associated
+        else: []
+    }
+}
+
+--- Declare the associated types that the constraints of a struct or a union add. ---
+pub fun Types.declare_associated(t Types, declared &Type, associated []&TypeParam) void {
+    match declared.kind {
+        case StructType s: t.structs.get(s.struct_.index).associated = associated
+        case UnionType u: t.unions.get(u.union_.index).associated = associated
+        else: panic("only a struct and a union have associated types")
+    }
+    t.set_associated(declared, t.param_types(associated, t.@a))
+}
+
+--- Set the associated types of an instance, in the order of `Types.associated`. ---
+pub fun Types.set_associated(t Types, instance &Type, types []&Type) void {
+    t.associated_args.set(instance.id, types)
+}
+
+--- Report whether the fields of a struct or the variants of a union can be known.
+
+    The declaration has to have them, and nobody knows the ones of an instance without its associated types. ---
+fun Types.has_parts(t &Types, type_ &Type) Bool {
+    let is_set = match type_.kind {
+        case StructType s: t.struct_def(s.struct_).has_fields
+        case UnionType u: t.union_def(u.union_).variants.len > 0
+        else: return true
+    }
+    is_set and (t.associated(type_).len == 0 or t.associated_args.has(type_.id))
+}
+
+--- Work out the fields or the variants of an instance of a generic declaration, like `Box<Int>`.
+
+    From then on `Types.fields` and `Types.variants` know them. Nothing happens for any other type, as long as the
+    declaration is empty, and as long as an associated type of the instance is missing. ---
+pub fun Types.fill(t Types, type_ &Type) void {
+    if not t.has_parts(type_) {
+        return void
+    }
+    let @local = Arena()
+    let args = t.type_args(type_, @local)
+    match type_.kind {
+        case StructType s:
+            let def = t.struct_def(s.struct_)
+            if type_.id == def.type_.id or t.instance_fields.has(type_.id) {
+                return void
+            }
+            let fields = def.fields.copy(t.@a)
+            for field, i in def.fields {
+                let new = try t.replace(field.type_, args) else { panic("an instance has every type argument") }
+                fields[i] = Field(field.name, new)
+            }
+            t.instance_fields.set(type_.id, fields)
+        case UnionType u:
+            let def = t.union_def(u.union_)
+            if type_.id == def.type_.id or t.instance_variants.has(type_.id) {
+                return void
+            }
+            let variants = def.variants.copy(t.@a)
+            for variant, i in def.variants {
+                variants[i] = try t.replace(variant, args) else { panic("an instance has every type argument") }
+            }
+            t.instance_variants.set(type_.id, variants)
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or ArrayType or SliceType or
+            RefType or PtrType or FunType or ArenaType or ParamType or ValueType: {}
+    }
+}
+
+--- Return the fields of a struct, in the order of the declaration.
+
+    A generic declaration has type parameters in them, and here the type arguments are in their place. The list
+    is empty until `Types.set_fields`, and as long as an associated type of the instance is missing. An instance
+    needs `Types.fill` first. ---
+pub fun Types.fields(t &Types, struct_ &Type) []Field {
+    let s = try struct_.kind is StructType else { panic("only a struct has fields") }
+    let def = t.struct_def(s.struct_)
+    if struct_.id == def.type_.id {
+        return def.fields
+    }
+    if not t.has_parts(struct_) {
+        return []
+    }
+    try t.instance_fields.get(struct_.id) else { panic("nothing has worked out the fields of this instance") }
+}
+
+--- Return the types that a union lists, in the order of the declaration.
+
+    A generic declaration has type parameters in them, and here the type arguments are in their place. The list
+    is empty until `Types.set_union_variants`, and as long as an associated type of the instance is missing. An
+    instance needs `Types.fill` first. ---
+pub fun Types.variants(t &Types, union_ &Type) []&Type {
+    let u = try union_.kind is UnionType else { panic("only a union has these variants") }
+    let def = t.union_def(u.union_)
+    if union_.id == def.type_.id {
+        return def.variants
+    }
+    if not t.has_parts(union_) {
+        return []
+    }
+    try t.instance_variants.get(union_.id) else { panic("nothing has worked out the variants of this instance") }
+}
+
+--- Return the types that a value of the type is stored as: the fields of a struct, the variants of a union or the
+    element of an array. ---
+pub fun Types.parts(t &Types, type_ &Type, @a Arena) []&Type {
+    match type_.kind {
+        case StructType:
+            let @local = Arena()
+            let parts = List<&Type>.new(8, @local)
+            for field in t.fields(type_) {
+                parts.push(field.type_)
+            }
+            parts.to_slice(@a)
+        case UnionType: t.variants(type_)
+        case ArrayType a: [a.elem][..].copy(@a)
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or SliceType or RefType or
+            PtrType or FunType or ArenaType or ParamType or ValueType: []
+    }
+}
+
+--- Report whether a value of the type is one of the type `part` or has one in it.
+
+    A reference and a slice only lead to other values. ---
+pub fun Types.has_part(t &Types, type_ &Type, part &Type) Bool {
+    if type_.id == part.id {
+        return true
+    }
+    let @local = Arena()
+    for inner in t.parts(type_, @local) {
+        if t.has_part(inner, part) {
+            return true
+        }
+    }
+    false
+}
+
+--- A type that a union lists twice, like the `Int` of a `Pair<Int>` for `union Pair<T> = T | Int`. ---
+pub struct RepeatedVariant {
+    types Types
+    union_ &Type
+    variant &Type
+}
+
+--- Write the error. The types in it have no module. ---
+pub fun RepeatedVariant.fmt(r RepeatedVariant, sw &mut StrWriter) void {
+    let u = try r.union_.kind is UnionType else { panic("only a union has these variants") }
+    let style = TypeStyle.message
+    sw.write(f"duplicate union variant: {r.types.name(r.variant, style)}")
+    if u.args.len == 0 {
+        return void
+    }
+    let name = r.types.union_def(u.union_).name
+    -- Only the prelude has no module, and no other declaration can have its names.
+    let is_prelude = name.module.is_empty()
+    when {
+        case is_prelude and name.name == "Option": sw.write(f" in ?{r.types.name(u.args[0], style)}")
+        case is_prelude and name.name == "Result": sw.write(f" in !{r.types.name(u.args[0], style)}")
+        else: sw.write(f" in {r.types.name(r.union_, style)}")
+    }
+}
+
+--- Return a type that a union lists twice.
+
+    The union is the type itself, or it is in the type or in what a value of it refers to. This looks at each
+    type once and notes its id in `seen`. It works out the fields and the variants of every type on its way. ---
+pub fun Types.repeated_variant(t Types, type_ &Type, seen &mut Set<Int>) ?RepeatedVariant {
+    if not seen.add(type_.id) {
+        return None()
+    }
+    let @local = Arena()
+    t.fill(type_)
+    let parts = t.parts(type_, @local)
+    if type_.is_union() {
+        for variant, i in parts {
+            for other in parts[..i] {
+                if variant.id == other.id {
+                    return RepeatedVariant(t, type_, variant)
+                }
+            }
+        }
+    }
+    for part in parts {
+        match t.repeated_variant(part, seen) {
+            case RepeatedVariant found: return found
+            case None: {}
+        }
+    }
+    for inner in type_.inside(@local) {
+        match t.repeated_variant(inner, seen) {
+            case RepeatedVariant found: return found
+            case None: {}
+        }
+    }
+    None()
+}
+
+--- Return the type that a value has when it is read through a `&`. No reference and no slice of this type
+    can be written through.
+
+    A raw pointer keeps its type. Only `unsafe` code writes through it. A type parameter keeps its type too,
+    so an instance can read a `&mut` through a `&`. ---
+pub fun Types.weaker(t Types, type_ &Type) &Type {
+    match type_.kind {
+        case RefType r: t.ref(r.elem, false)
+        case SliceType s: t.slice(s.elem, false)
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or PtrType or FunType or ArenaType or ParamType or ValueType: type_
+    }
+}
+
+--- Report whether a value can have the type when it is read through a `&`.
+
+    These are the types that `Types.weaker` returns as they are. ---
+pub fun Type.is_weak(t &Type) Bool {
+    match t.kind {
+        case RefType r: not r.is_mut
+        case SliceType s: not s.is_mut
+        case VoidType or NeverType or BoolType or IntType or FloatType or StructType or EnumType or UnionType or
+            ArrayType or PtrType or FunType or ArenaType or ParamType or ValueType: true
+    }
+}
+
+--- Return an instance of a struct. The list of arguments is empty for a struct that is not generic. ---
+pub fun Types.struct_type(t Types, id StructId, args []&Type) &Type {
+    match t.interned.get(StructType(id, args)) {
+        case &Type known: return known
+        case None: {}
+    }
+    -- The caller can have the list in an arena that ends.
+    t.intern(StructType(id, args.copy(t.@a)))
+}
+
+--- Return an instance of a union. The list of arguments is empty for a union that is not generic. ---
+pub fun Types.union_type(t Types, id UnionId, args []&Type) &Type {
+    match t.interned.get(UnionType(id, args)) {
+        case &Type known: return known
+        case None: {}
+    }
+    -- The caller can have the list in an arena that ends.
+    t.intern(UnionType(id, args.copy(t.@a)))
+}
+
+--- Return the types that the type parameters themselves are. ---
+fun Types.param_types(t Types, params []&TypeParam, @a Arena) []&Type {
+    let @local = Arena()
+    let types = List<&Type>.new(4, @local)
+    for param in params {
+        types.push(t.param(param))
+    }
+    types.to_slice(@a)
+}
+
+--- Declare a struct and return its type, which is `StructDef.type_`.
+
+    The fields follow with `set_fields`, because a field can mention the struct itself. ---
+pub fun Types.new_struct(
+    t Types, origin src.Origin, name DeclName, params []&TypeParam, is_nocopy Bool = false,
+    captures ?CapturesKind = None(), is_sync ?Bool = None(),
+) &Type {
+    let @local = Arena()
+    let type_ = t.struct_type(StructId(t.structs.len), t.param_types(params, @local))
+    let def = t.@a.new(StructDef(type_, origin, name, params, [], [], false, is_nocopy, captures, is_sync))
+    t.structs.push(def)
+    type_
+}
+
+--- Set the fields of a struct that `new_struct` made. This is possible once. ---
+pub fun Types.set_fields(t Types, struct_ &Type, fields []Field) void {
+    let s = try struct_.kind is StructType else { panic("only a struct has fields") }
+    let def = t.structs.get(s.struct_.index)
+    if def.has_fields {
+        panic("the fields of a struct are set twice")
+    }
+    def.fields = fields
+    def.has_fields = true
+}
+
+pub fun Types.struct_def(t &Types, id StructId) &StructDef {
+    t.structs.get(id.index)
+}
+
+--- Declare an enum and return its type.
+
+    A subset has a `root`. The variants follow with `set_variants`, because the type of the backing has to be
+    known first. ---
+pub fun Types.new_enum(t Types, origin src.Origin, name DeclName, root ?&Type = None()) &Type {
+    let id = EnumId(t.enums.len)
+    let kind = match root {
+        case &Type r:
+            let whole = try r.kind is EnumType else { panic("only an enum has subsets") }
+            EnumType(id, whole.enum_)
+        case None: EnumType(id, id)
+    }
+    let def = t.@a.new(EnumDef(kind, origin, name, t.void(), []))
+    t.enums.push(def)
+    t.intern(kind)
+}
+
+--- Set the variants of an enum that `new_enum` made, and the integer type that stores their numbers.
+
+    This is possible once. ---
+pub fun Types.set_variants(t Types, enum_ &Type, backing &Type, variants []EnumVariant) void {
+    let e = try enum_.kind is EnumType else { panic("only an enum has variants") }
+    let def = t.enums.get(e.enum_.index)
+    if def.variants.len > 0 {
+        panic("the variants of an enum are set twice")
+    }
+    def.backing = backing
+    def.variants = variants
+}
+
+pub fun Types.enum_def(t &Types, id EnumId) &EnumDef {
+    t.enums.get(id.index)
+}
+
+--- Return the enums that list the variants of an enum.
+
+    For an enum that others extend these are its subsets so far. Any other enum lists its own. ---
+pub fun Types.listing(t &Types, enum_ EnumId, @a Arena) []&EnumDef {
+    let @local = Arena()
+    let list = List<&EnumDef>.new(8, @local)
+    for def in t.enums.iter() {
+        let is_part = def.kind.enum_.index == enum_.index or def.kind.root.index == enum_.index
+        if is_part and not def.is_open() {
+            list.push(def)
+        }
+    }
+    list.to_slice(@a)
+}
+
+--- Return the variant at a position in the declaration of an enum. ---
+pub fun Types.variant(t &Types, enum_ &Type, index Int) EnumVariant {
+    let e = try enum_.kind is EnumType else { panic("only an enum has variants") }
+    t.enum_def(e.enum_).variants[index]
+}
+
+--- Declare a union and return its type, which is `UnionDef.type_`.
+
+    The variants follow with `set_union_variants`, because a variant can mention the union itself. ---
+pub fun Types.new_union(
+    t Types, origin src.Origin, name DeclName, params []&TypeParam, is_nocopy Bool = false, is_sync ?Bool = None(),
+) &Type {
+    let @local = Arena()
+    let type_ = t.union_type(UnionId(t.unions.len), t.param_types(params, @local))
+    let def = t.@a.new(UnionDef(type_, origin, name, params, [], [], is_nocopy, is_sync))
+    t.unions.push(def)
+    type_
+}
+
+pub fun Types.union_def(t &Types, id UnionId) &UnionDef {
+    t.unions.get(id.index)
+}
+
+--- Set the variants of a union that `new_union` made. This is possible once. ---
+pub fun Types.set_union_variants(t Types, union_ &Type, variants []&Type) void {
+    let u = try union_.kind is UnionType else { panic("only a union has these variants") }
+    let def = t.unions.get(u.union_.index)
+    if def.variants.len > 0 {
+        panic("the variants of a union are set twice")
+    }
+    def.variants = variants
+}
+
+--- Report whether the type is a struct whose only field is a `[]U8`. A string constant has such a type. ---
+pub fun Types.is_string(t &Types, type_ &Type) Bool {
+    _ = try type_.kind is StructType else { return false }
+    let fields = t.fields(type_)
+    if fields.len != 1 {
+        return false
+    }
+    fields[0].type_.is_bytes()
+}
+
+--- Return whose captures the type holds. It is `None` for every type that is no struct of captures. ---
+pub fun Types.captures_kind(t &Types, type_ &Type) ?CapturesKind {
+    let s = try type_.kind is StructType else { return None() }
+    t.struct_def(s.struct_).captures
+}
+
+--- Report whether the type is a struct with the captures of a function literal or of an f-string. ---
+pub fun Types.is_captures(t &Types, type_ &Type) Bool {
+    t.captures_kind(type_).is_some()
+}
+
+--- Report whether a parameter of this type can have captures. It has a null pointer if there are none. ---
+pub fun Types.can_be_captures(t &Types, type_ &Type) Bool {
+    type_.is_ptr() or t.is_captures(type_.behind_ref())
+}
+
+--- Report whether a program can copy a value of this type.
+
+    It cannot if the declaration says `nocopy`, or if the value has a value in it that cannot be copied. A copy of
+    a reference or a slice leads to the same value, so what stands behind them does not matter.
+
+    A type parameter forbids nothing. What it stands for can still do so. The type needs `Types.fill` first, and so
+    does every type in it. ---
+pub fun Types.is_copyable(t Types, type_ &Type) Bool {
+    match t.copyable.get(type_.id) {
+        case Bool known: return known
+        case None: {}
+    }
+    mut is_copyable = match type_.kind {
+        case StructType s: not t.struct_def(s.struct_).is_nocopy
+        case UnionType u: not t.union_def(u.union_).is_nocopy
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or ArrayType or SliceType or
+            RefType or PtrType or FunType or ArenaType or ParamType: true
+        case ValueType: panic("no value has a number as its type")
+    }
+    let @local = Arena()
+    for part in t.parts(type_, @local) {
+        is_copyable = is_copyable and t.is_copyable(part)
+    }
+    t.copyable.set(type_.id, is_copyable)
+    is_copyable
+}
+
+--- Report whether two threads may share a value of this type.
+
+    The declaration of a struct or a union can say so with `sync` or `unsync`. Otherwise every value in it has to be
+    `sync`. A reference leads to a value that another thread can change, so it is not.
+
+    The type needs `Types.fill` first, and so does every type in it. ---
+pub fun Types.is_sync(t &Types, type_ &Type) Bool {
+    match type_.kind {
+        case StructType s:
+            match t.struct_def(s.struct_).is_sync {
+                case Bool declared: return declared
+                case None: {}
+            }
+            for field in t.fields(type_) {
+                if not t.is_sync(field.type_) {
+                    return false
+                }
+            }
+            true
+        case UnionType u:
+            match t.union_def(u.union_).is_sync {
+                case Bool declared: return declared
+                case None: {}
+            }
+            for variant in t.variants(type_) {
+                if not t.is_sync(variant) {
+                    return false
+                }
+            }
+            true
+        case ArrayType a: t.is_sync(a.elem)
+        case FunType f: f.is_sync
+        case ParamType p: p.param.is_sync
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType: true
+        case SliceType or RefType or PtrType or ArenaType: false
+        case ValueType: panic("no value has a number as its type")
+    }
+}
+
+--- Report whether a value of the type is a pointer or has one in it.
+
+    A type parameter can stand for such a type, so it counts as one. The type needs `Types.fill` first, and so does
+    every type in it. ---
+pub fun Types.holds_pointer(t Types, type_ &Type) Bool {
+    match t.with_pointer.get(type_.id) {
+        case Bool known: return known
+        case None: {}
+    }
+    mut has_pointer = match type_.kind {
+        case SliceType or RefType or PtrType or FunType or ArenaType or ParamType: true
+        case VoidType or NeverType or BoolType or IntType or FloatType or EnumType or StructType or UnionType or
+            ArrayType: false
+        case ValueType: panic("no value has a number as its type")
+    }
+    let @local = Arena()
+    for part in t.parts(type_, @local) {
+        has_pointer = has_pointer or t.holds_pointer(part)
+    }
+    t.with_pointer.set(type_.id, has_pointer)
+    has_pointer
+}
+
+--- Report whether a value of this type takes any bytes. A `void` and a struct without fields take none. ---
+pub fun Types.has_size(t &Types, type_ &Type) Bool {
+    match type_.kind {
+        case VoidType or NeverType: false
+        case StructType:
+            for field in t.fields(type_) {
+                if t.has_size(field.type_) {
+                    return true
+                }
+            }
+            false
+        case ArrayType a: a.count() > 0 and t.has_size(a.elem)
+        case BoolType or IntType or FloatType or EnumType or UnionType or SliceType or RefType or PtrType or
+            FunType or ArenaType or ParamType: true
+        case ValueType: panic("no value has a number as its type")
+    }
+}
+
+--- Return the name of a type, which can be written with an f-string. ---
+pub fun Types.name(t &Types, type_ &Type, style TypeStyle = TypeStyle.linker) TypeName {
+    TypeName(t, type_, style)
+}
+
+fun Types.intern(t Types, kind TypeKind) &Type {
+    match t.interned.get(kind) {
+        case &Type known: return known
+        case None: {}
+    }
+    let type_ = t.@a.new(Type(t.interned.len, kind, 0))
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        type_.nesting = cmp.max(type_.nesting, inner.nesting + 1)
+    }
+    t.interned.set(kind, type_)
+    type_
+}
+
+--- How the name of a type is written. ---
+pub enum TypeStyle U8 =
+    --- `std$list.List<main.Point>`, for the linker and the dumps. ---
+    | linker = 1
+    --- `std.list.List<main.Point>`, for a message that must tell two types with the same name apart. ---
+    | message_with_module = 2
+    --- `List<Point>`, for a message and for the trace of an error. ---
+    | message = 3
+
+pub struct TypeName {
+    types &Types
+    type_ &Type
+    style TypeStyle
+}
+
+--- Write the type as Metall source. ---
+pub fun TypeName.fmt(n TypeName, sw &mut StrWriter) void {
+    match n.type_.kind {
+        case VoidType: sw.write("void")
+        case NeverType: sw.write("never")
+        case BoolType: sw.write("Bool")
+        case IntType i: sw.write(i)
+        case FloatType f: sw.write(f)
+        case StructType s: n.write_declared(n.types.struct_def(s.struct_).name, s.args, sw)
+        case EnumType e: n.write_declared(n.types.enum_def(e.enum_).name, [], sw)
+        case UnionType u: n.write_declared(n.types.union_def(u.union_).name, u.args, sw)
+        case ArrayType a:
+            sw.write(f"[{TypeName(n.types, a.len, n.style)}]")
+            sw.write(TypeName(n.types, a.elem, n.style))
+        case SliceType s:
+            sw.write(if s.is_mut { "[]mut " } else { "[]" })
+            sw.write(TypeName(n.types, s.elem, n.style))
+        case RefType r:
+            sw.write(if r.is_mut { "&mut " } else { "&" })
+            sw.write(TypeName(n.types, r.elem, n.style))
+        case PtrType p:
+            sw.write(if p.is_mut { "PtrMut<" } else { "Ptr<" })
+            sw.write(TypeName(n.types, p.elem, n.style))
+            sw.write(">")
+        case FunType f:
+            sw.write(if f.is_unsafe { "unsafe " } else { "" })
+            sw.write(if f.is_sync { "sync fun(" } else { "fun(" })
+            for param, i in f.params {
+                let marks = f.marks.params[i]
+                sw.write(if i == 0 { "" } else { ", " })
+                sw.write(if marks.is_noescape { "noescape " } else { "" })
+                sw.write(if marks.is_nostore { "nostore " } else { "" })
+                sw.write(TypeName(n.types, param, n.style))
+            }
+            sw.write(if f.marks.is_result_noescape { ") noescape " } else { ") " })
+            sw.write(TypeName(n.types, f.result, n.style))
+        case ArenaType: sw.write("Arena")
+        case ParamType p: sw.write(p.param.name)
+        case ValueType v: sw.write(v.value)
+    }
+}
+
+--- Write the name of a declared type with its type arguments, like `Option<Int>`. ---
+fun TypeName.write_declared(n TypeName, name DeclName, args []&Type, sw &mut StrWriter) void {
+    match n.style {
+        case TypeStyle.linker: sw.write(name)
+        case TypeStyle.message_with_module: sw.write(ShownName(name))
+        case TypeStyle.message: sw.write(name.name)
+    }
+    for arg, i in args {
+        sw.write(if i == 0 { "<" } else { ", " })
+        sw.write(TypeName(n.types, arg, n.style))
+    }
+    if args.len > 0 {
+        sw.write(">")
+    }
+}
+
+--- An operation on two values, and how the source writes it. ---
+pub enum BinaryOp(text Str) U8 =
+    | add("+") = 1
+    | sub("-") = 2
+    | mul("*") = 3
+    | div("/") = 4
+    | mod("%") = 5
+    | wrap_add("+%") = 6
+    | wrap_sub("-%") = 7
+    | wrap_mul("*%") = 8
+    | equal("==") = 9
+    | not_equal("!=") = 10
+    | less("<") = 11
+    | less_equal("<=") = 12
+    | greater(">") = 13
+    | greater_equal(">=") = 14
+    | bit_and("&") = 15
+    | bit_or("|") = 16
+    | bit_xor("^") = 17
+    | shl("<<") = 18
+    | shr(">>") = 19
+
+--- Report whether the result is a `Bool`. The result of any other operation has the type of its sides. ---
+pub fun BinaryOp.is_comparison(op BinaryOp) Bool {
+    match op {
+        case BinaryOp.equal or BinaryOp.not_equal or BinaryOp.less or BinaryOp.less_equal or BinaryOp.greater or
+            BinaryOp.greater_equal: true
+        case BinaryOp.add or BinaryOp.sub or BinaryOp.mul or BinaryOp.div or BinaryOp.mod or BinaryOp.wrap_add or
+            BinaryOp.wrap_sub or BinaryOp.wrap_mul or BinaryOp.bit_and or BinaryOp.bit_or or BinaryOp.bit_xor or
+            BinaryOp.shl or BinaryOp.shr: false
+    }
+}
+
+--- Report whether two floats have the operation. ---
+pub fun BinaryOp.is_for_floats(op BinaryOp) Bool {
+    match op {
+        case BinaryOp.add or BinaryOp.sub or BinaryOp.mul or BinaryOp.div or BinaryOp.equal or BinaryOp.not_equal or
+            BinaryOp.less or BinaryOp.less_equal or BinaryOp.greater or BinaryOp.greater_equal: true
+        case BinaryOp.mod or BinaryOp.wrap_add or BinaryOp.wrap_sub or BinaryOp.wrap_mul or BinaryOp.bit_and or
+            BinaryOp.bit_or or BinaryOp.bit_xor or BinaryOp.shl or BinaryOp.shr: false
+    }
+}
+
+pub struct IntConst {
+    pub is_negative Bool
+    pub magnitude U128
+}
+
+pub fun IntConst.fmt(c IntConst, sw &mut StrWriter) void {
+    if c.is_negative {
+        sw.write("-")
+    }
+    sw.write(c.magnitude)
+}
+
+pub fun IntConst.eq(c IntConst, other IntConst) Bool {
+    c.is_negative == other.is_negative and c.magnitude == other.magnitude
+}
+
+--- Report whether a type of this width and sign has the number. ---
+pub fun IntType.holds(i IntType, c IntConst) Bool {
+    when {
+        case not c.is_negative: c.magnitude <= i.max()
+        case i.is_signed: c.magnitude <= i.max() + 1
+        else: c.magnitude == 0
+    }
+}
+
+--- Report whether the number is a rune.
+
+    No rune is above 0x10FFFF, and UTF-16 uses 0xD800 to 0xDFFF for the halves of a pair. ---
+pub fun IntConst.is_rune(c IntConst) Bool {
+    not c.is_negative and (c.magnitude < 0xD800 or (c.magnitude > 0xDFFF and c.magnitude <= 0x10FFFF))
+}
+
+--- Report whether the number is below `other`. ---
+pub fun IntConst.is_less(c IntConst, other IntConst) Bool {
+    when {
+        case c.is_negative != other.is_negative: c.is_negative
+        case c.is_negative: c.magnitude > other.magnitude
+        else: c.magnitude < other.magnitude
+    }
+}
+
+--- A number of the type `Float` or `F32`.
+
+    An `F32` is held as the `Float` with the same value. ---
+pub struct FloatConst {
+    pub value Float
+}
+
+--- Report whether a type of this size has the number. ---
+pub fun FloatType.holds(f FloatType, c FloatConst) Bool {
+    f.bits == 64 or c.value.is_nan() or c.value.to_f32().to_float() == c.value
+}
+
+--- Return the number as a literal of its type. ---
+pub fun FloatConst.literal(c FloatConst, type_ &Type) FloatLiteral {
+    let float = try type_.kind is FloatType else { panic("the type of a float is a float type") }
+    FloatLiteral(c.value, float)
+}
+
+pub struct FloatLiteral {
+    value Float
+    type_ FloatType
+}
+
+--- Write the fewest digits that are this number again when the compiler reads them.
+
+    No literal is infinite or a NaN, so such a number is written as its bits. ---
+pub fun FloatLiteral.fmt(l FloatLiteral, sw &mut StrWriter) void {
+    let is_f32 = l.type_.bits == 32
+    if not l.value.is_finite() {
+        let bits = if is_f32 { l.value.to_f32().to_bits().to_u64() } else { l.value.to_bits() }
+        sw.write(f"{l.type_}.from_bits(0x{bits:base=16})")
+        return void
+    }
+    let @local = Arena()
+    let digits = if is_f32 { f"{l.value.to_f32()}".build(@local) } else { f"{l.value}".build(@local) }
+    sw.write(digits)
+    -- Without this `2` would be an integer.
+    if not digits.contains(".") and not digits.contains("e") {
+        sw.write(".0")
+    }
+}
+
+pub struct BoolConst {
+    pub value Bool
+}
+
+pub fun BoolConst.fmt(c BoolConst, sw &mut StrWriter) void {
+    sw.write(c.value)
+}
+
+--- The text of a `Str`, which is valid UTF-8, or the bytes of a `[]U8`. ---
+pub struct StrConst {
+    pub value []U8
+}
+
+--- Return the bytes as a literal of their type. ---
+pub fun StrConst.literal(c StrConst, type_ &Type) StrLiteral {
+    StrLiteral(c.value, type_.is_slice())
+}
+
+--- Bytes as a string literal of Metall. ---
+pub struct StrLiteral {
+    pub value []U8
+    --- Whether the bytes are a `[]U8` and do not have to be UTF-8. ---
+    pub is_bytes Bool
+}
+
+--- Write the literal on one line. ---
+pub fun StrLiteral.fmt(l StrLiteral, sw &mut StrWriter) void {
+    sw.write(if l.is_bytes { #"b""# } else { #"""# })
+    for b, i in l.value {
+        when {
+            case b == '\n': sw.write("\\n")
+            case b == '\t': sw.write("\\t")
+            case b == '\r': sw.write("\\r")
+            case b == '\0': sw.write("\\0")
+            case b == '\\': sw.write("\\\\")
+            case b == '"': sw.write(#"\\""#)
+            case b.is_cntrl() or (b >= 0x80 and l.is_bytes):
+                sw.write("\\x")
+                b.fmt_ext(sw, base = 16, width = 2, fill = '0')
+            else: unsafe sw.write_utf8_unchecked(l.value[i..i + 1])
+        }
+    }
+    sw.write('"')
+}
+
+--- A slice without elements. ---
+pub struct EmptySlice {}
+
+pub fun EmptySlice.fmt(e EmptySlice, sw &mut StrWriter) void {
+    sw.write("[]")
+}
+
+--- The only value of the type `void`. ---
+pub struct VoidConst {}
+
+pub fun VoidConst.fmt(c VoidConst, sw &mut StrWriter) void {
+    sw.write("void")
+}
+
+--- The raw pointer that points at nothing. ---
+pub struct NullPtr {}
+
+--- The number of bytes from one value of a type to the next one in memory. The target decides it. ---
+pub struct SizeOf {
+    pub type_ &Type
+}
+
+--- The number that the address of a value of a type is a multiple of. The target decides it. ---
+pub struct AlignOf {
+    pub type_ &Type
+}
+
+--- A piece of the code of inline assembly. ---
+pub union AsmPart = AsmText | AsmValue
+
+--- Code that the assembler reads as it is written. ---
+pub struct AsmText {
+    pub text Str
+}
+
+--- The register that holds a value, like `{1}`. ---
+pub struct AsmValue {
+    --- The position in the array of the values. ---
+    pub index Int
+}
+
+--- Write the part as Metall source has it. ---
+pub fun AsmPart.fmt(p AsmPart, sw &mut StrWriter) void {
+    match p {
+        case AsmText t: sw.write(t.text)
+        case AsmValue v: sw.write(f#"{#{v.index}}"#)
+    }
+}
+
+--- A value that the code of inline assembly uses, but that the array with the values does not have. ---
+pub struct MissingAsmValue {
+    pub index U64
+    --- The number of elements of the array. ---
+    pub count Int
+}
+
+--- Write the error. ---
+pub fun MissingAsmValue.fmt(m MissingAsmValue, sw &mut StrWriter) void {
+    sw.write(f#"the code uses {#{m.index}}, but there "#)
+    if m.count == 1 {
+        sw.write("is 1 value")
+    } else {
+        sw.write(f"are {m.count} values")
+    }
+}

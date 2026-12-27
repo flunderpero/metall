@@ -1,0 +1,370 @@
+syntax = "proto3";
+
+package shop.v1;
+
+option go_package = "example.com/shop";
+
+// -------------------------
+// A person --- with dashes.
+// -------------------------
+message Person {
+    /* The name.
+     *
+     *   - It can be empty. */
+    string name = 1; // Not unique.
+    int32 id = 2;
+}
+
+message Scalars {
+    double a_double = 1;
+    float a_float = 2;
+    int32 an_int32 = 3;
+    int64 an_int64 = 4;
+    uint32 a_uint32 = 5;
+    uint64 a_uint64 = 6;
+    sint32 a_sint32 = 7;
+    sint64 a_sint64 = 8;
+    fixed32 a_fixed32 = 9;
+    fixed64 a_fixed64 = 10;
+    sfixed32 a_sfixed32 = 11;
+    sfixed64 a_sfixed64 = 12;
+    bool a_bool = 13;
+    string a_string = 14;
+    bytes some_bytes = 15;
+}
+
+message Empty {}
+
+message Unordered {
+    int32 third = 3;
+    string first = 1;
+    int32 twentieth = 20;
+    bool second = 2;
+}
+
+message Repeated {
+    repeated double some_double = 1;
+    repeated float some_float = 2;
+    repeated int32 some_int32 = 3;
+    repeated int64 some_int64 = 4;
+    repeated uint32 some_uint32 = 5;
+    repeated uint64 some_uint64 = 6;
+    repeated sint32 some_sint32 = 7;
+    repeated sint64 some_sint64 = 8;
+    repeated fixed32 some_fixed32 = 9;
+    repeated fixed64 some_fixed64 = 10;
+    repeated sfixed32 some_sfixed32 = 11;
+    repeated sfixed64 some_sfixed64 = 12;
+    repeated bool some_bool = 13;
+    repeated string some_string = 14;
+    repeated bytes some_bytes = 15;
+}
+
+enum PhoneType {
+    PHONE_TYPE_MOBILE = 0;
+    PHONE_TYPE_HOME = 1;
+    PHONE_TYPE_LARGEST = 2147483647;
+    PHONE_TYPE_SMALLEST = -2147483648;
+}
+
+enum State {
+    option allow_alias = true;
+    STATE_UNKNOWN = 0;
+    STATE_STARTED = 1;
+    STATE_RUNNING = 1;
+}
+
+message Job {
+    State state = 1;
+}
+
+message Phone {
+    PhoneType kind = 1;
+    repeated PhoneType others = 2;
+}
+
+message Numbers {
+    bool one_byte = 15;
+    bool two_bytes = 16;
+    repeated int32 two_bytes_list = 2047;
+    string three_bytes = 2048;
+    fixed32 five_bytes = 536870911;
+}
+
+message Customer {
+    string name = 1;
+    Address home = 2;
+    repeated Address others = 3;
+}
+
+message Address {
+    string street = 1;
+    int32 zip = 2;
+    repeated int32 tags = 3;
+}
+
+message Order {
+    Customer customer = 1;
+    int32 amount = 2;
+}
+
+message Room {
+    enum Size {
+        SIZE_SMALL = 0;
+        SIZE_LARGE = 1;
+    }
+
+    message Chair {
+        message Cushion {
+            string color = 1;
+        }
+
+        int32 legs = 1;
+        Cushion cushion = 2;
+    }
+
+    Size size = 1;
+    repeated Chair chairs = 2;
+}
+
+message Shop {
+    Room.Chair.Cushion bestseller = 1;
+    repeated .shop.v1.Room.Size sizes = 2;
+}
+
+message Optionals {
+    optional double maybe_double = 1;
+    optional float maybe_float = 2;
+    optional int32 maybe_int32 = 3;
+    optional int64 maybe_int64 = 4;
+    optional uint32 maybe_uint32 = 5;
+    optional uint64 maybe_uint64 = 6;
+    optional sint32 maybe_sint32 = 7;
+    optional sint64 maybe_sint64 = 8;
+    optional fixed32 maybe_fixed32 = 9;
+    optional fixed64 maybe_fixed64 = 10;
+    optional sfixed32 maybe_sfixed32 = 11;
+    optional sfixed64 maybe_sfixed64 = 12;
+    optional bool maybe_bool = 13;
+    optional string maybe_string = 14;
+    optional bytes maybe_bytes = 15;
+    optional PhoneType maybe_enum = 16;
+    optional Address maybe_message = 17;
+}
+
+message Contact {
+    int32 id = 9;
+    oneof how {
+        string email = 1;
+        string nick_name = 2;
+        Address home = 3;
+        int32 number = 5;
+        PhoneType kind = 6;
+    }
+    string note = 4;
+}
+
+message AnyScalar {
+    oneof value {
+        double a_double = 1;
+        float a_float = 2;
+        int32 a_int32 = 3;
+        int64 a_int64 = 4;
+        uint32 a_uint32 = 5;
+        uint64 a_uint64 = 6;
+        sint32 a_sint32 = 7;
+        sint64 a_sint64 = 8;
+        fixed32 a_fixed32 = 9;
+        fixed64 a_fixed64 = 10;
+        sfixed32 a_sfixed32 = 11;
+        sfixed64 a_sfixed64 = 12;
+        bool a_bool = 13;
+        string a_string = 14;
+        bytes a_bytes = 15;
+    }
+}
+
+message Scores {
+    map<string, int32> points = 1;
+    map<int32, Address> places = 2;
+    map<bool, PhoneType> kinds = 3;
+    string name = 4;
+}
+
+message MapKeys {
+    map<int32, int32> by_int32 = 3;
+    map<int64, int32> by_int64 = 4;
+    map<uint32, int32> by_uint32 = 5;
+    map<uint64, int32> by_uint64 = 6;
+    map<sint32, int32> by_sint32 = 7;
+    map<sint64, int32> by_sint64 = 8;
+    map<fixed32, int32> by_fixed32 = 9;
+    map<fixed64, int32> by_fixed64 = 10;
+    map<sfixed32, int32> by_sfixed32 = 11;
+    map<sfixed64, int32> by_sfixed64 = 12;
+    map<bool, int32> by_bool = 13;
+    map<string, int32> by_string = 14;
+}
+
+message MapValues {
+    map<int32, double> to_double = 1;
+    map<int32, float> to_float = 2;
+    map<int32, int32> to_int32 = 3;
+    map<int32, int64> to_int64 = 4;
+    map<int32, uint32> to_uint32 = 5;
+    map<int32, uint64> to_uint64 = 6;
+    map<int32, sint32> to_sint32 = 7;
+    map<int32, sint64> to_sint64 = 8;
+    map<int32, fixed32> to_fixed32 = 9;
+    map<int32, fixed64> to_fixed64 = 10;
+    map<int32, sfixed32> to_sfixed32 = 11;
+    map<int32, sfixed64> to_sfixed64 = 12;
+    map<int32, bool> to_bool = 13;
+    map<int32, string> to_string = 14;
+    map<int32, bytes> to_bytes = 15;
+}
+
+message Unpacked {
+    reserved 9 to max;
+    reserved "old";
+    option deprecated = true;
+    repeated int32 numbers = 1 [packed = false];
+    repeated .shop.v1.PhoneType kinds = 2 [packed = false];
+    repeated double floats = 3 [packed = false];
+    repeated string texts = 4 [packed = false];
+    repeated int32 packed = 5 [packed = true];
+    // protoc warns if a text contains this field, so no test does.
+    int32 old_number = 6 [deprecated = true, json_name = "old"];
+}
+
+message Lists {
+    repeated int32 numbers = 1;
+    repeated string strings = 2;
+    repeated fixed32 fixed = 3;
+}
+
+enum Answer {
+    ANSWER_NUMBER = 0;
+    ANSWER_TRUE = 1;
+    ANSWER_NOT = 2;
+    ANSWER_EQ = 3;
+}
+
+message Renamed {
+    string match = 1;
+    repeated int32 in = 2;
+    map<string, int32> use = 3;
+    optional Answer when = 4;
+    Empty new = 5;
+    repeated int32 for = 6 [packed = false];
+    oneof try {
+        string return = 7;
+        Person encode = 8;
+    }
+    int32 encoded_size = 9;
+    int32 decode = 10;
+    int32 merge = 11;
+}
+
+message Keywords {
+    bool and = 1;
+    bool break = 2;
+    bool case = 3;
+    bool continue = 4;
+    bool defer = 5;
+    bool else = 6;
+    bool enum = 7;
+    bool export = 8;
+    bool extern = 9;
+    bool false = 10;
+    bool for = 11;
+    bool fun = 12;
+    bool if = 13;
+    bool in = 14;
+    bool is = 15;
+    bool let = 16;
+    bool match = 17;
+    bool mut = 18;
+    bool nocopy = 19;
+    bool noescape = 20;
+    bool nostore = 21;
+    bool not = 22;
+    bool or = 23;
+    bool pub = 24;
+    bool return = 25;
+    bool shape = 26;
+    bool struct = 27;
+    bool sync = 28;
+    bool true = 29;
+    bool try = 30;
+    bool union = 31;
+    bool unsafe = 32;
+    bool unsync = 33;
+    bool use = 34;
+    bool when = 35;
+}
+
+message Arena {}
+message Bool {}
+message DebugIntern {}
+message Enum {}
+message Err {}
+message F32 {}
+message FBStr {}
+message FStr {}
+message Float {}
+message HasFmt {}
+message I128 {}
+message I16 {}
+message I32 {}
+message I8 {}
+message Int {}
+message Iter {}
+message List {}
+message Map {}
+message None {}
+message Option {}
+message Range {}
+message Result {}
+message Rune {}
+message Slice {}
+message Str {}
+message StrWriter {}
+message U128 {}
+message U16 {}
+message U32 {}
+message U64 {}
+message U8 {}
+message R {}
+message W {}
+
+message _Hidden {
+    string _name = 1;
+    repeated int32 __ = 2;
+    _Kind _1 = 3;
+    oneof _which {
+        string _a = 4;
+    }
+
+    enum _Kind {
+        _NONE = 0;
+        _2 = 2;
+    }
+}
+
+enum color {
+    COLOR_RED = 0;
+    COLOR_BLUE = 1;
+}
+
+message some_types {
+    Option option = 1;
+    repeated List lists = 2;
+    map<string, Str> texts = 3;
+    W writer = 4;
+    color ColorOfThis = 5;
+    oneof Which {
+        Map aMap = 6;
+        color other_color = 7;
+    }
+}

@@ -1,0 +1,36 @@
+use std.test
+use metall.check_exhaust
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("check_exhaust", @local)
+    suite.test("Without a case all parts are left", fun() {
+        let @a = Arena()
+        let coverage = check_exhaust.Coverage.new(2, @a)
+        try test.eq([0, 1][..], coverage.left(@a))
+    })
+    suite.test("Nothing is left if every part has a case", fun() {
+        let @a = Arena()
+        let coverage = check_exhaust.Coverage.new(3, @a)
+        try test.eq([2, 0][..], coverage.add([2, 0][..], false, @a))
+        try test.eq([1][..], coverage.left(@a))
+        try test.eq([1][..], coverage.add([1][..], false, @a))
+        try test.eq(0, coverage.left(@a).len)
+    })
+    suite.test("A case gets only the parts that no earlier case takes", fun() {
+        let @a = Arena()
+        let coverage = check_exhaust.Coverage.new(3, @a)
+        _ = coverage.add([1][..], false, @a)
+        try test.eq([0, 2][..], coverage.add([0, 1, 2][..], false, @a))
+        try test.eq(0, coverage.add([0, 1][..], false, @a).len)
+    })
+    suite.test("A case with a guard gets its parts, but they are still left", fun() {
+        let @a = Arena()
+        let coverage = check_exhaust.Coverage.new(1, @a)
+        try test.eq([0][..], coverage.add([0][..], true, @a))
+        try test.eq([0][..], coverage.left(@a))
+        try test.eq([0][..], coverage.add([0][..], false, @a))
+        try test.eq(0, coverage.add([0][..], true, @a).len)
+    })
+    _ = suite.run()
+}

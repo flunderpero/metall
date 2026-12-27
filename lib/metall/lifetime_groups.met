@@ -1,0 +1,108 @@
+--- Find the functions that can call each other. ---
+use std.list.List
+use metall.lifetime_facts
+use typ = metall.types
+
+--- The functions that have code, in groups. Two are in the same group if each can call the other, also through others.
+
+    A function that uses another one as a value counts as its caller. ---
+pub struct Groups {
+    --- A group stands behind all other groups that it calls. ---
+    pub all [][]typ.FunId
+    --- The index of the group of each function. It is -1 for one without code. ---
+    pub of_funs []Int
+}
+
+--- A function on the way from the first one, and how many of its facts have been searched for calls. ---
+struct Visit {
+    fun_ typ.FunId
+    searched Int
+}
+
+--- Return the groups of a program. `facts` has an entry for each function. It is `None` for one without code. ---
+pub fun Groups.new(facts []?&lifetime_facts.Facts, @a Arena) Groups {
+    let @local = Arena()
+    let callers = List<&mut List<typ.FunId>>.new(facts.len, @local)
+    for _ in 0..facts.len {
+        callers.push(List<typ.FunId>.new(4, @local))
+    }
+    -- A function comes behind all that it calls, unless they can call each other.
+    let finished = List<typ.FunId>.new(64, @local)
+    let is_found = @local.slice.<Bool>(facts.len, false)
+    for i in 0..facts.len {
+        if is_found[i] or facts[i].is_none() {
+            continue
+        }
+        is_found[i] = true
+        let visits = List<Visit>.new(16, @local)
+        visits.push(Visit(typ.FunId(i), 0))
+        for visits.len > 0 {
+            let visit = visits.get(visits.len - 1)
+            let caller = try facts[visit.fun_.index] else { panic("only a function with code is visited") }
+            if visit.searched == caller.facts.len {
+                finished.push(visit.fun_)
+                visits.len -= 1
+                continue
+            }
+            visits.set(visits.len - 1, Visit(visit.fun_, visit.searched + 1))
+            let callee = match caller.facts[visit.searched].kind {
+                case lifetime_facts.CallFact x: try x.callee is typ.FunId else { continue }
+                case lifetime_facts.Function x: x.fun_
+                case lifetime_facts.Point or lifetime_facts.Load or lifetime_facts.Join or lifetime_facts.Put or
+                    lifetime_facts.Fill or lifetime_facts.Within or lifetime_facts.Allocate or lifetime_facts.Give or
+                    lifetime_facts.HandOut or lifetime_facts.Confine or lifetime_facts.OnePiece or
+                    lifetime_facts.Hold or lifetime_facts.Retag or lifetime_facts.Moved:
+                    continue
+            }
+            if facts[callee.index].is_none() {
+                continue
+            }
+            callers.get(callee.index).push(visit.fun_)
+            if not is_found[callee.index] {
+                is_found[callee.index] = true
+                visits.push(Visit(callee, 0))
+            }
+        }
+    }
+    -- If a function without a group can call the last one that has none, then the last one can also call it.
+    let lasts = @local.slice.<Int>(facts.len, -1)
+    for i in 0..finished.len {
+        let last = finished.get(finished.len - 1 - i)
+        if lasts[last.index] >= 0 {
+            continue
+        }
+        let members = List<typ.FunId>.new(16, @local)
+        lasts[last.index] = last.index
+        members.push(last)
+        mut k = 0
+        for k < members.len {
+            for caller in callers.get(members.get(k).index).iter() {
+                if lasts[caller.index] < 0 {
+                    lasts[caller.index] = last.index
+                    members.push(caller)
+                }
+            }
+            k += 1
+        }
+    }
+    -- The functions of a group need not be next to each other in `finished`. All that a group calls is in front of
+    -- its last function.
+    let all = List<[]typ.FunId>.new(64, @local)
+    let of_funs = @a.slice.<Int>(facts.len, -1)
+    let unfinished = List<&mut List<typ.FunId>>.new(facts.len, @local)
+    for _ in 0..facts.len {
+        unfinished.push(List<typ.FunId>.new(1, @local))
+    }
+    for fun_ in finished.iter() {
+        let last = lasts[fun_.index]
+        let group = unfinished.get(last)
+        group.push(fun_)
+        if fun_.index == last {
+            for member in group.iter() {
+                of_funs[member.index] = all.len
+            }
+            all.push(group.to_slice(@a))
+        }
+    }
+    Groups(all.to_slice(@a), of_funs)
+}

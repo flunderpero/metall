@@ -1,0 +1,3575 @@
+--- Turn the syntax tree of a program into core: names, types and every step.
+
+    The checker runs in phases. Each one looks at all declarations of the modules before
+    the next one starts, and reads only what the ones before it found:
+
+    1. The names that are declared, in `check_names.met`.
+    2. The structs, the enums and the unions with their type parameters, still empty, in `check_types.met`.
+    3. The fields of the structs and the variants of the unions, in the same file, and the variants of the
+       enums, in `check_enums.met`.
+    4. The signatures of the functions, first the ones of the shapes, in `check_sigs.met`. From here on
+       `check_shape.met` can tell whether a type satisfies a constraint, and `check_inside.met` can look into a
+       type. Both start with the types that the phases 2 to 4 have read.
+    5. The values of the constants, of the data of the enums and of the defaults of the parameters. A function
+       literal in one of them gets its type here.
+    6. The bodies of these literals and of the functions.
+
+    The last two phases walk over expressions, and this file is that walk. The rules
+    about one expression are in other files, and none of them calls the walk.
+
+    When the walk gets to a block with declarations, the phases 1 to 4 run for these before
+    the walk goes on. The values of phase 5 and the body of a function are checked where they
+    stand in the block, so they read what a function literal reads there.
+
+    A function that adds to a list, a map or an arena has the struct with it as a
+    parameter. The lifetime analysis is slow if it has to follow a second reference. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.check_args
+use metall.check_asm
+use metall.check_closure
+use metall.check_entry
+use metall.check_enums
+use metall.check_equal
+use metall.check_exhaust
+use metall.check_export
+use metall.check_ffi
+use metall.check_fits
+use metall.check_for
+use metall.check_fstr
+use metall.check_infer
+use metall.check_inside
+use metall.check_known
+use metall.check_match
+use metall.check_names
+use metall.check_operators
+use metall.check_panic
+use metall.check_places
+use metall.check_shape
+use metall.check_sigs
+use chk = metall.check_state
+use metall.check_try
+use metall.check_types
+use metall.check_when
+use cor = metall.core
+use dia = metall.diag
+use metall.evaluate
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+pub struct Options {
+    --- True if an error records the calls that it returns through. ---
+    pub is_traced Bool
+}
+
+--- Check a program and return it in core.
+
+    The result has an entry if the entry module has a function `main`. ---
+pub fun check(program &syn.Program, options Options, report &mut dia.Report, @a Arena) !&cor.Program {
+    let @local = Arena()
+    mut names = check_names.Names.new(@local, @a)
+    let known = try check_names.find_names(&mut names, program, options.is_traced, report, @a)
+    let types = typ.Types.new(@a)
+    let made = src.Made("a type that nobody knows yet", "a place can have a part that is still open")
+    let open = types.param(types.new_param(src.Origin(known.panic_.decl.span, made), "_"))
+    mut s = chk.State(
+        names, known, List<&typ.Type>.new(64, @local), List<chk.Header>.new(64, @local),
+        List<chk.ShapeHeader>.new(16, @local), Map<Int, &check_names.DeclaredType>.new(64, @local),
+        Set<Int>.new(256, @local), Set<Int>.new(256, @local),
+        List<&check_names.DeclaredType>.new(64, @local), List<chk.EnumData>.new(64, @local),
+        List<[]mut ?&cor.Expr>.new(64, @local), List<[]mut ?typ.StaticId>.new(64, @local),
+        List<?typ.FunId>.new(64, @local), List<[]mut ?typ.FunId>.new(64, @local),
+        List<chk.EqualFun>.new(16, @local),
+        List<chk.Signature>.new(256, @local), List<?chk.Signature>.new(64, @local), List<?typ.FunId>.new(64, @local),
+        List<chk.ShapeSignatures>.new(16, @local), Map<chk.ShapeArgsKey, []typ.TypeArg>.new(64, @local),
+        List<chk.Written>.new(64, @local), List<chk.MarkedType>.new(16, @local),
+        Map<chk.FunUseKey, cor.FunUse>.new(64, @local),
+        List<[]mut ?chk.Default>.new(256, @local), List<?typ.StaticId>.new(64, @local),
+        List<&cor.Static>.new(64, @local), List<&chk.Literal>.new(16, @local), List<&cor.Fun>.new(256, @local),
+        types, open, Map<Int, Bool>.new(256, @local), report.*, @a,
+    )
+    let result = check_program(&mut s)
+    report.* = s.report
+    result
+}
+
+fun check_program(s &mut chk.State) !&cor.Program {
+    let end = s.names.funs.len
+    try check_declarations(s, chk.Marks(0, 0, 0, 0, 0))
+    for i in 0..end {
+        let d = s.names.funs.get(i)
+        let f = if i == s.known.panic_.index {
+            check_panic.panic_fun(s)
+        } else {
+            try check_fun(s, d, s.signature(d).scope, never_runs = false)
+        }
+        s.funs.push(f)
+    }
+    let str_equal = check_operators.str_equal_fun(s)
+    s.funs.push(str_equal)
+    let rune_from_u32 = check_operators.rune_from_u32_fun(s)
+    s.funs.push(rune_from_u32)
+    let entry ?typ.FunId = match s.known.main {
+        case &check_names.DeclaredFun main:
+            let id = s.names.new_fun_id()
+            let f = try check_entry.program_entry(s, main, id)
+            s.funs.push(f)
+            id
+        case None: None()
+    }
+    try check_export.write_funs(s)
+    -- The entry reads the name of an error, so it can need a finder too.
+    try check_enums.write_finders(s)
+    check_enums.write_funs(s)
+    try check_equal.write_funs(s)
+    let funs = s.@a.slice(s.funs.len, str_equal)
+    for f in s.funs.iter() {
+        funs[f.id.index] = f
+    }
+    let statics = s.statics.to_slice(s.@a)
+    s.@a.new(cor.Program(s.types, statics, funs, entry, s.known.panic_.id, s.known.arena_funs))
+}
+
+--- Run the phases 2 to 5 for the declarations from the marks on, and check the function literals in their values.
+
+    A block in a function body has marks of its own, so this can run again inside of itself. ---
+fun check_declarations(s &mut chk.State, from chk.Marks) !void {
+    try check_types.declare_types(s, from)
+    try check_types.set_fields(s, from.types)
+    try check_enums.set_variants(s)
+    try check_sigs.find_shapes(s, from.shapes)
+    try check_sigs.find_signatures(s, from.funs)
+    try check_inside.check_declared(s, from)
+    try check_shape.check_written(s)
+    try check_shape.check_marks(s)
+    try find_values(s, from.values)
+    try check_literals(s, from.literals)
+}
+
+--- Check the function literals in `State.literals` from the index `from` on. ---
+fun check_literals(s &mut chk.State, from Int) !void {
+    for i in from..s.literals.len {
+        let f = try check_literal(s, s.literals.get(i))
+        s.funs.push(f)
+    }
+}
+
+--- Find the values of the constants, the data of the enums and the defaults from the index `from` on.
+
+    They are found in source order, so a constant can use only what stands in front of it. The ones in a block can read
+    a `let` of the block, so `check_block` finds them. Only the default of a function gets its id here. ---
+fun find_values(s &mut chk.State, from Int) !void {
+    let end = s.names.values.len
+    -- A value can hold a block with declarations of its own, and these come behind the ones here.
+    for i in from..end {
+        match s.names.values.get(i) {
+            case &check_names.DeclaredFun d:
+                let defaults = s.@a.slice(d.fun_.params.len, Option<chk.Default>(None()))
+                for p, n in d.fun_.params {
+                    if d.scope.inside.is_some() and p.default.is_some() {
+                        defaults[n] = chk.Default(s.names.new_fun_id())
+                    }
+                }
+                s.defaults.push(defaults)
+            case &check_names.DeclaredConst: s.constants.push(None())
+            case &check_names.DeclaredType: {}
+        }
+    }
+    for i in from..end {
+        match s.names.values.get(i) {
+            case &check_names.DeclaredFun d if d.scope.inside.is_none(): try find_defaults(s, d, s.signature(d).scope)
+            case &check_names.DeclaredConst d if d.scope.inside.is_none(): try find_constant(s, d, d.scope)
+            case &check_names.DeclaredType d if d.scope.inside.is_none(): try find_enum_data(s, d, d.scope)
+            else: {}
+        }
+    }
+}
+
+--- Work out the defaults of a function. `scope` is what the names mean in them.
+
+    One that needs the type parameters of the function becomes a small function. For
+    `fun or_none<T>(x T, other ?T = None()) Int` this is:
+
+        fun or_none.__default_0<T>() ?T { None() }
+
+    A default of a function in a block always becomes one, because a call can stand above the function. ---
+fun find_defaults(s &mut chk.State, d &check_names.DeclaredFun, scope &check_names.Scope) !void {
+    for p, i in d.fun_.params {
+        let e = try p.default else { continue }
+        let @local = Arena()
+        let signature = s.signature(d)
+        let type_params = signature.type_params
+        let purpose = chk.ConstantValue("default value", e.span)
+        let b = chk.Body.new(scope, d.name, purpose, type_params, @local)
+        let want = signature.params[i]
+        let any_value = try make_value(s, b, e, want)
+        if want.is_ref() {
+            return s.report.reject(e.span, "default parameters cannot be references")
+        }
+        let code = try check_fits.fits(s, b, any_value, want, e.span)
+        let value = try try evaluate.known_value(s, b, e, code) else {
+            return s.report.reject(e.span, "default value must be a constant expression")
+        }
+        let known = s.defaults.get(d.index)[i]
+        if known.is_none() and not evaluate.depends_on_params(s, value) {
+            s.defaults.get(d.index)[i] = chk.Default(value)
+            continue
+        }
+        let noun = f"the default of `{p.name.text}`".build(s.@a)
+        let origin = src.Origin(e.span, src.Made(noun, "a call that leaves it out calls a function for it"))
+        let id = match known {
+            case chk.Default default: try default is typ.FunId else { panic("only an id is known before the value") }
+            case None: s.names.new_fun_id()
+        }
+        let inner = b.scope(@local)
+        let number = check_closure.new_number(s, inner, "__default")
+        let name = s.names.full_name(inner, None(), f"__default_{number}".build(s.@a))
+        let small = chk.Body.new(inner, name, chk.FunCode(want), type_params, @local)
+        let result = try evaluate.evaluate(s, small, value)
+        let body = cor.Code(small.new_expr(origin, result.type_, cor.Block([result][..].copy(s.@a)), s.@a))
+        let asked = check_infer.requirements(s, type_params, s.@a)
+        let marks = typ.FunMarks([], false)
+        s.funs.push(s.@a.new(cor.Fun(id, origin, name, [], 0, want, marks, false, body, None(), type_params, asked)))
+        s.defaults.get(d.index)[i] = chk.Default(id)
+    }
+}
+
+--- Work out the value of a constant and give it a static. `scope` is what the names mean in it. ---
+fun find_constant(s &mut chk.State, d &check_names.DeclaredConst, scope &check_names.Scope) !void {
+    let e = d.let_.value
+    let want ?&typ.Type = match d.let_.type_ {
+        case &syn.TypeExpr t: try check_shape.resolve(s, scope, t)
+        case None: None()
+    }
+    let @local = Arena()
+    let purpose = chk.ConstantValue("module-level constant", e.span)
+    let b = chk.Body.new(scope, d.name, purpose, scope.params, @local)
+    let any_value = try make_let_value(s, b, e, want)
+    let code = match want {
+        case &typ.Type t: try check_fits.fits(s, b, any_value, t, e.span)
+        case None: any_value
+    }
+    let type_ = want.or_default(code.type_)
+    if type_.is_arena() {
+        return s.report.reject(d.decl.span, "an allocator cannot be a module-level constant: create it inside a function")
+    }
+    let value = try try evaluate.known_value(s, b, e, code) else {
+        return s.report.reject(e.span, "module-level constant must be a constant expression")
+    }
+    let id = typ.StaticId(s.statics.len)
+    let params = evaluate.static_params(s, b, value)
+    s.statics.push(s.@a.new(cor.Static(id, src.Origin(d.decl.span, None()), d.name, type_, value, params)))
+    s.constants.set(d.index, id)
+}
+
+--- Work out the data of every variant of an enum. `scope` is what the names mean in it.
+
+    A variant can read the data of the ones in front of it. ---
+fun find_enum_data(s &mut chk.State, d &check_names.DeclaredType, scope &check_names.Scope) !void {
+    let enum_ = s.declared_type(d)
+    let data = s.data_of(enum_)
+    let fields = data.fields
+    let kind = s.types.enum_def(data.enum_).kind
+    let is_subset = kind.root.index != kind.enum_.index
+    for written, i in data.written {
+        let @local = Arena()
+        let variant = s.types.variant(enum_, i)
+        let name = typ.DeclName(d.name.module, d.name.inside, d.name.name, variant.name, d.name.count, [])
+        let purpose = chk.ConstantValue("enum associated value", d.decl.span)
+        let b = chk.Body.new(scope, name, purpose, scope.params, @local)
+        let origin = src.Origin(d.decl.span, src.Made("the data of a variant", "every enum has some"))
+        let values = List<&cor.Expr>.new(8, @local)
+        -- The variants of two subsets can have the same name.
+        let owner = if d.scope.module.is_prelude() { "" } else { f"{d.name.module}.".build(@local) }
+        let full_name = f"{owner}{d.name.name}.{variant.name}".build(s.@a)
+        let shown_name = if is_subset { full_name } else { variant.name }
+        let debug_name = b.new_expr(origin, fields[0].type_, cor.StrConst(shown_name.as_bytes()), s.@a)
+        values.push(debug_name)
+        let tag = b.new_expr(origin, fields[1].type_, variant.number, s.@a)
+        values.push(tag)
+        -- The fields of the program stand behind `debug_name` and `tag`.
+        let own = fields[2..]
+        -- As in a call, every value is made before the first one is fitted.
+        let made = List<&cor.Expr>.new(8, @local)
+        for given, n in written {
+            let e = try given else {
+                -- Only a field with an option type can be left out.
+                let none = b.new_expr(origin, s.declared_type(s.known.none), cor.Struct([]), s.@a)
+                let left_out = b.new_expr(origin, own[n].type_, cor.Wrap(1, none), s.@a)
+                made.push(left_out)
+                continue
+            }
+            b.purpose = chk.ConstantValue("enum associated value", e.span)
+            let any_value = try make_value(s, b, e, own[n].type_)
+            made.push(any_value)
+        }
+        for given, n in written {
+            let e = try given else {
+                values.push(made.get(n))
+                continue
+            }
+            let problem = f"associated value type mismatch for {own[n].name}".build(@local)
+            let code = try check_fits.fits(s, b, made.get(n), own[n].type_, e.span, problem)
+            let value = try try evaluate.known_value(s, b, e, code) else {
+                return s.report.reject(e.span, "enum associated value must be a constant expression")
+            }
+            -- One function finds the data of a value for all instances of the function around.
+            if evaluate.depends_on_params(s, value) {
+                return s.report.not_supported(e.span, "enum data that depends on a type parameter")
+            }
+            values.push(value)
+        }
+        let struct_ = b.new_expr(origin, data.struct_, cor.Struct(values.to_slice(s.@a)), s.@a)
+        s.enum_values.get(data.enum_.index)[i] = struct_
+    }
+}
+
+--- Check the body of a function. `scope` is what the names mean in it, its type parameters included. ---
+fun check_fun(
+    s &mut chk.State, d &check_names.DeclaredFun, scope &check_names.Scope, never_runs Bool,
+) !&cor.Fun {
+    let @local = Arena()
+    let f = d.fun_
+    let signature = s.signature(d)
+    let type_params = signature.type_params
+    let b = chk.Body.new(scope, d.name, chk.FunCode(signature.result), type_params, @local)
+    b.never_runs = never_runs
+    for p, i in f.params {
+        let whole = p.name.span.to(p.type_.span)
+        _ = try b.declare(p.name, signature.params[i], false, &mut s.report, whole = whole)
+    }
+    let body cor.FunBody = match f.extern_ {
+        case syn.Extern x: cor.Extern(x.symbol, x.variadic)
+        case None if d.is_runtime: cor.Runtime()
+        case None:
+            let e = try f.body else { panic("only an extern function and one of a shape have no body") }
+            return check_code(s, b, d.id, d.decl.span, e, signature.result, signature.marks, false)
+    }
+    let origin = src.Origin(d.decl.span, None())
+    let locals = b.locals.to_slice(s.@a)
+    let asked = check_infer.requirements(s, type_params, s.@a)
+    s.@a.new(cor.Fun(
+        d.id, origin, d.name, locals, f.params.len, signature.result, signature.marks, false, body, None(),
+        type_params, asked,
+    ))
+}
+
+--- Check the body of a function literal, and return the function.
+
+    `around` is the body that the literal stands in. If the body of the literal says the type of the result but does
+    not know it, the literal does not know its type either. ---
+fun check_literal(s &mut chk.State, l &chk.Literal, around ?&mut chk.Body = None()) !&cor.Fun {
+    let @local = Arena()
+    let purpose chk.Purpose = match l.result {
+        case &typ.Type result: chk.FunCode(result)
+        case None: chk.OpenResult()
+    }
+    let b = chk.Body.new(l.scope, l.name, purpose, l.type_params, @local)
+    b.never_runs = l.never_runs
+    b.locals.push(check_closure.captures_param(s, l.captures, l.span))
+    for c, i in l.fun_.captures {
+        try b.check_name(c.name, &mut s.report)
+        b.visible.push(l.captured[i])
+    }
+    let param_marks = List<typ.ParamMarks>.new(8, @local)
+    -- The captures are the first parameter.
+    param_marks.push(typ.ParamMarks(false, false))
+    param_marks.push_all(l.marks.params)
+    for p, i in l.fun_.params {
+        let whole = p.name.span.to(p.type_.span)
+        _ = try b.declare(p.name, l.params[i], false, &mut s.report, whole = whole)
+    }
+    let marks = typ.FunMarks(param_marks.to_slice(s.@a), l.marks.is_result_noescape)
+    let fun_ = check_code(s, b, l.id, l.span, l.fun_.body, l.result, marks, true)
+    match around {
+        case &mut chk.Body a: a.is_untold = a.is_untold or b.is_untold
+        case None: {}
+    }
+    fun_
+}
+
+--- Check the code of a function, and return the function. The locals of `b` are its parameters.
+
+    Without an `id` the function gets a new one.
+
+    `want` is the type of the result. It is `None` in a function literal if nothing but the code says it. Then it is
+    the type that the last value and the value of each `return` have together, like the `?U8` for a `U8` and a `?U8`.
+    None of them tells another one its type. So a 5 is an `Int` there, and it does not fit a `U8`. ---
+fun check_code(
+    s &mut chk.State, b &mut chk.Body, id ?typ.FunId, fun_span src.Span, e &syn.Expr, want ?&typ.Type,
+    marks typ.FunMarks, takes_captures Bool,
+) !&cor.Fun {
+    let @local = Arena()
+    let param_count = b.locals.len
+    let block = try e.kind is syn.Block else { panic("the body of a function is a block") }
+    let span = if block.stmts.len > 0 { block.stmts[block.stmts.len - 1].span } else { e.span }
+    let value = try make_value(s, b, e, want)
+    let result = match b.purpose {
+        case chk.FunCode or chk.ConstantValue: try want else { panic("only a function literal can leave out its result") }
+        case chk.OpenResult:
+            let types = List<&typ.Type>.new(4, @local)
+            types.push(value.type_)
+            mut first = value.type_
+            for exit in b.exits.iter() {
+                if exit.tried.is_none() {
+                    let type_ = exit.value().type_
+                    types.push(type_)
+                    first = if first.is_never() { type_ } else { first }
+                }
+            }
+            -- Without a type together one of the values does not fit the first one.
+            let together = check_fits.together(s, types.to_slice(@local)).or_default(first)
+            for exit in b.exits.iter() {
+                let left = exit.value()
+                let left_span = exit.return_.origin.span
+                let fitted = match exit.tried {
+                    case &cor.Expr subject:
+                        if not check_fits.takes_all(s, together, [left.type_][..]) {
+                            let problem = f"a function literal that returns {s.shown(together)} cannot return {s.shown(left.type_)}"
+                            return s.report.reject(left_span, f"{problem}: write out its return type")
+                        }
+                        let failure = try left.kind is cor.LocalRef else { panic("a `try` returns the local with the failure") }
+                        let fitting = try check_fits.fits(s, b, left, together, left_span)
+                        check_try.trace_failure(s, b, fitting, subject, b.locals.get(failure.local.index), left_span)
+                    case None:
+                        let fitting = try check_fits.fits(s, b, left, together, left_span, "branch type mismatch")
+                        check_try.trace(s, b, fitting, left_span)
+                }
+                exit.return_.kind = cor.Return(fitted)
+            }
+            together
+    }
+    let is_left = value.type_.is_never()
+    let fitting = if is_left { value } else { try check_fits.fits(s, b, value, result, span) }
+    let traced = check_try.trace_body(s, b, fitting, span)
+    -- A body without a value becomes the `void` of a union, and then the block is not on the outside.
+    let is_block = match traced.kind {
+        case cor.Block: true
+        else: false
+    }
+    let body = if is_block {
+        traced
+    } else {
+        b.new_expr(value.origin, traced.type_, cor.Block([traced][..].copy(s.@a)), s.@a)
+    }
+    let origin = src.Origin(fun_span, None())
+    let locals = b.locals.to_slice(s.@a)
+    let asked = check_infer.requirements(s, b.type_params, s.@a)
+    let fun_id = match id {
+        case typ.FunId known: known
+        case None: s.names.new_fun_id()
+    }
+    s.@a.new(cor.Fun(
+        fun_id, origin, b.name, locals, param_count, result, marks, takes_captures, cor.Code(body), None(),
+        b.type_params, asked,
+    ))
+}
+
+--- Check an expression.
+
+    `want` is the type of the place that the value goes to, or `None` if every type
+    is fine there. Then nobody tells the value its type later. The returned value always fits `want`. ---
+fun check_expr(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !&cor.Expr {
+    let made = make_value(s, b, e, want)
+    b.is_untold = false
+    let value = try made
+    match want {
+        case &typ.Type type_: check_fits.fits(s, b, value, type_, e.span)
+        case None: value
+    }
+}
+
+--- Check an expression that never runs, and return a value that core cannot hold.
+
+    The ids that it takes are free again afterwards, and a `break` in it does not count for its loop. A
+    function that it declares stays in the program, like every other function that nothing calls. ---
+fun check_aside(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !&cor.Expr {
+    let mark = b.mark()
+    let value = try make_value(s, b, e, want)
+    b.free_since(mark)
+    value
+}
+
+--- Make the value of an expression.
+
+    The value may still have another type than `want`. An expression that passes on the
+    value of another one gives it `want`, and leaves it to its own place to check the type.
+
+    `wants_mut` says that a slice of a new array is mutable if `want` gives no slice type. It holds only for
+    the expression itself. The last value of a block does not get it.
+
+    A part of `want` can be `State.open`. It tells the value what is known. If all of it is open, it is no `want`.
+
+    Without a complete `want`, `Body.is_untold` says afterwards whether the value or the error waits for a type. ---
+fun make_value(
+    s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type, wants_mut Bool = false,
+) !&cor.Expr {
+    let around = b.is_untold
+    b.is_untold = false
+    let told ?&typ.Type = match want {
+        case &typ.Type type_ if type_.id != s.open.id: type_
+        case &typ.Type or None: None()
+    }
+    let value = make_by_kind(s, b, e, told, wants_mut)
+    b.is_untold = around or (b.is_untold and s.is_open(told.or_default(s.open)))
+    value
+}
+
+--- A value that shares its type with other ones, like one side of an `if`.
+
+    The values that know their type speak first, in any order, and `tell` gives their type to the others. Then
+    `settle` makes the values again that get another type. ---
+struct Asked {
+    e &syn.Expr
+    --- The state from before the value was made. ---
+    mark chk.Mark
+    --- What the value is told when it is made again. ---
+    want ?&typ.Type
+    answer Answer
+    --- Whether the answer does not count anymore, because the value gets the type `want`. ---
+    is_told Bool
+}
+
+--- What a value says about its type when nobody has told it one. If it knows its type, it is the value itself. ---
+union Answer = &cor.Expr | Guess | Unknown
+
+--- A value that does not know its type. It has this one if nobody tells it another one. ---
+struct Guess {
+    value &cor.Expr
+}
+
+--- A value that does not know its type and cannot be made without one. ---
+struct Unknown {
+    err Err
+    --- The message, if nobody tells the value its type. ---
+    message dia.Diagnostic
+}
+
+--- Make a value that shares its type with other ones, and return it with what it says. ---
+fun ask(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !Asked {
+    let mark = b.mark()
+    b.is_untold = false
+    let made = check_side(s, b, e, want)
+    let answer = try to_answer(s, b, mark, made)
+    Asked(e, mark, want, answer, false)
+}
+
+--- Return what a value says about its type.
+
+    `mark` is the state from before the value was made. An error that waits for a type is not reported yet, and
+    nothing of its value stays in the function. ---
+fun to_answer(s &mut chk.State, b &mut chk.Body, mark chk.Mark, made !&cor.Expr) !Answer {
+    let is_untold = b.is_untold
+    b.is_untold = mark.is_untold
+    match made {
+        case &cor.Expr value if is_untold: Answer(Guess(value))
+        case &cor.Expr value: Answer(value)
+        case Err err if is_untold:
+            let message = try s.report.diagnostic else { panic("an error has a diagnostic") }
+            b.free_since(mark)
+            Answer(Unknown(err, message))
+        case Err err: err
+    }
+}
+
+--- Report whether nobody has told the value its type yet, and the value does not know it either. ---
+fun Asked.waits(asked Asked) Bool {
+    match asked.answer {
+        case &cor.Expr: false
+        case Guess or Unknown: not asked.is_told
+    }
+}
+
+--- Return the type that the value has only because nobody has told it one, or `None` if there is none. ---
+fun Asked.guess(asked Asked) ?&typ.Type {
+    match asked.answer {
+        case Guess guess: guess.value.type_
+        case &cor.Expr or Unknown: None()
+    }
+}
+
+--- Return the type that the value knows or was told, or `None` if it still waits for one. ---
+fun Asked.known_type(asked Asked) ?&typ.Type {
+    if asked.is_told {
+        return asked.want
+    }
+    match asked.answer {
+        case &cor.Expr value: value.type_
+        case Guess or Unknown: None()
+    }
+}
+
+--- Return what the function has of the value now. ---
+fun Asked.value(asked Asked) ?&cor.Expr {
+    match asked.answer {
+        case &cor.Expr value: value
+        case Guess guess: guess.value
+        case Unknown: None()
+    }
+}
+
+--- Tell a value its type. It has to be made again only if it has another one.
+
+    A function that is `sync` goes to a place that does not ask for it, so its guess can stay. ---
+fun Asked.tell(asked Asked, type_ &typ.Type) Asked {
+    match asked.answer {
+        case &cor.Expr value if value.type_.id == type_.id: asked
+        case Guess guess if type_.takes(guess.value.type_):
+            Asked(asked.e, asked.mark, asked.want, Answer(guess.value), false)
+        case &cor.Expr or Guess or Unknown: Asked(asked.e, asked.mark, type_, asked.answer, true)
+    }
+}
+
+--- Return the values that stay, and `None` for each one that has to be made again.
+
+    The body goes back to the first value that gets another type. So the values that were made behind it are made
+    again too, and nothing of a dropped value stays in the function. ---
+fun keep_values(b &mut chk.Body, asked []Asked, @a Arena) []?&cor.Expr {
+    mut first = b.mark()
+    for one in asked {
+        if one.is_told and one.value().is_some() and one.mark.is_before(first) {
+            first = one.mark
+        }
+    }
+    b.free_since(first)
+    let kept = @a.slice(asked.len, Option<&cor.Expr>(None()))
+    for one, i in asked {
+        if one.mark.is_before(first) {
+            kept[i] = one.value()
+        }
+    }
+    kept
+}
+
+--- Return all values, and make the ones again that `keep_values` drops. ---
+fun settle(s &mut chk.State, b &mut chk.Body, asked []Asked, @a Arena) ![]mut &cor.Expr {
+    let @local = Arena()
+    let around = b.never_runs
+    let kept = keep_values(b, asked, @local)
+    let values = List<&cor.Expr>.new(8, @local)
+    for one, i in asked {
+        b.never_runs = one.mark.never_runs
+        let value = match kept[i] {
+            case &cor.Expr value: value
+            case None: try check_side(s, b, one.e, one.want)
+        }
+        values.push(value)
+    }
+    b.never_runs = around
+    values.to_slice(@a)
+}
+
+--- Return the type for some values that share one if none of them knows it.
+
+    `want` is the type of their place, and it tells them. Otherwise the first guess counts. ---
+fun guessed_type(s &mut chk.State, b &mut chk.Body, asked []Asked, want ?&typ.Type) !&typ.Type {
+    b.is_untold = true
+    for one in asked {
+        let guess = try one.guess() else { continue }
+        return check_fits.kind_want(s, want, guess).or_default(guess)
+    }
+    match want {
+        case &typ.Type place: place
+        case None: no_type(s, asked)
+    }
+}
+
+--- Report the first value that cannot be made because nobody has told it its type. ---
+fun no_type(s &mut chk.State, asked []Asked) Err {
+    for one in asked {
+        match one.answer {
+            case Unknown unknown if not one.is_told:
+                s.report.diagnostic = unknown.message
+                return unknown.err
+            case &cor.Expr or Guess or Unknown: {}
+        }
+    }
+    panic("every other value has a type")
+}
+
+--- Report whether some of these values do not know their type, and no other one tells it to them.
+
+    A value that never arrives tells nothing. ---
+fun are_guesses(asked []Asked) Bool {
+    mut has_waiting = false
+    for one in asked {
+        match one.answer {
+            case &cor.Expr value if value.type_.is_never(): {}
+            case &cor.Expr: return false
+            case Guess or Unknown: has_waiting = true
+        }
+    }
+    has_waiting
+}
+
+--- A side of an `if` or a `when` as the program writes it. ---
+struct Side {
+    e &syn.Expr
+    --- What `Body.never_runs` is in it. ---
+    never_runs Bool
+}
+
+--- Ask the sides of an `if` or a `when`.
+
+    The conditions are checked before that, because `settle` can make each side and all that is behind it again. ---
+fun ask_sides(
+    s &mut chk.State, b &mut chk.Body, sides &List<Side>, want ?&typ.Type, @a Arena,
+) ![]mut Asked {
+    let @local = Arena()
+    let around = b.never_runs
+    let asked = List<Asked>.new(8, @local)
+    for side in sides.iter() {
+        b.never_runs = side.never_runs
+        let one = try ask(s, b, side.e, want)
+        asked.push(one)
+    }
+    b.never_runs = around
+    asked.to_slice(@a)
+}
+
+--- Tell the sides of an `if`, a `when` or a `match` that do not know their type the one of the others.
+
+    The result says whether no side knows its type. The sides that know it say it together. If a side waits,
+    `Body.is_untold` is set until all sides fit each other. The place can still tell a type that all of them fit,
+    like the `?U8` for a `5` and a `None()`. ---
+fun tell_sides(s &mut chk.State, b &mut chk.Body, sides []mut Asked) !Bool {
+    let @local = Arena()
+    let known = List<&typ.Type>.new(8, @local)
+    mut has_waiting = false
+    for side in sides {
+        match side.answer {
+            case &cor.Expr value if not value.type_.is_never(): known.push(value.type_)
+            case &cor.Expr: {}
+            case Guess or Unknown: has_waiting = true
+        }
+    }
+    if not has_waiting {
+        return false
+    }
+    b.is_untold = true
+    let is_guess = are_guesses(sides)
+    let type_ = if is_guess {
+        try guessed_type(s, b, sides, None())
+    } else {
+        -- Without a type together one of the sides does not fit the first one.
+        check_fits.together(s, known.to_slice(@local)).or_default(known.get(0))
+    }
+    for side, i in sides {
+        if not side.waits() {
+            continue
+        }
+        -- One guess tells another one nothing, so an `if c { 5 } else { 'a' }` has no type.
+        let own ?&typ.Type = if is_guess { side.guess() } else { None() }
+        sides[i] = side.tell(own.or_default(type_))
+    }
+    is_guess
+}
+
+fun make_by_kind(
+    s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type, wants_mut Bool,
+) !&cor.Expr {
+    let r = &mut s.report
+    let origin = src.Origin(e.span, None())
+    match e.kind {
+        -- A place that is read here gives a copy of what it holds.
+        case syn.Ident or &syn.FieldAccess or syn.Index or syn.Deref: make_subject(s, b, e, want)
+        case syn.Call c:
+            let value = try check_call(s, b, e.span, c, want)
+            match value.kind {
+                case cor.SubArena:
+                    r.reject(e.span, "a sub-arena cannot be created without a name: write `let @name = @a.arena()`")
+                else: value
+            }
+        case &syn.IntLit i:
+            let type_ = check_fits.number_want(s, b, want, s.types.int(64, true))
+            check_fits.int_literal(s, b, i, type_, e.span)
+        case syn.BoolLit l: b.new_expr(origin, s.types.bool(), cor.BoolConst(l.value), s.@a)
+        case syn.StrLit l:
+            let bytes = s.types.slice(s.types.int(8, false), false)
+            let type_ = if l.is_bytes { bytes } else { s.declared_type(s.known.str_) }
+            b.new_expr(origin, type_, cor.StrConst(l.value), s.@a)
+        case syn.Block block: check_block(s, b, e.span, block, want)
+        case syn.Construct c:
+            let value = try check_construct(s, b, e.span, c, want)
+            match value.kind {
+                case cor.NewArena:
+                    r.reject(e.span, "an arena cannot be created without a name: write `let @name = Arena()`")
+                else: value
+            }
+        case syn.FloatLit l:
+            let type_ = check_fits.number_want(s, b, want, s.types.float(64))
+            check_fits.float_literal(s, b, l.text, type_, e.span)
+        case syn.RuneLit l:
+            let type_ = check_fits.number_want(s, b, want, s.types.rune())
+            check_fits.rune_literal(s, b, l.value, type_, e.span)
+        case syn.FStrLit f: check_fstr_lit(s, b, e, f)
+        case syn.ArrayLit l: check_array(s, b, e.span, l, want)
+        case syn.ArrayFill f: check_array_fill(s, b, e.span, f, want)
+        case syn.ArrayUninit u:
+            let @local = Arena()
+            let scope = b.scope(@local)
+            let array = syn.TypeExpr(e.id, e.span, syn.ArrayType(u.elem, u.len))
+            let type_ = try check_shape.resolve(s, scope, &array)
+            if not u.is_unsafe {
+                return r.reject(e.span, "uninitialized array requires unsafe: write [N of v] to fill it")
+            }
+            b.new_expr(origin, type_, cor.ArrayUninit(), s.@a)
+        case syn.EmptySlice:
+            let type_ = check_fits.slice_want(s, want).or_default(s.open)
+            if s.is_open(type_) {
+                return check_fits.cannot_infer(s, b, e.span, "cannot infer type of empty slice []")
+            }
+            b.new_expr(origin, type_, cor.EmptySlice(), s.@a)
+        case syn.SubSlice x: check_sub_slice(s, b, e.span, x, check_fits.slice_want(s, want), wants_mut)
+        case syn.RangeLit x:
+            let ends = try check_range(s, b, e.span, x)
+            b.new_expr(origin, s.declared_type(s.known.range), cor.Struct([ends.lo, ends.hi][..].copy(s.@a)), s.@a)
+        case syn.Unary u:
+            match u.op {
+                case syn.UnaryOp.not_:
+                    let value = try check_expr(s, b, u.operand, s.types.bool())
+                    check_operators.inverse(s, b, value, "`not x` is `x == false`", e.span)
+                case syn.UnaryOp.neg:
+                    let value = try make_operand(s, b, u.operand, want)
+                    check_operators.negative(s, b, value, e.span)
+                case syn.UnaryOp.bit_not:
+                    let value = try make_operand(s, b, u.operand, want)
+                    check_operators.complement(s, b, value, e.span)
+            }
+        case syn.Binary o:
+            match o.op {
+                case syn.BinaryOp.and_ or syn.BinaryOp.or_: check_and_or(s, b, e.span, o)
+                else: check_binary(s, b, e.span, o, want)
+            }
+        case syn.Ref x: check_borrow(s, b, e.span, x, want)
+        case &syn.FunLit f: check_fun_lit(s, b, e.span, f, want, None())
+        case syn.If i:
+            -- An `if` is a `when` with one case.
+            let cases = [syn.WhenCase(i.cond, i.then)]
+            check_cond_when(s, b, e.span, syn.When(cases[..], i.else_), want)
+        case syn.When w: check_cond_when(s, b, e.span, w, want)
+        case syn.ValueWhen w: check_value_when(s, b, e.span, w, want)
+        case syn.Match m: check_match_expr(s, b, e.span, m, want)
+        case syn.Try t: check_try_expr(s, b, e.span, t)
+    }
+}
+
+--- Check an expression whose storage counts and not its value, like the `x` in `x.y` and `x = 1`.
+
+    It can be a value without storage too, like the call in `f().y`. Nobody tells it its type later. ---
+fun check_subject(s &mut chk.State, b &mut chk.Body, e &syn.Expr) !&cor.Expr {
+    let value = make_subject(s, b, e, None())
+    b.is_untold = false
+    value
+}
+
+--- Do the same as `check_subject` where the type of a value without storage can come from its place.
+
+    In a `&5` the place of the reference tells the 5 its type. ---
+fun make_subject(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !&cor.Expr {
+    match e.kind {
+        case syn.Ident or &syn.FieldAccess: check_path(s, b, e, want)
+        case syn.Deref d:
+            let ref = try check_subject(s, b, d.subject)
+            check_places.deref(s, b, ref, e.span)
+        case syn.Index x: check_index(s, b, e.span, x)
+        case &syn.FunLit:
+            let value = try make_value(s, b, e, want)
+            check_places.literal(s, b, value)
+        else: make_value(s, b, e, want)
+    }
+}
+
+--- Check a `x[i]`. The subject can be a reference to an array or a slice.
+
+    Core gets the value of an index that is a constant. For an array it is compared with the length right here,
+    but not in code that never runs. ---
+fun check_index(s &mut chk.State, b &mut chk.Body, span src.Span, x syn.Index) !&cor.Expr {
+    let r = &mut s.report
+    let subject = try check_subject(s, b, x.subject)
+    let indexed = subject.type_.behind_ref()
+    let elem = try indexed.elem() else {
+        return r.reject(x.subject.span, f"not an array or slice: {s.shown(subject.type_)}")
+    }
+    let int = s.types.int(64, true)
+    let mark = b.mark()
+    let any_index = try make_value(s, b, x.index, int)
+    let index = try check_fits.fits(s, b, any_index, int, x.index.span, "index type mismatch")
+    let value = try try evaluate.known_value(s, b, x.index, index) else {
+        return check_places.index(s, b, subject, unknown_position(s, b, index), elem, span)
+    }
+    let number = try value.kind is cor.IntConst else { panic("a constant index is a number") }
+    -- Only the number goes into the function.
+    b.free_since(mark)
+    mut given = b.new_expr(src.Origin(x.index.span, None()), int, number, s.@a)
+    match indexed.kind {
+        case typ.ArrayType array if not b.never_runs and not array.len.is_param():
+            try evaluate.check_index(s, number, array.count(), span)
+        case typ.ArrayType array if not cor.Index(subject, given).is_inside(array.min_count()):
+            given = evaluate.not_compared(s, b, given)
+        else: {}
+    }
+    check_places.index(s, b, subject, given, elem, span)
+}
+
+--- Check a `x[lo..hi]`. The subject can be a reference to an array or a slice.
+
+    `want` is the type of the slice, if the place that it goes to has one. Otherwise `wants_mut` says if the
+    place takes a mutable slice, like a `mut` without a type or a `[]mut T` whose `T` is not known yet.
+
+    The program can write to a new array through its slice if the place takes a mutable one. Otherwise a new
+    array with a constant value lies in the binary, if a static can hold it. Then a function can return the
+    slice. ---
+fun check_sub_slice(
+    s &mut chk.State, b &mut chk.Body, span src.Span, x syn.SubSlice, want ?&typ.Type, wants_mut Bool,
+) !&cor.Expr {
+    let mark = b.mark()
+    let is_mut = match want {
+        case &typ.Type t: t.is_mut()
+        case None: wants_mut
+    }
+    -- Whether the subject is a new array that the program can write to. In a constant nothing can.
+    let is_owned = match x.subject.kind {
+        case syn.ArrayLit or syn.ArrayFill or syn.ArrayUninit:
+            match b.purpose {
+                case chk.FunCode or chk.OpenResult: is_mut
+                case chk.ConstantValue: false
+            }
+        else: false
+    }
+    let written = try make_subject(s, b, x.subject, want)
+    let sliced = written.type_.behind_ref()
+    let elem = try sliced.elem() else {
+        return s.report.reject(x.subject.span, f"not an array or slice: {s.shown(written.type_)}")
+    }
+    let promoted ?&cor.Expr = if written.type_.is_array() and not is_owned {
+        try evaluate.promote(s, b, mark, x.subject, written)
+    } else {
+        None()
+    }
+    let subject = promoted.or_default(written)
+    let lo ?&cor.Expr = match x.range.lo {
+        case &syn.Expr e: try check_slice_bound(s, b, e, span, false)
+        case None: None()
+    }
+    let hi ?&cor.Expr = match x.range.hi {
+        case &syn.Expr e: try check_slice_bound(s, b, e, span, x.range.is_inclusive)
+        case None: None()
+    }
+    mut part = cor.SubSlice(subject, lo, hi)
+    match sliced.kind {
+        case typ.ArrayType array if not b.never_runs and not array.len.is_param():
+            try evaluate.check_bounds(s, part, array.count(), span)
+        case typ.ArrayType array if not part.is_inside(array.min_count()):
+            part = cor.SubSlice(subject, bound_not_compared(s, b, lo), bound_not_compared(s, b, hi))
+        else: {}
+    }
+    check_places.sub_slice(s, b, part, elem, is_owned, span)
+}
+
+--- Check one bound of the sub-slice at `span`. It becomes a number if its value is known. ---
+fun check_slice_bound(s &mut chk.State, b &mut chk.Body, e &syn.Expr, span src.Span, is_inclusive Bool) !&cor.Expr {
+    let mark = b.mark()
+    let bound = try check_bound(s, b, e, span, is_inclusive)
+    let value = try try evaluate.known_value(s, b, e, bound) else { return unknown_position(s, b, bound) }
+    -- Only the number goes into the function.
+    b.free_since(mark)
+    b.new_expr(src.Origin(e.span, None()), bound.type_, value.kind, s.@a)
+}
+
+--- Return an index or a bound whose value the checker does not know.
+
+    A value parameter gets a node around it, because the stage `mono` makes a number of it. ---
+fun unknown_position(s &chk.State, b &mut chk.Body, e &cor.Expr) &cor.Expr {
+    match e.kind {
+        case cor.ParamValue: evaluate.not_compared(s, b, e)
+        else: e
+    }
+}
+
+--- Return a bound with a node around it, so that core does not take it for one that was compared with the length. ---
+fun bound_not_compared(s &chk.State, b &mut chk.Body, bound ?&cor.Expr) ?&cor.Expr {
+    let e = try bound else { return None() }
+    evaluate.not_compared(s, b, e)
+}
+
+--- Check one side of the range in the expression at `span`.
+
+    The upper side of a `..=` becomes `hi + 1`, which can overflow. ---
+fun check_bound(s &mut chk.State, b &mut chk.Body, e &syn.Expr, span src.Span, is_inclusive Bool) !&cor.Expr {
+    let int = s.types.int(64, true)
+    let bound = try make_value(s, b, e, int)
+    if not bound.type_.is_index() {
+        return s.report.reject(e.span, f"range bound must be Int, got {s.shown(bound.type_)}")
+    }
+    if not is_inclusive {
+        return bound
+    }
+    let origin = src.Origin(span, src.Made("the end behind the last element", "`..=` includes the last one"))
+    let one = b.new_expr(origin, int, cor.IntConst(false, 1), s.@a)
+    b.new_expr(origin, int, cor.Binary(cor.BinaryOp.add, bound, one), s.@a)
+}
+
+--- The two sides of a range, both of the type `Int`. The upper one does not belong to the range. ---
+struct Ends {
+    lo &cor.Expr
+    hi &cor.Expr
+}
+
+--- Check a range outside of a sub-slice, which needs both sides.
+
+    A side with a wrong type is reported before one that is left out. `a[try f()..]` is `a[try (f()..)]`, and
+    there the type of `f()` says what is wrong. ---
+fun check_range(s &mut chk.State, b &mut chk.Body, span src.Span, r syn.RangeLit) !Ends {
+    let problem = "range requires both lower and upper bound"
+    let lo ?&cor.Expr = match r.lo {
+        case &syn.Expr e: try check_bound(s, b, e, span, false)
+        case None: None()
+    }
+    let hi ?&cor.Expr = match r.hi {
+        case &syn.Expr e: try check_bound(s, b, e, span, r.is_inclusive)
+        case None: None()
+    }
+    Ends(
+        try lo else { return s.report.reject(span, problem) },
+        try hi else { return s.report.reject(span, problem) },
+    )
+}
+
+--- Check a `&x` or a `&mut x`.
+
+    In a `&5` the 5 lies in the binary, so a function can return the reference. The program can write to the 5 of
+    a `&mut 5`, so that one stays in the function.
+
+    A value without storage goes to a place too, and `want` points at it. So with a `&?U8` the 5 becomes a `?U8`. ---
+fun check_borrow(s &mut chk.State, b &mut chk.Body, span src.Span, r syn.Ref, want ?&typ.Type) !&cor.Expr {
+    let mark = b.mark()
+    let is_mut = r.is_mut
+    let ref = check_fits.find_want(s, want, fun[is_mut](v &typ.Type) Bool { v.is_ref() and (is_mut or not v.is_mut()) })
+    let target ?&typ.Type = match ref {
+        case &typ.Type t: t.behind_ref()
+        case None: None()
+    }
+    let value = try make_subject(s, b, r.place, target)
+    let written = match target {
+        case &typ.Type t if not value.is_place() and not s.is_open(t):
+            let wrapped = try check_fits.wrap(s, b, value, t, r.place.span)
+            wrapped.or_default(value)
+        else: value
+    }
+    try check_types.check_part(s, written.type_, "the target of a reference", r.place.span)
+    if r.is_mut {
+        try check_places.check_borrowable(s, b, written)
+    }
+    let promoted ?&cor.Expr = if r.is_mut { None() } else { try evaluate.promote(s, b, mark, r.place, written) }
+    let subject = promoted.or_default(written)
+    b.new_expr(src.Origin(span, None()), s.types.ref(subject.type_, r.is_mut), cor.Borrow(subject), s.@a)
+}
+
+--- Check the statements of a block. The locals of the block end with it.
+
+    If the last statement is an expression, its value is the value of the block, so it gets `want`. ---
+fun check_block(s &mut chk.State, b &mut chk.Body, span src.Span, block syn.Block, want ?&typ.Type) !&cor.Expr {
+    let @local = Arena()
+    b.blocks.push(b.visible.len)
+    let decls = List<&syn.Decl>.new(4, @local)
+    for stmt in block.stmts {
+        let local = try stmt.kind is syn.LocalDecl else { continue }
+        decls.push(local.decl)
+    }
+    mut next_value = s.names.values.len
+    if decls.len > 0 {
+        let from = s.marks()
+        let scope = b.scope(s.@a)
+        -- All names of the block are known in all of it. The types come first, because a method
+        -- belongs to one.
+        for d in decls.iter() {
+            let new = try s.names.declare_type(d, scope, check_known.KnownFile.none) else { continue }
+            try declare(s, b, new)
+        }
+        scope.visible = b.visible.to_slice(s.@a)
+        for d in decls.iter() {
+            match try s.names.declare_value(d, scope, check_known.KnownFile.none, &mut s.report) {
+                case check_names.NewName new: try declare(s, b, new)
+                case None: {}
+            }
+        }
+        scope.visible = b.visible.to_slice(s.@a)
+        try check_declarations(s, from)
+    }
+    let exprs = List<&cor.Expr>.new(16, @local)
+    mut type_ = s.types.void()
+    for stmt, i in block.stmts {
+        if type_.is_never() {
+            return s.report.reject(stmt.span, "unreachable code")
+        }
+        let is_last = i == block.stmts.len - 1
+        let origin = src.Origin(stmt.span, None())
+        let value = match stmt.kind {
+            case &syn.Expr e if is_last: try check_side(s, b, e, want)
+            case &syn.Expr e: try check_expr(s, b, e, None())
+            case &syn.Let l:
+                try try check_let(s, b, stmt.span, l) else {
+                    type_ = s.types.void()
+                    continue
+                }
+            case &syn.AllocatorLet l: try check_allocator_let(s, b, stmt.span, l)
+            case syn.For f: try check_loop(s, b, stmt.span, f)
+            case &syn.ForIn f: try check_for_in(s, b, stmt.span, f)
+            case syn.Assign a: try check_assign(s, b, stmt.span, a)
+            case syn.Discard d: try check_discard(s, b, stmt.span, d)
+            case syn.Return r:
+                let result ?&typ.Type = match b.purpose {
+                    case chk.FunCode f: try f.result else { return s.report.reject(stmt.span, "cannot return from a defer") }
+                    case chk.OpenResult: None()
+                    case chk.ConstantValue if b.name.inside.is_none(): return s.report.reject(stmt.span, "return outside of a function")
+                    case chk.ConstantValue c: return s.report.reject(c.span, f"{c.noun} must be a constant expression")
+                }
+                let result_value = try check_expr(s, b, r.value, result)
+                let left = match b.purpose {
+                    case chk.OpenResult: result_value
+                    case chk.FunCode or chk.ConstantValue: check_try.trace(s, b, result_value, stmt.span)
+                }
+                b.new_return(origin, s.types.never(), left, None(), s.@a)
+            case syn.Break:
+                let loop_ = try b.loop_ else {
+                    let message = if b.is_in_defer() { "cannot break from a defer" } else { "break statement outside of loop" }
+                    return s.report.reject(stmt.span, message)
+                }
+                b.has_break = true
+                b.new_expr(origin, s.types.never(), cor.Break(loop_.outer), s.@a)
+            case syn.Continue:
+                let loop_ = try b.loop_ else {
+                    let message = if b.is_in_defer() { "cannot continue from a defer" } else { "continue statement outside of loop" }
+                    return s.report.reject(stmt.span, message)
+                }
+                b.new_expr(origin, s.types.never(), cor.Continue(loop_.inner), s.@a)
+            case syn.Defer d:
+                let purpose = b.purpose
+                let loop_ = b.loop_
+                -- The body has no function to return from and no loop to leave.
+                match purpose {
+                    case chk.FunCode or chk.OpenResult: b.purpose = chk.FunCode(None())
+                    case chk.ConstantValue: {}
+                }
+                b.loop_ = None()
+                let body = try check_expr(s, b, d.body, None())
+                b.purpose = purpose
+                b.loop_ = loop_
+                if body.type_.has_result() {
+                    return s.report.reject(stmt.span, f"defer block must not yield a value, got {s.shown(body.type_)}")
+                }
+                b.new_expr(origin, s.types.void(), cor.Defer(body), s.@a)
+            case syn.LocalDecl local:
+                type_ = s.types.void()
+                -- The loops above are done with everything but the values and the bodies, which see the locals too.
+                match local.decl.kind {
+                    case &syn.FunDecl or &syn.LetDecl or &syn.EnumDecl: {}
+                    else: continue
+                }
+                let first_literal = s.literals.len
+                match s.names.values.get(next_value) {
+                    case &check_names.DeclaredFun d:
+                        let declared = s.signature(d).scope
+                        let visible = List<check_names.Visible>.new(16, @local)
+                        visible.push_all(b.visible.to_slice(@local))
+                        visible.push_all(declared.visible[declared.block_start..])
+                        let names = visible.to_slice(@local)
+                        let scope = check_names.Scope(b.module, b.name, names, b.visible.len, declared.params)
+                        try find_defaults(s, d, &scope)
+                        try check_literals(s, first_literal)
+                        let f = try check_fun(s, d, &scope, b.never_runs)
+                        s.funs.push(f)
+                    case &check_names.DeclaredConst d:
+                        try find_constant(s, d, b.scope(@local))
+                        try check_literals(s, first_literal)
+                    case &check_names.DeclaredType d:
+                        try find_enum_data(s, d, b.scope(@local))
+                        try check_literals(s, first_literal)
+                }
+                next_value += 1
+                continue
+        }
+        type_ = value.type_
+        if type_.has_result() and not is_last {
+            return s.report.reject(stmt.span, f"expression result of type {s.shown(type_)} is unused, assign to _ to discard")
+        }
+        exprs.push(value)
+    }
+    b.visible.len = b.blocks.get(b.blocks.len - 1)
+    b.blocks.len -= 1
+    b.new_expr(src.Origin(span, None()), type_, cor.Block(exprs.to_slice(s.@a)), s.@a)
+}
+
+--- Add the name of something that the innermost block declares. ---
+fun declare(s &mut chk.State, b &mut chk.Body, new check_names.NewName) !void {
+    try b.check_name(new.name, &mut s.report)
+    b.visible.push(check_names.Visible(new.name.text, check_names.BindingId(s.names.bindings.len)))
+    s.names.bindings.push(new.binding)
+}
+
+--- Check a `let` or a `mut` of a function.
+
+    A `let` with a known value becomes a static, so it lives as long as the program. The result is `None` then,
+    because nothing of it runs. ---
+fun check_let(s &mut chk.State, b &mut chk.Body, span src.Span, l &syn.Let) !?&cor.Expr {
+    let @local = Arena()
+    let scope = b.scope(@local)
+    let want ?&typ.Type = match l.type_ {
+        case &syn.TypeExpr t: try check_shape.resolve(s, scope, t)
+        case None: None()
+    }
+    let mark = b.mark()
+    let any_value = try make_let_value(s, b, l.value, want, l.is_mut)
+    let value = match want {
+        case &typ.Type t: try check_fits.fits(s, b, any_value, t, l.value.span)
+        case None: any_value
+    }
+    let type_ = want.or_default(value.type_)
+    if type_.is_arena() {
+        return s.report.reject(span, f"allocators must be bound to an @-identifier (e.g. `let @{l.name.text} = ...`)")
+    }
+    if value.type_.is_never() {
+        -- Control never gets to the `let`, so there is no local.
+        try b.check_name(l.name, &mut s.report)
+        return Option<&cor.Expr>(value)
+    }
+    -- A value that cannot be copied can be moved, and nothing moves out of a static.
+    let can_be_known = not l.is_mut and s.types.is_copyable(type_)
+    -- The nodes of the value belong to the static, so they take no ids of `b`.
+    mut aside = b.*
+    let known ?&cor.Expr = if can_be_known { try evaluate.known_value(s, &mut aside, l.value, value) } else { None() }
+    match known {
+        case &cor.Expr data:
+            try b.check_name(l.name, &mut s.report)
+            let id = typ.StaticId(s.statics.len)
+            let name = s.names.full_name(scope, None(), l.name.text)
+            let params = evaluate.static_params(s, b, data)
+            s.statics.push(s.@a.new(cor.Static(id, src.Origin(l.name.span, None()), name, type_, data, params)))
+            b.free_since(mark)
+            b.visible.push(check_names.Visible(l.name.text, id))
+            return Option<&cor.Expr>(None())
+        case None: {}
+    }
+    -- The value is checked first, so that `let x = x` reads the outer `x`.
+    let local = try b.declare(l.name, type_, l.is_mut, &mut s.report)
+    Option<&cor.Expr>(b.new_expr(src.Origin(span, None()), s.types.void(), cor.Let(local, value), s.@a))
+}
+
+--- Check a `let` whose name starts with an `@`. ---
+fun check_allocator_let(s &mut chk.State, b &mut chk.Body, span src.Span, l &syn.AllocatorLet) !&cor.Expr {
+    let value = try make_let_value(s, b, l.value, None())
+    if not value.type_.is_arena() {
+        let shown = s.shown(value.type_)
+        return s.report.reject(l.value.span, f"allocator binding '{l.name.text}' must be initialized with an allocator, got {shown}")
+    }
+    let local = try b.declare(l.name, value.type_, false, &mut s.report)
+    b.new_expr(src.Origin(span, None()), s.types.void(), cor.Let(local, value), s.@a)
+}
+
+--- Do the same as `make_value` for the value of a `let`, which can be a new arena.
+
+    Nobody tells the value its type later, so a `let x = 5` makes an `Int`. ---
+fun make_let_value(
+    s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type, wants_mut Bool = false,
+) !&cor.Expr {
+    let value = match e.kind {
+        -- Here the call can be an `@a.arena()`, and the construct can be an `Arena()`.
+        case syn.Call c: check_call(s, b, e.span, c, want)
+        case syn.Construct c: check_construct(s, b, e.span, c, want)
+        else: make_value(s, b, e, want, wants_mut)
+    }
+    b.is_untold = false
+    value
+}
+
+--- Check an assignment.
+
+    One with an operator, like `x += 1`, borrows the place first. So the place is found once, in
+    front of the value:
+
+        steps {
+            let place &mut Int = &mut x
+            place.* = place.* + 1
+        }
+    ---
+fun check_assign(s &mut chk.State, b &mut chk.Body, span src.Span, a syn.Assign) !&cor.Expr {
+    let origin = src.Origin(span, None())
+    let void_ = s.types.void()
+    let place = try check_subject(s, b, a.place)
+    let any_value = try make_value(s, b, a.value, place.type_)
+    match a.op {
+        case syn.BinaryOp op: try check_operators.check_domain(s, check_operators.operation(op), place)
+        case None: {}
+    }
+    let value = try check_fits.fits(s, b, any_value, place.type_, a.value.span)
+    try check_places.check_writable(s, b, place)
+    let written = try a.op else {
+        return b.new_expr(origin, void_, cor.Assign(place, value), s.@a)
+    }
+    let op = check_operators.operation(written)
+    let reason = f"`{op.text}=` reads and writes it".build(s.@a)
+    let made = src.Origin(span, src.Made("the place of the assignment", reason))
+    let ref = s.types.ref(place.type_, true)
+    let local = cor.Local(typ.LocalId(b.locals.len), made, "place", ref, false)
+    b.locals.push(local)
+    let borrow = b.new_expr(made, ref, cor.Borrow(place), s.@a)
+    let let_ = b.new_expr(made, void_, cor.Let(local.id, borrow), s.@a)
+    let read_ref = b.new_expr(made, ref, cor.LocalRef(local.id), s.@a)
+    let old = b.new_expr(place.origin, place.type_, cor.Deref(read_ref), s.@a)
+    let result = try check_operators.binary(s, b, op, old, value, span)
+    let write_ref = b.new_expr(made, ref, cor.LocalRef(local.id), s.@a)
+    let target = b.new_expr(place.origin, place.type_, cor.Deref(write_ref), s.@a)
+    let assign = b.new_expr(origin, void_, cor.Assign(target, result), s.@a)
+    b.new_expr(origin, void_, cor.Steps([let_, assign][..].copy(s.@a)), s.@a)
+}
+
+fun check_discard(s &mut chk.State, b &mut chk.Body, span src.Span, d syn.Discard) !&cor.Expr {
+    let value = try check_subject(s, b, d.value)
+    if value.type_.is_never() {
+        return s.report.reject(d.value.span, "cannot discard expression of type never")
+    }
+    b.new_expr(src.Origin(span, None()), s.types.void(), cor.Discard(value), s.@a)
+}
+
+--- Check a `when` without a subject. It becomes an `if` for each case, one in the `else` of the other. ---
+fun check_cond_when(s &mut chk.State, b &mut chk.Body, span src.Span, w syn.When, want ?&typ.Type) !&cor.Expr {
+    let @local = Arena()
+    let conds = List<&cor.Expr>.new(8, @local)
+    let written = List<Side>.new(8, @local)
+    let around = b.never_runs
+    for c in w.cases {
+        let cond = try check_expr(s, b, c.cond, s.types.bool())
+        conds.push(cond)
+        let is_true = try known_condition(s, b, c.cond, cond)
+        written.push(Side(c.body, b.never_runs or not is_true.or_default(true)))
+        -- Nothing behind a case that is always taken runs.
+        b.never_runs = b.never_runs or is_true.or_default(false)
+    }
+    match w.else_ {
+        case &syn.Expr e: written.push(Side(e, b.never_runs))
+        case None: {}
+    }
+    b.never_runs = around
+    -- Without an `else` nothing takes the value of a case.
+    let place ?&typ.Type = if w.else_.is_some() { want } else { None() }
+    let asked = try ask_sides(s, b, written, place, @local)
+    let is_guess = try tell_sides(s, b, asked)
+    let settled = try settle(s, b, asked, @local)
+    let bodies = List<&cor.Expr>.from_slice(settled, @local)
+    if w.else_.is_none() {
+        let last = bodies.get(bodies.len - 1).type_
+        if last.has_result() {
+            return s.report.reject(span, f"if branch type mismatch: expected void, got {s.shown(last)}")
+        }
+        let origin = src.Origin(span, src.Made("an empty `else`", "the program has none"))
+        let empty = b.new_expr(origin, s.types.void(), cor.VoidConst(), s.@a)
+        bodies.push(empty)
+    }
+    let sides = bodies.to_slice(@local)
+    let result = try check_fits.fit_sides(s, b, sides, "branch", span)
+    b.is_untold = is_guess
+    mut rest = sides[conds.len]
+    for i in 1..=conds.len {
+        let n = conds.len - i
+        -- The types fit already, but an `if` with two sides that never arrive never arrives either.
+        let type_ = if sides[n].type_.is_never() { rest.type_ } else { result }
+        rest = b.new_expr(src.Origin(span, None()), type_, cor.If(conds.get(n), sides[n], rest), s.@a)
+    }
+    rest
+}
+
+--- Return the value of a checked condition, or `None` if the compiler does not know it.
+
+    One side can be enough for an `and` or an `or`. So `debug and x > 1` is false if `debug` is. ---
+fun known_condition(s &mut chk.State, b &chk.Body, e &syn.Expr, cond &cor.Expr) !?Bool {
+    match e.kind {
+        case syn.Binary o if o.op == syn.BinaryOp.and_ or o.op == syn.BinaryOp.or_:
+            let is_or = o.op == syn.BinaryOp.or_
+            let if_ = try cond.kind is cor.If else { panic("an `and` or an `or` is an `if`") }
+            let left = try known_condition(s, b, o.lhs, if_.cond)
+            if left.or_default(not is_or) == is_or {
+                return left
+            }
+            let right = try known_condition(s, b, o.rhs, if is_or { if_.else_ } else { if_.then })
+            return match right {
+                case Bool value if left.is_some() or value == is_or: Option<Bool>(value)
+                case Bool or None: Option<Bool>(None())
+            }
+        case syn.Unary u:
+            let same = try cond.kind is cor.Binary else { panic("a `not` compares with `false`") }
+            let value = try try known_condition(s, b, u.operand, same.lhs) else { return Option<Bool>(None()) }
+            return Option<Bool>(not value)
+        else: {}
+    }
+    -- Only the condition itself goes into the function.
+    mut aside = b.*
+    let value = try try evaluate.known_value(s, &mut aside, e, cond) else { return Option<Bool>(None()) }
+    let bool = try value.kind is cor.BoolConst else { panic("a condition is a `Bool`") }
+    Option<Bool>(bool.value)
+}
+
+--- Check a `when` with a subject. It becomes a chain of `if` that compares the subject with the patterns. ---
+fun check_value_when(s &mut chk.State, b &mut chk.Body, span src.Span, w syn.ValueWhen, want ?&typ.Type) !&cor.Expr {
+    let r = &mut s.report
+    let @local = Arena()
+    let value = try check_expr(s, b, w.subject, None())
+    let type_ = value.type_
+    if type_.is_enum() {
+        return r.reject(w.subject.span, f"when expression must not be an enum, got {s.shown(type_)}: match covers its variants")
+    }
+    if not check_operators.is_comparable(s, type_) {
+        return r.reject(w.subject.span, f"when expression must be a type `==` compares, got {s.shown(type_)}")
+    }
+    let origin = src.Origin(w.subject.span, src.Made("the subject of a `when`", "every case compares it"))
+    let subject = cor.Local(typ.LocalId(b.locals.len), origin, "subject", type_, false)
+    b.locals.push(subject)
+    mut aside = b.*
+    let known = try evaluate.known_value(s, &mut aside, w.subject, value)
+    let around = b.never_runs
+    -- The patterns of the cases without an `if`, which use up their values.
+    let taken = List<check_when.Pattern>.new(16, @local)
+    let conds = List<&cor.Expr>.new(8, @local)
+    let written = List<Side>.new(8, @local)
+    for c, i in w.cases {
+        let patterns = List<check_when.Pattern>.new(4, @local)
+        for p in c.patterns {
+            let lo = try check_pattern(s, b, p.lo, type_)
+            let lo_text = pattern_text(p.lo, lo, s.@a)
+            let pattern = match p.hi {
+                case &syn.Expr e:
+                    let hi = try check_pattern(s, b, e, type_)
+                    let hi_text = pattern_text(e, hi, s.@a)
+                    let dots = if p.is_inclusive { "..=" } else { ".." }
+                    let text = f"{lo_text}{dots}{hi_text}".build(s.@a)
+                    check_when.Pattern(p.lo.span.to(e.span), text, lo, hi, p.is_inclusive)
+                case None: check_when.Pattern(p.lo.span, lo_text, lo, None(), false)
+            }
+            try check_when.check_range(s, pattern, type_)
+            if check_when.is_taken(s, b, taken, pattern) {
+                return r.reject(pattern.span, f"duplicate when arm for {pattern.text}")
+            }
+            if c.guard.is_none() {
+                taken.push(pattern)
+            }
+            patterns.push(pattern)
+        }
+        let is_match ?Bool = match known {
+            case &cor.Expr v: check_when.has(s, b, patterns, v)
+            case None: None()
+        }
+        let is_behind = b.never_runs
+        b.never_runs = is_behind or not is_match.or_default(true)
+        mut is_taken = is_match.or_default(false)
+        -- Without an `else` the last case gets what the others left, so nothing tests it.
+        let is_tested = w.else_.is_some() or i < w.cases.len - 1
+        let guard ?&cor.Expr = match c.guard {
+            case &syn.Expr g:
+                let cond = try make_value(s, b, g, s.types.bool())
+                if not cond.type_.is_bool() {
+                    return r.reject(g.span, f"guard condition must be Bool, got {s.shown(cond.type_)}")
+                }
+                let is_true = try known_condition(s, b, g, cond)
+                b.never_runs = b.never_runs or not is_true.or_default(true)
+                is_taken = is_taken and is_true.or_default(false)
+                cond
+            case None: None()
+        }
+        if is_tested {
+            let matches = try check_when.one_of(s, b, subject, patterns.to_slice(@local))
+            let cond = match guard {
+                case &cor.Expr g: check_operators.and_or(s, b, false, matches, g, g.origin.span)
+                case None: matches
+            }
+            conds.push(cond)
+        }
+        written.push(Side(c.body, b.never_runs))
+        -- Nothing behind a case that is always taken runs.
+        b.never_runs = is_behind or is_taken
+    }
+    let is_covered = type_.is_bool() and check_when.is_bool_taken(taken, true) and check_when.is_bool_taken(taken, false)
+    when {
+        case is_covered and w.else_.is_some():
+            return r.reject(span, "else is not allowed in a when on Bool: true and false cover it")
+        case is_covered or w.else_.is_some(): {}
+        case type_.is_bool():
+            let missing = if check_when.is_bool_taken(taken, false) { "true" } else { "false" }
+            return r.reject(span, f"non-exhaustive when: missing {missing}")
+        else: return r.reject(span, f"non-exhaustive when on {s.shown(type_)}: an else arm is required")
+    }
+    match w.else_ {
+        case &syn.Expr e: written.push(Side(e, b.never_runs))
+        case None: {}
+    }
+    b.never_runs = around
+    let asked = try ask_sides(s, b, written, want, @local)
+    let is_guess = try tell_sides(s, b, asked)
+    let sides = try settle(s, b, asked, @local)
+    let result = try check_fits.fit_sides(s, b, sides, "branch", None())
+    b.is_untold = is_guess
+    let let_ = b.new_expr(origin, s.types.void(), cor.Let(subject.id, value), s.@a)
+    mut chained = sides[sides.len - 1]
+    for i in 1..=conds.len {
+        let n = conds.len - i
+        -- The types fit already, but an `if` with two sides that never arrive never arrives either.
+        let type_ = if sides[n].type_.is_never() { chained.type_ } else { result }
+        chained = b.new_expr(src.Origin(span, None()), type_, cor.If(conds.get(n), sides[n], chained), s.@a)
+    }
+    b.new_expr(src.Origin(span, None()), result, cor.Steps([let_, chained][..].copy(s.@a)), s.@a)
+}
+
+--- Check a pattern, or one end of a range, and return its value. ---
+fun check_pattern(s &mut chk.State, b &mut chk.Body, e &syn.Expr, subject &typ.Type) !&cor.Expr {
+    -- Nothing writes to a pattern, so it is a `[]Int` where the subject is a `[]mut Int`.
+    let code = try check_aside(s, b, e, s.types.weaker(subject))
+    if not subject.takes(code.type_) and not code.type_.takes(subject) {
+        return s.report.reject(e.span, f"when pattern type mismatch: {s.mismatch(subject, code.type_)}")
+    }
+    -- Only the constant itself goes into the function, so the ids of these nodes are free again too.
+    mut aside = b.*
+    try try evaluate.known_value(s, &mut aside, e, code) else {
+        return s.report.reject(e.span, "when pattern must be a constant")
+    }
+}
+
+--- Return a pattern, or one end of a range, as a message shows it.
+
+    A literal is shown as its value, and everything else as it is written. ---
+fun pattern_text(e &syn.Expr, value &cor.Expr, @a Arena) Str {
+    match e.kind {
+        case syn.RuneLit l:
+            let bytes = l.value.to_bytes()
+            f"{syn.Quoted(bytes.as_slice(), '\'', false)}".build(@a)
+        case syn.Construct c:
+            let arg = pattern_text(c.args[0].value, value, @a)
+            f"{c.type_.span.text()}({arg})".build(@a)
+        case &syn.IntLit or syn.FloatLit or syn.BoolLit or syn.StrLit: constant_text(value, @a)
+        else: e.span.text()
+    }
+}
+
+fun constant_text(e &cor.Expr, @a Arena) Str {
+    match e.kind {
+        case cor.IntConst c: f"{c}".build(@a)
+        case cor.FloatConst c: f"{c.literal(e.type_)}".build(@a)
+        case cor.BoolConst c: f"{c}".build(@a)
+        case cor.StrConst c: f"{c.literal(e.type_)}".build(@a)
+        else: panic("`==` compares only constants")
+    }
+}
+
+--- Check a `match` on an enum, a union, or a reference to one of them. ---
+fun check_match_expr(s &mut chk.State, b &mut chk.Body, span src.Span, m syn.Match, want ?&typ.Type) !&cor.Expr {
+    let r = &mut s.report
+    let @local = Arena()
+    let subject = try check_subject(s, b, m.subject)
+    let type_ = subject.type_
+    let matched = type_.behind_ref()
+    if not matched.is_enum() and not matched.is_union() {
+        return r.reject(m.subject.span, f"match expression must be a union or enum type, got {s.shown(type_)}")
+    }
+    mut aside = b.*
+    let value = if type_.is_ref() { try check_places.deref(s, &mut aside, subject, m.subject.span) } else { subject }
+    -- `known_value` copies the value, and that is an error for a `nocopy` type.
+    let can_be_known = s.types.is_copyable(matched)
+    let known ?&cor.Expr = if can_be_known { try evaluate.known_value(s, &mut aside, m.subject, value) } else { None() }
+    let around = b.never_runs
+    let parts = check_match.parts(s, matched, @local)
+    let coverage = check_exhaust.Coverage.new(parts.len, @local)
+    let asked = List<AskedCase>.new(16, @local)
+    -- Whether a variant of the union has only cases with a guard, because a case takes it together with a
+    -- part of an enum.
+    mut has_gap = false
+    for c in m.cases {
+        let first = c.patterns[0].span()
+        let all_taken = try check_match.find_taken(s, b, c.patterns, matched, parts, s.@a)
+        let new = List<Int>.new(8, @local)
+        for taken, i in all_taken {
+            let added = coverage.add(taken.parts, c.guard.is_some(), @local)
+            if added.len == 0 {
+                let name = check_match.part_name(s, matched, parts[taken.parts[0]], @local)
+                return r.reject(c.patterns[i].span(), f"duplicate match arm for variant {name}")
+            }
+            new.push_all(added)
+        }
+        let held = if all_taken.len == 1 { all_taken[0].held } else { check_match.Held(matched, None(), false) }
+        let left = coverage.left(@local)
+        let taking = check_match.taking(matched, held, parts, new.to_slice(@local), left, s.@a)
+        has_gap = has_gap or (taking.partial.len > 0 and taking.partial.len < taking.patterns.len)
+        b.never_runs = around or not taking.can_take(known)
+        let case_ = try ask_case(s, b, c, taking, subject, first, want)
+        asked.push(case_)
+    }
+    let left = coverage.left(@local)
+    match m.else_ {
+        case &syn.MatchElse e:
+            if left.len == 0 {
+                let kind = if matched.is_union() { "" } else { "closed enum " }
+                return r.reject(span, f"else is not allowed in a match on {kind}{s.shown(matched)}; it is exhaustive")
+            }
+            let rest = check_match.rest(s, matched, parts, left, s.@a)
+            let written = syn.MatchCase([], e.binding, None(), e.body)
+            b.never_runs = around or not rest.can_take(known)
+            let case_ = try ask_case(s, b, written, rest, subject, span, want)
+            asked.push(case_)
+            has_gap = has_gap and rest.patterns.len > 0
+        case None if left.len > 0:
+            if check_match.is_open_enum(s, matched) {
+                return r.reject(span, f"non-exhaustive match on open enum {s.shown(matched)}: an else arm is required")
+            }
+            let name = check_match.part_name(s, matched, parts[left[0]], @local)
+            return r.reject(span, f"non-exhaustive match: missing variant {name}")
+        case None: {}
+    }
+    let values = List<Asked>.new(16, @local)
+    for c in asked.iter() {
+        values.push(c.value)
+    }
+    let told = values.to_slice(@local)
+    let is_guess = try tell_sides(s, b, told)
+    let kept = keep_values(b, told, @local)
+    let cases = List<cor.Case>.new(16, @local)
+    for c, i in asked.iter() {
+        b.never_runs = c.value.mark.never_runs
+        let case_ = match c.made {
+            case cor.Case made if kept[i].is_some(): made
+            case cor.Case or None: try check_case(s, b, c.written, c.taking, subject, c.span, told[i].want)
+        }
+        cases.push(case_)
+    }
+    b.never_runs = around
+    if has_gap {
+        let made = src.Made("a case for a value that no other one takes", "the others take every value")
+        let origin = src.Origin(span, made)
+        let stop = check_panic.call(s, b, "no case of a `match` takes the value", origin)
+        cases.push(cor.Case([], None(), None(), stop))
+    }
+    let bodies = List<&cor.Expr>.new(16, @local)
+    for c in cases.iter() {
+        bodies.push(c.body)
+    }
+    let sides = bodies.to_slice(@local)
+    let result = try check_fits.fit_sides(s, b, sides, "match arm", None())
+    b.is_untold = is_guess
+    for c, i in cases.iter() {
+        cases.set(i, cor.Case(c.patterns, c.binding, c.guard, sides[i]))
+    }
+    b.new_expr(src.Origin(span, None()), result, cor.Match(subject, cases.to_slice(s.@a)), s.@a)
+}
+
+--- A case of a `match` whose value has said what it knows about its type. ---
+struct AskedCase {
+    written syn.MatchCase
+    taking check_match.Taking
+    --- What a message about the binding points at. ---
+    span src.Span
+    --- `None` if the value cannot be made without a type. ---
+    made ?cor.Case
+    --- The mark in it is from before the binding. ---
+    value Asked
+}
+
+--- Do the same as `check_case`, and ask the value of the case what it knows about its type. ---
+fun ask_case(
+    s &mut chk.State, b &mut chk.Body, c syn.MatchCase, taking check_match.Taking, subject &cor.Expr, span src.Span, want ?&typ.Type,
+) !AskedCase {
+    let mark = b.mark()
+    b.is_untold = false
+    let any_case = check_case(s, b, c, taking, subject, span, want)
+    let body !&cor.Expr = match any_case {
+        case cor.Case made: made.body
+        case Err err: err
+    }
+    let answer = try to_answer(s, b, mark, body)
+    let made ?cor.Case = match any_case {
+        case cor.Case case_: case_
+        case Err: None()
+    }
+    AskedCase(c, taking, span, made, Asked(c.body, mark, want, answer, false))
+}
+
+--- Check what a case of a `match` binds and runs. The binding ends with the case.
+
+    `subject` is what the `match` is on, and `span` is what a message about the binding points at. ---
+fun check_case(
+    s &mut chk.State, b &mut chk.Body, c syn.MatchCase, taking check_match.Taking, subject &cor.Expr, span src.Span, want ?&typ.Type,
+) !cor.Case {
+    b.blocks.push(b.visible.len)
+    let binding ?cor.Binding = match c.binding {
+        case syn.Binding x:
+            let held = taking.held
+            let type_ = try check_match.binding_type(s, x.mode, subject, held, span)
+            let local = try b.declare(x.name, type_, false, &mut s.report)
+            cor.Binding(local, held.variant, held.is_subset)
+        case None if taking.partial.len > 0: check_match.made_binding(s, b, taking, subject, span)
+        case None: None()
+    }
+    let around = b.never_runs
+    let written_guard ?&cor.Expr = match c.guard {
+        case &syn.Expr g:
+            let cond = try make_value(s, b, g, s.types.bool())
+            if not cond.type_.is_bool() {
+                return s.report.reject(g.span, f"guard condition must be Bool, got {s.shown(cond.type_)}")
+            }
+            let is_true = try known_condition(s, b, g, cond)
+            b.never_runs = around or not is_true.or_default(true)
+            cond
+        case None: None()
+    }
+    let guard ?&cor.Expr = match binding {
+        case cor.Binding x if taking.partial.len > 0:
+            let is_taken = check_match.part_guard(s, b, taking, x.local, span)
+            match written_guard {
+                case &cor.Expr g: check_operators.and_or(s, b, false, is_taken, g, g.origin.span)
+                case None: is_taken
+            }
+        case cor.Binding or None: written_guard
+    }
+    let body = try check_side(s, b, c.body, want)
+    b.never_runs = around
+    b.visible.len = b.blocks.get(b.blocks.len - 1)
+    b.blocks.len -= 1
+    cor.Case(taking.patterns, binding, guard, body)
+}
+
+--- Check a `try`. It becomes a `match` with one case for the success and one for the failure.
+
+    Without an `else` the failure goes to the caller:
+
+        match read() {
+            case Int value: value
+            case Err failure: return failure
+        }
+    ---
+fun check_try_expr(s &mut chk.State, b &mut chk.Body, span src.Span, t syn.Try) !&cor.Expr {
+    let r = &mut s.report
+    let result ?&typ.Type = match b.purpose {
+        case chk.FunCode if b.is_in_defer() and t.else_.is_none():
+            return r.reject(span, "cannot return from a defer: a `try` without an `else` returns the failure")
+        case chk.FunCode f: f.result
+        case chk.OpenResult: None()
+        case chk.ConstantValue if b.name.inside.is_none(): return r.reject(span, "try outside of a function")
+        case chk.ConstantValue c: return r.reject(c.span, f"{c.noun} must be a constant expression")
+    }
+    let @local = Arena()
+    let subject = try check_subject(s, b, t.value)
+    let matched = subject.type_.behind_ref()
+    if not matched.is_enum() and not matched.is_union() {
+        return r.reject(t.value.span, f"try expression must be a union or enum type, got {s.shown(subject.type_)}")
+    }
+    let parts = check_match.parts(s, matched, @local)
+    let taken = match t.pattern {
+        case &syn.TypeExpr type_:
+            let pattern = syn.MatchPattern(type_, None())
+            let all_taken = try check_match.find_taken(s, b, [pattern][..], matched, parts, s.@a)
+            all_taken[0]
+        case None if matched.is_enum():
+            return r.reject(span, "`try` on an enum requires a subset pattern, e.g. `try e is IOErr`")
+        case None: check_match.first_variant(s, matched, parts, s.@a)
+    }
+    let coverage = check_exhaust.Coverage.new(parts.len, @local)
+    _ = coverage.add(taken.parts, false, @local)
+    let left = coverage.left(@local)
+    let held = taken.held
+    let taking = check_match.taking(matched, held, parts, taken.parts, left, s.@a)
+    let rest = check_match.rest(s, matched, parts, left, s.@a)
+    let type_ = try check_match.binding_type(s, syn.CaptureMode.by_value, subject, held, span)
+    let success = src.Origin(span, src.Made("the value of the `try`", "the program goes on with it"))
+    let value = cor.Local(typ.LocalId(b.locals.len), success, "value", type_, false)
+    b.locals.push(value)
+    let guard ?&cor.Expr = if taking.partial.len > 0 { check_match.part_guard(s, b, taking, value.id, span) } else { None() }
+    let read_value = b.new_expr(success, type_, cor.LocalRef(value.id), s.@a)
+    let binding = cor.Binding(value.id, held.variant, held.is_subset)
+    let on_success = cor.Case(taking.patterns, binding, guard, read_value)
+    let on_failure = match t.else_ {
+        case &syn.TryElse e:
+            let case_ = try check_case(s, b, syn.MatchCase([], e.binding, None(), e.body), rest, subject, span, None())
+            if not case_.body.type_.is_never() {
+                return r.reject(e.body.span, "try else block must break control flow")
+            }
+            case_
+        case None:
+            let origin = src.Origin(span, src.Made("the `return` of the failure", "the `try` has no `else`"))
+            let failure_type = try check_match.binding_type(s, syn.CaptureMode.by_value, subject, rest.held, span)
+            let failure = cor.Local(typ.LocalId(b.locals.len), origin, "failure", failure_type, false)
+            b.locals.push(failure)
+            let read_failure = b.new_expr(origin, failure_type, cor.LocalRef(failure.id), s.@a)
+            let left = match b.purpose {
+                case chk.OpenResult: read_failure
+                case chk.FunCode or chk.ConstantValue:
+                    let returned = try result else { panic("a `defer` has no `try` without an `else`") }
+                    let fitting = try check_fits.fits(s, b, read_failure, returned, span)
+                    check_try.trace_failure(s, b, fitting, subject, failure, span)
+            }
+            let return_ = b.new_return(origin, s.types.never(), left, subject, s.@a)
+            cor.Case(rest.patterns, cor.Binding(failure.id, rest.held.variant, false), None(), return_)
+    }
+    let cases = [on_success, on_failure][..].copy(s.@a)
+    b.new_expr(src.Origin(span, None()), type_, cor.Match(subject, cases), s.@a)
+}
+
+--- Check one side of an `if`, a `when` or a `match`, or the last expression of a block.
+
+    Where a union is wanted, the value becomes that union right here. So two sides can have the types of
+    two variants. A value that does not fit stays as it is, and the message comes from the place that the
+    value goes to, or from `check_fits.fit_sides`. ---
+fun check_side(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !&cor.Expr {
+    let value = try make_value(s, b, e, want)
+    let type_ = try want else { return value }
+    if not type_.is_union() or s.is_open(type_) {
+        return value
+    }
+    let wrapped = try check_fits.wrap(s, b, value, type_, e.span)
+    wrapped.or_default(value)
+}
+
+--- Make the operand of a `-` or a `~`. If it does not know its type, the place of the result tells it. ---
+fun make_operand(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !&cor.Expr {
+    let @local = Arena()
+    let asked = try ask(s, b, e, None())
+    let type_ = match asked.answer {
+        case &cor.Expr known: known.type_
+        case Guess or Unknown: try guessed_type(s, b, [asked][..], want)
+    }
+    let values = try settle(s, b, [asked.tell(type_)][..], @local)
+    values[0]
+}
+
+--- Check an operator that evaluates both of its sides.
+
+    A side that does not know its type gets the one of the other side, so in `1 + n` the `1` has the type of `n`. If
+    both do not know it, the place of the result tells them. A comparison is a `Bool`, so its place tells nothing. ---
+fun check_binary(s &mut chk.State, b &mut chk.Body, span src.Span, o syn.Binary, want ?&typ.Type) !&cor.Expr {
+    let op = check_operators.operation(o.op)
+    let left = try ask(s, b, o.lhs, None())
+    match left.answer {
+        case &cor.Expr lhs:
+            let rhs = try make_value(s, b, o.rhs, lhs.type_)
+            return check_operators.binary(s, b, op, lhs, rhs, span)
+        case Guess or Unknown: {}
+    }
+    let right = try ask(s, b, o.rhs, None())
+    let type_ = match right.answer {
+        case &cor.Expr known: known.type_
+        case Guess or Unknown:
+            let place ?&typ.Type = if op.is_comparison() { None() } else { want }
+            try guessed_type(s, b, [left, right][..], place)
+    }
+    let @local = Arena()
+    let sides = try settle(s, b, [left.tell(type_), right.tell(type_)][..], @local)
+    let value = check_operators.binary(s, b, op, sides[0], sides[1], span)
+    b.is_untold = b.is_untold and not op.is_comparison()
+    value
+}
+
+--- Check an `and` or an `or`. ---
+fun check_and_or(s &mut chk.State, b &mut chk.Body, span src.Span, o syn.Binary) !&cor.Expr {
+    let bool = s.types.bool()
+    let is_or = o.op == syn.BinaryOp.or_
+    let lhs = try check_expr(s, b, o.lhs, bool)
+    let is_true = try known_condition(s, b, o.lhs, lhs)
+    let around = b.never_runs
+    -- The right side of an `and` never runs behind `false`, and the one of an `or` never behind `true`.
+    b.never_runs = around or is_true.or_default(not is_or) == is_or
+    let rhs = try check_expr(s, b, o.rhs, bool)
+    b.never_runs = around
+    check_operators.and_or(s, b, is_or, lhs, rhs, span)
+}
+
+--- Check a `for` without `in`. With a condition its body becomes an `if` that breaks in its `else`.
+
+    A loop without a `break` never ends, so nothing behind it runs. ---
+fun check_loop(s &mut chk.State, b &mut chk.Body, span src.Span, f syn.For) !&cor.Expr {
+    -- A `break` in the condition leaves the loop around this one.
+    let around_never_runs = b.never_runs
+    let cond ?&cor.Expr = match f.cond {
+        case &syn.Expr c:
+            let value = try check_expr(s, b, c, s.types.bool())
+            let is_true = try known_condition(s, b, c, value)
+            b.never_runs = b.never_runs or not is_true.or_default(true)
+            value
+        case None: None()
+    }
+    let around = b.loop_
+    let around_has_break = b.has_break
+    let id = cor.LoopId(b.next_loop)
+    b.next_loop += 1
+    b.loop_ = chk.Loop(id, id)
+    b.has_break = false
+    let body = try check_expr(s, b, f.body, None())
+    b.never_runs = around_never_runs
+    if body.type_.has_result() {
+        return s.report.reject(span, f"loop body type mismatch: expected void, got {s.shown(body.type_)}")
+    }
+    let iteration = match cond {
+        case &cor.Expr c:
+            let origin = src.Origin(span, src.Made("the end of the loop", "the condition is false"))
+            b.has_break = true
+            let break_ = b.new_expr(origin, s.types.never(), cor.Break(id), s.@a)
+            let if_ = b.new_expr(origin, body.type_, cor.If(c, body, break_), s.@a)
+            -- Every iteration evaluates the condition again, so what it stores lives for one iteration.
+            b.new_expr(origin, body.type_, cor.Block([if_][..].copy(s.@a)), s.@a)
+        case None: body
+    }
+    let type_ = if b.has_break { s.types.void() } else { s.types.never() }
+    b.loop_ = around
+    b.has_break = around_has_break
+    b.new_expr(src.Origin(span, None()), type_, cor.Loop(id, iteration), s.@a)
+}
+
+--- Check a `for` with `in`. The names of the element and the index belong to one iteration.
+
+    The body of the program is a block inside of the one with these names, so it can declare them again. ---
+fun check_for_in(s &mut chk.State, b &mut chk.Body, span src.Span, f &syn.ForIn) !&cor.Expr {
+    let id = cor.LoopId(b.next_loop)
+    b.next_loop += 1
+    -- A `break` in what the loop goes through leaves the loop around this one.
+    let walk = match f.iterable.kind {
+        case syn.RangeLit r:
+            if r.lo.is_none() or r.hi.is_none() {
+                return s.report.reject(f.iterable.span, "for-in range requires both lower and upper bound")
+            }
+            let ends = try check_range(s, b, f.iterable.span, r)
+            try check_for.check_by_value(s, f, span)
+            check_for.over_range(s, b, ends.lo, ends.hi, f.index.is_some())
+        else:
+            let mark = b.mark()
+            let value = try check_subject(s, b, f.iterable)
+            let type_ = value.type_
+            when {
+                case type_.is_never():
+                    let message = "cannot iterate over never: control leaves before there is anything to iterate"
+                    return s.report.reject(f.iterable.span, message)
+                case type_.is_array() or type_.is_slice():
+                    let promoted ?&cor.Expr = if type_.is_array() and f.elem.mode == syn.CaptureMode.by_ref {
+                        try evaluate.promote(s, b, mark, f.iterable, value)
+                    } else {
+                        None()
+                    }
+                    try check_for.over_list(s, b, promoted.or_default(value), f.elem, span)
+                else: try check_for.over_iterator(s, b, value, f, span)
+            }
+    }
+    let around = b.loop_
+    let around_has_break = b.has_break
+    b.loop_ = chk.Loop(id, walk.inner(id))
+    b.blocks.push(b.visible.len)
+    let elem = try b.declare(f.elem.name, walk.elem_type, false, &mut s.report)
+    let index ?typ.LocalId = match f.index {
+        case syn.Binding i: try b.declare(i.name, s.types.int(64, true), false, &mut s.report)
+        case None: None()
+    }
+    let body = try check_expr(s, b, f.body, None())
+    if body.type_.has_result() {
+        return s.report.reject(span, f"loop body type mismatch: expected void, got {s.shown(body.type_)}")
+    }
+    b.visible.len = b.blocks.get(b.blocks.len - 1)
+    b.blocks.len -= 1
+    b.loop_ = around
+    b.has_break = around_has_break
+    check_for.loop(s, b, id, walk, elem, index, body, span)
+}
+
+--- Check a type with arguments. For a type like `U8` the argument already has to be a `U8`. ---
+fun check_construct(s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Construct, want ?&typ.Type) !&cor.Expr {
+    let r = &mut s.report
+    let @local = Arena()
+    let scope = b.scope(@local)
+    let type_ = match try check_types.resolve_constructed(s, scope, c.type_) {
+        case &typ.Type t:
+            try check_shape.check_type(s, t, c.type_.span)
+            t
+        case &check_names.DeclaredType d:
+            let declared = s.declared_type(d)
+            match check_fits.find_want(s, want, fun[declared](v &typ.Type) Bool { v.is_made_like(declared) }) {
+                case &typ.Type t if not s.is_open(t): t
+                case &typ.Type or None instance:
+                    let place []typ.TypeArg = match instance {
+                        case &typ.Type t: s.types.type_args(t, @local)
+                        case None: []
+                    }
+                    let given = List<typ.TypeArg>.new(4, @local)
+                    given.push_all(same_args(s, d.scope.params, @local))
+                    -- What the place knows comes before the values.
+                    for arg in place {
+                        if not s.is_open(arg.type_.or_default(s.open)) {
+                            given.push(arg)
+                        }
+                    }
+                    let around []typ.TypeArg = match check_types.own_instance(s, scope, d) {
+                        case &typ.Type own: s.types.type_args(own, @local)
+                        case None: []
+                    }
+                    let params = s.headers.get(d.index).params
+                    let known = check_infer.Inference.new(
+                        d.name.name, params, given.to_slice(@local), around, place, @local, declared,
+                    )
+                    return if declared.is_struct() {
+                        check_new_struct(s, b, span, c, declared, known)
+                    } else {
+                        check_new_union(s, b, span, c, declared, known)
+                    }
+            }
+    }
+    match type_.kind {
+        case typ.IntType i:
+            if i.is_rune and not b.module.is_prelude() {
+                return r.reject(span, "Rune cannot be constructed directly; use Rune.from_u32_lossy() instead")
+            }
+        case typ.FloatType: {}
+        case typ.StructType:
+            if type_.id == s.declared_type(s.known.str_).id and not b.module.is_prelude() {
+                return r.reject(span, "Str cannot be constructed directly; use Str.from_utf8_lossy() instead")
+            }
+            return check_new_struct(s, b, span, c, type_, check_infer.Inference.none())
+        case typ.UnionType: return check_new_union(s, b, span, c, type_, check_infer.Inference.none())
+        case typ.ArenaType:
+            if c.args.len > 0 {
+                return r.reject(span, f"expected 0 arguments, got {c.args.len}")
+            }
+            return b.new_expr(src.Origin(span, None()), type_, cor.NewArena(), s.@a)
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.EnumType or typ.ArrayType or typ.SliceType or
+            typ.RefType or typ.PtrType or typ.FunType or typ.ParamType or typ.ValueType:
+            return r.reject(c.type_.span, f"not a struct or union: {s.shown(type_)}")
+    }
+    if c.args.len != 1 {
+        return r.reject(span, f"expected 1 argument, got {c.args.len}")
+    }
+    if c.args[0].name.is_some() {
+        return r.reject(span, "named arguments are only supported when constructing a struct")
+    }
+    let arg = c.args[0].value
+    let value = try make_value(s, b, arg, type_)
+    let u32 = s.types.int(32, false)
+    if type_.is_rune() and value.type_.id == u32.id {
+        let call = cor.Call(check_operators.rune_from_u32_id, [value][..].copy(s.@a))
+        return b.new_expr(src.Origin(span, None()), type_, call, s.@a)
+    }
+    if value.type_.id != type_.id {
+        let message = f"cannot use {s.shown(value.type_)} as {s.shown(type_)}; use conversion methods instead"
+        return r.reject(arg.span, message)
+    }
+    let origin = src.Origin(span, None())
+    match value.kind {
+        case cor.IntConst or cor.FloatConst: return s.@a.new(cor.Expr(value.id, origin, type_, value.kind, None()))
+        else: {}
+    }
+    -- The node around it makes it a value. `U8(x) = 1` does not write to `x`.
+    b.new_expr(origin, type_, cor.Steps([value][..].copy(s.@a)), s.@a)
+}
+
+--- Check a new union, like `Shape(42)`.
+
+    If the program leaves out the type arguments of a generic union, `type_` is the declaration, like `Option<T>`.
+    The value then gives them. ---
+fun check_new_union(
+    s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Construct, type_ &typ.Type, known check_infer.Inference,
+) !&cor.Expr {
+    let r = &mut s.report
+    let is_inferred = known.args.len > 0
+    let @local = Arena()
+    if c.args.len != 1 {
+        if is_inferred {
+            let d = try s.owner(type_) else { panic("every union is declared") }
+            let count = check_types.asked_params(s, d, @local).len
+            return r.reject(c.type_.span, f"type argument count mismatch: expected {count}, got 0")
+        }
+        return r.reject(span, f"union constructor takes exactly 1 argument, got {c.args.len}")
+    }
+    if c.args[0].name.is_some() {
+        return r.reject(span, "named arguments are only supported when constructing a struct")
+    }
+    let arg = c.args[0].value
+    -- A new union in a new union of the same kind is one of its variants, and never the union itself. So the inner
+    -- one in `Option(Option(None()))` is a `?U8` for a `??U8`.
+    let is_nested = match arg.kind {
+        case syn.Construct inner:
+            match try check_types.resolve_constructed(s, b.scope(@local), inner.type_) {
+                case &typ.Type t: t.is_made_like(type_)
+                case &check_names.DeclaredType d: s.declared_type(d).is_made_like(type_)
+            }
+        else: false
+    }
+    let want ?&typ.Type = when {
+        case is_inferred: None()
+        case is_nested: check_fits.find_want(s, type_, fun[type_](v &typ.Type) Bool {
+            v.id != type_.id and v.is_made_like(type_)
+        })
+        else: type_
+    }
+    let value = try make_value(s, b, arg, want)
+    if value.type_.id == type_.id and not is_nested and not is_inferred {
+        -- `want` cannot say "one of the variants" yet, so the value can be the outer union where an inner one is meant.
+        if check_fits.holds_same_kind(s, type_, type_) {
+            let what = f"an argument of a new {s.shown(type_)} without a type of its own".build(@local)
+            return r.not_supported(arg.span, what)
+        }
+        -- The node around it makes it a value. `Shape(x) = y` does not write to `x`.
+        return b.new_expr(src.Origin(span, None()), type_, cor.Steps([value][..].copy(s.@a)), s.@a)
+    }
+    check_infer.learn_variant(s, known, s.types.variants(type_), value.type_)
+    check_infer.fill(s, known)
+    try check_infer.check_complete(s, b, known, c.type_.span)
+    _ = try check_shape.satisfy_all(s, known.args, c.type_.span, @local)
+    let made = try check_inside.replace(s, known, type_, c.type_.span)
+    let wrapped = try try check_fits.wrap(s, b, value, made, arg.span) else {
+        return r.reject(arg.span, f"type {s.shown(value.type_)} is not a variant of {s.shown(made)}")
+    }
+    s.@a.new(cor.Expr(wrapped.id, src.Origin(span, None()), made, wrapped.kind, None()))
+}
+
+--- Check a new struct, like `Point(1, 2)`.
+
+    If the program leaves out the type arguments of a generic struct, `type_` is the declaration, like `Box<T>`.
+    The arguments then give them, just like in a call. ---
+fun check_new_struct(
+    s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Construct, type_ &typ.Type, known check_infer.Inference,
+) !&cor.Expr {
+    let args = c.args
+    let d = try s.owner(type_) else { panic("every struct is declared") }
+    let decl = try d.kind is &syn.StructDecl else { panic("the caller has a struct") }
+    let fields = s.types.fields(type_)
+    let @local = Arena()
+    let slots = List<check_args.Slot>.new(8, @local)
+    for f, i in decl.fields {
+        if not f.is_pub and not b.module.sees_private(d.scope.module) {
+            let name = typ.ShownName(d.name)
+            return s.report.reject(span, f"cannot construct {name} from outside its module: field {f.name.text} is not public")
+        }
+        slots.push(check_args.Slot(f.name.text, fields[i].type_, false))
+    }
+    if args.len > slots.len {
+        return s.report.reject(span, f"expected {slots.len} arguments, got {args.len}")
+    }
+    let checked = try check_arguments(
+        s, b, slots.to_slice(@local), check_args.SlotKind.field, args, Front([], None()), known, span, @local,
+    )
+    try check_infer.check_complete(s, b, known, c.type_.span)
+    _ = try check_shape.satisfy_all(s, known.args, c.type_.span, @local)
+    let made = try check_inside.replace(s, known, type_, c.type_.span)
+    let values = List<&cor.Expr>.new(8, @local)
+    for value in checked.values {
+        values.push(try value else { panic("a field has no default") })
+    }
+    let new = b.new_expr(src.Origin(span, None()), made, cor.Struct(values.to_slice(s.@a)), s.@a)
+    check_args.behind(b, checked.lets, new, s.@a)
+}
+
+--- Check a new array, like `[1, 2, 3]`.
+
+    If no type is wanted for the elements, they have the type that all of them have together. The elements that
+    know their type speak first, and the others take it. So `[1, u]` is a `[2]U8` for a `u` that is a `U8`, as
+    `[u, 1]` is. ---
+fun check_array(s &mut chk.State, b &mut chk.Body, span src.Span, l syn.ArrayLit, want ?&typ.Type) !&cor.Expr {
+    let @local = Arena()
+    let len = s.types.count(l.elems.len)
+    let wanted = check_fits.elem_want(s, want, len).or_default(s.open)
+    let is_told = not s.is_open(wanted)
+    let written = List<Asked>.new(8, @local)
+    for e in l.elems {
+        let one = try ask(s, b, e, wanted)
+        written.push(one)
+    }
+    let asked = written.to_slice(@local)
+    let is_guess = are_guesses(asked)
+    mut found ?&typ.Type = if is_guess { try guessed_type(s, b, asked, None()) } else { None() }
+    for is_second_round in [false, true] {
+        for one, i in asked {
+            if is_told or one.waits() != is_second_round {
+                continue
+            }
+            let told = match one.answer {
+                case &cor.Expr known:
+                    let place = found.or_default(known.type_)
+                    -- A `Box(None())` behind a `Box<?U8>` does not fit it, but it can become one.
+                    if check_fits.takes_all(s, place, [known.type_][..]) { known.type_ } else { place }
+                case Guess or Unknown: try found else { panic("an element that waits gets a type") }
+            }
+            let now = one.tell(told)
+            asked[i] = now
+            let type_ = try now.known_type() else { panic("nothing waits that was told its type") }
+            let before = found.or_default(type_)
+            let both = check_fits.together(s, [before, type_][..]).or_default(before)
+            found = match both.kind {
+                -- The next function does not have to be `sync`, although this one is.
+                case typ.FunType f: s.types.fun_type(f.params, f.result, f.is_unsafe, false, f.marks)
+                else: both
+            }
+        }
+    }
+    -- The place of the array can still tell the elements another type.
+    b.is_untold = not is_told
+    let made = try settle(s, b, asked, @local)
+    let types = List<&typ.Type>.new(8, @local)
+    for value in made {
+        types.push(value.type_)
+    }
+    let elem = if is_told {
+        wanted
+    } else {
+        check_fits.together(s, types.to_slice(@local)).or_default(types.get(0))
+    }
+    try check_types.check_part(s, elem, "an element of an array", l.elems[0].span)
+    let elems = List<&cor.Expr>.new(8, @local)
+    for value, i in made {
+        elems.push(try check_fits.fits(s, b, value, elem, l.elems[i].span, "array literal element type mismatch"))
+    }
+    b.is_untold = is_guess
+    let type_ = s.types.array_of(elem, len)
+    b.new_expr(src.Origin(span, None()), type_, cor.Array(elems.to_slice(s.@a)), s.@a)
+}
+
+--- Check a new array with equal elements, like `[4 of 0]`. ---
+fun check_array_fill(s &mut chk.State, b &mut chk.Body, span src.Span, f syn.ArrayFill, want ?&typ.Type) !&cor.Expr {
+    let @local = Arena()
+    let len = try check_types.array_len(s, b.scope(@local), f.len)
+    let wanted = check_fits.elem_want(s, want, len).or_default(s.open)
+    let any_value = try make_value(s, b, f.value, wanted)
+    let elem = if s.is_open(wanted) { any_value.type_ } else { wanted }
+    try check_types.check_part(s, elem, "an element of an array", f.value.span)
+    let value = try check_fits.fits(s, b, any_value, elem, f.value.span, "array literal element type mismatch")
+    b.new_expr(src.Origin(span, None()), s.types.array_of(elem, len), cor.ArrayFill(value), s.@a)
+}
+
+--- What a name, or a path like `lib.Point.sum`, stands for in a body. ---
+union Target =
+    | cor.Local
+    | check_names.CapturedField
+    --- A constant. ---
+    | typ.StaticId
+    | &check_names.Module
+    | FoundType
+    | &typ.TypeParam
+    | &check_names.DeclaredShape
+    | FoundFun
+    | FoundStub
+    | FoundRequired
+    | FoundVariant
+    | ValueMember
+    --- An expression that is not a name and no path. ---
+    | &syn.Expr
+
+struct FoundType {
+    decl &check_names.DeclaredType
+    --- The type with its type arguments, like `Ptr<Int>`, or `None` if there are no arguments. ---
+    type_ ?&typ.Type
+}
+
+--- A function, and the type arguments behind its name. ---
+struct FoundFun {
+    fun_ &check_names.DeclaredFun
+    --- The type in front of a method if it has type arguments, like the `Box<Int>` of `Box<Int>.new`. ---
+    owner ?&typ.Type
+    type_args []&syn.TypeExpr
+}
+
+--- A function that the library only declares, and the type arguments behind its name. ---
+struct FoundStub {
+    stub &check_names.DeclaredStub
+    --- The type in front of a method, like the `Ptr<Int>` of `Ptr<Int>.null` or the type of `p` in `p.read`. ---
+    owner ?&typ.Type
+    type_args []&syn.TypeExpr
+}
+
+--- A function that a type parameter has by its constraint, or that an enum has by the shape `Enum`. ---
+struct FoundRequired {
+    --- The type parameter or the enum. ---
+    type_ &typ.Type
+    fun_ &check_names.ShapeFun
+    type_args []&syn.TypeExpr
+}
+
+--- A variant of an enum, like `Color.red`. ---
+struct FoundVariant {
+    enum_ &typ.Type
+    --- The position in the declaration. ---
+    index Int
+}
+
+--- A member of a value, like `x.abs`. ---
+struct ValueMember {
+    access &syn.FieldAccess
+}
+
+--- What a value has under a name. ---
+union Member = FoundFun | FoundStub | FoundRequired | FoundField | FoundData | FoundLen | FoundSubArena
+
+struct FoundField {
+    --- The index of the field in the declaration. ---
+    index Int
+    type_ &typ.Type
+}
+
+--- A field of the data of an enum, like `x.tag`. ---
+struct FoundData {
+    --- The index of the field in `chk.EnumData.struct_`. ---
+    index Int
+    type_ &typ.Type
+}
+
+--- The length of an array or a slice. ---
+struct FoundLen {}
+
+--- The `arena` of an arena, as in `@a.arena()`.
+
+    It has no declaration, because it makes an arena, and only a `let` takes a new one. ---
+struct FoundSubArena {}
+
+--- Check a name or a path that stands for a value. ---
+fun check_path(s &mut chk.State, b &mut chk.Body, e &syn.Expr, want ?&typ.Type) !&cor.Expr {
+    let value = match try find_target(s, b, e) {
+        case cor.Local l: b.new_expr(src.Origin(e.span, None()), l.type_, cor.LocalRef(l.id), s.@a)
+        case check_names.CapturedField c:
+            let param = b.locals.get(0)
+            let captures = b.new_expr(param.origin, param.type_, cor.LocalRef(param.id), s.@a)
+            let fields = s.types.fields(param.type_.behind_ref())
+            check_places.field(s, b, captures, c.index, fields[c.index].type_, e.span)
+        case typ.StaticId id:
+            b.new_expr(src.Origin(e.span, None()), s.statics.get(id.index).type_, cor.StaticRef(id), s.@a)
+        case &check_names.Module: return s.report.reject(e.span, f"{e.span.text()} is a module, not a value")
+        case FoundVariant v: b.new_expr(src.Origin(e.span, None()), v.enum_, cor.EnumConst(v.index), s.@a)
+        case FoundType t:
+            let is_void = match t.decl.kind {
+                case check_known.BuiltinType builtin:
+                    match builtin {
+                        case typ.VoidType: true
+                        else: false
+                    }
+                else: false
+            }
+            if not is_void {
+                return s.report.reject(e.span, f"{e.span.text()} is a type, not a value")
+            }
+            b.new_expr(src.Origin(e.span, None()), s.types.void(), cor.VoidConst(), s.@a)
+        case &typ.TypeParam p:
+            let number = try p.number else {
+                return s.report.reject(e.span, f"{p.name} is a type, not a value")
+            }
+            b.new_expr(src.Origin(e.span, None()), number, cor.ParamValue(p), s.@a)
+        case &check_names.DeclaredShape d: return s.report.reject(e.span, f"{d.name.name} is a type, not a value")
+        case FoundFun f: return check_fun_value(s, b, f, want, e.span)
+        case FoundStub f: return check_fun_value(s, b, f, want, e.span)
+        case FoundRequired f: return check_fun_value(s, b, f, want, e.span)
+        case ValueMember m:
+            let mark = b.mark()
+            let subject = try check_subject(s, b, m.access.subject)
+            let member = try find_member(s, b, m.access, subject, e.span)
+            try check_member(s, b, m.access, subject, member, mark, e.span)
+        case &syn.Expr: panic("a name or a path always stands for something")
+    }
+    match e.kind {
+        case syn.Ident i if i.type_args.len > 0:
+            s.report.reject(e.span, f"{i.name} does not take type arguments")
+        case &syn.FieldAccess f if f.type_args.len > 0:
+            s.report.reject(e.span, f"{f.name.text} does not take type arguments")
+        else: value
+    }
+}
+
+--- Make the node that reads the member of a value, like `x.y`. `mark` is the state from before the subject. ---
+fun check_member(
+    s &mut chk.State, b &mut chk.Body, access &syn.FieldAccess, subject &cor.Expr, member Member, mark chk.Mark,
+    span src.Span,
+) !&cor.Expr {
+    match member {
+        case FoundFun or FoundStub or FoundRequired:
+            let name = access.name.text
+            let value = match access.subject.kind {
+                case syn.Ident i: i.name
+                else: "value"
+            }
+            let advice = f#"write fun[#{value}](..) { #{value}.#{name}(..) }"#
+            s.report.reject(span, f"cannot use the method {name} of a value as a value: {advice}")
+        case FoundField f: check_places.field(s, b, subject, f.index, f.type_, span)
+        case FoundLen: check_places.len(s, b, subject, span)
+        case FoundSubArena:
+            s.report.reject(span, "`arena` cannot be used as a value: write `let @name = @a.arena()`")
+        case FoundData f:
+            let enum_ = if subject.type_.is_ref() {
+                try check_places.deref(s, b, subject, subject.origin.span)
+            } else {
+                subject
+            }
+            let data = match try evaluate.known_value(s, b, access.subject, enum_) {
+                case &cor.Expr value:
+                    let known = try value.kind is cor.EnumConst else { panic("an enum has the value of a variant") }
+                    -- Only the static goes into the function.
+                    b.free_since(mark)
+                    try check_enums.known_data(s, b, value.type_, known.variant, span)
+                case None: check_enums.find_data(s, b, enum_)
+            }
+            check_places.field(s, b, data, f.index, f.type_, span)
+    }
+}
+
+--- Check a function literal, like `fun(n Int) Int { n * 2 }`.
+
+    A place with a function type gives the types that the literal leaves out. `want` is the type of the place. If the
+    result is still open there, the body says it.
+
+    `arena` is the arena for the captures. It is `None` if they are a local of `b`. ---
+fun check_fun_lit(
+    s &mut chk.State, b &mut chk.Body, span src.Span, f &syn.FunLit, want ?&typ.Type, arena ?&cor.Expr,
+) !&cor.Expr {
+    let r = &mut s.report
+    let @local = Arena()
+    let captured = try check_captures(s, b, f)
+    let has_captures = captured.fields.len > 0
+    let wanted = check_closure.fun_want(s, want, f.params.len)
+    let scope = b.scope(s.@a)
+    -- A parameter can have the name of a local of the block around.
+    scope.block_start = scope.visible.len
+    let params = List<&typ.Type>.new(8, @local)
+    let param_marks = List<typ.ParamMarks>.new(8, @local)
+    for p, i in f.params {
+        let type_ = match p.type_.kind {
+            case syn.InferredType:
+                let given = match wanted {
+                    case typ.FunType w if i < w.params.len: w.params[i]
+                    case typ.FunType or None: s.open
+                }
+                if s.is_open(given) {
+                    let problem = f"cannot infer type of parameter '{p.name.text}'"
+                    return check_fits.cannot_infer(s, b, p.name.span, problem)
+                }
+                try check_inside.look_into(s, given, span)
+                given
+            else: try check_shape.resolve(s, scope, p.type_)
+        }
+        let whole = p.name.span.to(p.type_.span)
+        try check_types.check_place(s, p.name, type_, whole)
+        let written_marks = try check_types.read_param_marks(s, p.marks, type_, whole)
+        -- The caller at the place counts on these marks, so the literal has them too.
+        let place_marks = match wanted {
+            case typ.FunType w if i < w.params.len: w.marks.params[i]
+            case typ.FunType or None: written_marks
+        }
+        param_marks.push(typ.ParamMarks(
+            written_marks.is_noescape or place_marks.is_noescape, written_marks.is_nostore or place_marks.is_nostore,
+        ))
+        match p.default {
+            case &syn.Expr e:
+                let problem = "function literal parameters cannot have defaults: a fun value is called with every argument"
+                return r.reject(p.name.span.to(e.span), problem)
+            case None: {}
+        }
+        params.push(type_)
+    }
+    let written ?&typ.Type = match f.result.kind {
+        case syn.InferredType:
+            match wanted {
+                case typ.FunType w if not s.is_open(w.result):
+                    try check_inside.look_into(s, w.result, span)
+                    w.result
+                case typ.FunType or None: None()
+            }
+        else: try check_shape.resolve(s, scope, f.result)
+    }
+    let is_noescape = match written {
+        case &typ.Type result: try check_types.read_result_marks(s, f.result_marks, result, f.result.span)
+        -- A result without a type cannot have a mark.
+        case None: false
+    }
+    try check_shape.check_marks(s)
+    let number = check_closure.new_number(s, scope, "__fun_lit")
+    let name = s.names.full_name(scope, None(), f"__fun_lit_{number}".build(s.@a))
+    let captures ?&typ.Type = if has_captures {
+        let struct_name = s.names.full_name(scope, None(), f"Captures{number}".build(s.@a))
+        let origin = check_closure.made_origin(span)
+        let struct_ = s.types.new_struct(origin, struct_name, b.type_params, captures = typ.CapturesKind.closure)
+        s.types.set_fields(struct_, captured.fields)
+        struct_
+    } else {
+        None()
+    }
+    let names = captured.names
+    let types = params.to_slice(s.@a)
+    let marks = typ.FunMarks(param_marks.to_slice(s.@a), is_noescape)
+    -- The body of a literal in a constant is checked later, and the constant already needs the id.
+    let early_id ?typ.FunId = match b.purpose {
+        case chk.ConstantValue:
+            if written.is_none() {
+                return r.not_supported(span, "a function literal without its result type in a constant")
+            }
+            s.names.new_fun_id()
+        case chk.FunCode or chk.OpenResult: None()
+    }
+    let literal = s.@a.new(chk.Literal(
+        early_id, name, span, f, scope, names, captures, b.type_params, types, marks, written, b.never_runs,
+    ))
+    mut known_result = written
+    let id = match early_id {
+        case typ.FunId early:
+            s.literals.push(literal)
+            early
+        case None:
+            let fun_ = try check_literal(s, literal, b)
+            s.funs.push(fun_)
+            known_result = fun_.result
+            fun_.id
+    }
+    let result = try known_result else { panic("the literal or its body says the result") }
+    let can_be_sync = f.sync_mode != syn.SyncMode.unsync_
+    let type_ = s.types.fun_type(types, result, false, can_be_sync and captured.not_sync.is_none(), marks)
+    let wants_sync = match wanted {
+        case typ.FunType w: w.is_sync
+        case None: false
+    }
+    match captured.not_sync {
+        case syn.Capture c if can_be_sync and wants_sync:
+            let as_sync = s.types.fun_type(types, result, false, true, marks)
+            let place = try want else { panic("a wanted function type comes from a place") }
+            -- The literal gives the types that are still open in the place.
+            if s.is_open(place) or check_fits.takes_all(s, place, [as_sync][..]) {
+                return r.reject(c.span, f"capture `{c.name.text}` keeps this function from being sync: a sync function captures only sync values, by value")
+            }
+        case syn.Capture or None: {}
+    }
+    let new ?&cor.Expr = match captures {
+        case &typ.Type struct_:
+            b.new_expr(check_closure.made_origin(span), struct_, cor.Struct(captured.values), s.@a)
+        case None: None()
+    }
+    let boxed_in = try arena else {
+        return match new {
+            case &cor.Expr struct_: check_closure.new_closure(s, b, id, type_, struct_, span)
+            case None: check_closure.new_value(s, b, id, b.type_params, type_, span)
+        }
+    }
+    check_closure.new_box(s, b, id, type_, boxed_in, new, span)
+}
+
+--- Check the f-string `whole`, which stands in `b`.
+
+    A text and an `{x}` are the call `StrWriter.write(sw, x)`. An `{x:width = 3}` is `x.fmt_ext(sw, width = 3)`, but
+    `x` gets no `&` that the program does not write. ---
+fun check_fstr_lit(s &mut chk.State, b &mut chk.Body, whole &syn.Expr, f syn.FStrLit) !&cor.Expr {
+    let @local = Arena()
+    let type_ = s.declared_type(if f.is_bytes { s.known.fbstr } else { s.known.fstr })
+    let w = check_fstr.Writing.new(s, b, type_, whole.span, s.@a)
+    let write = FoundFun(s.known.write, None(), [])
+    for part in f.parts {
+        let sw = w.writer(s)
+        match part {
+            case syn.FStrText t:
+                let origin = src.Origin(whole.span, None())
+                let text = w.body.new_expr(origin, s.declared_type(s.known.str_), cor.StrConst(t.value), s.@a)
+                let front = Front([sw, text][..], w)
+                let call = try check_fun_call(s, b, whole.span, syn.Call(whole, [], false), write, front, None())
+                w.push(call)
+            case syn.Interpolation i:
+                let e = i.value
+                if i.args.len == 0 {
+                    let args = [syn.Arg(None(), e)]
+                    let front = Front([sw][..], w)
+                    let call = try check_fun_call(s, b, e.span, syn.Call(e, args[..], false), write, front, None())
+                    w.push(call)
+                    continue
+                }
+                let mark = b.mark()
+                let value = try check_expr(s, b, e, None())
+                let access = syn.FieldAccess(e, syn.Name("fmt_ext", e.span), [])
+                let member = try find_member(s, b, &access, value, e.span)
+                let taken = try w.take(s, b, mark, [check_fstr.Outer(e, value)][..], @local)
+                let front = Front([taken[0], sw][..], w)
+                let c = syn.Call(e, i.args, false)
+                let call = match member {
+                    case FoundFun found: try check_fun_call(s, b, e.span, c, found, front, None())
+                    case FoundRequired found: try check_required(s, b, e.span, c, found, front)
+                    case FoundStub or FoundField or FoundData or FoundLen or FoundSubArena:
+                        return s.report.reject(e.span, f"fmt_ext is no method of {s.shown(value.type_)}")
+                }
+                if call.type_.has_result() {
+                    let shown = s.shown(call.type_)
+                    return s.report.reject(e.span, f"expression result of type {shown} is unused, assign to _ to discard")
+                }
+                w.push(call)
+        }
+    }
+    w.finish(s, b)
+}
+
+--- What a function literal captures. ---
+struct Captured {
+    --- What the name of each capture means in the body of the literal. ---
+    names []check_names.Visible
+    --- The fields of the struct with the captures. A constant has none. ---
+    fields []typ.Field
+    --- The value of each field, which the function around the literal evaluates. ---
+    values []&cor.Expr
+    --- The first capture that is not `sync`, which keeps the literal from being `sync`. ---
+    not_sync ?syn.Capture
+}
+
+--- Check the captures of a function literal, which stands in `b`.
+
+    A capture is an ordinary expression, like `x` or `&mut x`. If its value is known, the body reads a static. ---
+fun check_captures(s &mut chk.State, b &mut chk.Body, f &syn.FunLit) !Captured {
+    let @local = Arena()
+    let names = List<check_names.Visible>.new(4, @local)
+    let fields = List<typ.Field>.new(4, @local)
+    let values = List<&cor.Expr>.new(4, @local)
+    mut not_sync ?syn.Capture = None()
+    for c in f.captures {
+        let name = c.name.text
+        let span = c.name.span
+        if b.find(name).is_none() and b.module.find(name).is_none() {
+            return s.report.reject(span, f"capture: symbol not defined: {name}")
+        }
+        let place = @local.new(syn.Expr(f.body.id, span, syn.Ident(name, [])))
+        let kind syn.ExprKind = match c.mode {
+            case syn.CaptureMode.by_value: place.kind
+            case syn.CaptureMode.by_ref: syn.Ref(place, false)
+            case syn.CaptureMode.by_mut_ref: syn.Ref(place, true)
+        }
+        let e = @local.new(syn.Expr(f.body.id, c.span, kind))
+        let mark = b.mark()
+        let value = try check_expr(s, b, e, None())
+        match try evaluate.copy_to_static(s, b, mark, e, value) {
+            case typ.StaticId id: names.push(check_names.Visible(name, id))
+            case None:
+                names.push(check_names.Visible(name, check_names.CapturedField(fields.len)))
+                fields.push(typ.Field(name, value.type_))
+                values.push(value)
+                if not_sync.is_none() and not s.types.is_sync(value.type_) {
+                    not_sync = c
+                }
+        }
+    }
+    Captured(names.to_slice(s.@a), fields.to_slice(s.@a), values.to_slice(s.@a), not_sync)
+}
+
+--- A function that the program names. ---
+union AnyFun = FoundFun | FoundStub | FoundRequired
+
+--- Report whether an argument is a function that leaves out some of its types, like `fun(a) { a + 1 }`. ---
+fun is_open_fun(s &mut chk.State, b &mut chk.Body, e &syn.Expr) !Bool {
+    let @local = Arena()
+    match e.kind {
+        case &syn.FunLit f:
+            for p in f.params {
+                match p.type_.kind {
+                    case syn.InferredType: return true
+                    else: {}
+                }
+            }
+            match f.result.kind {
+                case syn.InferredType: true
+                else: false
+            }
+        case syn.Ident or &syn.FieldAccess:
+            match try find_target(s, b, e) {
+                case FoundFun f:
+                    let decl = f.fun_.fun_
+                    -- The type in front of a method gives the type parameters that belong to it.
+                    let count = if f.owner.is_some() {
+                        decl.type_params.len
+                    } else {
+                        -- The ones of the function around come first, and nobody writes them.
+                        let around = typ.written_params(f.fun_.scope.params, @local).len
+                        typ.written_params(s.signature(f.fun_).type_params, @local).len - around
+                    }
+                    f.type_args.len < count
+                case FoundStub f:
+                    let signature = try s.stub_signatures.get(f.stub.index) else { return false }
+                    let count = if f.owner.is_some() {
+                        f.stub.fun_.type_params.len
+                    } else {
+                        typ.written_params(signature.type_params, @local).len
+                    }
+                    f.type_args.len < count
+                else: false
+            }
+        else: false
+    }
+}
+
+--- Check a function that is used as a value, like the `double` in `let f = double`.
+
+    The type arguments of a generic one stand behind its name, or a place with a function type gives them. `want` is
+    the type of the place. ---
+fun check_fun_value(
+    s &mut chk.State, b &mut chk.Body, found AnyFun, want ?&typ.Type, span src.Span,
+) !&cor.Expr {
+    let @local = Arena()
+    let named = match found {
+        case FoundFun f:
+            let d = f.fun_
+            if d.index == s.known.panic_.index {
+                return s.report.reject(span, "panic as a value is not supported yet")
+            }
+            try check_arg_count(s, d.fun_, f.type_args, span)
+            let signature = s.signature(d)
+            let declared = s.types.fun_type(signature.params, signature.result, false, false, signature.marks)
+            let place = check_closure.place_args(
+                s, signature.type_params, signature.params, signature.result, want, @local,
+            )
+            let own = try start_inference(s, b, f, None(), place, span, @local)
+            let types = try find_value_types(s, b, own, d.fun_, f.type_args, declared, span)
+            let callee = try check_shape.use_fun(s, d.id, own.args, span)
+            check_closure.NamedFun(d.fun_, callee, own.types(@local), types.params, types.result, types.marks)
+        case FoundRequired f:
+            try check_arg_count(s, f.fun_.fun_, f.type_args, span)
+            let required = check_infer.required_fun(s, f.type_, f.fun_)
+            let signature = required.signature
+            let args = [f.type_][..].copy(@local)
+            check_closure.NamedFun(
+                f.fun_.fun_, required.callee, args, signature.params, signature.result, signature.marks,
+            )
+        case FoundStub f:
+            let decl = f.stub.fun_
+            try check_arg_count(s, decl, f.type_args, span)
+            let signature = try s.stub_signatures.get(f.stub.index) else {
+                return s.report.reject(span, "asm as a value is not supported yet")
+            }
+            let id = match f.stub.known {
+                case check_known.AsmStub: panic("`asm` has no signature")
+                case check_known.ArenaStub.closure: return s.report.reject(span, box_without_literal)
+                -- Its text is the place where the program names it, so every place needs a function of its own.
+                case check_known.LocationStub: check_ffi.new_stub_fun(s, f.stub, signature, span)
+                case check_known.FfiStub or check_known.ArenaStub or check_known.SliceStub:
+                    check_ffi.stub_fun(s, f.stub, signature)
+            }
+            let params = signature.type_params
+            let declared = s.types.fun_type(signature.params, signature.result, false, false, signature.marks)
+            let given = try stub_args(s, b, f, signature, span, @local)
+            let place = check_closure.place_args(s, params, signature.params, signature.result, want, @local)
+            let own = check_infer.Inference.new(decl.name.text, params, given, [], place, @local)
+            let types = try find_value_types(s, b, own, decl, f.type_args, declared, span)
+            let callee = try check_shape.use_fun(s, id, own.args, span)
+            check_closure.NamedFun(decl, callee, own.types(@local), types.params, types.result, types.marks)
+    }
+    check_closure.fun_value(s, b, named, span)
+}
+
+--- Find all type arguments of a function that is used as a value, and return its type with them.
+
+    `declared` is the type of the function as the declaration says it. ---
+fun find_value_types(
+    s &mut chk.State, b &mut chk.Body, known check_infer.Inference, decl &syn.FunDecl, type_args []&syn.TypeExpr,
+    declared &typ.Type, span src.Span,
+) !typ.FunType {
+    check_infer.fill(s, known)
+    for arg in known.args {
+        if arg.type_.is_none() and arg.param.base.is_none() {
+            return open_fun_value(s, b, decl, type_args, span)
+        }
+    }
+    try check_infer.check_complete(s, b, known, span)
+    let type_ = try check_inside.replace(s, known, declared, span)
+    try type_.kind is typ.FunType else { panic("type arguments do not change the kind of a type") }
+}
+
+--- Report a function as a value if nothing says what its type parameters stand for. ---
+fun open_fun_value(
+    s &mut chk.State, b &mut chk.Body, decl &syn.FunDecl, type_args []&syn.TypeExpr, span src.Span,
+) Err {
+    let problem = "generic functions as values are not supported yet"
+    match decl.owner {
+        -- What is missing are the type arguments of the type in front of the method.
+        case syn.Name owner if type_args.len == decl.type_params.len:
+            check_fits.cannot_infer(s, b, span, f"{problem}: write {owner.text}<..>.{decl.name.text}")
+        case syn.Name or None: check_fits.cannot_infer(s, b, span, f"{problem}: write {span.text()}.<..>")
+    }
+}
+
+--- Find out what a name or a path stands for. ---
+fun find_target(s &mut chk.State, b &mut chk.Body, e &syn.Expr) !Target {
+    let r = &mut s.report
+    match e.kind {
+        case syn.Ident i:
+            let index = try b.find(i.name) else {
+                let binding = try b.module.find(i.name) else {
+                    return r.reject(e.span, f"unknown identifier: {i.name}")
+                }
+                return to_target(s, b, binding, i.type_args, e.span)
+            }
+            let visible = b.visible.get(index)
+            match visible.meaning {
+                case check_names.BindingId id: to_target(s, b, s.names.bindings.get(id.index), i.type_args, e.span)
+                case typ.StaticId id: Target(id)
+                case typ.LocalId id if index >= b.own_from: Target(b.locals.get(id.index))
+                case check_names.CapturedField c if index >= b.own_from: Target(c)
+                case typ.LocalId or check_names.CapturedField:
+                    match b.purpose {
+                        case chk.FunCode or chk.OpenResult:
+                            r.reject(e.span, f#"cannot reference "#{i.name}" from outer scope"#)
+                        case chk.ConstantValue c: r.reject(c.span, f"{c.noun} must be a constant expression")
+                    }
+            }
+        case &syn.FieldAccess f:
+            let name = f.name.text
+            match try find_target(s, b, f.subject) {
+                case cor.Local or check_names.CapturedField or typ.StaticId or FoundVariant or ValueMember or &syn.Expr:
+                    Target(ValueMember(f))
+                case &check_names.Module m:
+                    let module_name = match f.subject.kind {
+                        case syn.Ident i: i.name
+                        else: m.name
+                    }
+                    let binding = try m.names.get(name) else {
+                        return r.reject(e.span, f"symbol not defined in {module_name}: {name}")
+                    }
+                    if not binding.is_pub and not b.module.sees_private(m) {
+                        return r.reject(e.span, f"{module_name}.{name} is not public")
+                    }
+                    to_target(s, b, binding, f.type_args, e.span)
+                case FoundType t:
+                    let d = t.decl
+                    let type_ = s.declared_type(d)
+                    match type_.kind {
+                        case typ.EnumType x:
+                            match s.types.enum_def(x.enum_).find(name) {
+                                case Int index: return Target(FoundVariant(type_, index))
+                                case None: {}
+                            }
+                        else: {}
+                    }
+                    let member = try try find_declared(s, b, type_, false, f, e.span) else {
+                        return r.reject(e.span, f"unknown member: {d.name.name}.{name}")
+                    }
+                    match member {
+                        case &check_names.DeclaredFun method: Target(FoundFun(method, t.type_, f.type_args))
+                        case &check_names.DeclaredStub stub: Target(FoundStub(stub, t.type_, f.type_args))
+                        case FoundRequired required: Target(required)
+                        case typ.StaticId id: Target(id)
+                    }
+                case &typ.TypeParam p if p.number.is_some(): Target(ValueMember(f))
+                case &typ.TypeParam p:
+                    let member = try try find_declared(s, b, s.types.param(p), false, f, e.span) else {
+                        let constraint = try p.constraint else { panic("find_declared refuses a type parameter without one") }
+                        for associated in s.shape_params(constraint.shape_) {
+                            if associated.name == name {
+                                return r.not_supported(e.span, "an associated type in front of a function")
+                            }
+                        }
+                        return r.reject(e.span, f"unknown member: {p.name}.{name}")
+                    }
+                    let required = try member is FoundRequired else { panic("a type parameter has only functions of its shape") }
+                    Target(required)
+                case &check_names.DeclaredShape d:
+                    r.reject(e.span, f"unknown member: {d.name.name}.{name}")
+                case FoundFun or FoundStub or FoundRequired: Target(ValueMember(f))
+            }
+        case syn.Call or syn.Construct or &syn.IntLit or syn.FloatLit or syn.BoolLit or
+            syn.StrLit or syn.RuneLit or syn.FStrLit or syn.ArrayLit or syn.ArrayFill or
+            syn.ArrayUninit or syn.EmptySlice or syn.Index or syn.SubSlice or syn.RangeLit or
+            syn.Unary or syn.Binary or syn.Ref or syn.Deref or &syn.FunLit or syn.Block or
+            syn.If or syn.When or syn.ValueWhen or syn.Match or syn.Try: Target(e)
+    }
+}
+
+--- Return what a name of a module stands for with these type arguments. ---
+fun to_target(
+    s &mut chk.State, b &chk.Body, binding check_names.Binding, type_args []&syn.TypeExpr, span src.Span,
+) !Target {
+    match binding.meaning {
+        case &check_names.Module m:
+            if type_args.len > 0 {
+                return s.report.reject(span, f"{m.name} does not take type arguments")
+            }
+            Target(m)
+        case &check_names.DeclaredType d:
+            if type_args.len == 0 {
+                return Target(FoundType(d, None()))
+            }
+            let @local = Arena()
+            let type_ = try check_types.read_binding(s, b.scope(@local), binding, type_args, span)
+            try check_shape.check_type(s, type_, span)
+            Target(FoundType(d, type_))
+        case &typ.TypeParam p:
+            if type_args.len > 0 {
+                return s.report.reject(span, f"{p.name} does not take type arguments")
+            }
+            Target(p)
+        case check_names.UnreadableParam p: check_types.cannot_read(s, p, span)
+        case &check_names.DeclaredShape d: Target(d)
+        case &check_names.DeclaredFun d: Target(FoundFun(d, None(), type_args))
+        case &check_names.DeclaredStub d: Target(FoundStub(d, None(), type_args))
+        case &check_names.DeclaredConst d:
+            let id = try s.constants.get(d.index) else {
+                return s.report.reject(span, f"unknown identifier: {span.text()}")
+            }
+            Target(id)
+    }
+}
+
+--- Find the field or the method that `subject.name` stands for. The subject can be a reference to the value.
+
+    A constant belongs to the type, so it is an error to read one through a value. ---
+fun find_member(s &mut chk.State, b &chk.Body, access &syn.FieldAccess, subject &cor.Expr, span src.Span) !Member {
+    let r = &mut s.report
+    let name = access.name.text
+    let type_ = subject.type_.behind_ref()
+    if (type_.is_array() or type_.is_slice()) and name == "len" {
+        return Member(FoundLen())
+    }
+    match s.owner(type_) {
+        case &check_names.DeclaredType d:
+            match d.kind {
+                case check_known.BuiltinType if type_.is_arena() and name == "arena": return Member(FoundSubArena())
+                case check_known.BuiltinType or check_known.RawPtr or check_known.SliceMethods: {}
+                case &syn.StructDecl decl:
+                    for field, i in decl.fields {
+                        if field.name.text == name {
+                            if not field.is_pub and not b.module.sees_private(d.scope.module) {
+                                return r.reject(access.name.span, f"field {typ.ShownName(d.name)}.{name} is not public")
+                            }
+                            return Member(FoundField(i, s.types.fields(type_)[i].type_))
+                        }
+                    }
+                case &syn.EnumDecl:
+                    for field, i in s.data_of(type_).fields {
+                        if field.name == name {
+                            return Member(FoundData(i, field.type_))
+                        }
+                    }
+                case &syn.UnionDecl: {}
+            }
+        case None: {}
+    }
+    let member = try try find_declared(s, b, type_, true, access, span) else {
+        return r.reject(span, f"unknown field or member: {name} on {s.shown(type_)}")
+    }
+    match member {
+        case &check_names.DeclaredFun method: Member(FoundFun(method, None(), access.type_args))
+        case &check_names.DeclaredStub stub: Member(FoundStub(stub, type_, access.type_args))
+        case FoundRequired required: Member(required)
+        case typ.StaticId: return r.reject(span, f"cannot read the constant `{s.shown(type_)}.{name}` through a value")
+    }
+}
+
+--- What a declaration outside of a type adds to it. ---
+union DeclaredMember = &check_names.DeclaredFun | &check_names.DeclaredStub | FoundRequired | typ.StaticId
+
+--- Find the method or the constant of a type that `access` names.
+
+    With `is_value` a value of the type stands in front of the dot, and otherwise the type itself. ---
+fun find_declared(
+    s &mut chk.State, b &chk.Body, type_ &typ.Type, is_value Bool, access &syn.FieldAccess, span src.Span,
+) !?DeclaredMember {
+    let r = &mut s.report
+    let name = access.name.text
+    let found = try s.find_member(type_, name) else {
+        match type_.kind {
+            case typ.ParamType p if p.param.constraint.is_none():
+                return r.reject(span, f"unconstrained type parameter has no fields or methods: {p.param.name}")
+            else: {}
+        }
+        return Option<DeclaredMember>(None())
+    }
+    let owner = match s.owner(type_) {
+        case &check_names.DeclaredType d if not is_value: f"{typ.ShownName(d.name)}"
+        else: f"{s.shown(type_, true)}"
+    }
+    match found {
+        case &check_names.DeclaredFun method:
+            if not method.decl.is_pub and not b.module.sees_private(method.scope.module) {
+                return r.reject(access.name.span, f"method {owner}.{name} is not public")
+            }
+            Option<DeclaredMember>(DeclaredMember(method))
+        case &check_names.DeclaredStub stub:
+            if not stub.decl.is_pub and not b.module.sees_private(stub.scope.module) {
+                return r.reject(access.name.span, f"method {owner}.{name} is not public")
+            }
+            Option<DeclaredMember>(DeclaredMember(stub))
+        case &check_names.DeclaredConst constant:
+            if not constant.decl.is_pub and not b.module.sees_private(constant.scope.module) {
+                return r.reject(access.name.span, f"{owner}.{name} is not public")
+            }
+            match s.constants.get(constant.index) {
+                case typ.StaticId id: Option<DeclaredMember>(DeclaredMember(id))
+                case None: Option<DeclaredMember>(None())
+            }
+        case &check_names.ShapeFun f: Option<DeclaredMember>(DeclaredMember(FoundRequired(type_, f, access.type_args)))
+    }
+}
+
+--- Check a call. The place `want` can give type arguments, and the caller checks that the result fits it. ---
+fun check_call(s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Call, want ?&typ.Type) !&cor.Expr {
+    let r = &mut s.report
+    let callee = c.callee
+    let @local = Arena()
+    mut front = Front([], None())
+    match try find_target(s, b, callee) {
+        case FoundFun f: check_fun_call(s, b, span, c, f, front, want)
+        case FoundStub f: check_stub(s, b, span, c, f, front, want)
+        case FoundRequired f: check_required(s, b, span, c, f, front)
+        case &check_names.Module: r.reject(callee.span, f"cannot call module {callee.span.text()}")
+        case ValueMember m:
+            let mark = b.mark()
+            let subject = try check_subject(s, b, m.access.subject)
+            front = Front([subject][..].copy(@local), None())
+            let member = try find_member(s, b, m.access, subject, callee.span)
+            match member {
+                case FoundFun f:
+                    let params = s.signature(f.fun_).params
+                    -- `P(1).get()` is `P.get(&P(1))`, so the value lies in the binary as behind a written `&`.
+                    if params.len > 0 and params[0].is_ref() and not params[0].is_mut() and not subject.type_.is_ref() {
+                        let promoted = try evaluate.promote(s, b, mark, m.access.subject, subject)
+                        front = Front([promoted.or_default(subject)][..].copy(@local), None())
+                    }
+                    check_fun_call(s, b, span, c, f, front, want)
+                case FoundStub f: check_stub(s, b, span, c, f, front, want)
+                case FoundRequired f: check_required(s, b, span, c, f, front)
+                case FoundField or FoundData or FoundLen:
+                    let value = try check_member(s, b, m.access, subject, member, mark, callee.span)
+                    check_value_call(s, b, span, c, value)
+                case FoundSubArena:
+                    if m.access.type_args.len > 0 {
+                        return r.reject(callee.span, f"type argument count mismatch: expected 0, got {m.access.type_args.len}")
+                    }
+                    if c.is_unsafe {
+                        return r.reject(span, "unsafe keyword can only be used on unsafe functions")
+                    }
+                    if c.args.len > 0 {
+                        return r.reject(span, f"expected 0 arguments, got {c.args.len}")
+                    }
+                    b.new_expr(src.Origin(span, None()), s.types.arena(), cor.SubArena(subject), s.@a)
+            }
+        case cor.Local or check_names.CapturedField or typ.StaticId or FoundVariant or FoundType or
+            &check_names.DeclaredShape or &typ.TypeParam or &syn.Expr:
+            let value = try check_expr(s, b, callee, None())
+            check_value_call(s, b, span, c, value)
+    }
+}
+
+--- Check a call of a function with a declaration. ---
+fun check_fun_call(
+    s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Call, found FoundFun, front Front, want ?&typ.Type,
+) !&cor.Expr {
+    let d = found.fun_
+    -- Nobody checks what the code of another language does.
+    try check_unsafe(s, d.fun_.is_unsafe or d.fun_.extern_.is_some(), c, span)
+    try check_arg_count(s, d.fun_, found.type_args, c.callee.span)
+    let signature = s.signature(d)
+    if front.values.len > 0 and signature.params.len == 0 {
+        return s.report.reject(span, f"{d.fun_.name.text} takes no self parameter")
+    }
+    let @local = Arena()
+    let place = check_infer.place_args(s, signature.type_params, signature.result, want, @local)
+    let known = try start_inference(s, b, found, front.receiver(), place, c.callee.span, @local)
+    let slots = List<check_args.Slot>.new(8, @local)
+    for p, i in d.fun_.params {
+        slots.push(check_args.Slot(p.name.text, signature.params[i], p.default.is_some()))
+    }
+    let checked = try check_arguments(
+        s, b, slots.to_slice(@local), check_args.SlotKind.param, c.args, front, known, span, @local,
+    )
+    try check_infer.check_complete(s, b, known, span)
+    -- A wrong type argument stands behind the name if the program writes it, and otherwise an argument gave it.
+    let args_span = if found.type_args.len > 0 { c.callee.span } else { span }
+    let body = front.body(b)
+    let args = List<&cor.Expr>.new(8, @local)
+    for value, i in checked.values {
+        match value {
+            case &cor.Expr v: args.push(v)
+            case None:
+                let noun = f"the default of `{d.fun_.params[i].name.text}`".build(s.@a)
+                let origin = src.Origin(span, src.Made(noun, "the call leaves it out"))
+                let default = match s.defaults.get(d.index)[i] {
+                    case chk.Default known_default:
+                        match known_default {
+                            case &cor.Expr e:
+                                let value = try evaluate.evaluate(s, body, e)
+                                s.@a.new(cor.Expr(value.id, origin, value.type_, value.kind, None()))
+                            case typ.FunId id:
+                                let called = try check_shape.use_fun(s, id, known.args, args_span)
+                                let type_ = try check_inside.replace(s, known, signature.params[i], span)
+                                body.new_expr(origin, type_, cor.Call(called, []), s.@a)
+                        }
+                    -- The phase of the values is not over, so a constant or a default makes this call. None of
+                    -- them can hold a call, and the message about it follows.
+                    case None: body.new_expr(origin, signature.params[i], cor.VoidConst(), s.@a)
+                }
+                args.push(default)
+        }
+    }
+    if d.index == s.known.panic_.index {
+        let position = check_panic.position(s, body, span)
+        args.push(position)
+    }
+    let called = try check_shape.use_fun(s, d.id, known.args, args_span)
+    let result = try check_inside.replace(s, known, signature.result, span)
+    let call = body.new_expr(src.Origin(span, None()), result, cor.Call(called, args.to_slice(s.@a)), s.@a)
+    check_args.behind(body, checked.lets, call, s.@a)
+}
+
+--- Check a call of a value, like the `f(1)` of a `let f = double`. ---
+fun check_value_call(
+    s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Call, callee &cor.Expr,
+) !&cor.Expr {
+    let f = try callee.type_.kind is typ.FunType else {
+        return s.report.reject(c.callee.span, f"cannot call {s.shown(callee.type_)}")
+    }
+    try check_unsafe(s, f.is_unsafe, c, span)
+    if c.args.len != f.params.len {
+        return s.report.reject(span, f"expected {f.params.len} arguments, got {c.args.len}")
+    }
+    let @local = Arena()
+    let slots = List<check_args.Slot>.new(8, @local)
+    for arg, i in c.args {
+        if arg.name.is_some() {
+            return s.report.reject(arg.value.span, "named arguments require a direct function call")
+        }
+        slots.push(check_args.Slot("", f.params[i], false))
+    }
+    let known = check_infer.Inference.none()
+    let checked = try check_arguments(
+        s, b, slots.to_slice(@local), check_args.SlotKind.param, c.args, Front([], None()), known, span, @local,
+    )
+    let args = List<&cor.Expr>.new(8, @local)
+    for value in checked.values {
+        args.push(try value else { panic("every parameter has an argument") })
+    }
+    b.new_expr(src.Origin(span, None()), f.result, cor.CallValue(callee, args.to_slice(s.@a)), s.@a)
+}
+
+--- Start with everything about the type arguments of a function that no argument says.
+
+    `receiver` is the value in front of a method. `place` is what the place of the result or of the function gives. ---
+fun start_inference(
+    s &mut chk.State, b &chk.Body, found FoundFun, receiver ?&cor.Expr, place []typ.TypeArg, span src.Span, @a Arena,
+) !check_infer.Inference {
+    let d = found.fun_
+    let signature = s.signature(d)
+    let params = signature.type_params
+    let @local = Arena()
+    let given = List<typ.TypeArg>.new(4, @local)
+    given.push_all(same_args(s, d.scope.params, @local))
+    -- The type of a receiver counts like the `Box<Int>` in `Box<Int>.new`, so no argument changes it.
+    let owner ?&typ.Type = match receiver {
+        case &cor.Expr subject: subject.type_.behind_ref()
+        case None: found.owner
+    }
+    match owner {
+        case &typ.Type type_: given.push_all(s.type_args(type_, @local))
+        case None: {}
+    }
+    given.push_all(try written_args(s, b, params, found.type_args, span, @local))
+    -- In a method of `Box`, a `Box.new()` is a `Box<T>.new()` if no argument and no place says otherwise.
+    let own ?&typ.Type = match d.owner {
+        case &check_names.DeclaredType type_ if receiver.is_none(): check_types.own_instance(s, b.scope(@local), type_)
+        case &check_names.DeclaredType or None: None()
+    }
+    let around []typ.TypeArg = match own {
+        case &typ.Type o: s.types.type_args(o, @a)
+        case None: []
+    }
+    check_infer.Inference.new(d.fun_.name.text, params, given.to_slice(@a), around, place, @a, signature.result)
+}
+
+--- Return the type arguments of a declaration in a generic function that has the type parameters `params`.
+
+    Each one stands for itself, so no argument and no place says anything about it. ---
+fun same_args(s &chk.State, params []&typ.TypeParam, @a Arena) []typ.TypeArg {
+    let @local = Arena()
+    let args = List<typ.TypeArg>.new(4, @local)
+    for p in params {
+        args.push(typ.TypeArg(p, s.types.param(p)))
+    }
+    args.to_slice(@a)
+}
+
+--- Check the number of type arguments behind the name of a function. There can be none, too. ---
+fun check_arg_count(
+    s &mut chk.State, decl &syn.FunDecl, type_args []&syn.TypeExpr, span src.Span,
+) !void {
+    let expected = decl.type_params.len
+    if type_args.len > 0 and type_args.len != expected {
+        return s.report.reject(span, f"type argument count mismatch: expected {expected}, got {type_args.len}")
+    }
+}
+
+--- Return the type arguments that a call writes behind the name of the function. `span` is what a message points at.
+
+    A method has the type parameters of its type in front of its own, and a call never writes these there. ---
+fun written_args(
+    s &mut chk.State, b &chk.Body, params []&typ.TypeParam, written []&syn.TypeExpr, span src.Span, @a Arena,
+) ![]typ.TypeArg {
+    let @local = Arena()
+    let args = List<typ.TypeArg>.new(4, @local)
+    let all = typ.written_params(params, @local)
+    for t, i in written {
+        let type_ = try check_types.read_inside(s, b.scope(@local), t, "a type argument")
+        try check_shape.check_type(s, type_, t.span)
+        let arg = typ.TypeArg(all[all.len - written.len + i], type_)
+        try check_types.check_arg(s, arg, span)
+        args.push(arg)
+    }
+    args.to_slice(@a)
+}
+
+--- Check that a call has the word `unsafe` if the function needs it, and only then. ---
+fun check_unsafe(s &mut chk.State, is_unsafe Bool, c syn.Call, span src.Span) !void {
+    if is_unsafe and not c.is_unsafe {
+        return s.report.reject(span, "calling unsafe function requires the unsafe keyword")
+    }
+    if c.is_unsafe and not is_unsafe {
+        return s.report.reject(span, "unsafe keyword can only be used on unsafe functions")
+    }
+}
+
+--- Check a call of a function that the library only declares.
+
+    It finds its type arguments like every generic function. ---
+fun check_stub(
+    s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Call, found FoundStub, front Front, want ?&typ.Type,
+) !&cor.Expr {
+    let decl = found.stub.fun_
+    try check_unsafe(s, decl.is_unsafe, c, span)
+    try check_arg_count(s, decl, found.type_args, c.callee.span)
+    if front.values.len > 0 and decl.params.len == 0 {
+        return s.report.reject(span, f"{decl.name.text} takes no self parameter")
+    }
+    match found.stub.known {
+        case check_known.ArenaStub.closure: return check_box(s, b, span, c.args, found, front, want)
+        case check_known.AsmStub: return check_asm_call(s, b, span, c.args, found)
+        case check_known.FfiStub or check_known.ArenaStub or check_known.SliceStub or check_known.LocationStub: {}
+    }
+    let @local = Arena()
+    let signature = try s.stub_signatures.get(found.stub.index) else { panic("only `asm` has no signature") }
+    let given = try stub_args(s, b, found, signature, c.callee.span, @local)
+    let place = check_infer.place_args(s, signature.type_params, signature.result, want, @local)
+    let known = check_infer.Inference.new(
+        decl.name.text, signature.type_params, given, [], place, @local, signature.result,
+    )
+    let slots = List<check_args.Slot>.new(4, @local)
+    for p, i in decl.params {
+        slots.push(check_args.Slot(p.name.text, signature.params[i], false))
+    }
+    let checked = try check_arguments(
+        s, b, slots.to_slice(@local), check_args.SlotKind.param, c.args, front, known, span, @local,
+    )
+    let values = List<&cor.Expr>.new(4, @local)
+    for value in checked.values {
+        values.push(try value else { panic("a stub has no defaults") })
+    }
+    try check_infer.check_complete(s, b, known, span)
+    let type_ = try check_inside.replace(s, known, signature.result, span)
+    let origin = src.Origin(span, None())
+    let types = known.types(@local)
+    let arg = if types.len > 0 { types[0] } else { s.types.void() }
+    let call = check_ffi.new_call(s, b, found.stub.known, arg, type_, values.to_slice(@local), origin)
+    check_args.behind(b, checked.lets, call, s.@a)
+}
+
+--- Return the type arguments of a stub that the program writes: the ones of the type in front, and the ones behind
+    the name. ---
+fun stub_args(
+    s &mut chk.State, b &chk.Body, found FoundStub, signature chk.Signature, span src.Span, @a Arena,
+) ![]typ.TypeArg {
+    let @local = Arena()
+    let given = List<typ.TypeArg>.new(4, @local)
+    match found.owner {
+        case &typ.Type type_: given.push_all(s.type_args(type_, @local))
+        case None: {}
+    }
+    given.push_all(try written_args(s, b, signature.type_params, found.type_args, span, @local))
+    given.to_slice(@a)
+}
+
+--- Check a call of a function that a shape asks for.
+
+    Such a function has no body, no defaults and no type parameters of its own. ---
+fun check_required(
+    s &mut chk.State, b &mut chk.Body, span src.Span, c syn.Call, found FoundRequired, front Front,
+) !&cor.Expr {
+    let r = &mut s.report
+    let decl = found.fun_.fun_
+    try check_unsafe(s, decl.is_unsafe, c, span)
+    try check_arg_count(s, decl, found.type_args, c.callee.span)
+    if front.values.len > 0 and decl.params.len == 0 {
+        return r.reject(span, f"{decl.name.text} takes no self parameter")
+    }
+    let @local = Arena()
+    let required = check_infer.required_fun(s, found.type_, found.fun_)
+    let signature = required.signature
+    let slots = List<check_args.Slot>.new(8, @local)
+    for p, i in decl.params {
+        slots.push(check_args.Slot(p.name.text, signature.params[i], false))
+    }
+    let known = check_infer.Inference.none()
+    let checked = try check_arguments(
+        s, b, slots.to_slice(@local), check_args.SlotKind.param, c.args, front, known, span, @local,
+    )
+    let args = List<&cor.Expr>.new(8, @local)
+    for value in checked.values {
+        args.push(try value else { panic("a function of a shape has no defaults") })
+    }
+    try check_inside.look_into(s, signature.result, span)
+    let body = front.body(b)
+    let kind = cor.Call(required.callee, args.to_slice(s.@a))
+    let call = body.new_expr(src.Origin(span, None()), signature.result, kind, s.@a)
+    check_args.behind(body, checked.lets, call, s.@a)
+}
+
+let box_without_literal = "Arena.closure() requires a closure literal, e.g. fun[c]() Int { c.* }"
+
+--- Check a call of `Arena.closure`, like `@a.closure(fun[n]() Int { n })`.
+
+    The argument has to be a function literal, because the type of a function does not say what it captures. The
+    literal gets its types from the place of the call. ---
+fun check_box(
+    s &mut chk.State, b &mut chk.Body, span src.Span, args []syn.Arg, found FoundStub, front Front, want ?&typ.Type,
+) !&cor.Expr {
+    let @local = Arena()
+    let signature = try s.stub_signatures.get(found.stub.index) else { panic("such a stub has a signature") }
+    let given = try written_args(s, b, signature.type_params, found.type_args, span, @local)
+    let type_arg ?&typ.Type = if given.len > 0 { given[0].type_ } else { None() }
+    let arena_type = s.types.arena()
+    let params = found.stub.fun_.params
+    let slots = [
+        check_args.Slot(params[0].name.text, arena_type, false), check_args.Slot(params[1].name.text, None(), false),
+    ]
+    _ = try check_args.match_args(
+        slots[..], check_args.SlotKind.param, args, front.values.len, span, &mut s.report, @local,
+    )
+    -- No argument can have the name `@a`, so the arena is always in front of the literal.
+    let literal = args[args.len - 1].value
+    let f = try literal.kind is &syn.FunLit else { return s.report.reject(span, box_without_literal) }
+    let arena = match front.receiver() {
+        case &cor.Expr subject: try check_places.receiver(s, b, subject, arena_type)
+        case None: try check_expr(s, b, args[0].value, arena_type)
+    }
+    let place = if type_arg.is_some() { type_arg } else { want }
+    let value = try check_fun_lit(s, b, literal.span, f, place, arena)
+    match type_arg {
+        case &typ.Type type_: check_fits.fits(s, b, value, type_, literal.span)
+        case None: value
+    }
+}
+
+--- Check a call of `std.asm.asm`. Its type argument is a number, and two of its arguments have to be constants. ---
+fun check_asm_call(
+    s &mut chk.State, b &mut chk.Body, span src.Span, args []syn.Arg, found FoundStub,
+) !&cor.Expr {
+    let @local = Arena()
+    let params = found.stub.fun_.params
+    let code_type = try check_shape.resolve(s, found.stub.scope, params[0].type_)
+    let scratch_type = try check_shape.resolve(s, found.stub.scope, params[2].type_)
+    let u64 = s.types.int(64, false)
+    mut values_type ?&typ.Type = None()
+    for t in found.type_args {
+        let len = try check_types.array_len(s, b.scope(@local), t)
+        values_type = s.types.array_of(u64, len)
+    }
+    let slots = [
+        check_args.Slot(params[0].name.text, code_type, false),
+        check_args.Slot(params[1].name.text, values_type, false),
+        check_args.Slot(params[2].name.text, scratch_type, false),
+    ]
+    let written = try check_args.match_args(
+        slots[..], check_args.SlotKind.param, args, 0, span, &mut s.report, @local,
+    )
+    let checked = @local.slice(slots.len, Option<&cor.Expr>(None()))
+    for arg, i in args {
+        let mark = b.mark()
+        checked[written[i]] = try check_expr(s, b, arg.value, slots[written[i]].type_)
+        if written[i] != 1 {
+            -- The node holds the data of the two constants, so nothing of them is in the function.
+            b.free_since(mark)
+        }
+    }
+    let values = try checked[1] else { panic("the values have no default") }
+    let array = try values.type_.kind is typ.ArrayType else {
+        return s.report.reject(span, "cannot infer type argument n for asm")
+    }
+    let fitting = try check_fits.fits(s, b, values, s.types.array_of(u64, array.len), values.origin.span)
+    mut aside = b.*
+    for arg, i in args {
+        let slot = written[i]
+        if slot != 1 {
+            let given = try checked[slot] else { panic("a written argument has a value") }
+            checked[slot] = try try evaluate.known_value(s, &mut aside, arg.value, given) else {
+                let message = "the code and the scratch registers of `asm` must be literals or constants"
+                return s.report.reject(span, message)
+            }
+        }
+    }
+    let code = try checked[0] else { panic("the code has no default") }
+    let scratch = try checked[2] else { panic("the registers have no default") }
+    check_asm.new_node(s, b, code, fitting, scratch, span)
+}
+
+--- The values in front of the arguments of a call. They go to the first parameters. ---
+struct Front {
+    values []&cor.Expr
+    --- The f-string that the call writes a part of, or `None` for a call of the program.
+
+        A call of the program has at most the value in front of a method here, like the `x` in `x.abs()`. The call of
+        an f-string stands in the new function, and its values belong to that function. ---
+    fstr ?&mut check_fstr.Writing
+}
+
+fun Front.receiver(f Front) ?&cor.Expr {
+    if f.values.len > 0 { f.values[0] } else { None() }
+}
+
+--- Return the function that the call stands in. The arguments belong to `b`. ---
+fun Front.body(f Front, b &mut chk.Body) &mut chk.Body {
+    match f.fstr {
+        case &mut check_fstr.Writing w: w.body
+        case None: b
+    }
+}
+
+struct Arguments {
+    --- These run before the values. ---
+    lets []&cor.Expr
+    --- The value of each slot, or `None` if it gets its default. ---
+    values []?&cor.Expr
+}
+
+--- Which arguments speak in a round of `check_arguments`. ---
+enum Round U8 =
+    --- The ones that know their type, or whose slot does. ---
+    | knowing = 1
+    --- The first one that does not know its type. ---
+    | guessing = 2
+    --- The functions that leave out some of their types. ---
+    | functions = 3
+
+--- Check the arguments of a call or a new struct. The values of `front` go to the first slots.
+
+    `known` has the type arguments that the program writes, and it gets the other ones here. The caller checks
+    that none is missing.
+
+    The values of `front` come first. Then the arguments speak in rounds. The type of a value gives type arguments,
+    and so do the constraints behind each round. Each argument sees what is known about its slot. For a
+    `[size]?U8` that is `[_]?U8`, as long as nobody knows the `size`. This is who speaks in a round:
+
+    1. The values that know their type, and the ones whose slot has a known type by now.
+    2. If there is none, the first value that does not know its type. The place tells it, and otherwise its guess
+       counts, like the `Int` for a 5.
+    3. If there is none either, the functions that leave out some of their types. Each one takes these from its slot,
+       as far as they are known now.
+
+    At the end the place gives what is still open, and then the method around does. Then every value is fitted to
+    its slot. An argument can change what the ones in front of it have to fit, so no value is fitted earlier. ---
+fun check_arguments(
+    s &mut chk.State, b &mut chk.Body, slots []check_args.Slot, kind check_args.SlotKind, args []syn.Arg,
+    front Front, known check_infer.Inference, span src.Span, @a Arena,
+) !Arguments {
+    let @local = Arena()
+    let types = List<&typ.Type>.new(8, @local)
+    for slot in slots {
+        types.push(try slot.type_ else { panic("only a parameter of `asm` has no type") })
+    }
+    let written = try check_args.match_args(slots, kind, args, front.values.len, span, &mut s.report, @a)
+    let own = written[front.values.len..]
+    let mark = b.mark()
+    let values = @a.slice(slots.len, Option<&cor.Expr>(None()))
+    for value, i in front.values {
+        -- The method can borrow the value. And a value that is a reference by mistake still says what `T` is.
+        check_infer.learn(s, known, types.get(i).behind_ref(), value.type_.behind_ref())
+        values[i] = value
+    }
+    check_infer.learn_constraints(s, known)
+    let asked = @local.slice(args.len, Option<Asked>(None()))
+    mut round = Round.knowing
+    for {
+        mut has_waiting = false
+        mut has_news = false
+        for arg, i in args {
+            let before = asked[i]
+            let guess ?&typ.Type = match before {
+                case Asked one if not one.waits(): continue
+                case Asked one: one.guess()
+                case None: None()
+            }
+            has_waiting = true
+            let type_ = types.get(own[i])
+            let seen = if round == Round.knowing {
+                known
+            } else {
+                check_infer.from_place(s, known, type_, guess, @local)
+            }
+            let place = try check_inside.replace_open(s, seen, type_, span)
+            let is_open = s.is_open(place)
+            let is_turn = match round {
+                case Round.knowing: not is_open or (before.is_none() and not try is_open_fun(s, b, arg.value))
+                case Round.guessing: before.is_some() and not has_news
+                case Round.functions: before.is_none()
+            }
+            if not is_turn {
+                continue
+            }
+            if round == Round.guessing {
+                b.is_untold = b.is_untold or known.is_result_from(type_)
+            }
+            let now = match before {
+                -- Nobody knows more than before, and without a guess the value cannot be made.
+                case Asked if is_open and guess.is_none(): continue
+                case Asked one if is_open:
+                    -- The type can have more than the place knows, like the length of a new array for a `[_]?U8`.
+                    let value = try check_aside(s, b, one.e, place)
+                    one.tell(value.type_)
+                case Asked one: one.tell(place)
+                case None: try ask(s, b, arg.value, place)
+            }
+            asked[i] = now
+            has_news = true
+            let got = try now.known_type() else { continue }
+            check_infer.learn(s, known, type_, got)
+        }
+        check_infer.learn_constraints(s, known)
+        when {
+            case not has_waiting: break
+            case has_news: round = Round.knowing
+            case round == Round.knowing: round = Round.guessing
+            case round == Round.guessing: round = Round.functions
+            else: break
+        }
+    }
+    let answers = List<Asked>.new(8, @local)
+    mut is_missing = false
+    for any_one in asked {
+        let one = try any_one else { panic("every argument speaks in one of the rounds") }
+        is_missing = is_missing or one.waits()
+        answers.push(one)
+    }
+    if is_missing {
+        return no_type(s, answers.to_slice(@local))
+    }
+    -- The rounds have found out whether the call knows its type. A number that is made again says nothing new.
+    let is_guess = b.is_untold
+    for value, i in try settle(s, b, answers.to_slice(@local), @local) {
+        values[own[i]] = value
+    }
+    b.is_untold = is_guess
+    check_infer.fill(s, known)
+    let wants = List<?&typ.Type>.new(8, @local)
+    for type_ in types.iter() {
+        wants.push(try check_inside.replace_known(s, known, type_, span))
+    }
+    for value, i in front.values {
+        let want = try wants.get(i) else { continue }
+        values[i] = match front.fstr {
+            case &mut check_fstr.Writing w: try check_fits.fits(s, w.body, value, want, span)
+            case None: try check_places.receiver(s, b, value, want)
+        }
+    }
+    for arg, i in args {
+        let value = try values[own[i]] else { panic("a written argument has a value") }
+        let want = try wants.get(own[i]) else { continue }
+        let fitting = try check_fits.fits(s, b, value, want, arg.value.span)
+        values[own[i]] = fitting
+    }
+    let w = try front.fstr else {
+        let lets = check_args.keep_order(s, b, slots, values, written, @a)
+        return Arguments(lets, values)
+    }
+    let outer = List<check_fstr.Outer>.new(4, @local)
+    for arg, i in args {
+        let value = try values[own[i]] else { panic("a written argument has a value") }
+        outer.push(check_fstr.Outer(arg.value, value))
+    }
+    -- The captures are evaluated in the order of the program, so they need no `let`.
+    for taken, i in try w.take(s, b, mark, outer.to_slice(@local), @local) {
+        values[own[i]] = taken
+    }
+    Arguments([], values)
+}

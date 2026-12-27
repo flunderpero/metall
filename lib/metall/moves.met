@@ -1,0 +1,456 @@
+--- Judge how the program uses values that can be moved and not copied.
+
+    `flatten` writes a `mir.Move` for every read of such a value. This stage decides if the place can give its
+    value away. A local can, and so can a field of it. An element, a constant and what a reference points at
+    cannot, because the value would then have two owners.
+
+    A fill writes one value many times, so it is refused too.
+
+    A place that gave its value away is gone. Nothing can use it until it gets a new value. The walk carries the
+    list of these places through the statements in the order in which they run. A place is gone behind a branch
+    if one side leaves it gone. ---
+use std.cmp
+use std.list.List
+use dia = metall.diag
+use metall.mir
+use src = metall.source
+use typ = metall.types
+
+--- The walk through one function. ---
+struct Walker {
+    types typ.Types
+    locals []mir.Local
+    --- What is gone on some way to the current statement. No place is in it twice. ---
+    gone &mut List<Gone>
+    jumps &mut List<Jump>
+    shown &mut List<Shown>
+    --- The locals of the blocks around the current statement. ---
+    live &mut List<typ.LocalId>
+    --- The earlier statements of the current block, behind the ones of the blocks around it. ---
+    earlier &mut List<&mir.Stmt>
+    report &mut dia.Report
+    --- The notes of an error live here. ---
+    @a Arena
+}
+
+--- A place that has no value to give away any more.
+
+    Both places have only fields as their steps. ---
+struct Gone {
+    place mir.Place
+    --- The place that the program moved out of or changed. It differs from `place` if a local shows one of them. ---
+    by mir.Place
+    --- Whether the value was moved.
+
+        If not, `place` is a local that shows another place, and `by` is a change of that one. The local can
+        still be read, but its value is not the one of the other place any more. So nothing can take it. ---
+    is_moved Bool
+    --- The statement that moved the value or changed the place. ---
+    stmt &mir.Stmt
+}
+
+--- A place that is gone where a `break` or a `continue` leaves the body of a loop. ---
+struct Jump {
+    loop_ mir.BlockId
+    --- Whether control gets behind the loop. Otherwise it gets to the next iteration. ---
+    is_break Bool
+    gone Gone
+}
+
+--- A local that a `mir.Look` filled. A move out of it takes the value from the place that it looks at. ---
+struct Shown {
+    local typ.LocalId
+    place mir.Place
+}
+
+--- Check the moves of all functions. An error is in `report`, and its notes live in `@a`. ---
+pub fun moves(program &mir.Program, report &mut dia.Report, @a Arena) !void {
+    for f in program.funs {
+        match f.body {
+            case mir.Code c:
+                let @local = Arena()
+                let gone = List<Gone>.new(8, @local)
+                let jumps = List<Jump>.new(8, @local)
+                let shown = List<Shown>.new(4, @local)
+                let live = List<typ.LocalId>.new(16, @local)
+                let earlier = List<&mir.Stmt>.new(64, @local)
+                mut w = Walker(program.types, f.locals, gone, jumps, shown, live, earlier, report, @a)
+                try w.block(c.block)
+            case mir.Runtime or mir.Extern: {}
+        }
+    }
+}
+
+fun Walker.block(w &mut Walker, b &mir.Block) !void {
+    let live_before = w.live.len
+    let start = w.earlier.len
+    w.live.push_all(b.locals)
+    for s in b.stmts {
+        try w.stmt(s)
+        w.earlier.push(s)
+    }
+    w.live.len = live_before
+    w.earlier.len = start
+}
+
+fun Walker.stmt(w &mut Walker, s &mir.Stmt) !void {
+    let span = s.origin.span
+    match s.kind {
+        case mir.Copy c: try w.check_use(c.place)
+        case mir.Look l: try w.check_use(l.place)
+        case mir.Address a:
+            try w.check_use(a.place)
+            if s.type_.is_mut() {
+                w.change(a.place, s)
+            }
+        case mir.Move m:
+            let source = w.source(m.place)
+            if not gives_away(m.place) or not gives_away(source) {
+                return w.refuse(s, span, f"cannot copy value of nocopy type {w.name(s.type_)}", [])
+            }
+            for place in [m.place, source] {
+                let g = try w.find_gone(place, true) else { continue }
+                -- A guarded case fills its binding again when the guard was true. Then the guard has moved it.
+                let is_binding = match s.to {
+                    case mir.Target to: to.is_new and overlap(to.place, g.by)
+                    case None: false
+                }
+                if is_binding {
+                    let @local = Arena()
+                    let name = g.by.name(w.locals, w.types, @local)
+                    return w.refuse(g.stmt, g.by.span(), f"`{name}` cannot be moved in a match guard: an arm after it takes the same value when the guard fails", [])
+                }
+                return w.refuse_use(place, g)
+            }
+            match w.find_gone(m.place, false) {
+                case Gone g:
+                    let @local = Arena()
+                    let name = g.by.name(w.locals, w.types, @local)
+                    return w.refuse(s, g.by.span(), f"`{name}` cannot be changed in a match guard: an arm after it takes the value that the match began with", [])
+                case None: {}
+            }
+            add(w.gone, Gone(m.place.cut(), m.place.cut(), true, s))
+            add(w.gone, Gone(source.cut(), m.place.cut(), true, s))
+        case mir.Struct n: try w.check_held(n.fields)
+        case mir.Array a: try w.check_held(a.elems)
+        case mir.Call c: try w.check_held(c.args)
+        case mir.CallValue c: try w.check_held(c.args)
+        case mir.SubSlice x: try w.check_use(x.place)
+        case mir.ArrayFill x:
+            let value = w.filled_with(x.value)
+            if not w.types.is_copyable(value) {
+                return w.refuse(s, span, f"cannot fill an array with nocopy type {w.name(value)}; use unsafe [N uninit T] and set each element", [])
+            }
+        case mir.ArenaSlice x:
+            match x.fill {
+                case mir.Operand fill:
+                    let value = w.filled_with(fill)
+                    if not w.types.is_copyable(value) {
+                        return w.refuse(s, span, f"cannot fill a slice with nocopy type {w.name(value)}: use unsafe `Arena.slice_uninit` and set each element", [])
+                    }
+                case None: {}
+            }
+        case mir.ArenaGrow g:
+            -- This copies the old elements too, so the type of the elements counts and not the one of the fill.
+            let elem = try s.type_.elem() else { panic("a slice has elements") }
+            if g.fill.is_some() and not w.types.is_copyable(elem) {
+                return w.refuse(s, span, f"cannot fill a slice with nocopy type {w.name(elem)}: use unsafe `Arena.grow_uninit` and set each element", [])
+            }
+            try w.check_use(g.slice)
+        case &mir.Block b: try w.block(b)
+        case mir.If i: try w.sides([i.then, i.else_][..])
+        case mir.Switch x:
+            let @local = Arena()
+            let sides = List<&mir.Block>.new(16, @local)
+            for c in x.cases {
+                sides.push(c.body)
+            }
+            match x.else_ {
+                case &mir.Block else_: sides.push(else_)
+                case None: {}
+            }
+            try w.sides(sides.to_slice(@local))
+        case mir.Loop l:
+            let @local = Arena()
+            let before = w.gone.to_slice(@local)
+            try w.block(l.body)
+            if l.body.reaches_end() {
+                w.jump(l.body.id, false)
+            }
+            w.gone.reset()
+            w.gone.push_all(before)
+            w.land(l.body.id, false)
+            if w.gone.len > before.len {
+                -- A statement does the same in every walk. So this walk leaves nothing new for a third one.
+                try w.block(l.body)
+            }
+            w.gone.reset()
+            w.land(l.body.id, true)
+        case mir.Break b: w.jump(b.loop_, true)
+        case mir.Continue c: w.jump(c.loop_, false)
+        -- Control never gets behind the block for the overflow.
+        case mir.Checked o: try w.block(o.overflow)
+        case mir.Use or mir.ArrayUninit or mir.Cast or mir.PtrSlice or mir.PtrOffset or mir.PtrToInt or mir.Fill or
+            mir.Asm or mir.Union or mir.Negate or mir.Binary or mir.Unsigned or mir.FunValue or mir.Return or
+            mir.Unreachable or mir.NewArena or mir.SubArena or mir.ArenaNew or mir.DestroyArena: {}
+    }
+    try w.store(s)
+}
+
+--- Walk through blocks of which one runs. ---
+fun Walker.sides(w &mut Walker, sides []&mir.Block) !void {
+    let @local = Arena()
+    let before = w.gone.to_slice(@local)
+    let after = List<Gone>.new(8, @local)
+    for side in sides {
+        w.gone.reset()
+        w.gone.push_all(before)
+        try w.block(side)
+        if side.reaches_end() {
+            for g in w.gone.iter() {
+                add(after, g)
+            }
+        }
+    }
+    w.gone.reset()
+    w.gone.push_all(after.to_slice(@local))
+}
+
+--- Note what is gone where control leaves the body of a loop. ---
+fun Walker.jump(w &mut Walker, loop_ mir.BlockId, is_break Bool) void {
+    for g in w.gone.iter() {
+        w.jumps.push(Jump(loop_, is_break, g))
+    }
+}
+
+--- Add what is gone at the jumps out of a loop, or at the ones to its next iteration.
+
+    The locals of the loop die in front of both. ---
+fun Walker.land(w &mut Walker, loop_ mir.BlockId, is_break Bool) void {
+    for j in w.jumps.iter() {
+        if j.loop_.index != loop_.index or j.is_break != is_break {
+            continue
+        }
+        for id in w.live.iter() {
+            if overlap(j.gone.place, mir.Place(id, j.gone.place.origin, [])) {
+                add(w.gone, j.gone)
+            }
+        }
+    }
+}
+
+--- Give a new value to the target of a statement, and note what the target shows from now on. ---
+fun Walker.store(w &mut Walker, s &mir.Stmt) !void {
+    let to = try s.to else { return void }
+    let at = to.place.cut()
+    if at.steps.len == to.place.steps.len {
+        mut i = 0
+        for i < w.gone.len {
+            let place = w.gone.get(i).place
+            if overlap(place, at) and place.steps.len >= at.steps.len {
+                _ = w.gone.del(i)
+            } else {
+                i += 1
+            }
+        }
+    }
+    -- What is around the target can still be gone. A new value for one part does not bring it back.
+    try w.check_use(to.place)
+    w.change(to.place, s)
+    let local = try to.place.root is typ.LocalId else { return void }
+    for shown, i in w.shown.iter() {
+        if shown.local.index == local.index {
+            _ = w.shown.del(i)
+            break
+        }
+    }
+    match s.kind {
+        case mir.Look l: w.shown.push(Shown(local, w.source(l.place)))
+        else: {}
+    }
+}
+
+--- Check that a place still has its value where a statement uses it. ---
+fun Walker.check_use(w &mut Walker, place mir.Place) !void {
+    let g = try w.find_gone(place, true) else { return void }
+    return w.refuse_use(place, g)
+}
+
+--- Refuse a use of a place because of what is gone. ---
+fun Walker.refuse_use(w &mut Walker, place mir.Place, g Gone) Err {
+    let @local = Arena()
+    let used = place.cut()
+    let span = used.span()
+    let moved = g.by.span()
+    let name = g.place.name(w.locals, w.types, @local)
+    if span.start == moved.start and span.end == moved.end {
+        return w.refuse(g.stmt, span, f"`{name}` cannot be moved here: an earlier iteration of the loop moved its value", [])
+    }
+    let notes = w.@a.slice(1, dia.Note("moved here", moved))
+    if g.place.steps.len > used.steps.len {
+        let around = used.name(w.locals, w.types, @local)
+        return w.refuse(g.stmt, span, f"`{around}` cannot be used: the value of `{name}` was moved", notes)
+    }
+    let part = mir.Place(used.root, used.origin, used.steps[..g.place.steps.len])
+    w.refuse(g.stmt, part.span(), f"`{name}` cannot be used: its value was moved", notes)
+}
+
+--- Refuse the program because of a move or a fill, with a message at `span`.
+
+    If a type argument is to blame, the function is right for other types. Then the error is about the call that gave
+    the type argument, and it names the place of the statement. ---
+fun Walker.refuse<M HasFmt>(w &mut Walker, stmt &mir.Stmt, span src.Span, message M, notes []dia.Note) Err {
+    let blame ?&typ.Blame = match stmt.kind {
+        case mir.Move m: m.blame
+        case mir.ArrayFill f: f.blame
+        case mir.ArenaSlice x: x.blame
+        case mir.ArenaGrow g: g.blame
+        else: panic("only a move and a fill copy a value that cannot be copied")
+    }
+    let b = try blame else { return w.report.reject_with_notes(span, message, notes, []) }
+    let name = typ.DeclName("", None(), b.fun_.owner, b.fun_.name, 1, [])
+    let place = b.handed_on.or_default(stmt.origin.span)
+    w.report.reject(b.call, f"cannot copy value of nocopy type {w.name(b.type_)}: {name} copies its {b.param} at {place}")
+}
+
+--- Note that a statement changes a place. This matters only for the locals that show it. ---
+fun Walker.change(w &mut Walker, place mir.Place, s &mir.Stmt) void {
+    for shown in w.shown.iter() {
+        if overlap(shown.place, place) {
+            add(w.gone, Gone(mir.Place(shown.local, place.origin, []), place.cut(), false, s))
+        }
+    }
+}
+
+--- Check that no operand points into a place that the operands behind it have moved.
+
+    Only a statement with several operands can have one that waits for the others. ---
+fun Walker.check_held(w &mut Walker, operands []mir.Operand) !void {
+    for o in operands {
+        let result = try o is mir.StmtResult else { continue }
+        let stmt = w.stmt_of(result)
+        let place = match stmt.kind {
+            case mir.Address a: a.place
+            case mir.SubSlice x: x.place
+            else: continue
+        }
+        let g = try w.find_gone(place, true) else { continue }
+        if w.leads_away(place, stmt.type_.is_slice()) {
+            continue
+        }
+        let @local = Arena()
+        let name = g.place.name(w.locals, w.types, @local)
+        let notes = w.@a.slice(1, dia.Note("held here", stmt.origin.span))
+        return w.refuse(g.stmt, g.by.span(), f"`{name}` cannot be moved: an earlier part of the same expression may point at it", notes)
+    }
+}
+
+--- Report whether a pointer is on the way to a place, so that the place is not in its root.
+
+    With `is_elem` this asks about the elements of the array or the slice at the place. ---
+fun Walker.leads_away(w &Walker, place mir.Place, is_elem Bool) Bool {
+    let root = try place.root is typ.LocalId else { return true }
+    mut type_ = w.locals[root.index].type_
+    for step in place.steps {
+        if type_.is_ref() or type_.is_slice() or type_.is_ptr() {
+            return true
+        }
+        type_ = step.target(type_, w.types)
+    }
+    is_elem and type_.is_slice()
+}
+
+--- Return the first entry of the list that is about the place, something in it or something around it. ---
+fun Walker.find_gone(w &Walker, place mir.Place, is_moved Bool) ?Gone {
+    for g in w.gone.iter() {
+        if g.is_moved == is_moved and overlap(g.place, place) {
+            return g
+        }
+    }
+    None()
+}
+
+--- Add an entry to a list if the list has none for the same place. ---
+fun add(list &mut List<Gone>, gone Gone) void {
+    for g in list.iter() {
+        if g.is_moved == gone.is_moved and g.place.steps.len == gone.place.steps.len and overlap(g.place, gone.place) {
+            return void
+        }
+    }
+    list.push(gone)
+}
+
+--- Report whether one of two places is the beginning of the other one, or would be if both were `cut`. ---
+fun overlap(a mir.Place, b mir.Place) Bool {
+    let left = try a.root is typ.LocalId else { return false }
+    let right = try b.root is typ.LocalId else { return false }
+    if left.index != right.index {
+        return false
+    }
+    for i in 0..cmp.min(a.steps.len, b.steps.len) {
+        let x = try a.steps[i] is mir.FieldStep else { return true }
+        let y = try b.steps[i] is mir.FieldStep else { return true }
+        if x.index != y.index {
+            return false
+        }
+    }
+    true
+}
+
+--- Return the place that the root of `place` looks at. If it looks at none, return `place`. ---
+fun Walker.source(w &Walker, place mir.Place) mir.Place {
+    let root = try place.root is typ.LocalId else { return place }
+    for shown in w.shown.iter() {
+        if shown.local.index == root.index {
+            return shown.place
+        }
+    }
+    place
+}
+
+--- Report whether a value can be moved out of a place, so that nobody else can get to the value afterwards. ---
+fun gives_away(place mir.Place) Bool {
+    _ = try place.root is typ.LocalId else { return false }
+    for step in place.steps {
+        match step {
+            case mir.IndexStep or mir.DerefStep: return false
+            case mir.FieldStep or mir.LenStep or mir.PtrStep or mir.TagStep or mir.VariantStep or mir.SubsetStep: {}
+        }
+    }
+    true
+}
+
+--- Return the type of what a fill copies.
+
+    A union is new in each element, so only what it holds is copied. In `[3 of None()]` this is the `None`, and it
+    does not matter what else the union could hold. ---
+fun Walker.filled_with(w &Walker, value mir.Operand) &typ.Type {
+    mut copied = value
+    for {
+        let result = match copied {
+            case mir.Const c: return c.type_
+            case mir.StmtResult r: r
+        }
+        let stmt = w.stmt_of(result)
+        let union_ = try stmt.kind is mir.Union else { return stmt.type_ }
+        copied = union_.value
+    }
+}
+
+--- Return the statement that made an operand. ---
+fun Walker.stmt_of(w &Walker, result mir.StmtResult) &mir.Stmt {
+    -- An operand is nearly always the result of one of the last statements.
+    mut i = w.earlier.len
+    for i > 0 {
+        i -= 1
+        let s = w.earlier.get(i)
+        if s.id.index == result.stmt.index {
+            return s
+        }
+    }
+    panic("the statement of an operand stands in front of its use")
+}
+
+fun Walker.name(w &Walker, type_ &typ.Type) typ.TypeName {
+    w.types.name(type_, typ.TypeStyle.message_with_module)
+}

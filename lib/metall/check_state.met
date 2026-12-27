@@ -1,0 +1,766 @@
+--- What the phases of the checker behind the first one share. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.check_names
+use cor = metall.core
+use dia = metall.diag
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- What is known about the program so far.
+
+    A list has no entry for a declaration until its phase has made it. No phase reads a list of a
+    later one. The phases run again for the declarations of every block, which go to the end of
+    each list.
+
+    The lists themselves die with the checker. ---
+pub struct State {
+    --- Phase 1. ---
+    pub names check_names.Names
+    pub known check_names.KnownDecls
+    --- Phase 2. The type of each declaration in `names.types`.
+
+        For a generic one this is the instance with its own type parameters, like `Box<T>`. ---
+    pub declared_types &mut List<&typ.Type>
+    --- Phase 2. The type parameters of each declaration in `names.types`. ---
+    pub headers &mut List<Header>
+    --- Phase 2. The type parameters of each shape in `names.shapes`. ---
+    pub shape_headers &mut List<ShapeHeader>
+    --- Phase 2. The declaration that has the fields and the methods of a type, by the id of the type in
+        `declared_types`. ---
+    pub owners &mut Map<Int, &check_names.DeclaredType>
+    --- The ids of the types whose fields and variants `check_inside.find_endless` has worked out. ---
+    pub filled_types &mut Set<Int>
+    --- The ids of the types in which `check_inside.look_into` has looked for a repeated variant. ---
+    pub seen_types &mut Set<Int>
+    --- Phase 2. The declaration of each enum. A `typ.EnumId` is an index into this list and the next five. ---
+    pub enums &mut List<&check_names.DeclaredType>
+    --- Phase 3. The data of each enum. ---
+    pub enum_data &mut List<EnumData>
+    --- Phase 5. For each variant of an enum the new struct with its data.
+
+        It is `None` until the phase gets to the variant. ---
+    pub enum_values &mut List<[]mut ?&cor.Expr>
+    --- For each variant of an enum the static with its data, or `None` as long as nothing reads it. ---
+    pub enum_statics &mut List<[]mut ?typ.StaticId>
+    --- The function that finds the data of a value, or `None` as long as nothing calls it. ---
+    pub enum_finders &mut List<?typ.FunId>
+    --- What each enum has for the functions of the shape `Enum`, or `None` as long as nothing needs it. ---
+    pub enum_funs &mut List<[]mut ?typ.FunId>
+    --- The functions that compare arrays and slices, one for each type that the program compares. ---
+    pub equal_funs &mut List<EqualFun>
+    --- Phase 4. The types of each function in `names.funs`. ---
+    pub signatures &mut List<Signature>
+    --- Phase 4. The types of each function in `names.stubs`.
+
+        It is `None` for `asm`, whose calls find the types again. ---
+    pub stub_signatures &mut List<?Signature>
+    --- For each function in `names.stubs` the function that calls it, or `None` as long as nothing needs it. ---
+    pub stub_funs &mut List<?typ.FunId>
+    --- Phase 4. The types of the functions of each shape in `names.shapes`. ---
+    pub shapes &mut List<ShapeSignatures>
+    --- What the type parameters of a shape stand for in each type that was compared with the shape so far. ---
+    pub shape_args &mut Map<ShapeArgsKey, []typ.TypeArg>
+    --- The type arguments that `check_shape.check_written` still has to compare with the constraints. ---
+    pub written &mut List<Written>
+    --- The types with a mark that `check_shape.check_marks` still has to look into. ---
+    pub marked &mut List<MarkedType>
+    --- What satisfies the constraints of the generic functions that the program uses so far. ---
+    pub fun_uses &mut Map<FunUseKey, cor.FunUse>
+    --- Phase 5. The defaults of each function in `names.funs`, one per parameter. ---
+    pub defaults &mut List<[]mut ?Default>
+    --- Phase 5. The static of each constant, by the index of the constant.
+
+        It is `None` until the phase gets to the constant. ---
+    pub constants &mut List<?typ.StaticId>
+    --- Phase 5. A static refers only to the ones in front of it. ---
+    pub statics &mut List<&cor.Static>
+    --- Phase 5. The function literals in constants, in defaults and in the data of enums.
+
+        Phase 6 checks their bodies, because a body can use every constant and every default. ---
+    pub literals &mut List<&Literal>
+    --- Phase 6. The functions that are done. One that has functions in its body follows behind them. ---
+    pub funs &mut List<&cor.Fun>
+    pub types typ.Types
+    --- What stands in the type of a place for a part that nobody knows yet, like the `_` of a `[_]?U8`.
+
+        An argument for a `[size]?U8` gets such a place as long as nothing gives the `size`. It is a type parameter
+        that belongs to nobody. No value has a type with it. ---
+    pub open &typ.Type
+    --- What `State.is_open` has worked out, by the id of the type.
+
+        This only saves time. No type stands inside of itself, but the same one can stand in a type many times. A
+        `Two<&A, &A>` that is nested 30 times has 30 different types in it, and a billion places for them. ---
+    pub open_types &mut Map<Int, Bool>
+    --- A copy of the report that `check` was called with. It is no reference, because then the
+        lifetime analysis would be slow. ---
+    pub report dia.Report
+    --- Holds what the core program refers to. ---
+    pub @a Arena
+}
+
+--- A function that says whether two arrays or two slices are equal. ---
+pub struct EqualFun {
+    pub id typ.FunId
+    --- The type parameters in the type of the values, and the ones in their constraints. ---
+    pub params []&typ.TypeParam
+    --- What a call names. ---
+    pub callee cor.Callee
+    --- The type of both values. ---
+    pub type_ &typ.Type
+    --- The module with the first `==` on this type, and its place there. ---
+    pub module &check_names.Module
+    pub span src.Span
+}
+
+--- The default of a parameter. ---
+pub union Default =
+    --- The value, which goes into every call that leaves out the argument. ---
+    | &cor.Expr
+    --- A function without parameters that returns the value. Such a call calls it.
+
+        This is for a value that needs the type parameters of the function with the default. The function has all of
+        them. Every default of a function in a block is one too. ---
+    | typ.FunId
+
+--- The type parameters of a declared type or of a shape. ---
+pub struct Header {
+    --- The ones that the program writes come first, and then the associated types.
+
+        In both groups the ones of the function around a type stand in front of its own. An enum has them too, for
+        its methods. A shape has only its own. ---
+    pub params []&typ.TypeParam
+    --- What the names mean in the declaration, its type parameters included. ---
+    pub scope &check_names.Scope
+}
+
+--- The type parameters of a shape, or how far the checker is with them.
+
+    A shape can constrain its type parameters by another shape, so that one has to be known first. ---
+pub union ShapeHeader = NotRead | BeingRead | Header
+
+pub struct NotRead {}
+
+pub struct BeingRead {}
+
+pub struct Signature {
+    --- The type parameters. The ones of the function around come first. Behind them a method has the ones of its type
+        that its header names, and the ones that the function itself declares are the last. ---
+    pub type_params []&typ.TypeParam
+    --- What the names mean in the function, its type parameters included. ---
+    pub scope &check_names.Scope
+    pub params []&typ.Type
+    pub result &typ.Type
+    pub marks typ.FunMarks
+}
+
+pub struct ShapeSignatures {
+    --- What the name of the shape means inside of the shape. It is a type parameter with the shape as its
+        constraint, because it stands for every type that satisfies the shape. ---
+    pub self_ &typ.TypeParam
+    --- One for each function. ---
+    pub funs []Signature
+}
+
+--- Something with type arguments that the program writes, and the place of it. ---
+pub struct Written {
+    pub what HasArgs
+    pub span src.Span
+}
+
+--- An instance like `Box<Int>`, or a constraint like `Source<Int>`. ---
+pub union HasArgs = &typ.Type | typ.Constraint
+
+--- A type with a mark in front, like the `&Int` of a `noescape &Int`. ---
+pub struct MarkedType {
+    pub type_ &typ.Type
+    --- The word `noescape` or `nostore`. ---
+    pub mark Str
+    --- What a message calls the place of the type, like "parameter". ---
+    pub noun Str
+    pub span src.Span
+}
+
+--- A type and a shape that it may satisfy. ---
+pub struct ShapeArgsKey {
+    pub type_ &typ.Type
+    pub shape_ typ.ShapeId
+}
+
+pub fun ShapeArgsKey.eq(k ShapeArgsKey, other ShapeArgsKey) Bool {
+    k.type_.id == other.type_.id and k.shape_.index == other.shape_.index
+}
+
+pub fun ShapeArgsKey.hash(k ShapeArgsKey) U64 {
+    k.type_.id.hash() ^ k.shape_.index.hash()
+}
+
+--- A generic function and its type arguments. ---
+pub struct FunUseKey {
+    pub fun_ typ.FunId
+    pub args []&typ.Type
+}
+
+pub fun FunUseKey.eq(k FunUseKey, other FunUseKey) Bool {
+    k.fun_.eq(other.fun_) and typ.are_equal(k.args, other.args)
+}
+
+pub fun FunUseKey.hash(k FunUseKey) U64 {
+    typ.hash_types(k.fun_.index.hash(), k.args)
+}
+
+--- What every value of an enum has, also of an enum that declares no data.
+
+    Each variant has a static with it, which is made when something reads it. A function finds the static of
+    a value that is not known. ---
+pub struct EnumData {
+    pub enum_ typ.EnumId
+    --- The struct that holds the data of one variant. A subset has the one of its root. ---
+    pub struct_ &typ.Type
+    --- The fields of the struct: `debug_name`, `tag`, and then the ones that the enum declares. ---
+    pub fields []typ.Field
+    --- What the program writes for each variant, in the order of the declared fields.
+
+        It is `None` for a field that a variant leaves out. ---
+    pub written [][]?&syn.Expr
+}
+
+pub fun State.declared_type(s &State, d &check_names.DeclaredType) &typ.Type {
+    s.declared_types.get(d.index)
+}
+
+--- Return the declaration that has the fields and the methods of a type. An array has none.
+
+    All instances of a generic type have the same one. ---
+pub fun State.owner(s &State, type_ &typ.Type) ?&check_names.DeclaredType {
+    match type_.kind {
+        case typ.StructType x: s.owners.get(s.types.struct_def(x.struct_).type_.id)
+        case typ.UnionType u: s.owners.get(s.types.union_def(u.union_).type_.id)
+        case typ.SliceType: s.names.slice
+        case typ.PtrType p: if p.is_mut { s.names.ptr_mut } else { s.names.ptr }
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.EnumType or
+            typ.ArrayType or typ.RefType or typ.FunType or typ.ArenaType or typ.ParamType or typ.ValueType:
+            s.owners.get(type_.id)
+    }
+}
+
+--- Return what the type parameters of the declaration with the methods of a type stand for.
+
+    This is `Types.type_args`, but it also has the `T = Int` for `[]Int` and `ffi.Ptr<Int>`. ---
+pub fun State.type_args(s &State, type_ &typ.Type, @a Arena) []typ.TypeArg {
+    let elem = match type_.kind {
+        case typ.SliceType x: x.elem
+        case typ.PtrType p: p.elem
+        else: return s.types.type_args(type_, @a)
+    }
+    let owner = try s.owner(type_) else { panic("a slice and a raw pointer have a declaration") }
+    let params = s.headers.get(owner.index).params
+    [typ.TypeArg(params[0], elem)][..].copy(@a)
+}
+
+--- Report whether a type satisfies the shape `Enum`: an enum, or a type parameter that must be one. ---
+pub fun State.is_enum(s &State, type_ &typ.Type) Bool {
+    match type_.kind {
+        case typ.EnumType: true
+        case typ.ParamType p:
+            let constraint = try p.param.constraint else { return false }
+            s.is_enum_shape(constraint.shape_)
+        else: false
+    }
+}
+
+--- Report whether it is the shape `Enum` of the prelude. ---
+pub fun State.is_enum_shape(s &State, shape_ typ.ShapeId) Bool {
+    shape_.index == s.known.enum_.index
+}
+
+--- Return what an enum has for a function of the shape `Enum`. `check_enums.write_funs` writes it later. ---
+pub fun State.enum_fun(s &mut State, enum_ &typ.Type, f &check_names.ShapeFun) typ.FunId {
+    let data = s.data_of(enum_)
+    let funs = s.enum_funs.get(data.enum_.index)
+    match funs[f.index] {
+        case typ.FunId known: known
+        case None:
+            let id = s.names.new_fun_id()
+            funs[f.index] = id
+            id
+    }
+}
+
+--- Return what names a function that the checker writes for the function around it.
+
+    `params` are the type parameters of the function around that the new one uses. It has them too, and what
+    names it passes each one on. ---
+pub fun State.pass_on(s &State, id typ.FunId, params []&typ.TypeParam) cor.Callee {
+    if params.len == 0 {
+        return id
+    }
+    let @local = Arena()
+    let args = List<&typ.Type>.new(4, @local)
+    let funs = List<cor.Callee>.new(4, @local)
+    for param in params {
+        args.push(s.types.param(param))
+        let constraint = try param.constraint else { continue }
+        for f in s.names.shapes.get(constraint.shape_.index).funs {
+            funs.push(cor.Requirement(param, f.fun_.name.text))
+        }
+    }
+    cor.FunUse(id, args.to_slice(s.@a), funs.to_slice(s.@a))
+}
+
+--- What a type has under a name that is no field.
+
+    A type parameter has the functions of its shape, and an enum has the `pub` ones of the shape `Enum`. ---
+pub union Member =
+    | &check_names.DeclaredFun
+    | &check_names.DeclaredStub
+    | &check_names.DeclaredConst
+    | &check_names.ShapeFun
+
+--- Return what a type has under a name that is no field.
+
+    A subset has the members of the enum that it extends. ---
+pub fun State.find_member(s &State, type_ &typ.Type, name Str) ?Member {
+    match type_.kind {
+        case typ.ParamType p:
+            let constraint = try p.param.constraint else { return None() }
+            for f in s.names.shapes.get(constraint.shape_.index).funs {
+                if f.fun_.name.text == name {
+                    return Member(f)
+                }
+            }
+            return None()
+        else: {}
+    }
+    let d = try s.owner(type_) else { return None() }
+    let own = s.names.members.get(check_names.MemberKey(d.index, name))
+    let found = match type_.kind {
+        case typ.EnumType e if own.is_none():
+            s.names.members.get(check_names.MemberKey(s.enums.get(e.root.index).index, name))
+        else: own
+    }
+    let member = try found else {
+        for f in s.known.enum_.funs {
+            if type_.is_enum() and f.decl.is_pub and f.fun_.name.text == name {
+                return Member(f)
+            }
+        }
+        return None()
+    }
+    match member {
+        case &check_names.DeclaredFun f: Member(f)
+        case &check_names.DeclaredStub stub: Member(stub)
+        case &check_names.DeclaredConst c: Member(c)
+    }
+}
+
+--- Return the signature that a function of a shape has for a type.
+
+    The type takes the place of the shape. With `fun Show.show(s &Show) Str` it is `fun(&Foo) Str` for a `Foo`,
+    and the same for a `&Foo`. A `&mut Show` is a `&mut Foo` for a `&mut Foo`, and a `&Foo` for a `&Foo`,
+    because nothing can change a `Foo` through a `&Foo`.
+
+    `shape_args` are the type arguments of the shape. A type parameter of the shape that is not in the list, or that
+    is not known, stays. ---
+pub fun State.shape_signature(
+    s &State, shape_ typ.ShapeId, f &check_names.ShapeFun, type_ &typ.Type, shape_args []typ.TypeArg, @a Arena,
+) Signature {
+    let signatures = s.shapes.get(shape_.index)
+    let self_ = s.types.param(signatures.self_)
+    let @local = Arena()
+    let known = List<typ.TypeArg>.new(4, @local)
+    known.push(typ.TypeArg(signatures.self_, type_))
+    known.push_all(typ.known_args(shape_args, @local))
+    let args = known.to_slice(@local)
+    let declared = signatures.funs[f.index]
+    let params = declared.params.copy(@a)
+    for param, i in declared.params {
+        params[i] = match param.kind {
+            case typ.RefType r if type_.is_ref() and r.elem.id == self_.id:
+                s.types.ref(type_.behind_ref(), r.is_mut and type_.is_mut())
+            else: try s.types.replace(param, args) else { panic("every type argument in the list is known") }
+        }
+    }
+    let result = try s.types.replace(declared.result, args) else { panic("every type argument in the list is known") }
+    Signature(declared.type_params, declared.scope, params, result, declared.marks)
+}
+
+--- Return the type parameters of a shape. ---
+pub fun State.shape_params(s &State, shape_ typ.ShapeId) []&typ.TypeParam {
+    let header = try s.shape_headers.get(shape_.index) is Header else {
+        panic("phase 2 reads the type parameters of every shape")
+    }
+    header.params
+}
+
+--- Report whether a part of the type of a place is not known yet. ---
+pub fun State.is_open(s &mut State, type_ &typ.Type) Bool {
+    match s.open_types.get(type_.id) {
+        case Bool known: return known
+        case None: {}
+    }
+    let @local = Arena()
+    mut is_open = type_.id == s.open.id
+    for inner in type_.inside(@local) {
+        is_open = is_open or s.is_open(inner)
+    }
+    s.open_types.set(type_.id, is_open)
+    is_open
+}
+
+pub fun State.data_of(s &State, enum_ &typ.Type) EnumData {
+    let e = try enum_.kind is typ.EnumType else { panic("only a value of an enum has data") }
+    s.enum_data.get(e.enum_.index)
+}
+
+pub fun State.signature(s &State, fun_ &check_names.DeclaredFun) Signature {
+    s.signatures.get(fun_.index)
+}
+
+--- A function literal whose parameters are known, and whose body is not checked yet. ---
+pub struct Literal {
+    --- `None` if the function gets its id behind its body. An id without a function would be a gap in the list. ---
+    pub id ?typ.FunId
+    pub name typ.DeclName
+    pub span src.Span
+    pub fun_ &syn.FunLit
+    --- What the names mean at the place of the literal. ---
+    pub scope &check_names.Scope
+    --- What the names of the captures mean in the body. ---
+    pub captured []check_names.Visible
+    --- The struct with the captures, or `None` if the literal captures nothing or only constants. ---
+    pub captures ?&typ.Type
+    --- The type parameters of the function around it. ---
+    pub type_params []&typ.TypeParam
+    pub params []&typ.Type
+    --- The marks of the literal and of the place that it is passed to. ---
+    pub marks typ.FunMarks
+    --- `None` as long as only the body says it. ---
+    pub result ?&typ.Type
+    --- The same as for the code around the literal, see `Body.never_runs`. ---
+    pub never_runs Bool
+}
+
+--- Where the declarations of a module or a block start in the lists of `check_names.Names`. ---
+pub struct Marks {
+    pub types Int
+    pub shapes Int
+    pub funs Int
+    pub values Int
+    --- The same for `State.literals`. ---
+    pub literals Int
+}
+
+pub fun State.marks(s &State) Marks {
+    Marks(s.names.types.len, s.names.shapes.len, s.names.funs.len, s.names.values.len, s.literals.len)
+}
+
+--- The function, the constant or the default value that is checked.
+
+    A struct like this one never refers to `State`. A function that needs both takes
+    both, because the lifetime analysis is slow for everything that is only
+    reachable through a second struct. ---
+pub struct Body {
+    pub module &check_names.Module
+    --- The full name of what is checked. A declaration in it has this name in front of its own. ---
+    pub name typ.DeclName
+    pub purpose Purpose
+    --- The type parameters of the function. A function literal in it has them too. ---
+    pub type_params []&typ.TypeParam
+    --- The parameters and all locals so far. A `typ.LocalId` is an index into this list. ---
+    pub locals &mut List<cor.Local>
+    --- Every `return` so far. If the result of a function literal is still open, their values fit it at the end. ---
+    pub exits &mut List<Exit>
+    --- What a name can mean here. The last entry with the name counts. ---
+    pub visible &mut List<check_names.Visible>
+    --- Entries before this index belong to the functions around this one. ---
+    pub own_from Int
+    --- Where each open block starts in `visible`. The first one is for the type parameters and the parameters. ---
+    pub blocks &mut List<Int>
+    --- The innermost loop around the expression that is checked. ---
+    pub loop_ ?Loop
+    --- Whether core has a `break` of that loop so far. ---
+    pub has_break Bool
+    --- Whether a condition that is known keeps the code that is checked from ever running.
+
+        Nothing compares its indices and bounds with an array. A calculation in it that fails is no error, and its
+        value is not known. ---
+    pub never_runs Bool
+    --- Whether the value that is made does not know its type, and nobody has told it one.
+
+        A literal means "I do not know my type yet". So a `5` sets this if its place has no type. It is an `Int` then,
+        but the values that belong to it can still tell it another type. An error like "cannot infer" sets it too,
+        because it goes away as soon as somebody tells the type.
+
+        It ends at a place with a type, and at the end of a statement. ---
+    pub is_untold Bool
+    pub next_loop Int
+    next_expr Int
+}
+
+--- A loop of the program.
+
+    Core can have two loops for it, one in the other. They are the same one for most loops. ---
+pub struct Loop {
+    --- What a `break` leaves. ---
+    pub outer cor.LoopId
+    --- What a `continue` goes on with. ---
+    pub inner cor.LoopId
+}
+
+--- What the checked code is for. ---
+pub union Purpose = FunCode | OpenResult | ConstantValue
+
+--- The body of a function. ---
+pub struct FunCode {
+    --- The type that a `return` has to give, or `None` in a `defer`, which cannot return. ---
+    pub result ?&typ.Type
+}
+
+--- The body of a function literal as long as only its own values say the type of the result. ---
+pub struct OpenResult {}
+
+--- A place that leaves a function in front of its end. ---
+pub struct Exit {
+    --- A `return` of the program, or the one that a `try` without an `else` makes. ---
+    pub return_ &mut cor.Expr
+    --- What the `try` is on, or `None` for a `return` of the program. ---
+    pub tried ?&cor.Expr
+}
+
+--- Return the value that leaves the function. ---
+pub fun Exit.value(e Exit) &cor.Expr {
+    let return_ = try e.return_.kind is cor.Return else { panic("only a `return` leaves a function") }
+    return_.value
+}
+
+--- A value that has to be known when the program is compiled. ---
+pub struct ConstantValue {
+    --- What a message calls it, like "default value". ---
+    pub noun Str
+    --- The whole value. A message about something in it that is not constant points here. ---
+    pub span src.Span
+}
+
+--- Start the body or a default of the function `name`, or the constant `name`. It is declared in `scope`. ---
+pub fun Body.new(
+    scope &check_names.Scope, name typ.DeclName, purpose Purpose, type_params []&typ.TypeParam, @a Arena,
+) &mut Body {
+    let visible = List<check_names.Visible>.new(16, @a)
+    for v in scope.visible {
+        visible.push(v)
+    }
+    let blocks = List<Int>.new(8, @a)
+    blocks.push(scope.block_start)
+    let locals = List<cor.Local>.new(16, @a)
+    @a.new(Body(
+        scope.module, name, purpose, type_params, locals, List<Exit>.new(4, @a), visible, visible.len, blocks,
+        None(), false, false, false, 0, 0,
+    ))
+}
+
+--- Report whether the checked expression is in a `defer` of a function. ---
+pub fun Body.is_in_defer(b &Body) Bool {
+    let f = try b.purpose is FunCode else { return false }
+    f.result.is_none()
+}
+
+--- Return the index in `visible` of what a name means, or `None` if no block declares it. ---
+pub fun Body.find(b &Body, name Str) ?Int {
+    for i in 1..=b.visible.len {
+        let index = b.visible.len - i
+        if b.visible.get(index).name == name {
+            return index
+        }
+    }
+    None()
+}
+
+--- Return the declaration that a name stands for at this place in the body. A local or a capture is none. ---
+pub fun Body.find_binding(b &Body, names &check_names.Names, name Str) ?check_names.Binding {
+    let index = try b.find(name) else { return b.module.find(name) }
+    match b.visible.get(index).meaning {
+        case check_names.BindingId id: names.bindings.get(id.index)
+        case typ.LocalId or check_names.CapturedField or typ.StaticId: None()
+    }
+}
+
+--- Return what the names mean at this place in the body. ---
+pub fun Body.scope(b &Body, @a Arena) &mut check_names.Scope {
+    @a.new(check_names.Scope(b.module, b.name, b.visible.to_slice(@a), b.blocks.get(b.blocks.len - 1), b.type_params))
+}
+
+pub fun Body.new_expr(b &mut Body, origin src.Origin, type_ &typ.Type, kind cor.ExprKind, @a Arena) &cor.Expr {
+    let id = b.next_expr
+    b.next_expr += 1
+    @a.new(cor.Expr(id, origin, type_, kind, None()))
+}
+
+--- Make a `return`, or the one of a `try` without an `else`. `tried` is what the `try` is on.
+
+    In a function literal whose result is still open, the value fits the result later. Otherwise it fits already. ---
+pub fun Body.new_return(
+    b &mut Body, origin src.Origin, type_ &typ.Type, value &cor.Expr, tried ?&cor.Expr, @a Arena,
+) &cor.Expr {
+    let return_ = @a.new(cor.Expr(b.next_expr, origin, type_, cor.Return(value), None()))
+    b.next_expr += 1
+    b.exits.push(Exit(return_, tried))
+    return_
+}
+
+--- The state of a body before something is checked.
+
+    It has everything of the `Body` that an expression can change. A `defer` changes the `purpose` too, but what
+    stands in a statement never goes back to a mark in front of it.
+
+    It holds no reference, because the lifetime analysis is slow for a struct that holds a whole `Body`. ---
+pub struct Mark {
+    pub is_untold Bool
+    pub never_runs Bool
+    has_break Bool
+    loop_ ?Loop
+    next_loop Int
+    next_expr Int
+    local_count Int
+    exit_count Int
+    visible_count Int
+    block_count Int
+}
+
+--- Report whether an expression was made between this mark and a later one of the same body. ---
+pub fun Mark.is_before(mark Mark, other Mark) Bool {
+    mark.next_expr < other.next_expr
+}
+
+--- Return the state of the body, so that `free_since` can go back to it. ---
+pub fun Body.mark(b &Body) Mark {
+    Mark(
+        b.is_untold, b.never_runs, b.has_break, b.loop_, b.next_loop, b.next_expr, b.locals.len, b.exits.len,
+        b.visible.len, b.blocks.len,
+    )
+}
+
+--- Free the ids of all expressions, locals and loops since the mark. Core must not hold any of them.
+
+    A `break` since the mark does not count for its loop either, and a `return` not for the result of its function.
+    A function or a static that was made since the mark stays in the program, like every other one that nothing uses.
+    `is_untold` stays, because it is about the value and not about its ids. ---
+pub fun Body.free_since(b &mut Body, mark Mark) void {
+    b.never_runs = mark.never_runs
+    b.has_break = mark.has_break
+    b.loop_ = mark.loop_
+    b.next_loop = mark.next_loop
+    b.next_expr = mark.next_expr
+    b.locals.len = mark.local_count
+    b.exits.len = mark.exit_count
+    b.visible.len = mark.visible_count
+    b.blocks.len = mark.block_count
+}
+
+--- Check that the current block can declare a local with this name. ---
+pub fun Body.check_name(b &Body, name syn.Name, report &mut dia.Report) !void {
+    match b.module.find(name.text) {
+        case check_names.Binding other if other.is_reserved and not b.module.is_prelude():
+            return report.reject(name.span, f"reserved symbol: {name.text} (defined in prelude)")
+        case check_names.Binding: {}
+        case None: {}
+    }
+    for i in b.blocks.get(b.blocks.len - 1)..b.visible.len {
+        if b.visible.get(i).name == name.text and name.text != "_" {
+            return report.reject(name.span, f"symbol already defined: {name.text}")
+        }
+    }
+}
+
+--- Report whether a place is what the name of a capture stands for, like the `captures.*.k` of a `fun[k]`. ---
+pub fun Body.is_captured(b &Body, place &cor.Expr) Bool {
+    let field = try place.kind is cor.FieldRef else { return false }
+    let struct_ = try field.subject.kind is cor.Deref else { return false }
+    let captures = try struct_.ref.kind is cor.LocalRef else { return false }
+    -- The program has no name for the first parameter of a function literal.
+    captures.local.index == 0 and b.locals.get(0).origin.made.is_some()
+}
+
+--- Add a parameter or a local. From now on its name means this one.
+
+    `whole` is a parameter with its marks and its type. ---
+pub fun Body.declare(
+    b &mut Body, name syn.Name, type_ &typ.Type, is_mut Bool, report &mut dia.Report, whole ?src.Span = None(),
+) !typ.LocalId {
+    try b.check_name(name, report)
+    let id = typ.LocalId(b.locals.len)
+    let origin = src.Origin(whole.or_default(name.span), None())
+    let local = cor.Local(id, origin, name.text, type_, is_mut)
+    b.locals.push(local)
+    b.visible.push(check_names.Visible(name.text, id))
+    id
+}
+
+--- Two types that do not go together, like `expected Int, got Str`. ---
+pub struct Mismatch {
+    want typ.TypeName
+    got typ.TypeName
+    --- The places of two declarations, if the names are the same and nothing else tells the types apart. ---
+    places ?Places
+}
+
+struct Places {
+    want src.Span
+    got src.Span
+}
+
+pub fun State.mismatch(s &State, want &typ.Type, got &typ.Type) Mismatch {
+    let @local = Arena()
+    let want_name = f"{s.shown(want)}".build(@local)
+    let got_name = f"{s.shown(got)}".build(@local)
+    if want_name != got_name {
+        return Mismatch(s.shown(want), s.shown(got), None())
+    }
+    -- Two types of different modules can have the same name, and two of different blocks too.
+    let want_shown = s.shown(want, true)
+    let got_shown = s.shown(got, true)
+    if f"{want_shown}".build(@local) != f"{got_shown}".build(@local) {
+        return Mismatch(want_shown, got_shown, None())
+    }
+    -- Two `?Point` differ in the `Point`.
+    mut a = want
+    mut b = got
+    for a.is_made_like(b) {
+        let others = b.inside(@local)
+        for inner, i in a.inside(@local) {
+            if inner.id != others[i].id {
+                a = inner
+                b = others[i]
+                break
+            }
+        }
+    }
+    Mismatch(want_shown, got_shown, Places(s.declared_at(a), s.declared_at(b)))
+}
+
+pub fun Mismatch.fmt(m Mismatch, sw &mut StrWriter) void {
+    match m.places {
+        case Places p: sw.write(f"expected {m.want} ({p.want}), got {m.got} ({p.got})")
+        case None: sw.write(f"expected {m.want}, got {m.got}")
+    }
+}
+
+--- Return the place of the declaration of a type. ---
+fun State.declared_at(s &State, type_ &typ.Type) src.Span {
+    match type_.kind {
+        case typ.StructType x: s.types.struct_def(x.struct_).origin.span
+        case typ.EnumType e: s.types.enum_def(e.enum_).origin.span
+        case typ.UnionType u: s.types.union_def(u.union_).origin.span
+        case typ.ParamType p: p.param.origin.span
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.ArrayType or
+            typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or typ.ValueType:
+            panic("only the names of declared types can be the same")
+    }
+}
+
+--- Return the name of a type in a message. A `has_module` puts the module in front of a declared type. ---
+pub fun State.shown(s &State, type_ &typ.Type, has_module Bool = false) typ.TypeName {
+    s.types.name(type_, if has_module { typ.TypeStyle.message_with_module } else { typ.TypeStyle.message })
+}

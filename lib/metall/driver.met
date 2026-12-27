@@ -1,0 +1,535 @@
+--- Run the stages of the compiler in order, from `lex` to `emit`.
+
+    The backend needs LLVM, so the program that links LLVM runs it after them.
+
+    The driver owns everything that a stage must not know: the include paths, the
+    files, the time, and which stage comes next. It never prints. ---
+use std.fs
+use std.fs.Path
+use std.io
+use std.json
+use std.list.List
+use std.time
+use std.time.Duration
+use std.time.Instant
+use metall.arenas
+use metall.check
+use cor = metall.core
+use metall.core_verify
+use metall.defers
+use dia = metall.diag
+use metall.emit
+use fal = metall.failure
+use metall.flatten
+use metall.host
+use metall.lex
+use metall.lifetime
+use metall.lifetime_facts
+use metall.load
+use metall.mir
+use metall.mir_verify
+use metall.mono
+use metall.moves
+use metall.parse
+use src = metall.source
+use syn = metall.syntax
+use tgt = metall.target
+use tok = metall.token
+use typ = metall.types
+
+--- The stages in the order in which they run. ---
+pub enum Stage U8 =
+    | lex = 1
+    | parse = 2
+    | load = 3
+    | check = 4
+    | mono = 5
+    | defers = 6
+    | flatten = 7
+    | moves = 8
+    | lifetime = 9
+    | arenas = 10
+    | emit = 11
+    | backend = 12
+
+pub struct Options {
+    pub target &tgt.Target
+    pub opt tgt.OptLevel
+    --- The names that `#if tag.NAME` finds. ---
+    pub tags []Str
+    pub is_traced Bool
+    pub prelude load.Prelude
+    --- The directories that modules are searched in, in this order. ---
+    pub include_paths []Str
+    --- The directory that a relative path starts at. ---
+    pub cwd Str
+    --- Whether a read or a write through a raw pointer panics if the address does not suit the type. ---
+    pub checks_alignment Bool
+    pub arenas arenas.ArenaOptions
+    --- Whether the verifiers run. The time of a verifier counts for the stage before it. ---
+    pub is_verified Bool
+    --- The last stage that runs. ---
+    pub last Stage
+}
+
+--- Gives the compiler its files. ---
+pub struct Files {
+    --- Return what is in a file, or None if there is no such file.
+
+        The first argument is the path of the file. The second one is the end of this path. It counts letter by
+        letter on every machine. In the rest of the path upper and lower case count only if the system tells
+        them apart. An error is a `fal.FailureErr`, like the ones that `Compile.run` returns. ---
+    pub read fun(Str, Str) !?[]U8
+}
+
+--- Read the files of this machine into `@a`.
+
+    `failure` gets the message if a file is there but cannot be read. ---
+pub fun Files.on_disk(failure &mut fal.Failure, @a Arena) Files {
+    Files(@a.closure(fun[failure, @a](path Str, name Str) !?[]U8 {
+        let @local = Arena()
+        let bytes = try fs.read_file(Path.from_str(path), @a) else e {
+            if e == io.IOErr.not_found or e == io.IOErr.not_a_directory {
+                return Option<[]U8>(None())
+            }
+            return failure.fail(f"cannot read {path}: {host.error_text(e, @local)}")
+        }
+        let is_exact = try host.has_exact_names(path, name) else e {
+            return failure.fail(f"cannot list the directory of {path}: {host.error_text(e, @local)}")
+        }
+        if is_exact { Option<[]U8>(bytes) } else { Option<[]U8>(None()) }
+    }))
+}
+
+--- One run of the compiler, and everything that it made. ---
+pub struct Compile {
+    --- Holds the diagnostic if a stage refused the program. ---
+    pub report &mut dia.Report
+    --- Holds the message of an error that is not about the source. ---
+    pub failure &mut fal.Failure
+    pub clock &mut Clock
+    --- Hands out the ids of all syntax nodes. ---
+    pub ids &mut syn.Ids
+    --- The tokens and the tree of the entry file. ---
+    pub tokens []tok.Token
+    pub file ?&syn.File
+    pub program ?&syn.Program
+    --- The newest form of the program in core. ---
+    pub core ?&cor.Program
+    --- The newest form of the program in MIR. ---
+    pub mir ?&mir.Program
+    --- The LLVM IR, or an empty string. ---
+    pub ir Str
+    --- Holds everything that the compile makes. ---
+    pub @a Arena
+}
+
+--- Make a compile and start its clock. ---
+pub fun Compile.new(@a Arena) &mut Compile {
+    @a.new(Compile(dia.Report.new(@a), fal.Failure.new(@a), Clock.new(@a), syn.Ids.new(@a), [], None(), None(), None(), None(), "", @a))
+}
+
+--- Knows which stage runs, and how long each one ran. ---
+pub struct Clock {
+    --- The stage that runs, or the one that ran last. ---
+    pub stage Stage
+    --- How long each stage ran, in the order of the stages. ---
+    pub times []mut Duration
+    start Instant
+}
+
+fun Clock.new(@a Arena) &mut Clock {
+    let times = @a.slice(12, Duration.new(0, time.nanosecond))
+    @a.new(Clock(Stage.lex, times, Instant.new()))
+}
+
+--- Stop the clock of the current stage and start the one of `stage`. ---
+pub fun Clock.enter(c &mut Clock, stage Stage) void {
+    let i = c.stage.tag.to_int() - 1
+    let elapsed = c.start.elapsed()
+    c.start = Instant.new()
+    c.times[i] = c.times[i].add(elapsed.to(time.nanosecond), time.nanosecond)
+    c.stage = stage
+}
+
+--- Stop the clock. `stage` stays the one that ran last. ---
+pub fun Clock.stop(c &mut Clock) void {
+    c.enter(c.stage)
+}
+
+--- Run the stages for the program in the file `path`, up to `options.last`.
+
+    `name` is the name of its module. An error is one of these:
+
+    - A `dia.CompileErr` of a stage. The diagnostic is in `report`.
+    - A `fal.FailureErr`. The message is in `failure`. ---
+pub fun Compile.run(c &mut Compile, path Str, name Str, options &Options, files Files) !void {
+    let base = Path.from_str(path).base()
+    let file_name = unsafe base.as_bytes().as_str()
+    let bytes = match try files.read(path, file_name) {
+        case []U8 bytes: bytes
+        else: return c.failure.fail(f"cannot read {path}: there is no such file")
+    }
+    let source = try Found(path, bytes).to_source(c.report, c.@a)
+    c.tokens = try lex.lex(source, c.report, c.@a)
+    if options.last == Stage.lex {
+        return void
+    }
+    c.clock.enter(Stage.parse)
+    let env = tgt.Env.new(options.target, options.tags, options.is_traced, c.@a)
+    let file = try parse.parse(c.tokens, source, &env, c.ids, c.report, c.@a)
+    c.run_parsed(file, name, &env, options, files)
+}
+
+--- Do the same as `run` for a file that is already parsed.
+
+    `ids` must have handed out the ids of its nodes, and `env` has decided its `#if`s. ---
+pub fun Compile.run_parsed(
+    c &mut Compile, file &syn.File, name Str, env &tgt.Env, options &Options, files Files,
+) !void {
+    c.file = file
+    if options.last == Stage.parse {
+        return void
+    }
+
+    let report = c.report
+    let clock = c.clock
+    let ids = c.ids
+    let @a = c.@a
+    clock.enter(Stage.load)
+    let trees = List<Tree>.new(64, @a)
+    let entry_path = file.source.file_name
+    trees.push(Tree(clean_path(options.cwd, entry_path, @a), file))
+    let local_dir = parent_dir(entry_path)
+    let provide = fun[report, clock, env, options, files, ids, trees, local_dir, @a](name Str) !?&syn.File {
+        let found = try (try find_module(name, local_dir, options, files, @a)) else { return Option<&syn.File>(None()) }
+        let path = clean_path(options.cwd, found.path, @a)
+        for t in trees.iter() {
+            if t.path == path {
+                return Option<&syn.File>(t.file)
+            }
+        }
+        clock.enter(Stage.lex)
+        let source = try found.to_source(report, @a)
+        let tokens = try lex.lex(source, report, @a)
+        clock.enter(Stage.parse)
+        let file = try parse.parse(tokens, source, env, ids, report, @a)
+        clock.enter(Stage.load)
+        trees.push(Tree(path, file))
+        Option<&syn.File>(file)
+    }
+    let program = try load.load(file, name, options.prelude, provide, env, report, @a) else e {
+        let missing = match e {
+            case load.LoadErr.no_minimal_prelude: "prelude/prelude_min.met"
+            case load.LoadErr.no_full_prelude: "prelude/prelude.met"
+            case load.LoadErr.no_arena: "runtime/arena.met"
+            case load.LoadErr.no_entry: "runtime/entry.met"
+            case load.LoadErr.no_wasmalloc: "runtime/wasmalloc.met"
+            case load.LoadErr.no_errors: "std/errors.met"
+            else: return e
+        }
+        return c.fail_missing(missing, options)
+    }
+    c.program = program
+    if options.last == Stage.load {
+        return void
+    }
+
+    clock.enter(Stage.check)
+    let checked = try check.check(program, check.Options(options.is_traced), report, @a)
+    c.core = checked
+    if options.is_verified {
+        core_verify.verify(checked, core_verify.CoreStage.check)
+    }
+    if options.last == Stage.check {
+        return void
+    }
+
+    clock.enter(Stage.mono)
+    let concrete = try mono.mono(checked, report, @a)
+    c.core = concrete
+    if options.is_verified {
+        core_verify.verify(concrete, core_verify.CoreStage.mono)
+    }
+    if options.last == Stage.mono {
+        return void
+    }
+
+    clock.enter(Stage.defers)
+    let without_defers = defers.defers(concrete, @a)
+    c.core = without_defers
+    if options.is_verified {
+        core_verify.verify(without_defers, core_verify.CoreStage.defers)
+    }
+    if options.last == Stage.defers {
+        return void
+    }
+
+    clock.enter(Stage.flatten)
+    let flat = flatten.flatten(without_defers, options.opt, options.checks_alignment, @a)
+    c.mir = flat
+    if options.is_verified {
+        mir_verify.verify(flat, mir_verify.MIRStage.flatten)
+    }
+    if options.last == Stage.flatten {
+        return void
+    }
+
+    clock.enter(Stage.moves)
+    try moves.moves(flat, report, @a)
+    if options.last == Stage.moves {
+        return void
+    }
+
+    clock.enter(Stage.lifetime)
+    try lifetime.lifetime(flat, report, @a)
+    if options.last == Stage.lifetime {
+        return void
+    }
+
+    clock.enter(Stage.arenas)
+    let lowered = arenas.arenas(flat, options.arenas, @a)
+    c.mir = lowered
+    if options.is_verified {
+        mir_verify.verify(lowered, mir_verify.MIRStage.arenas)
+    }
+    if options.last == Stage.arenas {
+        return void
+    }
+
+    clock.enter(Stage.emit)
+    let @local = Arena()
+    let builtins = List<Str>.new(8, @local)
+    for name in emit.builtin_files(options.target, @local) {
+        let path = f"metall/{name}".build(@local)
+        let found = try (try find_file(path, options, files, @a)) else {
+            return c.failure.fail(f"cannot find {path} in the include paths")
+        }
+        let text = try Str.from_utf8_checked(found.bytes, @local) else {
+            return c.failure.fail(f"{found.path} is not valid UTF-8")
+        }
+        builtins.push(text)
+    }
+    let roots = List<typ.FunId>.new(4, @local)
+    for f in lowered.funs {
+        if f.export_.is_some() {
+            roots.push(f.id)
+        }
+    }
+    c.ir = emit.emit(lowered, roots.to_slice(@local), options.target, builtins.to_slice(@local), @a)
+}
+
+--- Say that the include paths have no such file of the library. ---
+fun Compile.fail_missing(c &mut Compile, path Str, options &Options) Err {
+    let @local = Arena()
+    let sw = StrWriter.new(64, @local)
+    for dir, i in options.include_paths {
+        if i > 0 {
+            sw.write(", ")
+        }
+        sw.write(dir)
+    }
+    c.failure.fail(f"cannot find {path} in the include paths: {sw.as_str()}")
+}
+
+--- Write the form of the program after the last stage.
+
+    `moves` only judges the program, and the backend writes files. After them this writes the form that they
+    read. `lifetime` judges too, and after it this writes the facts that it finds in the MIR. ---
+pub fun Compile.print_form(c &Compile, sw &mut StrWriter) void {
+    match c.clock.stage {
+        case Stage.lex:
+            let @local = Arena()
+            for t in c.tokens {
+                let p = t.span.source.position(t.span.start)
+                let text = try json.encode_str(t.text, @local) else { panic("a string is always valid JSON") }
+                sw.write(f"{p.row}:{p.col} {t.kind.debug_name} {text}\n")
+            }
+        case Stage.parse:
+            let file = try c.file else { panic("there is no syntax tree") }
+            file.print(sw)
+        case Stage.load:
+            let program = try c.program else { panic("there is no syntax tree") }
+            program.print(sw)
+        case Stage.check or Stage.mono or Stage.defers:
+            let program = try c.core else { panic("there is no core") }
+            sw.write(program.*)
+        case Stage.flatten or Stage.moves or Stage.arenas:
+            let program = try c.mir else { panic("there is no MIR") }
+            sw.write(program.*)
+        case Stage.lifetime:
+            let program = try c.mir else { panic("there is no MIR") }
+            for f in program.funs {
+                match f.body {
+                    case mir.Code:
+                        let @local = Arena()
+                        let facts = lifetime_facts.Facts.new(program, f, @local)
+                        facts.print(program, sw)
+                        sw.write("\n")
+                    case mir.Runtime or mir.Extern: {}
+                }
+            }
+        case Stage.emit or Stage.backend: sw.write(c.ir)
+    }
+}
+
+struct Tree {
+    --- The absolute path of the file. ---
+    path Str
+    file &syn.File
+}
+
+--- A file, and the path that it was found at. ---
+pub struct Found {
+    pub path Str
+    pub bytes []U8
+}
+
+--- Return the text of the file as a source.
+
+    A file that is not valid UTF-8 is a wrong program. The diagnostic points to the first
+    byte that is wrong. ---
+fun Found.to_source(f Found, report &mut dia.Report, @a Arena) !&src.Source {
+    -- The message shows the line, so the wrong bytes become U+FFFD.
+    let text = Str.from_utf8_lossy(f.bytes, @a)
+    let source = src.Source.new(f.path, text, @a)
+    mut pos = 0
+    for pos < f.bytes.len {
+        let decoded = Rune.decode_utf8(f.bytes[pos..])
+        if decoded.rune.is_none() {
+            let replacement_len = 3
+            return report.reject(src.Span(source, pos, pos + replacement_len), "invalid UTF-8 encoding")
+        }
+        pos += decoded.len
+    }
+    source
+}
+
+--- Return the file of the module `name`, like `std.list` or `local.shapes`. ---
+fun find_module(name Str, local_dir Str, options &Options, files Files, @a Arena) !?Found {
+    let is_local = name.starts_with("local.")
+    let sw = StrWriter.new(64, @a)
+    for part, i in name.lsplit(".") {
+        when {
+            case is_local and i == 0: {}
+            case i == 0 or (is_local and i == 1): sw.write(part)
+            else: sw.write(f"/{part}")
+        }
+    }
+    sw.write(".met")
+    if is_local {
+        return find_below(local_dir, sw.as_str(), files, @a)
+    }
+    find_file(sw.as_str(), options, files, @a)
+}
+
+--- Return the first file with this path below an include path. ---
+pub fun find_file(path Str, options &Options, files Files, @a Arena) !?Found {
+    for dir in options.include_paths {
+        let found = try find_below(dir, path, files, @a)
+        if found.is_some() {
+            return found
+        }
+    }
+    Option<Found>(None())
+}
+
+--- Return the file with this path below a directory. ---
+fun find_below(dir Str, path Str, files Files, @a Arena) !?Found {
+    -- The path is shown in messages, so it has no "./" in front.
+    let whole = if dir == "." { path } else { f"{dir}/{path}".build(@a) }
+    match try files.read(whole, path) {
+        case []U8 bytes: Option<Found>(Found(whole, bytes))
+        else: Option<Found>(None())
+    }
+}
+
+--- Return the name of the module in the file `path`.
+
+    It is the path below the deepest include path that contains the file, so
+    `lib/std/list.met` is `std.list` below `lib`. A file outside of all include
+    paths has the name of the file. The result is None if a `use` line cannot
+    name the module. ---
+pub fun module_name(path Str, options &Options, @a Arena) ?Str {
+    let @local = Arena()
+    let clean = clean_path(options.cwd, path, @local)
+    mut root = ""
+    for dir in options.include_paths {
+        let clean_dir = clean_path(options.cwd, dir, @local)
+        let candidate = f"{clean_dir.rtrim(['/'][..])}/".build(@local)
+        if clean.starts_with(candidate) and candidate.bytes_len() > root.bytes_len() {
+            root = candidate
+        }
+    }
+    if root.is_empty() {
+        root = f"{parent_dir(clean).rtrim(['/'][..])}/".build(@local)
+    }
+    let bytes = clean.as_bytes()
+    let end = if clean.ends_with(".met") { bytes.len - 4 } else { bytes.len }
+    let below = unsafe bytes[root.bytes_len()..end].as_str()
+    let sw = StrWriter.new(below.bytes_len(), @a)
+    for part, part_index in below.lsplit("/") {
+        if part.is_empty() {
+            return None()
+        }
+        for b, i in part.as_bytes() {
+            let is_valid = when b {
+                case 'a'..='z' or '_': true
+                case '0'..='9': i > 0
+                else: false
+            }
+            if not is_valid {
+                return None()
+            }
+        }
+        if part_index > 0 {
+            sw.write(".")
+        }
+        sw.write(part)
+    }
+    sw.as_str()
+}
+
+--- Return an include path as messages show it: `./inc/` becomes `inc`, and `./` becomes `.`.
+
+    ".." stays. If `a` is a link, then `a/..` is not the directory that holds `a`. ---
+pub fun clean_include_path(dir Str, @a Arena) Str {
+    mut clean = Path.from_str("")
+    for e in Path.from_str(dir).elements() {
+        if not e.as_bytes().eq(b".") {
+            clean = clean.join(e, @a)
+        }
+    }
+    let bytes = clean.as_bytes()
+    if bytes.len == 0 { "." } else { unsafe bytes.as_str() }
+}
+
+--- Return `path` as an absolute path without "." and "..".
+
+    Links are not followed, so this also works for files in memory. ---
+fun clean_path(cwd Str, path Str, @a Arena) Str {
+    let @local = Arena()
+    let absolute = if path.starts_with("/") { path } else { f"{cwd}/{path}".build(@local) }
+    let parts = List<Str>.new(16, @local)
+    for part in absolute.lsplit("/") {
+        when part {
+            case "" or ".": {}
+            case "..": _ = parts.pop()
+            else: parts.push(part)
+        }
+    }
+    let sw = StrWriter.new(absolute.bytes_len() + 1, @a)
+    for part in parts.iter() {
+        sw.write(f"/{part}")
+    }
+    if parts.len == 0 {
+        sw.write("/")
+    }
+    sw.as_str()
+}
+
+--- Return the directory of a file. ---
+pub fun parent_dir(path Str) Str {
+    let dir = Path.from_str(path).dir()
+    unsafe dir.as_bytes().as_str()
+}

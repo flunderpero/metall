@@ -1,0 +1,358 @@
+use std.ffi
+use std.ffi.Ptr
+use std.fs
+use std.fs.Path
+use std.test
+use metall.arenas
+use dia = metall.diag
+use metall.driver
+use fal = metall.failure
+use metall.host
+use metall.load
+use tgt = metall.target
+
+extern("symlink") fun c_symlink(target Ptr<U8>, link Ptr<U8>) I32
+
+fun make_link(target Str, link Str) !void {
+    let @local = Arena()
+    let c_target = ffi.cstr(target.as_bytes(), @local)
+    let c_link = ffi.cstr(link.as_bytes(), @local)
+    let status = unsafe c_symlink(c_target, c_link)
+    try test.eq(I32(0), status)
+}
+
+--- A file that exists only in the test. ---
+struct Fixture {
+    path Str
+    text Str
+}
+
+fun in_memory(fixtures []Fixture, @a Arena) driver.Files {
+    driver.Files(@a.closure(fun[fixtures](path Str, name Str) !?[]U8 {
+        for f in fixtures {
+            if f.path == path {
+                return Option<[]U8>(f.text.as_bytes())
+            }
+        }
+        Option<[]U8>(None())
+    }))
+}
+
+fun wasm_options(last driver.Stage, @a Arena) &driver.Options {
+    let target = @a.new(tgt.Target(tgt.OS.wasm, tgt.Arch.wasm32, "wasm32-unknown-unknown", "", ""))
+    let include_paths = ["over", "lib"][..].copy(@a)
+    let arena_options = arenas.ArenaOptions.default()
+    @a.new(driver.Options(
+        target, tgt.OptLevel.none, [], true, load.Prelude.minimal, include_paths, "/work", false,
+        arena_options, true, last,
+    ))
+}
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("driver", @local)
+    suite.test("An absolute path has no `.` and no `..`", fun() {
+        let @local = Arena()
+        try test.eq("/work/lib/a.met", driver.clean_path("/work", "lib/a.met", @local))
+        try test.eq("/work/lib/a.met", driver.clean_path("/work", "./lib//x/../a.met", @local))
+        try test.eq("/a.met", driver.clean_path("/work", "/a.met", @local))
+        try test.eq("/a.met", driver.clean_path("/work", "../../a.met", @local))
+        try test.eq("/", driver.clean_path("/", ".", @local))
+    })
+    suite.test("A module is named by its path below the deepest include path", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        try test.eq(Option<Str>("std.list"), driver.module_name("lib/std/list.met", options, @local))
+        try test.eq(Option<Str>("std.list"), driver.module_name("/work/over/std/list.met", options, @local))
+        let nested = driver.Options(
+            options.target, tgt.OptLevel.none, [], true, load.Prelude.minimal, ["lib", "lib/x"][..], "/work", false,
+            options.arenas, true, driver.Stage.lex,
+        )
+        try test.eq(Option<Str>("a"), driver.module_name("lib/x/a.met", &nested, @local))
+    })
+    suite.test("A module outside of all include paths has the name of its file", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        try test.eq(Option<Str>("a"), driver.module_name("examples/a.met", options, @local))
+        try test.eq(Option<Str>("a"), driver.module_name("/a.met", options, @local))
+        try test.eq(Option<Str>("a"), driver.module_name("library/a.met", options, @local))
+    })
+    suite.test("A file whose name cannot be in a `use` line is no module", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        try test.eq(Option<Str>(None()), driver.module_name("1a.met", options, @local))
+        try test.eq(Option<Str>(None()), driver.module_name("Geo.met", options, @local))
+        try test.eq(Option<Str>(None()), driver.module_name("a-b.met", options, @local))
+        try test.eq(Option<Str>(None()), driver.module_name("a.b.met", options, @local))
+        try test.eq(Option<Str>(None()), driver.module_name("lib/a b/c.met", options, @local))
+    })
+    suite.test("The first include path that has a module wins", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let files = in_memory([Fixture("lib/std/a.met", "1"), Fixture("over/std/a.met", "2"), Fixture("lib/std/b.met", "3")][..], @local)
+        let a = try (try driver.find_module("std.a", "src", options, files, @local)) else { panic("the module was not found") }
+        try test.eq("over/std/a.met", a.path)
+        let b = try (try driver.find_module("std.b", "src", options, files, @local)) else { panic("the module was not found") }
+        try test.eq("lib/std/b.met", b.path)
+        let c = try driver.find_module("std.c", "src", options, files, @local)
+        try test.ok(c.is_none())
+    })
+    suite.test("A local module is only searched beside the entry file", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let files = in_memory([Fixture("lib/a.met", "1"), Fixture("src/a.met", "2"), Fixture("lib/b.met", "3")][..], @local)
+        let a = try (try driver.find_module("local.a", "src", options, files, @local)) else { panic("the module was not found") }
+        try test.eq("src/a.met", a.path)
+        let b = try driver.find_module("local.b", "src", options, files, @local)
+        try test.ok(b.is_none())
+    })
+    suite.test("A module is only found under its name letter by letter, also on a Mac", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let dir = try host.make_temp_dir(host.temp_root(@local), @local)
+        let file = f"{dir}/Geo.met".build(@local)
+        try fs.write_file(Path.from_str(file), b"let x = 1")
+        let c = driver.Compile.new(@local)
+        let files = driver.Files.on_disk(c.failure, @local)
+        let found = try driver.find_module("local.geo", dir, options, files, @local)
+        let lowercase = f"{dir}/geo.met".build(@local)
+        let result = c.run(lowercase, "geo", options, files)
+        try host.remove_dir(dir)
+        try test.ok(found.is_none())
+        try test.err(result, fal.FailureErr.failed)
+        try test.eq(f"cannot read {lowercase}: there is no such file".build(@local), c.failure.message)
+    })
+    suite.test("A module behind a link is found if the link has its name, whatever the name of the target is", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let root = host.temp_root(@local)
+        let dir = try host.make_temp_dir(root, @local)
+        let store = try host.make_temp_dir(root, @local)
+        let target = f"{store}/Geo.met".build(@local)
+        try fs.write_file(Path.from_str(target), b"let x = 1")
+        try make_link(target, f"{dir}/geo.met".build(@local))
+        let files = driver.Files.on_disk(fal.Failure.new(@local), @local)
+        let found = try driver.find_module("local.geo", dir, options, files, @local)
+        try host.remove_dir(dir)
+        try host.remove_dir(store)
+        try test.ok(found.is_some())
+    })
+    suite.test("A module in a folder with a name in another case is not found", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let root = host.temp_root(@local)
+        let dir = try host.make_temp_dir(root, @local)
+        let store = try host.make_temp_dir(root, @local)
+        try fs.write_file(Path.from_str(f"{store}/hammer.met".build(@local)), b"let x = 1")
+        try make_link(store, f"{dir}/Tools".build(@local))
+        let files = driver.Files.on_disk(fal.Failure.new(@local), @local)
+        let found = try driver.find_module("local.tools.hammer", dir, options, files, @local)
+        try host.remove_dir(dir)
+        try host.remove_dir(store)
+        try test.ok(found.is_none())
+    })
+    suite.test("A module file that is a link is not found in a folder with a name in another case", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let root = host.temp_root(@local)
+        let dir = try host.make_temp_dir(root, @local)
+        let store = try host.make_temp_dir(root, @local)
+        let target = f"{store}/nail.met".build(@local)
+        try fs.write_file(Path.from_str(target), b"let x = 1")
+        try make_link(target, f"{store}/hammer.met".build(@local))
+        try make_link(store, f"{dir}/Tools".build(@local))
+        let files = driver.Files.on_disk(fal.Failure.new(@local), @local)
+        let found = try driver.find_module("local.tools.hammer", dir, options, files, @local)
+        try host.remove_dir(dir)
+        try host.remove_dir(store)
+        try test.ok(found.is_none())
+    })
+    suite.test("An include path has no `./` in front and no `/` at the end", fun() {
+        let @local = Arena()
+        try test.eq("inc", driver.clean_include_path("inc/", @local))
+        try test.eq("inc", driver.clean_include_path("./inc", @local))
+        try test.eq(".", driver.clean_include_path("./", @local))
+        try test.eq("/", driver.clean_include_path("/", @local))
+        try test.eq("/a/../inc", driver.clean_include_path("/a/..//inc/", @local))
+    })
+    suite.test("A folder that is typed in upper case is opened if the system finds it", fun() {
+        let @local = Arena()
+        let options = wasm_options(driver.Stage.lex, @local)
+        let root = host.temp_root(@local)
+        let dir = try host.make_temp_dir(root, @local)
+        let file = f"{dir}/geo.met".build(@local)
+        try fs.write_file(Path.from_str(file), b"let x = 1")
+        let name = try dir.rfind("metallc") else { panic("a temporary directory starts with `metallc`") }
+        let typed = f"{root}/METALLC{dir.substr(name.end)}".build(@local)
+        let is_there = host.exists(f"{typed}/geo.met".build(@local))
+        let files = driver.Files.on_disk(fal.Failure.new(@local), @local)
+        let found = try driver.find_module("local.geo", typed, options, files, @local)
+        try host.remove_dir(dir)
+        try test.eq(is_there, found.is_some())
+    })
+    suite.test("An entry file that does not exist is a failure", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let result = c.run("a.met", "a", wasm_options(driver.Stage.lex, @local), in_memory([], @local))
+        try test.err(result, fal.FailureErr.failed)
+        try test.eq("cannot read a.met: there is no such file", c.failure.message)
+    })
+    suite.test("A file that cannot be read is a failure that names the file and the cause", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let files = driver.Files.on_disk(c.failure, @local)
+        let result = c.run("lib/metall", "metall", wasm_options(driver.Stage.lex, @local), files)
+        try test.err(result, fal.FailureErr.failed)
+        try test.eq("cannot read lib/metall: is a directory", c.failure.message)
+    })
+    suite.test("A file on the disk that does not exist is None", fun() {
+        let @local = Arena()
+        let files = driver.Files.on_disk(fal.Failure.new(@local), @local)
+        let missing = try files.read("lib/metall/nonexistent.met", "nonexistent.met")
+        try test.ok(missing.is_none())
+        let below_file = try files.read("lib/metall/host.met/a.met", "a.met")
+        try test.ok(below_file.is_none())
+    })
+    suite.test("An entry file that is not UTF-8 is refused at the first wrong byte", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let files = driver.Files(@local.closure(fun(path Str, name Str) !?[]U8 { Option<[]U8>(b"let a = 1\nlet \xc3\xa9\xff\xfe = 2\n") }))
+        let result = c.run("a.met", "a", wasm_options(driver.Stage.lex, @local), files)
+        try test.err(result, dia.CompileErr.rejected)
+        let d = try c.report.diagnostic else { panic("there is no diagnostic") }
+        let text = f"{d}".build(@local)
+        let want = m#"
+            a.met:2:6: invalid UTF-8 encoding
+                let a = 1
+                let é\u{FFFD}\u{FFFD} = 2
+                     ^
+                
+
+            "#
+        try test.eq(want, text)
+    })
+    suite.test("An imported module that is not UTF-8 is refused", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let files = driver.Files(@local.closure(fun(path Str, name Str) !?[]U8 {
+            when path {
+                case "a.met": Option<[]U8>(b"use local.b\n")
+                case "b.met": Option<[]U8>(b"-- \xff\n")
+                case "lib/prelude/prelude_min.met" or "lib/runtime/arena.met" or "lib/runtime/entry.met" or
+                    "lib/runtime/wasmalloc.met" or "lib/std/errors.met": Option<[]U8>(b"")
+                else: Option<[]U8>(None())
+            }
+        }))
+        let result = c.run("a.met", "a", wasm_options(driver.Stage.load, @local), files)
+        try test.err(result, dia.CompileErr.rejected)
+        let d = try c.report.diagnostic else { panic("there is no diagnostic") }
+        try test.eq("invalid UTF-8 encoding", d.message)
+        try test.eq("b.met:1:4", f"{d.span}".build(@local))
+    })
+    suite.test("A program with the name of a prelude file compiles, and a mistake in it is an error", fun() {
+        let @local = Arena()
+        let wasm = wasm_options(driver.Stage.emit, @local)
+        let options = driver.Options(
+            wasm.target, wasm.opt, [], true, load.Prelude.minimal, ["lib/metall/override", "lib"][..], "/work", false,
+            wasm.arenas, true, driver.Stage.emit,
+        )
+        let c = driver.Compile.new(@local)
+        let disk = driver.Files.on_disk(c.failure, @local)
+        let right = driver.Files(@local.closure(fun[disk](path Str, name Str) !?[]U8 {
+            if path == "prelude_min.met" {
+                return Option<[]U8>(b"fun main() void { DebugIntern.print_int(123) }")
+            }
+            disk.read(path, name)
+        }))
+        try c.run("prelude_min.met", "prelude_min", &options, right)
+
+        let refused = driver.Compile.new(@local)
+        let wrong = driver.Files(@local.closure(fun[disk](path Str, name Str) !?[]U8 {
+            if path == "prelude_min.met" {
+                return Option<[]U8>(b"fun main() void { let x = nope }")
+            }
+            disk.read(path, name)
+        }))
+        try test.err(refused.run("prelude_min.met", "prelude_min", &options, wrong), dia.CompileErr.rejected)
+        let d = try refused.report.diagnostic else { panic("there is no diagnostic") }
+        try test.eq("unknown identifier: nope", d.message)
+        try test.eq("prelude_min.met:1:27", f"{d.span}".build(@local))
+    })
+    suite.test("A prelude that does not exist is a failure that names the file and the include paths", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let files = in_memory([Fixture("a.met", "")][..], @local)
+        try test.err(c.run("a.met", "a", wasm_options(driver.Stage.load, @local), files), fal.FailureErr.failed)
+        try test.eq("cannot find prelude/prelude_min.met in the include paths: over, lib", c.failure.message)
+        try test.ok(c.report.diagnostic.is_none())
+
+        let minimal = wasm_options(driver.Stage.load, @local)
+        let full = driver.Options(
+            minimal.target, minimal.opt, [], true, load.Prelude.full, minimal.include_paths, "/work", false,
+            minimal.arenas, true, driver.Stage.load,
+        )
+        let without_full = in_memory([Fixture("a.met", ""), Fixture("lib/prelude/prelude_min.met", "")][..], @local)
+        try test.err(c.run("a.met", "a", &full, without_full), fal.FailureErr.failed)
+        try test.eq("cannot find prelude/prelude.met in the include paths: over, lib", c.failure.message)
+    })
+    suite.test("A module that the compiler needs and that does not exist is a failure that names the file", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let options = wasm_options(driver.Stage.load, @local)
+        let entry = Fixture("a.met", "")
+        let prelude = Fixture("lib/prelude/prelude_min.met", "")
+        let arena = Fixture("lib/runtime/arena.met", "")
+        let start = Fixture("lib/runtime/entry.met", "")
+        let wasmalloc = Fixture("lib/runtime/wasmalloc.met", "")
+        let without_arena = in_memory([entry, prelude][..], @local)
+        try test.err(c.run("a.met", "a", options, without_arena), fal.FailureErr.failed)
+        try test.eq("cannot find runtime/arena.met in the include paths: over, lib", c.failure.message)
+        let without_entry = in_memory([entry, prelude, arena][..], @local)
+        try test.err(c.run("a.met", "a", options, without_entry), fal.FailureErr.failed)
+        try test.eq("cannot find runtime/entry.met in the include paths: over, lib", c.failure.message)
+        let without_wasmalloc = in_memory([entry, prelude, arena, start][..], @local)
+        try test.err(c.run("a.met", "a", options, without_wasmalloc), fal.FailureErr.failed)
+        try test.eq("cannot find runtime/wasmalloc.met in the include paths: over, lib", c.failure.message)
+        let without_errors = in_memory([entry, prelude, arena, start, wasmalloc][..], @local)
+        try test.err(c.run("a.met", "a", options, without_errors), fal.FailureErr.failed)
+        try test.eq("cannot find std/errors.met in the include paths: over, lib", c.failure.message)
+    })
+    suite.test("`flags.errtrace` is true in a program with error traces", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let files = in_memory([
+            Fixture("a.met", "#if flags.errtrace\nuse local.b\n#end\n"),
+            Fixture("b.met", ""),
+            Fixture("lib/prelude/prelude_min.met", ""),
+            Fixture("lib/runtime/arena.met", ""),
+            Fixture("lib/runtime/entry.met", ""),
+            Fixture("lib/runtime/wasmalloc.met", ""),
+            Fixture("lib/std/errors.met", ""),
+        ][..], @local)
+        try c.run("a.met", "a", wasm_options(driver.Stage.load, @local), files)
+        let program = try c.program else { panic("there is no program") }
+        try test.eq("b", program.modules[0].name)
+        try test.eq(1, program.entry)
+    })
+    suite.test("An error in an imported module stops in the stage that found it", fun() {
+        let @local = Arena()
+        let c = driver.Compile.new(@local)
+        let files = in_memory([
+            Fixture("a.met", "use local.b\n"),
+            Fixture("b.met", "\nfun fun\n"),
+            Fixture("lib/prelude/prelude_min.met", ""),
+            Fixture("lib/runtime/arena.met", ""),
+            Fixture("lib/runtime/entry.met", ""),
+            Fixture("lib/runtime/wasmalloc.met", ""),
+            Fixture("lib/std/errors.met", ""),
+        ][..], @local)
+        let result = c.run("a.met", "a", wasm_options(driver.Stage.load, @local), files)
+        try test.err(result, dia.CompileErr.rejected)
+        try test.ok(c.clock.stage == driver.Stage.parse)
+        let d = try c.report.diagnostic else { panic("there is no diagnostic") }
+        try test.eq("b.met", d.span.source.file_name)
+        try test.eq(2, d.span.source.position(d.span.start).row)
+    })
+    _ = suite.run()
+}

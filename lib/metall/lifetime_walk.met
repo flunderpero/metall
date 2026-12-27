@@ -1,0 +1,101 @@
+--- Find out which statements can run behind a statement. ---
+use std.list.List
+use std.set.Set
+use metall.mir
+
+--- A walk through the blocks of a function in the order of the statements. ---
+struct Walk {
+    from mir.StmtId
+    --- The statements behind which no way goes on, by their index. ---
+    ends &Set<Int>
+    --- Whether control can get from the first statement to the current one. ---
+    is_reached Bool
+    --- The statements that are reached, in the order in which control gets to them. ---
+    reached &mut List<&mir.Stmt>
+    --- The index of each statement in `reached`. ---
+    known &mut Set<Int>
+    --- The loops that a reached `break` leaves, by the index of the body. ---
+    left &mut Set<Int>
+    --- The loops that a reached `continue` starts again, by the index of the body. ---
+    repeated &mut Set<Int>
+}
+
+--- Return the statements that control can reach behind `from`, in the order in which it gets to them.
+
+    `ends` has the indexes of the statements behind which no way goes on. Control still gets to them. ---
+pub fun behind(body &mir.Block, from mir.StmtId, ends &Set<Int>, @a Arena) []&mir.Stmt {
+    let @local = Arena()
+    let reached = List<&mir.Stmt>.new(64, @local)
+    let known = Set<Int>.new(64, @local)
+    mut w = Walk(from, ends, false, reached, known, Set<Int>.new(8, @local), Set<Int>.new(8, @local))
+    w.block(body)
+    reached.to_slice(@a)
+}
+
+fun Walk.block(w &mut Walk, b &mir.Block) void {
+    for s in b.stmts {
+        if w.is_reached and w.known.add(s.id.index) {
+            w.reached.push(s)
+        }
+        match s.kind {
+            case &mir.Block x: w.block(x)
+            case mir.If x: w.sides([x.then, x.else_][..])
+            case mir.Switch x:
+                let @local = Arena()
+                let sides = List<&mir.Block>.new(16, @local)
+                for c in x.cases {
+                    sides.push(c.body)
+                }
+                match x.else_ {
+                    case &mir.Block else_: sides.push(else_)
+                    case None: {}
+                }
+                w.sides(sides.to_slice(@local))
+            case mir.Loop x:
+                let loop_ = x.body.id.index
+                let is_entered = w.is_reached
+                w.block(x.body)
+                if not is_entered and (w.is_reached or w.repeated.has(loop_)) {
+                    -- The first statement is in the loop. The next turn also gets to what stands in front of it.
+                    w.is_reached = true
+                    w.block(x.body)
+                }
+                w.is_reached = w.left.has(loop_)
+            case mir.Break x:
+                if w.is_reached {
+                    _ = w.left.add(x.loop_.index)
+                }
+                w.is_reached = false
+            case mir.Continue x:
+                if w.is_reached {
+                    _ = w.repeated.add(x.loop_.index)
+                }
+                w.is_reached = false
+            case mir.Return or mir.Unreachable: w.is_reached = false
+            -- The block of a `mir.Checked` only panics.
+            case mir.Checked or mir.Copy or mir.Move or mir.Look or mir.Address or mir.Use or mir.Struct or mir.Array or
+                mir.ArrayFill or mir.ArrayUninit or mir.SubSlice or mir.Cast or mir.PtrSlice or mir.PtrOffset or
+                mir.PtrToInt or mir.Fill or mir.Asm or mir.Union or mir.Negate or mir.Binary or mir.Unsigned or
+                mir.Call or mir.FunValue or mir.CallValue or mir.NewArena or mir.SubArena or mir.ArenaNew or
+                mir.ArenaSlice or mir.ArenaGrow or mir.DestroyArena: {}
+        }
+        if s.id.index == w.from.index {
+            w.is_reached = true
+        }
+        if w.ends.has(s.id.index) {
+            w.is_reached = false
+        }
+    }
+}
+
+--- Go through blocks of which only one runs. ---
+fun Walk.sides(w &mut Walk, sides []&mir.Block) void {
+    let is_reached = w.is_reached
+    mut gets_behind = false
+    for side in sides {
+        w.is_reached = is_reached
+        w.block(side)
+        gets_behind = gets_behind or w.is_reached
+    }
+    w.is_reached = gets_behind
+}

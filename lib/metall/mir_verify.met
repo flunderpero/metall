@@ -1,0 +1,1471 @@
+--- Check what the stages promise about MIR. A broken promise is a panic. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.mir
+use typ = metall.types
+
+--- The stage that made the program. ---
+pub enum MIRStage U8 =
+    | flatten = 1
+    | arenas = 2
+
+struct Verifier {
+    program &mir.Program
+    after MIRStage
+    --- The name of the function or the static. ---
+    name typ.DeclName
+    --- What a `return` gives, or the type of the static. ---
+    result &typ.Type
+    locals []mir.Local
+    block_ids &mut Set<Int>
+    --- The types that the function reaches so far. ---
+    type_ids &mut Set<Int>
+    --- The locals that are in the list of a block so far. ---
+    listed &mut Set<Int>
+    --- The locals of the blocks around the current statement. ---
+    live &mut List<typ.LocalId>
+    --- The locals that have a value on every way to the current statement. ---
+    filled &mut List<Int>
+    --- The loops around the current statement. ---
+    loops &mut List<OpenLoop>
+    --- The locals that a loop fills in front of every `break` so far, by the id of its body.
+
+        A loop without a `break` has no entry. ---
+    filled_at_break &mut Map<Int, []Int>
+    --- The unions whose tags are stored in locals, by the id of the local.
+
+        A tag is an `Int` like any other, so the type of the local does not tell. ---
+    stored_tags &mut Map<Int, &typ.Type>
+    --- The locals that a `mir.Look` filled, and that no `mir.Move` has filled since. ---
+    looked &mut Set<Int>
+    --- The statements whose result is an operand already, if the result cannot be copied. ---
+    used &mut Set<Int>
+    --- The earlier statements of the current block, behind the ones of the blocks around it. ---
+    earlier &mut List<&mir.Stmt>
+    --- Where the current block starts in `earlier`. ---
+    block_start Int
+    stmt_count Int
+    @a Arena
+}
+
+struct OpenLoop {
+    body mir.BlockId
+    --- How many locals had a value in front of the loop. ---
+    filled_before Int
+}
+
+pub fun verify(program &mir.Program, after MIRStage) void {
+    let @local = Arena()
+    -- The IR defines a type for each of them.
+    let type_names = Set<Str>.new(64, @local)
+    for def in program.types.structs.iter() {
+        let name = f"{def.name}".build(@local)
+        if not type_names.add(name) {
+            fail(after, f"two structs have the name `{name}`")
+        }
+    }
+    for def in program.types.unions.iter() {
+        let name = f"{def.name}".build(@local)
+        if not type_names.add(name) {
+            fail(after, f"two structs or unions have the name `{name}`")
+        }
+    }
+    -- A static and a function are both symbols of the binary.
+    let symbols = Set<Str>.new(256, @local)
+    for s in program.statics {
+        let name = f"{s.name}".build(@local)
+        if not symbols.add(name) {
+            fail(after, f"two statics have the name `{name}`")
+        }
+    }
+    let exports = Set<Str>.new(16, @local)
+    for f in program.funs {
+        let name = f"{f.name}".build(@local)
+        if not symbols.add(name) {
+            fail(after, f"two functions or statics have the name `{name}`")
+        }
+        match f.export_ {
+            case Str symbol:
+                if not exports.add(symbol) {
+                    fail(after, f"two functions are exported as `{symbol}`")
+                }
+            case None: {}
+        }
+    }
+    match program.entry {
+        case typ.FunId id:
+            if id.index < 0 or id.index >= program.funs.len {
+                fail(after, f"the entry is function {id.index}, which does not exist")
+            }
+            let entry = program.funs[id.index]
+            match entry.body {
+                case mir.Code: {}
+                case mir.Runtime or mir.Extern: fail(after, f"the entry `{entry.name}` has no code")
+            }
+        case None: {}
+    }
+    for s, i in program.statics {
+        let @local = Arena()
+        let block_ids = Set<Int>.new(1, @local)
+        let type_ids = Set<Int>.new(16, @local)
+        let listed = Set<Int>.new(1, @local)
+        let live = List<typ.LocalId>.new(1, @local)
+        let filled = List<Int>.new(1, @local)
+        let loops = List<OpenLoop>.new(1, @local)
+        let filled_at_break = Map<Int, []Int>.new(1, @local)
+        let stored_tags = Map<Int, &typ.Type>.new(1, @local)
+        let looked = Set<Int>.new(1, @local)
+        let used = Set<Int>.new(1, @local)
+        let earlier = List<&mir.Stmt>.new(1, @local)
+        mut v = Verifier(program, after, s.name, s.type_, [], block_ids, type_ids, listed, live, filled, loops, filled_at_break, stored_tags, looked, used, earlier, 0, 0, @local)
+        if s.id.index != i {
+            v.fail(f"the static has the id {s.id.index} and the index {i}")
+        }
+        v.type_(s.type_)
+        v.static_value(s.value, s.type_, s.id)
+    }
+    for f, i in program.funs {
+        let @local = Arena()
+        let block_ids = Set<Int>.new(16, @local)
+        let type_ids = Set<Int>.new(16, @local)
+        let listed = Set<Int>.new(16, @local)
+        let live = List<typ.LocalId>.new(16, @local)
+        let filled = List<Int>.new(16, @local)
+        let loops = List<OpenLoop>.new(8, @local)
+        let filled_at_break = Map<Int, []Int>.new(16, @local)
+        let stored_tags = Map<Int, &typ.Type>.new(16, @local)
+        let looked = Set<Int>.new(4, @local)
+        let used = Set<Int>.new(16, @local)
+        let earlier = List<&mir.Stmt>.new(64, @local)
+        mut v = Verifier(program, after, f.name, f.result, f.locals, block_ids, type_ids, listed, live, filled, loops, filled_at_break, stored_tags, looked, used, earlier, 0, 0, @local)
+        if f.id.index != i {
+            v.fail(f"the function has the id {f.id.index} and the index {i}")
+        }
+        if f.marks.params.len != f.param_count {
+            v.fail(f"the function has marks for {f.marks.params.len} parameters, but it has {f.param_count}")
+        }
+        if f.takes_captures and not (f.param_count > 0 and program.types.can_be_captures(f.locals[0].type_)) {
+            v.fail("the function takes captures, but its first parameter cannot have them")
+        }
+        for l, n in f.locals {
+            if l.id.index != n {
+                v.fail(f"local {n} has the id {l.id.index}")
+            }
+            v.type_(l.type_)
+        }
+        v.type_(f.result)
+        match f.body {
+            case mir.Code c:
+                for l in f.locals[..f.param_count] {
+                    mut is_listed = false
+                    for id in c.block.locals {
+                        if id.index == l.id.index {
+                            is_listed = true
+                        }
+                    }
+                    if not is_listed {
+                        v.fail(f"the parameter `{l.name}` is not in the list of the body")
+                    }
+                    v.filled.push(l.id.index)
+                }
+                v.block(c.block)
+                for id in 0..v.block_ids.len() {
+                    if not v.block_ids.has(id) {
+                        v.fail(f"no block has the id {id}, but there are {v.block_ids.len()}")
+                    }
+                }
+                if c.block.reaches_end() {
+                    v.fail("the body does not end with a `return` or `unreachable`")
+                }
+            case mir.Runtime: {}
+            case mir.Extern x:
+                let first = x.variadic.or_default(0)
+                if first < 0 or first > f.param_count {
+                    v.fail(f"the `...` stands in front of parameter {first}, but there are {f.param_count}")
+                }
+                for p, n in f.locals[..f.param_count] {
+                    v.check_c_type(p.type_, n >= x.variadic.or_default(f.param_count))
+                }
+                v.check_c_type(f.result, false)
+        }
+    }
+    let arena_funs = program.arena_funs
+    for id in [arena_funs.create, arena_funs.sub, arena_funs.alloc, arena_funs.realloc, arena_funs.destroy] {
+        if id.index < 0 or id.index >= program.funs.len {
+            fail(after, f"a function of the arenas is function {id.index}, which does not exist")
+        }
+    }
+}
+
+--- Check the type of a parameter or the result of an `extern` function.
+
+    C passes a small number behind `...` as a wider one. ---
+fun Verifier.check_c_type(v &Verifier, type_ &typ.Type, is_behind_dots Bool) void {
+    let types = v.program.types
+    let passed = match type_.kind {
+        case typ.EnumType e: types.enum_def(e.enum_).backing
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or
+            typ.UnionType or typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or
+            typ.ArenaType or typ.ParamType or typ.ValueType: type_
+    }
+    let is_possible = match passed.kind {
+        case typ.BoolType: not is_behind_dots
+        case typ.IntType i: i.bits >= 32 or not is_behind_dots
+        case typ.FloatType x: x.bits >= 64 or not is_behind_dots
+        case typ.StructType or typ.UnionType or typ.ArrayType or typ.SliceType or typ.FunType or typ.ParamType or
+            typ.ValueType: false
+        case typ.VoidType or typ.NeverType or typ.EnumType or typ.RefType or typ.PtrType or typ.ArenaType: true
+    }
+    if not is_possible {
+        let place = if is_behind_dots { " behind `...`" } else { "" }
+        v.fail(f"C cannot pass a `{types.name(type_)}`{place}")
+    }
+}
+
+--- Check a value in the static `id`, which goes to a place of the type `want`. ---
+fun Verifier.static_value(v &mut Verifier, value mir.StaticValue, want &typ.Type, id typ.StaticId) void {
+    let types = v.program.types
+    match value {
+        case mir.Const c:
+            v.check_const(c)
+            if not want.takes(c.type_) {
+                v.fail(f"the static gives a `{types.name(c.type_)}` to a `{types.name(want)}`")
+            }
+        case mir.StaticStruct s:
+            if s.type_.id != want.id {
+                v.fail(f"the static gives a `{types.name(s.type_)}` to a `{types.name(want)}`")
+            }
+            if not s.type_.is_struct() {
+                v.fail(f"the static has a struct of type `{types.name(s.type_)}`")
+            }
+            let fields = types.fields(s.type_)
+            if s.fields.len != fields.len {
+                v.fail(f"the static has a `{types.name(s.type_)}` with {s.fields.len} values, but it has {fields.len} fields")
+            }
+            for field, i in s.fields {
+                v.static_value(field, fields[i].type_, id)
+            }
+        case mir.StaticArray a:
+            if a.type_.id != want.id {
+                v.fail(f"the static gives a `{types.name(a.type_)}` to a `{types.name(want)}`")
+            }
+            let array = try a.type_.kind is typ.ArrayType else {
+                v.fail(f"the static has an array of type `{types.name(a.type_)}`")
+            }
+            if a.elems.len != array.count() {
+                v.fail(f"the static has a `{types.name(a.type_)}` with {a.elems.len} values")
+            }
+            for elem in a.elems {
+                v.static_value(elem, array.elem, id)
+            }
+        case mir.StaticFill f:
+            if f.type_.id != want.id {
+                v.fail(f"the static gives a `{types.name(f.type_)}` to a `{types.name(want)}`")
+            }
+            let array = try f.type_.kind is typ.ArrayType else {
+                v.fail(f"the static fills an array of type `{types.name(f.type_)}`")
+            }
+            v.static_value(f.value.*, array.elem, id)
+        case mir.StaticUnion u:
+            if u.type_.id != want.id {
+                v.fail(f"the static gives a `{types.name(u.type_)}` to a `{types.name(want)}`")
+            }
+            if not u.type_.is_union() {
+                v.fail(f"the static has a union of type `{types.name(u.type_)}`")
+            }
+            let variants = types.variants(u.type_)
+            if u.variant < 0 or u.variant >= variants.len {
+                v.fail(f"the static has variant {u.variant} of a `{types.name(u.type_)}`, which has {variants.len}")
+            }
+            v.static_value(u.value.*, variants[u.variant], id)
+        case mir.StaticAddress a:
+            let type_ = v.static_target(a.place, id)
+            let ref = try want.kind is typ.RefType else {
+                v.fail(f"the static gives an address to a `{types.name(want)}`")
+            }
+            if ref.is_mut or not ref.elem.takes(type_) {
+                v.fail(f"the static gives the address of a `{types.name(type_)}` to a `{types.name(want)}`")
+            }
+        case mir.StaticSlice s:
+            if not want.takes(s.type_) {
+                v.fail(f"the static gives a `{types.name(s.type_)}` to a `{types.name(want)}`")
+            }
+            let slice = try s.type_.kind is typ.SliceType else {
+                v.fail(f"the static has a slice of type `{types.name(s.type_)}`")
+            }
+            let type_ = v.static_target(s.place, id)
+            let array = try type_.kind is typ.ArrayType else {
+                v.fail(f"the static has a slice of a `{types.name(type_)}`")
+            }
+            if slice.is_mut or not slice.elem.takes(array.elem) {
+                v.fail(f"the static has a `{types.name(s.type_)}` of a `{types.name(type_)}`")
+            }
+            if s.start < 0 or s.len < 0 or s.start + s.len > array.count() {
+                v.fail(f"the static has {s.len} elements from {s.start} of a `{types.name(type_)}`")
+            }
+        case mir.StaticFun f:
+            let captures = v.check_fun_value(f.fun_, want, "the static")
+            if not captures.type_.is_ptr() {
+                v.fail(f"the static gives a null pointer to the parameter `{captures.name}` of type `{types.name(captures.type_)}`")
+            }
+    }
+}
+
+--- Check that a function can be a value of the type `type_`, and return the parameter for its captures.
+
+    `user` is what has the value. ---
+fun Verifier.check_fun_value(v &Verifier, id typ.FunId, type_ &typ.Type, user Str) mir.Local {
+    let types = v.program.types
+    if id.index < 0 or id.index >= v.program.funs.len {
+        v.fail(f"{user} names function {id.index}, which does not exist")
+    }
+    let named = v.program.funs[id.index]
+    match named.body {
+        case mir.Code: {}
+        case mir.Runtime or mir.Extern: v.fail(f"{user} has the function `{named.name}`, which has no code")
+    }
+    let fun_type = try type_.kind is typ.FunType else {
+        v.fail(f"{user} has a function of type `{types.name(type_)}`")
+    }
+    if named.param_count != fun_type.params.len + 1 {
+        v.fail(f"{user} has a `{types.name(type_)}`, but `{named.name}` has {named.param_count} parameters")
+    }
+    if not named.takes_captures {
+        v.fail(f"{user} has the function `{named.name}`, which takes no captures")
+    }
+    for got, i in fun_type.params {
+        let param = named.locals[i + 1]
+        if param.type_.id != got.id {
+            v.fail(f"{user} gives a `{types.name(got)}` to the parameter `{param.name}` of type `{types.name(param.type_)}`")
+        }
+    }
+    if named.result.id != fun_type.result.id {
+        v.fail(f"{user} has a `{types.name(type_)}`, but the result of `{named.name}` is `{types.name(named.result)}`")
+    }
+    named.locals[0]
+}
+
+--- Check the place that the static `id` refers to, and return the type of what is stored there. ---
+fun Verifier.static_target(v &Verifier, place mir.Place, id typ.StaticId) &typ.Type {
+    let to = try place.root is typ.StaticId else { v.fail("the static refers to a local") }
+    if to.index < 0 or to.index >= id.index {
+        v.fail(f"the static refers to static {to.index}, which does not stand in front")
+    }
+    for step in place.steps {
+        match step {
+            case mir.FieldStep: {}
+            case mir.IndexStep x:
+                _ = try x.index is mir.Const else { v.fail("the static refers to an element that a statement finds") }
+            case mir.LenStep or mir.PtrStep or mir.DerefStep or mir.TagStep or mir.VariantStep or mir.SubsetStep:
+                v.fail("the static dereferences something")
+        }
+    }
+    let stored = v.walk(place, v.program.statics[to.index].type_)
+    if stored.is_elsewhere {
+        v.fail("the static refers to an element of a slice")
+    }
+    stored.type_
+}
+
+--- Stop because of a promise about the whole program. ---
+fun fail<M HasFmt>(after MIRStage, message M) never {
+    let @local = Arena()
+    panic(f"MIR is broken after `{after.debug_name}`: {message}".build(@local))
+}
+
+fun Verifier.fail<M HasFmt>(v &Verifier, message M) never {
+    let @local = Arena()
+    panic(f"MIR is broken after `{v.after.debug_name}`, in `{v.name}`: {message}".build(@local))
+}
+
+--- Check a type that the function uses, and every type that is part of it. ---
+fun Verifier.type_(v &mut Verifier, type_ &typ.Type) void {
+    if not v.type_ids.add(type_.id) {
+        return void
+    }
+    match type_.kind {
+        case typ.VoidType: {}
+        case typ.NeverType: {}
+        case typ.BoolType: {}
+        case typ.IntType: {}
+        case typ.FloatType: {}
+        case typ.StructType s:
+            let def = v.program.types.struct_def(s.struct_)
+            if not def.has_fields {
+                v.fail(f"the fields of the struct `{def.name}` are not set")
+            }
+            if s.args.len != def.params.len {
+                v.fail(f"the struct `{def.name}` has {def.params.len} type parameters and {s.args.len} arguments")
+            }
+        case typ.EnumType x:
+            let def = v.program.types.enum_def(x.enum_)
+            if not def.backing.is_int() {
+                v.fail(f"the variants of the enum `{def.name}` are not set")
+            }
+        case typ.UnionType u:
+            let def = v.program.types.union_def(u.union_)
+            if def.variants.len == 0 {
+                v.fail(f"the variants of the union `{def.name}` are not set")
+            }
+            if u.args.len != def.params.len {
+                v.fail(f"the union `{def.name}` has {def.params.len} type parameters and {u.args.len} arguments")
+            }
+        case typ.ArrayType: {}
+        case typ.SliceType: {}
+        case typ.RefType: {}
+        case typ.PtrType: {}
+        case typ.FunType: {}
+        case typ.ArenaType: {}
+        case typ.ParamType p: v.fail(f"the type parameter `{p.param.name}` is left")
+        case typ.ValueType: {}
+    }
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        v.type_(inner)
+    }
+    for part in v.program.types.parts(type_, @local) {
+        v.type_(part)
+    }
+}
+
+fun Verifier.block(v &mut Verifier, b &mir.Block) void {
+    if not v.block_ids.add(b.id.index) {
+        v.fail(f"block {b.id.index} occurs twice")
+    }
+    let live_before = v.live.len
+    let start_before = v.block_start
+    v.block_start = v.earlier.len
+    for id in b.locals {
+        if id.index < 0 or id.index >= v.locals.len {
+            v.fail(f"block {b.id.index} lists local {id.index}, which does not exist")
+        }
+        if not v.listed.add(id.index) {
+            v.fail(f"block {b.id.index} lists local {id.index}, which is listed already")
+        }
+        v.live.push(id)
+    }
+    for s, i in b.stmts {
+        v.stmt(s)
+        v.earlier.push(s)
+        match s.kind {
+            case mir.Break or mir.Continue or mir.Return or mir.Unreachable:
+                if i != b.stmts.len - 1 {
+                    v.fail(f"statement {s.id.index} ends the block, but the block goes on")
+                }
+            case mir.Copy or mir.Move or mir.Look or mir.Address or mir.Use or mir.Struct or mir.Array or
+                mir.ArrayFill or mir.ArrayUninit or mir.SubSlice or mir.Cast or mir.PtrSlice or mir.PtrOffset or
+                mir.PtrToInt or mir.Fill or mir.Asm or mir.Union or mir.Negate or mir.Binary or mir.Unsigned or
+                mir.Checked or mir.Call or mir.FunValue or mir.CallValue or &mir.Block or mir.If or mir.Switch or
+                mir.Loop or mir.SubArena or mir.ArenaNew or mir.ArenaSlice or mir.ArenaGrow or mir.DestroyArena:
+                if not v.can_end(s) {
+                    if i == b.stmts.len - 1 {
+                        v.fail(f"statement {s.id.index} never ends, but nothing stands behind it")
+                    }
+                    _ = try b.stmts[i + 1].kind is mir.Unreachable else {
+                        v.fail(f"statement {s.id.index} never ends, but the block goes on")
+                    }
+                }
+            case mir.NewArena:
+                if not goes_to_local(s, b) {
+                    v.fail(f"statement {s.id.index} is a new arena, but it does not go to a new local of the block")
+                }
+        }
+    }
+    v.live.len = live_before
+    v.earlier.len = v.block_start
+    v.block_start = start_before
+}
+
+--- Report whether the value of a statement is the first one of a local of the block. ---
+fun goes_to_local(s &mir.Stmt, b &mir.Block) Bool {
+    let to = try s.to else { return false }
+    let root = try to.place.root is typ.LocalId else { return false }
+    if not to.is_new {
+        return false
+    }
+    for id in b.locals {
+        if id.index == root.index {
+            return true
+        }
+    }
+    false
+}
+
+fun Verifier.stmt(v &mut Verifier, s &mir.Stmt) void {
+    let types = v.program.types
+    if s.id.index != v.stmt_count {
+        v.fail(f"statement {v.stmt_count} has the id {s.id.index}")
+    }
+    v.stmt_count += 1
+    v.type_(s.type_)
+    match s.kind {
+        case mir.Copy c:
+            let stored = v.read(s, c.place)
+            if not stored.is_raw and not types.is_copyable(s.type_) {
+                v.fail(f"statement {s.id.index} copies a `{types.name(s.type_)}`, which cannot be copied")
+            }
+        case mir.Move m:
+            _ = v.read(s, m.place)
+            v.check_nocopy(s)
+        case mir.Look l:
+            _ = v.read(s, l.place)
+            v.check_nocopy(s)
+            let is_whole = match s.to {
+                case mir.Target to: to.is_new
+                case None: false
+            }
+            if not is_whole {
+                v.fail(f"statement {s.id.index} looks at a value, but it does not go to a whole local without a value")
+            }
+        case mir.Address a:
+            let stored = v.addressable(s, a.place)
+            let ref = try s.type_.kind is typ.RefType else {
+                v.fail(f"statement {s.id.index} is an address of type `{types.name(s.type_)}`")
+            }
+            if not ref.elem.takes(stored.type_) {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but it is the address of a `{types.name(stored.type_)}`{stored.way()}")
+            }
+            if ref.is_mut and stored.is_shared {
+                v.fail(f"statement {s.id.index} is a `&mut` to something behind a `&` or a `[]`")
+            }
+            if ref.is_mut {
+                v.check_written(s, a.place, stored)
+            }
+            -- The stage `arenas` hands storage without a value to the runtime, which fills it.
+            if v.after == MIRStage.flatten {
+                v.check_filled(s, a.place)
+            }
+        case mir.Use u:
+            let value = v.operand_type(s, u.value)
+            if not s.type_.takes(value) {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but its value is a `{types.name(value)}`")
+            }
+        case mir.Struct n:
+            if not s.type_.is_struct() {
+                v.fail(f"statement {s.id.index} makes a struct of type `{types.name(s.type_)}`")
+            }
+            let fields = types.fields(s.type_)
+            if n.fields.len != fields.len {
+                v.fail(f"statement {s.id.index} makes a `{types.name(s.type_)}` with {n.fields.len} values, but it has {fields.len} fields")
+            }
+            for value, i in n.fields {
+                let type_ = v.operand_type(s, value)
+                if not fields[i].type_.takes(type_) {
+                    v.fail(f"statement {s.id.index} gives a `{types.name(type_)}` to the field `{fields[i].name}` of type `{types.name(fields[i].type_)}`")
+                }
+            }
+        case mir.Array a:
+            let array = try s.type_.kind is typ.ArrayType else {
+                v.fail(f"statement {s.id.index} makes an array of type `{types.name(s.type_)}`")
+            }
+            if a.elems.len != array.count() {
+                v.fail(f"statement {s.id.index} makes a `{types.name(s.type_)}` with {a.elems.len} values")
+            }
+            for value in a.elems {
+                let type_ = v.operand_type(s, value)
+                if not array.elem.takes(type_) {
+                    v.fail(f"statement {s.id.index} gives a `{types.name(type_)}` to an element of type `{types.name(array.elem)}`")
+                }
+            }
+        case mir.ArrayFill x:
+            let array = try s.type_.kind is typ.ArrayType else {
+                v.fail(f"statement {s.id.index} fills an array of type `{types.name(s.type_)}`")
+            }
+            let value = v.operand_type(s, x.value)
+            if not array.elem.takes(value) {
+                v.fail(f"statement {s.id.index} gives a `{types.name(value)}` to elements of type `{types.name(array.elem)}`")
+            }
+        case mir.ArrayUninit:
+            if not s.type_.is_array() {
+                v.fail(f"statement {s.id.index} makes an array without values of type `{types.name(s.type_)}`")
+            }
+        case mir.SubSlice x:
+            let slice = try s.type_.kind is typ.SliceType else {
+                v.fail(f"statement {s.id.index} makes a slice of type `{types.name(s.type_)}`")
+            }
+            let stored = v.addressable(s, x.place)
+            let elem = try stored.type_.elem() else {
+                v.fail(f"statement {s.id.index} makes a slice of a `{types.name(stored.type_)}`")
+            }
+            if slice.elem.id != elem.id {
+                v.fail(f"statement {s.id.index} makes a `{types.name(s.type_)}` of a `{types.name(stored.type_)}`")
+            }
+            if slice.is_mut and stored.is_shared {
+                v.fail(f"statement {s.id.index} makes a `[]mut` of something behind a `&` or a `[]`")
+            }
+            if slice.is_mut and stored.type_.is_slice() and not stored.type_.is_mut() {
+                v.fail(f"statement {s.id.index} makes a `[]mut` of a `{types.name(stored.type_)}`")
+            }
+            if slice.is_mut and stored.type_.is_array() {
+                v.check_written(s, x.place, stored)
+            }
+            v.check_filled(s, x.place)
+            for bound in [x.start, x.len] {
+                let type_ = v.operand_type(s, bound)
+                if not type_.is_index() {
+                    v.fail(f"statement {s.id.index} has a bound of type `{types.name(type_)}`")
+                }
+            }
+            match stored.type_.kind {
+                case typ.ArrayType array:
+                    let start = smallest(x.start)
+                    let len = smallest(x.len)
+                    if start < 0 or len < 0 or len > array.count() - start {
+                        v.fail(f"statement {s.id.index} makes a slice of at least {len} elements from {start} of a `{types.name(stored.type_)}`")
+                    }
+                else: {}
+            }
+        case mir.Cast c:
+            let from = v.operand_type(s, c.value)
+            let is_possible = when {
+                case from.is_arena(): v.after == MIRStage.arenas and s.type_.is_ref()
+                case s.type_.is_arena(): v.after == MIRStage.arenas and (from.is_ref() or from.is_ptr())
+                case from.is_ref(): s.type_.is_ptr()
+                else: from.is_ptr() and (s.type_.is_ref() or s.type_.is_ptr())
+            }
+            if not is_possible {
+                v.fail(f"statement {s.id.index} casts a `{types.name(from)}` to a `{types.name(s.type_)}`")
+            }
+            if s.type_.is_mut() and not from.is_mut() and not from.is_arena() {
+                v.fail(f"statement {s.id.index} casts a `{types.name(from)}`, which is immutable, to a `{types.name(s.type_)}`")
+            }
+        case mir.PtrSlice x:
+            let from = v.operand_type(s, x.ptr)
+            let ptr = try from.kind is typ.PtrType else {
+                v.fail(f"statement {s.id.index} makes a slice at a `{types.name(from)}`")
+            }
+            let slice = try s.type_.kind is typ.SliceType else {
+                v.fail(f"statement {s.id.index} makes a slice of type `{types.name(s.type_)}`")
+            }
+            if slice.elem.id != ptr.elem.id or (slice.is_mut and not ptr.is_mut) {
+                v.fail(f"statement {s.id.index} makes a `{types.name(s.type_)}` from a `{types.name(from)}`")
+            }
+            let len = v.operand_type(s, x.len)
+            if not len.is_index() {
+                v.fail(f"statement {s.id.index} has a length of type `{types.name(len)}`")
+            }
+        case mir.PtrOffset o:
+            let ptr = v.operand_type(s, o.ptr)
+            if not ptr.is_ptr() {
+                v.fail(f"statement {s.id.index} moves a `{types.name(ptr)}`")
+            }
+            if s.type_.id != ptr.id {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but it moves a `{types.name(ptr)}`")
+            }
+            let count = v.operand_type(s, o.count)
+            if not count.is_index() {
+                v.fail(f"statement {s.id.index} has a count of type `{types.name(count)}`")
+            }
+        case mir.PtrToInt i:
+            let ptr = v.operand_type(s, i.ptr)
+            if not ptr.is_ptr() {
+                v.fail(f"statement {s.id.index} is the address of a `{types.name(ptr)}`")
+            }
+            if not s.type_.is_address() {
+                v.fail(f"statement {s.id.index} is an address of type `{types.name(s.type_)}`")
+            }
+        case mir.Fill x:
+            if v.after != MIRStage.arenas {
+                v.fail(f"statement {s.id.index} fills elements behind a raw pointer")
+            }
+            v.check_no_result(s)
+            let to = v.operand_type(s, x.ptr)
+            let ptr = try to.kind is typ.PtrType else {
+                v.fail(f"statement {s.id.index} fills elements at a `{types.name(to)}`")
+            }
+            let count = v.operand_type(s, x.count)
+            if not count.is_index() {
+                v.fail(f"statement {s.id.index} has a count of type `{types.name(count)}`")
+            }
+            let value = v.operand_type(s, x.value)
+            if not ptr.is_mut or not ptr.elem.takes(value) {
+                v.fail(f"statement {s.id.index} writes a `{types.name(value)}` to the elements at a `{types.name(to)}`")
+            }
+        case mir.Asm a:
+            let values = v.operand_type(s, a.values)
+            let count = match values.kind {
+                case typ.ArrayType array if array.elem.is_address(): array.count()
+                else: v.fail(f"statement {s.id.index} is assembly with a `{types.name(values)}`")
+            }
+            if s.type_.id != values.id {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but its values are a `{types.name(values)}`")
+            }
+            for part in a.code {
+                match part {
+                    case mir.AsmText: {}
+                    case mir.AsmValue x:
+                        if x.index < 0 or x.index >= count {
+                            v.fail(f"statement {s.id.index} is assembly that uses value {x.index} of {count}")
+                        }
+                }
+            }
+        case mir.Union u:
+            if not s.type_.is_union() {
+                v.fail(f"statement {s.id.index} makes a union of type `{types.name(s.type_)}`")
+            }
+            let variants = types.variants(s.type_)
+            if u.variant < 0 or u.variant >= variants.len {
+                v.fail(f"statement {s.id.index} makes variant {u.variant} of a `{types.name(s.type_)}`, which has {variants.len}")
+            }
+            let value = v.operand_type(s, u.value)
+            if not variants[u.variant].takes(value) {
+                v.fail(f"statement {s.id.index} gives a `{types.name(value)}` to the variant `{types.name(variants[u.variant])}`")
+            }
+        case mir.Negate n:
+            let operand = v.operand_type(s, n.value)
+            _ = try operand.kind is typ.FloatType else {
+                v.fail(f"statement {s.id.index} negates a `{types.name(operand)}`")
+            }
+            if s.type_.id != operand.id {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but it negates a `{types.name(operand)}`")
+            }
+        case mir.Binary o:
+            let operand = v.sides_type(s, o.lhs, o.rhs)
+            let is_possible = match operand.kind {
+                -- `flatten` says for each of these three whether an overflow panics or wraps.
+                case typ.IntType: o.op != mir.BinaryOp.add and o.op != mir.BinaryOp.sub and o.op != mir.BinaryOp.mul
+                case typ.FloatType: o.op.is_for_floats()
+                -- The language has no `&` and `|` for a `Bool`. A check that asks two questions needs them.
+                case typ.BoolType: o.op == mir.BinaryOp.equal or o.op == mir.BinaryOp.not_equal or
+                    o.op == mir.BinaryOp.bit_and or o.op == mir.BinaryOp.bit_or
+                case typ.EnumType: o.op == mir.BinaryOp.equal or o.op == mir.BinaryOp.not_equal
+                case typ.VoidType or typ.NeverType or typ.StructType or typ.UnionType or typ.ArrayType or
+                    typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or typ.ParamType or
+                    typ.ValueType: false
+            }
+            if not is_possible {
+                v.fail(f"statement {s.id.index} is `{o.op.debug_name}` with a `{types.name(operand)}`")
+            }
+            let is_result = if o.op.is_comparison() { s.type_.is_bool() } else { s.type_.id == operand.id }
+            if not is_result {
+                v.fail(f"statement {s.id.index} is `{o.op.debug_name}` of type `{types.name(s.type_)}`")
+            }
+        case mir.Unsigned o:
+            let operand = v.sides_type(s, o.lhs, o.rhs)
+            _ = try operand.kind is typ.IntType else {
+                v.fail(f"statement {s.id.index} is an unsigned `{o.op.debug_name}` with a `{types.name(operand)}`")
+            }
+            if o.op != mir.BinaryOp.less and o.op != mir.BinaryOp.less_equal and o.op != mir.BinaryOp.greater and
+                o.op != mir.BinaryOp.greater_equal {
+                v.fail(f"statement {s.id.index} is an unsigned `{o.op.debug_name}`, which does not order two numbers")
+            }
+            if not s.type_.is_bool() {
+                v.fail(f"statement {s.id.index} is an unsigned `{o.op.debug_name}` of type `{types.name(s.type_)}`")
+            }
+        case mir.Checked o:
+            let operand = v.sides_type(s, o.lhs, o.rhs)
+            _ = try operand.kind is typ.IntType else {
+                v.fail(f"statement {s.id.index} is a checked `{o.op.debug_name}` with a `{types.name(operand)}`")
+            }
+            if o.op != mir.BinaryOp.add and o.op != mir.BinaryOp.sub and o.op != mir.BinaryOp.mul {
+                v.fail(f"statement {s.id.index} is a checked `{o.op.debug_name}`, which cannot overflow")
+            }
+            if s.type_.id != operand.id {
+                v.fail(f"statement {s.id.index} is a checked `{o.op.debug_name}` of type `{types.name(s.type_)}`")
+            }
+            let filled_before = v.filled.len
+            v.block(o.overflow)
+            v.filled.len = filled_before
+            if o.overflow.reaches_end() {
+                v.fail(f"statement {s.id.index} goes on after an overflow")
+            }
+        case mir.Call c:
+            if c.fun_.index < 0 or c.fun_.index >= v.program.funs.len {
+                v.fail(f"statement {s.id.index} calls function {c.fun_.index}, which does not exist")
+            }
+            let callee = v.program.funs[c.fun_.index]
+            if c.args.len != callee.param_count {
+                v.fail(f"statement {s.id.index} calls `{callee.name}` with {c.args.len} arguments, but it has {callee.param_count} parameters")
+            }
+            for arg, i in c.args {
+                let type_ = v.operand_type(s, arg)
+                let param = callee.locals[i]
+                if not param.type_.takes(type_) {
+                    v.fail(f"statement {s.id.index} gives a `{types.name(type_)}` to the parameter `{param.name}` of type `{types.name(param.type_)}`")
+                }
+            }
+            if s.type_.id != callee.result.id {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but the result of `{callee.name}` is `{types.name(callee.result)}`")
+            }
+        case mir.FunValue f:
+            let @local = Arena()
+            let got = v.operand_type(s, f.captures)
+            let captures = v.check_fun_value(f.fun_, s.type_, f"statement {s.id.index}".build(@local))
+            if captures.type_.id != got.id {
+                v.fail(f"statement {s.id.index} gives a `{types.name(got)}` to the parameter `{captures.name}` of type `{types.name(captures.type_)}`")
+            }
+        case mir.CallValue c:
+            let callee = v.operand_type(s, c.callee)
+            let fun_type = try callee.kind is typ.FunType else {
+                v.fail(f"statement {s.id.index} calls a `{types.name(callee)}`")
+            }
+            if c.args.len != fun_type.params.len {
+                v.fail(f"statement {s.id.index} calls a `{types.name(callee)}` with {c.args.len} arguments")
+            }
+            for arg, i in c.args {
+                let type_ = v.operand_type(s, arg)
+                let param = fun_type.params[i]
+                if not param.takes(type_) {
+                    v.fail(f"statement {s.id.index} gives a `{types.name(type_)}` to a parameter of type `{types.name(param)}`")
+                }
+            }
+            if s.type_.id != fun_type.result.id {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but the result is `{types.name(fun_type.result)}`")
+            }
+        case &mir.Block b:
+            v.check_no_result(s)
+            v.block(b)
+        case mir.If i:
+            v.check_no_result(s)
+            let cond = v.operand_type(s, i.cond)
+            _ = try cond.kind is typ.BoolType else {
+                v.fail(f"statement {s.id.index} has a condition of type `{types.name(cond)}`")
+            }
+            v.sides([i.then, i.else_][..])
+        case mir.Switch x:
+            v.check_no_result(s)
+            let type_ = v.operand_type(s, x.value)
+            let union_ = v.tagged_union(x.value)
+            if not type_.is_enum() and union_.is_none() {
+                v.fail(f"statement {s.id.index} is a `switch` on a `{types.name(type_)}`, which is no enum and no tag of a union")
+            }
+            let @local = Arena()
+            let numbers = List<mir.IntConst>.new(16, @local)
+            let sides = List<&mir.Block>.new(16, @local)
+            for c in x.cases {
+                for number in c.numbers {
+                    v.check_const(mir.Const(type_, number))
+                    match union_ {
+                        case &typ.Type u:
+                            let count = types.variants(u).len
+                            if number.is_negative or number.magnitude >= count.to_u128_wrapping() {
+                                v.fail(f"statement {s.id.index} has a case for variant {number} of a `{types.name(u)}`, which has {count}")
+                            }
+                        case None: {}
+                    }
+                    for other in numbers.iter() {
+                        if other.eq(number) {
+                            v.fail(f"statement {s.id.index} has two cases for {number}")
+                        }
+                    }
+                    numbers.push(number)
+                }
+                sides.push(c.body)
+            }
+            match x.else_ {
+                case &mir.Block else_: sides.push(else_)
+                case None: {}
+            }
+            v.sides(sides.to_slice(@local))
+        case mir.Loop l:
+            v.check_no_result(s)
+            let filled_before = v.filled.len
+            v.loops.push(OpenLoop(l.body.id, filled_before))
+            v.block(l.body)
+            v.loops.len -= 1
+            v.filled.len = filled_before
+            match v.filled_at_break.get(l.body.id.index) {
+                case []Int filled: v.filled.push_all(filled)
+                case None: {}
+            }
+        case mir.Break b:
+            let around = v.jump_target(s, b.loop_)
+            let earlier = v.filled_at_break.get(b.loop_.index)
+            let filled = v.filled_from(around.filled_before, earlier, v.@a)
+            v.filled_at_break.set(b.loop_.index, filled)
+        case mir.Continue c: _ = v.jump_target(s, c.loop_)
+        case mir.Return r:
+            v.check_no_result(s)
+            let result = v.result
+            let value = v.operand_type(s, r.value)
+            if not result.takes(value) {
+                v.fail(f"statement {s.id.index} returns a `{types.name(value)}`, but the result is `{types.name(result)}`")
+            }
+        case mir.Unreachable:
+            v.check_no_result(s)
+            if v.earlier.len == v.block_start {
+                v.fail(f"statement {s.id.index} cannot be reached, but nothing stands before it")
+            }
+            let before = v.earlier.get(v.earlier.len - 1)
+            if v.can_end(before) {
+                v.fail(f"statement {s.id.index} cannot be reached, but statement {before.id.index} can end")
+            }
+        case mir.NewArena:
+            v.check_stage(s)
+            if not s.type_.is_arena() {
+                v.fail(f"statement {s.id.index} is a new arena of type `{types.name(s.type_)}`")
+            }
+        case mir.SubArena a:
+            v.check_stage(s)
+            v.check_arena(s, a.parent)
+            if not s.type_.is_arena() {
+                v.fail(f"statement {s.id.index} is a new arena of type `{types.name(s.type_)}`")
+            }
+        case mir.ArenaNew n:
+            v.check_stage(s)
+            v.check_arena(s, n.arena)
+            let value = v.operand_type(s, n.value)
+            let ref = try s.type_.kind is typ.RefType else {
+                v.fail(f"statement {s.id.index} is a new value in an arena, but it has the type `{types.name(s.type_)}`")
+            }
+            if not ref.is_mut or not ref.elem.takes(value) {
+                v.fail(f"statement {s.id.index} is a `{types.name(s.type_)}` to a new `{types.name(value)}`")
+            }
+        case mir.ArenaSlice x:
+            v.check_stage(s)
+            v.check_arena(s, x.arena)
+            v.check_new_slice(s, x.len, x.fill)
+        case mir.ArenaGrow g:
+            v.check_stage(s)
+            v.check_arena(s, g.arena)
+            let old = v.addressable(s, g.slice).type_
+            if s.type_.id != old.id {
+                v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but it grows a `{types.name(old)}`")
+            }
+            v.check_filled(s, g.slice)
+            v.check_new_slice(s, g.len, g.fill)
+        case mir.DestroyArena d:
+            v.check_stage(s)
+            v.check_no_result(s)
+            v.check_arena(s, d.arena)
+    }
+    v.target(s)
+}
+
+--- Check the place that gets the value of a statement. A new one has a value from here on. ---
+fun Verifier.target(v &mut Verifier, s &mir.Stmt) void {
+    let types = v.program.types
+    let is_use = match s.kind {
+        case mir.Use: true
+        else: false
+    }
+    let to = try s.to else {
+        if is_use {
+            v.fail(f"statement {s.id.index} has no place for its value")
+        }
+        return void
+    }
+    -- The value `void` is stored too, so that its local has a value.
+    if not is_use and not s.type_.has_result() {
+        v.fail(f"statement {s.id.index} has no value for its place")
+    }
+    let stored = v.addressable(s, to.place)
+    if stored.is_shared {
+        v.fail(f"statement {s.id.index} stores through a `&` or a `[]`")
+    }
+    v.check_written(s, to.place, stored)
+    if not stored.type_.takes(s.type_) {
+        v.fail(f"statement {s.id.index} stores a `{types.name(s.type_)}` into a `{types.name(stored.type_)}`")
+    }
+    if not to.is_new {
+        v.check_filled(s, to.place)
+        match s.kind {
+            -- The function can still read the place.
+            case mir.Call or mir.CallValue: v.fail(f"statement {s.id.index} is a call that writes to a place with a value")
+            else: {}
+        }
+        match to.place.root {
+            case typ.LocalId root if not stored.is_elsewhere and not v.locals[root.index].is_mut:
+                v.fail(f"statement {s.id.index} writes to local {root.index} again, which is not `mut`")
+            case typ.LocalId or typ.StaticId: {}
+        }
+        return void
+    }
+    let is_move = match s.kind {
+        case mir.Move: true
+        else: false
+    }
+    match to.place.root {
+        -- What a `mir.Look` put there was no value of the local.
+        case typ.LocalId root if to.place.steps.len == 0 and is_move and v.looked.del(root.index): {}
+        case typ.LocalId root if to.place.steps.len == 0 and not v.is_filled(root.index):
+            v.filled.push(root.index)
+            match s.kind {
+                case mir.Copy c:
+                    match v.union_of_tag(c.place) {
+                        case &typ.Type union_: v.stored_tags.set(root.index, union_)
+                        case None: {}
+                    }
+                case mir.Look: _ = v.looked.add(root.index)
+                else: {}
+            }
+        case typ.LocalId or typ.StaticId:
+            v.fail(f"statement {s.id.index} writes a first value, but its place is not a whole local without a value")
+    }
+}
+
+--- Check that the stage `arenas` has not removed the arena operations yet. ---
+fun Verifier.check_stage(v &Verifier, s &mir.Stmt) void {
+    if v.after == MIRStage.arenas {
+        v.fail(f"statement {s.id.index} is an arena operation")
+    }
+}
+
+--- Check that an operand of an arena operation is the arena. ---
+fun Verifier.check_arena(v &mut Verifier, s &mir.Stmt, o mir.Operand) void {
+    let type_ = v.operand_type(s, o)
+    if not type_.is_arena() {
+        v.fail(f"statement {s.id.index} uses a `{v.program.types.name(type_)}` as an arena")
+    }
+}
+
+--- Check the type of a new slice in an arena, its length and the value of its elements. ---
+fun Verifier.check_new_slice(v &mut Verifier, s &mir.Stmt, len mir.Operand, fill ?mir.Operand) void {
+    let types = v.program.types
+    let slice = match s.type_.kind {
+        case typ.SliceType x if x.is_mut: x
+        else: v.fail(f"statement {s.id.index} is a new slice of type `{types.name(s.type_)}`")
+    }
+    let len_type = v.operand_type(s, len)
+    if not len_type.is_index() {
+        v.fail(f"statement {s.id.index} has a length of type `{types.name(len_type)}`")
+    }
+    let value = v.operand_type(s, try fill else { return void })
+    if not slice.elem.takes(value) {
+        v.fail(f"statement {s.id.index} gives a `{types.name(value)}` to elements of type `{types.name(slice.elem)}`")
+    }
+}
+
+--- Check blocks of which one runs.
+
+    Behind them, a local has a value if every block that reaches its end stores one. ---
+fun Verifier.sides(v &mut Verifier, sides []&mir.Block) void {
+    let @local = Arena()
+    let filled_before = v.filled.len
+    mut filled ?[]Int = None()
+    for side in sides {
+        v.filled.len = filled_before
+        v.block(side)
+        if side.reaches_end() {
+            filled = v.filled_from(filled_before, filled, @local)
+        }
+    }
+    v.filled.len = filled_before
+    match filled {
+        case []Int ids: v.filled.push_all(ids)
+        case None: {}
+    }
+}
+
+--- Return the locals that have a value now, but had none when only `before` locals had one.
+
+    If there is a list `earlier`, they are also in that one. ---
+fun Verifier.filled_from(v &Verifier, before Int, earlier ?[]Int, @a Arena) []Int {
+    let now = v.filled.to_slice(@a)[before..]
+    let ids = try earlier else { return now }
+    let @local = Arena()
+    let both = List<Int>.new(8, @local)
+    for id in ids {
+        if v.is_filled(id) {
+            both.push(id)
+        }
+    }
+    both.to_slice(@a)
+}
+
+--- Report whether control can get behind a statement that is checked already. ---
+fun Verifier.can_end(v &Verifier, s &mir.Stmt) Bool {
+    match s.kind {
+        case mir.Call or mir.CallValue or mir.Copy: not s.type_.is_never()
+        case &mir.Block b: b.reaches_end()
+        case mir.If i: i.then.reaches_end() or i.else_.reaches_end()
+        case mir.Switch x:
+            for c in x.cases {
+                if c.body.reaches_end() {
+                    return true
+                }
+            }
+            match x.else_ {
+                case &mir.Block else_: else_.reaches_end()
+                case None: false
+            }
+        case mir.Loop l: v.filled_at_break.has(l.body.id.index)
+        case mir.Break or mir.Continue or mir.Return or mir.Unreachable: false
+        case mir.Move or mir.Look or mir.Address or mir.Use or mir.Struct or mir.Array or mir.ArrayFill or
+            mir.ArrayUninit or mir.SubSlice or mir.Cast or mir.PtrSlice or mir.PtrOffset or mir.PtrToInt or mir.Fill or
+            mir.Asm or mir.Union or mir.Negate or mir.Binary or mir.Unsigned or mir.Checked or mir.FunValue or
+            mir.NewArena or mir.SubArena or mir.ArenaNew or mir.ArenaSlice or mir.ArenaGrow or mir.DestroyArena: true
+    }
+}
+
+fun Verifier.check_no_result(v &Verifier, s &mir.Stmt) void {
+    _ = try s.type_.kind is typ.VoidType else {
+        v.fail(f"statement {s.id.index} has no result, but the type `{v.program.types.name(s.type_)}`")
+    }
+}
+
+--- Return the loop that a `break` or a `continue` names by its body. ---
+fun Verifier.jump_target(v &Verifier, s &mir.Stmt, body mir.BlockId) OpenLoop {
+    v.check_no_result(s)
+    for around in v.loops.iter() {
+        if around.body.index == body.index {
+            return around
+        }
+    }
+    v.fail(f"statement {s.id.index} names block {body.index}, which is not the body of a loop around it")
+}
+
+--- What a place holds. ---
+struct Stored {
+    type_ &typ.Type
+    --- Whether the way to the place goes through a `&` or a `[]`. A raw pointer on it starts a new way. ---
+    is_shared Bool
+    --- Whether the last pointer on the way is a `Ptr`. Nothing writes through it, but a `&mut` that is read
+        there stays a `&mut`. ---
+    is_read_only Bool
+    --- Whether the way goes through any pointer, so that the place is not in its root. ---
+    is_elsewhere Bool
+    --- Whether the last `mir.DerefStep` on the way goes through a raw pointer. ---
+    is_raw Bool
+}
+
+--- Return what a message says behind the type. ---
+fun Stored.way(stored Stored) Str {
+    if stored.is_shared { " through a `&` or a `[]`" } else { "" }
+}
+
+fun Verifier.is_filled(v &Verifier, id Int) Bool {
+    for filled in v.filled.iter() {
+        if filled == id {
+            return true
+        }
+    }
+    false
+}
+
+--- Check a place whose value is the result of a statement, and return what is stored there. ---
+fun Verifier.read(v &mut Verifier, s &mir.Stmt, place mir.Place) Stored {
+    let types = v.program.types
+    let stored = v.stored(s, place)
+    -- The checker reads a `&mut` behind a `&` as a `&`. But an instance of a generic function reads its
+    -- `T` as it is, so a `&mut` can stay one here.
+    if not s.type_.takes(stored.type_) {
+        v.fail(f"statement {s.id.index} has the type `{types.name(s.type_)}`, but it reads a `{types.name(stored.type_)}`{stored.way()}")
+    }
+    v.check_filled(s, place)
+    stored
+}
+
+--- Check that a statement which moves a value or looks at one has a type that cannot be copied. ---
+fun Verifier.check_nocopy(v &Verifier, s &mir.Stmt) void {
+    let types = v.program.types
+    if types.is_copyable(s.type_) {
+        v.fail(f"statement {s.id.index} does not copy a `{types.name(s.type_)}`, which can be copied")
+    }
+}
+
+--- Check that the root of a place has a value already. ---
+fun Verifier.check_filled(v &Verifier, s &mir.Stmt, place mir.Place) void {
+    let root = try place.root is typ.LocalId else { return void }
+    if not v.is_filled(root.index) {
+        v.fail(f"statement {s.id.index} uses local {root.index}, which has no value yet")
+    }
+}
+
+--- Check that a place which is written is not in a static, and not behind a `Ptr`. ---
+fun Verifier.check_written(v &Verifier, s &mir.Stmt, place mir.Place, stored Stored) void {
+    if stored.is_read_only {
+        v.fail(f"statement {s.id.index} writes through a `Ptr`")
+    }
+    let id = try place.root is typ.StaticId else { return void }
+    if stored.is_elsewhere {
+        return void
+    }
+    v.fail(f"statement {s.id.index} writes to `{v.program.statics[id.index].name}`, which is a static")
+}
+
+--- Check a place that a statement uses for more than a copy of its value, and return what is stored there.
+
+    A tag, a length and the pointer of a slice can only be copied. ---
+fun Verifier.addressable(v &mut Verifier, s &mir.Stmt, place mir.Place) Stored {
+    if place.steps.len > 0 {
+        match place.steps[place.steps.len - 1] {
+            case mir.TagStep: v.fail(f"statement {s.id.index} does not only read the tag of a union")
+            case mir.LenStep: v.fail(f"statement {s.id.index} does not only read the length of a slice")
+            case mir.PtrStep: v.fail(f"statement {s.id.index} does not only read the pointer of a slice")
+            case mir.FieldStep or mir.IndexStep or mir.DerefStep or mir.VariantStep or mir.SubsetStep: {}
+        }
+    }
+    v.stored(s, place)
+}
+
+--- Check a place that a statement uses, and return what is stored there. ---
+fun Verifier.stored(v &mut Verifier, s &mir.Stmt, place mir.Place) Stored {
+    for step, i in place.steps {
+        match step {
+            case mir.TagStep:
+                if i != place.steps.len - 1 {
+                    v.fail(f"statement {s.id.index} goes on behind the tag of a union")
+                }
+            case mir.LenStep:
+                if i != place.steps.len - 1 {
+                    v.fail(f"statement {s.id.index} goes on behind the length of a slice")
+                }
+            case mir.IndexStep x:
+                let type_ = v.operand_type(s, x.index)
+                if not type_.is_index() {
+                    v.fail(f"statement {s.id.index} has an index of type `{v.program.types.name(type_)}`")
+                }
+            case mir.PtrStep:
+                if i != place.steps.len - 1 {
+                    v.fail(f"statement {s.id.index} goes on behind the pointer of a slice")
+                }
+            case mir.FieldStep or mir.DerefStep or mir.VariantStep or mir.SubsetStep: {}
+        }
+    }
+    match place.root {
+        case typ.LocalId root:
+            for id in v.live.iter() {
+                if id.index == root.index {
+                    return v.walk(place, v.locals[root.index].type_)
+                }
+            }
+            v.fail(f"statement {s.id.index} uses local {root.index}, which no block around it lists")
+        case typ.StaticId root:
+            if root.index < 0 or root.index >= v.program.statics.len {
+                v.fail(f"statement {s.id.index} uses static {root.index}, which does not exist")
+            }
+            v.walk(place, v.program.statics[root.index].type_)
+    }
+}
+
+--- Follow the steps of a place whose root has the type `root`, and return what is stored there. ---
+fun Verifier.walk(v &Verifier, place mir.Place, root &typ.Type) Stored {
+    let types = v.program.types
+    mut type_ = root
+    mut is_shared = false
+    mut is_read_only = false
+    mut is_elsewhere = false
+    mut is_raw = false
+    for step in place.steps {
+        match step {
+            case mir.FieldStep f:
+                if not type_.is_struct() {
+                    v.fail(f"a place uses a field of a `{types.name(type_)}`")
+                }
+                let fields = types.fields(type_)
+                if f.index < 0 or f.index >= fields.len {
+                    v.fail(f"a place uses field {f.index} of a `{types.name(type_)}`, which has {fields.len}")
+                }
+                type_ = fields[f.index].type_
+            case mir.IndexStep x:
+                let elem = try type_.elem() else { v.fail(f"a place uses an element of a `{types.name(type_)}`") }
+                match x.index {
+                    case mir.Const c:
+                        let index = try c.value is mir.IntConst else {
+                            v.fail("a place has an index that is no number")
+                        }
+                        let is_inside = match type_.kind {
+                            case typ.ArrayType a:
+                                not index.is_negative and index.magnitude < a.count().to_u128_wrapping()
+                            -- Only the program knows the length of a slice.
+                            else: true
+                        }
+                        if not is_inside {
+                            v.fail(f"a place uses element {index} of a `{types.name(type_)}`")
+                        }
+                    case mir.StmtResult: {}
+                }
+                if type_.is_slice() {
+                    is_shared = is_shared or not type_.is_mut()
+                    is_read_only = false
+                    is_elsewhere = true
+                }
+                type_ = elem
+            case mir.LenStep:
+                if not type_.is_slice() {
+                    v.fail(f"a place uses the length of a `{types.name(type_)}`")
+                }
+                -- This adds no type, because the copy of the length has it.
+                type_ = types.int(64, true)
+            case mir.PtrStep x:
+                let slice = try type_.kind is typ.SliceType else {
+                    v.fail(f"a place uses the pointer of a `{types.name(type_)}`")
+                }
+                let ptr = try x.type_.kind is typ.PtrType else {
+                    v.fail(f"a place uses the pointer of a slice as a `{types.name(x.type_)}`")
+                }
+                if ptr.elem.id != slice.elem.id or (ptr.is_mut and (is_shared or not slice.is_mut)) {
+                    v.fail(f"a place uses the pointer of a `{types.name(type_)}` as a `{types.name(x.type_)}`")
+                }
+                type_ = x.type_
+            case mir.DerefStep:
+                is_raw = type_.is_ptr()
+                match type_.kind {
+                    case typ.RefType r:
+                        type_ = r.elem
+                        is_shared = is_shared or not r.is_mut
+                        is_read_only = false
+                    case typ.PtrType p:
+                        type_ = p.elem
+                        is_shared = false
+                        is_read_only = not p.is_mut
+                    else: v.fail(f"a place dereferences a `{types.name(type_)}`")
+                }
+                is_elsewhere = true
+            case mir.TagStep:
+                if not type_.is_union() {
+                    v.fail(f"a place uses the tag of a `{types.name(type_)}`")
+                }
+                -- This adds no type, because the copy of the tag has it.
+                type_ = types.int(64, true)
+            case mir.VariantStep x:
+                if not type_.is_union() {
+                    v.fail(f"a place uses a variant of a `{types.name(type_)}`")
+                }
+                let variants = types.variants(type_)
+                if x.index < 0 or x.index >= variants.len {
+                    v.fail(f"a place uses variant {x.index} of a `{types.name(type_)}`, which has {variants.len}")
+                }
+                type_ = variants[x.index]
+            case mir.SubsetStep x:
+                if not x.type_.is_subset_of(type_) {
+                    v.fail(f"a place reads a `{types.name(type_)}` as a `{types.name(x.type_)}`, which is no subset of it")
+                }
+                type_ = x.type_
+        }
+    }
+    Stored(type_, is_shared, is_read_only, is_elsewhere, is_raw)
+}
+
+--- Check the two sides of an operation, and return the type of the left one.
+
+    Both have the same type, or they are enums whose variants have numbers of one enum. ---
+fun Verifier.sides_type(v &mut Verifier, s &mir.Stmt, lhs mir.Operand, rhs mir.Operand) &typ.Type {
+    let types = v.program.types
+    let left = v.operand_type(s, lhs)
+    let right = v.operand_type(s, rhs)
+    if left.id != right.id and not left.shares_root(right) {
+        v.fail(f"statement {s.id.index} has a `{types.name(left)}` on the left and a `{types.name(right)}` on the right")
+    }
+    left
+}
+
+fun Verifier.check_const(v &mut Verifier, c mir.Const) void {
+    let types = v.program.types
+    match c.value {
+        case mir.IntConst i:
+            let fits = match c.type_.kind {
+                case typ.IntType int: int.holds(i)
+                case typ.EnumType x:
+                    let @local = Arena()
+                    mut is_variant = false
+                    for def in types.listing(x.enum_, @local) {
+                        for variant in def.variants {
+                            is_variant = is_variant or variant.number.eq(i)
+                        }
+                    }
+                    is_variant
+                case typ.VoidType or typ.NeverType or typ.BoolType or typ.FloatType or typ.StructType or
+                    typ.UnionType or typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or
+                    typ.ArenaType or typ.ParamType or typ.ValueType:
+                    v.fail(f"an integer has the type `{types.name(c.type_)}`")
+            }
+            if not fits {
+                v.fail(f"the number {i} does not fit a `{types.name(c.type_)}`")
+            }
+        case mir.FloatConst x:
+            let float = try c.type_.kind is typ.FloatType else {
+                v.fail(f"a float has the type `{types.name(c.type_)}`")
+            }
+            if not float.holds(x) {
+                v.fail(f"the number {x.value} is no `{types.name(c.type_)}`")
+            }
+        case mir.BoolConst:
+            _ = try c.type_.kind is typ.BoolType else { v.fail(f"a `Bool` has the type `{types.name(c.type_)}`") }
+        case mir.StrConst:
+            if not types.is_string(c.type_) and not c.type_.is_bytes() {
+                v.fail(f"a string has the type `{types.name(c.type_)}`")
+            }
+        case mir.EmptySlice:
+            if not c.type_.is_slice() {
+                v.fail(f"an empty slice has the type `{types.name(c.type_)}`")
+            }
+        case mir.VoidConst:
+            _ = try c.type_.kind is typ.VoidType else { v.fail(f"a `void` has the type `{types.name(c.type_)}`") }
+        case mir.NullPtr:
+            if not c.type_.is_ptr() {
+                v.fail(f"a null pointer has the type `{types.name(c.type_)}`")
+            }
+        case mir.SizeOf x: v.check_size(c, x.type_)
+        case mir.AlignOf x: v.check_size(c, x.type_)
+    }
+    v.type_(c.type_)
+}
+
+--- Check a constant that is the size or the alignment of a type. ---
+fun Verifier.check_size(v &mut Verifier, c mir.Const, type_ &typ.Type) void {
+    v.type_(type_)
+    -- `flatten` compares an address with an alignment.
+    if not c.type_.is_index() and not c.type_.is_address() {
+        v.fail(f"a size has the type `{v.program.types.name(c.type_)}`")
+    }
+}
+
+--- Return the union whose tag an operand is, or `None` for any other value.
+
+    The operand is checked already. ---
+fun Verifier.tagged_union(v &Verifier, o mir.Operand) ?&typ.Type {
+    let result = try o is mir.StmtResult else { return None() }
+    for earlier in v.earlier.iter() {
+        if earlier.id.index != result.stmt.index {
+            continue
+        }
+        let copy = try earlier.kind is mir.Copy else { return None() }
+        return v.union_of_tag(copy.place)
+    }
+    None()
+}
+
+--- Return the union whose tag is at a place, or `None` if something else is there.
+
+    The place is checked already. ---
+fun Verifier.union_of_tag(v &Verifier, place mir.Place) ?&typ.Type {
+    if place.steps.len == 0 {
+        return match place.root {
+            case typ.LocalId root: v.stored_tags.get(root.index)
+            case typ.StaticId: None()
+        }
+    }
+    let last = place.steps.len - 1
+    _ = try place.steps[last] is mir.TagStep else { return None() }
+    let root_type = match place.root {
+        case typ.LocalId root: v.locals[root.index].type_
+        case typ.StaticId root: v.program.statics[root.index].type_
+    }
+    let stored = v.walk(mir.Place(place.root, place.origin, place.steps[..last]), root_type)
+    stored.type_
+}
+
+--- Return the smallest number that the start or the length of a slice can be.
+
+    It is the number itself if it is a constant, and 0 if only the running program knows it. ---
+fun smallest(o mir.Operand) Int {
+    let c = try o is mir.Const else { return 0 }
+    let number = try c.value is mir.IntConst else { return 0 }
+    let magnitude = number.magnitude.to_int_wrapping()
+    if number.is_negative { -magnitude } else { magnitude }
+}
+
+--- Check an operand of a statement, and return its type. ---
+fun Verifier.operand_type(v &mut Verifier, s &mir.Stmt, o mir.Operand) &typ.Type {
+    match o {
+        case mir.Const c:
+            v.check_const(c)
+            c.type_
+        case mir.StmtResult r:
+            for earlier in v.earlier.iter() {
+                if earlier.id.index == r.stmt.index {
+                    if earlier.to.is_some() or not earlier.type_.has_result() {
+                        v.fail(f"statement {s.id.index} uses the result of statement {r.stmt.index}, which has none")
+                    }
+                    if not v.program.types.is_copyable(earlier.type_) and not v.used.add(r.stmt.index) {
+                        v.fail(f"statement {s.id.index} uses the result of statement {r.stmt.index} again, which cannot be copied")
+                    }
+                    return earlier.type_
+                }
+            }
+            v.fail(f"statement {s.id.index} uses the result of statement {r.stmt.index}, which does not come before it in its block or in one around it")
+    }
+}

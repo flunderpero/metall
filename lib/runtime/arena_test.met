@@ -270,7 +270,9 @@ fun main() void {
     })
 
     suite.test("arena_realloc copies only `old_size` bytes", fun() !void {
-        mut first_page_buf = [32 of U8(0)][..]
+        -- An array of bytes can start at any address. The page has room for 15 bytes of padding,
+        -- so the new memory lies in it and starts with zeros.
+        mut first_page_buf = [48 of U8(0)][..]
         let null = PtrMut<U8>.null()
         mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
         arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
@@ -313,15 +315,26 @@ fun main() void {
         }, "requested_size is too large")
     })
 
-    suite.test("arena_realloc to a size that is not larger panics", fun() !void {
+    suite.test("arena_realloc to the same size returns memory with the same bytes", fun() !void {
+        mut first_page_buf = [32 of U8(0)][..]
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
+        let p = arena.arena_alloc(&mut a, 8)
+        write(p, 8)
+        let p2 = arena.arena_realloc(&mut a, p, 8, 8)
+        try verify(p2, 8)
+    })
+
+    suite.test("arena_realloc to a smaller size panics", fun() !void {
         try test.panics(fun() !void {
             mut first_page_buf = [32 of U8(0)][..]
             let null = PtrMut<U8>.null()
             mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
             arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
             let p = arena.arena_alloc(&mut a, 8)
-            _ = arena.arena_realloc(&mut a, p, 8, 8)
-        }, "realloc can only grow")
+            _ = arena.arena_realloc(&mut a, p, 8, 4)
+        }, "realloc cannot shrink")
     })
 
     suite.test("arena_sub puts the header and the first page into the parent", fun() !void {

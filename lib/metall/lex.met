@@ -1,0 +1,476 @@
+--- Split source text into tokens.
+
+    The lexer knows nothing about statements. It keeps the line breaks between
+    two tokens as one `newline` token, and the parser decides what they mean. ---
+use std.cmp
+use std.list.List
+use dia = metall.diag
+use src = metall.source
+use tok = metall.token
+
+struct Lexer {
+    source &src.Source
+    bytes []U8
+    pos Int
+    tokens &mut List<tok.Token>
+    report &mut dia.Report
+}
+
+--- Split the text of `source` into tokens. The last one is always `eof`. ---
+pub fun lex(source &src.Source, report &mut dia.Report, @a Arena) ![]tok.Token {
+    let @local = Arena()
+    let bytes = source.text.as_bytes()
+    let tokens = List<tok.Token>.new(1024, @local)
+    mut l = Lexer(source, bytes, 0, tokens, report)
+    for {
+        l.skip_trivia()
+        if l.pos == bytes.len {
+            break
+        }
+        try l.read_token()
+    }
+    l.push(tok.TokenKind.eof, bytes.len)
+    tokens.to_slice(@a)
+}
+
+--- Return the byte `n` bytes ahead, or 0 after the end. ---
+fun Lexer.peek(l &Lexer, n Int = 0) U8 {
+    if l.pos + n < l.bytes.len { l.bytes[l.pos + n] } else { 0 }
+}
+
+--- Add a token from `start` to the current position. ---
+fun Lexer.push(l &mut Lexer, kind tok.TokenKind, start Int) void {
+    l.push_text(kind, start, start, l.pos)
+}
+
+--- Add a token whose text is only a part of its span. ---
+fun Lexer.push_text(l &mut Lexer, kind tok.TokenKind, start Int, text_start Int, text_end Int) void {
+    l.tokens.push(tok.Token(kind, l.source.slice(text_start, text_end), src.Span(l.source, start, l.pos)))
+}
+
+--- Reject the text from `start` to the current position. ---
+fun Lexer.reject<M HasFmt>(l &mut Lexer, start Int, message M) Err {
+    l.report.reject(src.Span(l.source, start, l.pos), message)
+}
+
+--- Stop at the character at the current position, which is not in ASCII. ---
+fun Lexer.fail_non_ascii(l &mut Lexer) Err {
+    let start = l.pos
+    l.pos += Rune.decode_utf8(l.bytes[l.pos..]).len
+    l.reject(start, f"a name cannot contain `{l.source.slice(start, l.pos)}`")
+}
+
+--- Skip whitespace and comments, and keep a line break in them as one token.
+
+    There is no token for a line break before the first token of the file. ---
+fun Lexer.skip_trivia(l &mut Lexer) void {
+    let start = l.pos
+    for {
+        when {
+            case l.peek().is_space(): l.pos += 1
+            case l.bytes[l.pos..].starts_with(b"--"): l.skip_comment()
+            else: break
+        }
+    }
+    if l.tokens.len > 0 and l.bytes[start..l.pos].contains(b"\n") {
+        l.push(tok.TokenKind.newline, start)
+    }
+}
+
+--- Skip a comment.
+
+    Exactly three dashes open a comment that ends at the next three dashes. Two
+    dashes, and four or more, open a comment that ends with the line. ---
+fun Lexer.skip_comment(l &mut Lexer) void {
+    let rest = l.bytes[l.pos..]
+    let is_block = rest.starts_with(b"---") and not rest.starts_with(b"----")
+    if is_block {
+        let end = try rest[3..].lfind(b"---") else {
+            l.pos = l.bytes.len
+            return void
+        }
+        l.pos += 3 + end.end
+    } else {
+        let end = try rest.lfind(b"\n") else {
+            l.pos = l.bytes.len
+            return void
+        }
+        l.pos += end.start
+    }
+}
+
+--- Read the next token, which starts at the current position.
+
+    A format string is read as a whole and becomes several tokens. ---
+fun Lexer.read_token(l &mut Lexer) !void {
+    let start = l.pos
+    let c = l.peek()
+    when {
+        case l.is_string_ahead(): try l.read_string()
+        case c.is_alpha() or c == '_': l.read_word()
+        case c == '@': try l.read_allocator_name()
+        case c.is_digit(): try l.read_number()
+        case c == '\'': try l.read_rune()
+        case c == '#': try l.read_directive()
+        case c >= 0x80: return l.fail_non_ascii()
+        else: try l.read_symbol()
+    }
+}
+
+--- Read a name or a keyword. ---
+fun Lexer.read_word(l &mut Lexer) void {
+    let start = l.pos
+    let name = if l.peek().is_upper() { tok.TokenKind.type_ident } else { tok.TokenKind.ident }
+    l.skip_name()
+    let keyword = find_keyword(l.source.slice(start, l.pos))
+    l.push(keyword.or_default(name), start)
+}
+
+fun Lexer.skip_name(l &mut Lexer) void {
+    for l.peek().is_alnum() or l.peek() == '_' {
+        l.pos += 1
+    }
+}
+
+fun Lexer.read_allocator_name(l &mut Lexer) !void {
+    let start = l.pos
+    let is_valid = l.peek(1).is_lower()
+    l.pos += 1
+    l.skip_name()
+    if not is_valid {
+        return l.reject(start, "the name of an allocator must start with `@` and a lowercase letter")
+    }
+    l.push(tok.TokenKind.allocator_ident, start)
+}
+
+--- Read `#if` or `#end`. ---
+fun Lexer.read_directive(l &mut Lexer) !void {
+    let start = l.pos
+    l.pos += 1
+    l.skip_name()
+    let word = l.source.slice(start, l.pos)
+    when word {
+        case "#if": l.push(tok.TokenKind.hash_if, start)
+        case "#end": l.push(tok.TokenKind.hash_end, start)
+        else: return l.reject(start, f"unknown directive: {word}")
+    }
+}
+
+--- Read an integer or a float.
+
+    A sign is not part of it. A `.` belongs to the number only in front of a
+    digit, so `1..10` is a range and `1.foo` is a field access. ---
+fun Lexer.read_number(l &mut Lexer) !void {
+    let start = l.pos
+    let base = when {
+        case l.peek() != '0': 10
+        case l.peek(1) == 'x': 16
+        case l.peek(1) == 'o': 8
+        case l.peek(1) == 'b': 2
+        else: 10
+    }
+    let base_name = when base {
+        case 16: "hex"
+        case 8: "octal"
+        case 2: "binary"
+        else: "decimal"
+    }
+    if base != 10 {
+        l.pos += 2
+    }
+    let digits_start = l.pos
+    mut is_valid = l.skip_digits(base)
+    if l.pos == digits_start {
+        return l.reject(start, f"expected {base_name} digits after `{l.source.slice(start, l.pos)}`")
+    }
+    mut kind = tok.TokenKind.number
+    if base == 10 {
+        if l.peek() == '.' and l.peek(1).is_digit() {
+            kind = tok.TokenKind.float
+            l.pos += 1
+            is_valid = l.skip_digits(10) and is_valid
+        }
+        if l.peek() == 'e' or l.peek() == 'E' {
+            let sign_len = if l.peek(1) == '+' or l.peek(1) == '-' { 1 } else { 0 }
+            if l.peek(1 + sign_len).is_digit() {
+                kind = tok.TokenKind.float
+                l.pos += 1 + sign_len
+                is_valid = l.skip_digits(10) and is_valid
+            }
+        }
+    }
+    if l.peek().is_digit() {
+        -- The digit is too large for the base, like the 2 in `0b12`.
+        is_valid = false
+        _ = l.skip_digits(10)
+    }
+    if not is_valid {
+        return l.reject(start, f"invalid {base_name} literal: {l.source.slice(start, l.pos)}")
+    }
+    l.push(kind, start)
+}
+
+--- Skip digits and the `_` between them.
+
+    Return false if there is no digit, or if a `_` is not between two digits. ---
+fun Lexer.skip_digits(l &mut Lexer, base Int) Bool {
+    let start = l.pos
+    for l.peek() == '_' or l.peek().to_digit(base).is_some() {
+        l.pos += 1
+    }
+    let digits = l.bytes[start..l.pos]
+    digits.len > 0 and digits[0] != '_' and digits[digits.len - 1] != '_' and not digits.contains(b"__")
+}
+
+--- Read a rune like `'x'` or `'\n'`.
+
+    How many runes stand between the quotes is checked when it is decoded. ---
+fun Lexer.read_rune(l &mut Lexer) !void {
+    let start = l.pos
+    l.pos += 1
+    if l.peek() == '\'' {
+        l.pos += 1
+        return l.reject(start, "a rune literal cannot be empty")
+    }
+    -- A quote behind a backslash does not end the rune.
+    l.pos += if l.peek() == '\\' { 2 } else { 1 }
+    for l.pos < l.bytes.len and l.peek() != '\'' and l.peek() != '\n' {
+        l.pos += 1
+    }
+    if l.peek() != '\'' {
+        l.pos = cmp.min(l.pos, l.bytes.len)
+        return l.reject(start, "unterminated rune literal")
+    }
+    l.pos += 1
+    l.push_text(tok.TokenKind.rune, start, start + 1, l.pos - 1)
+}
+
+--- Return whether a string starts at the current position.
+
+    A string is some letters, some `#`, and then the quote, like `"a"`, `b"a"`
+    or `bm#"a"#`. The letters are checked when the string is decoded. ---
+fun Lexer.is_string_ahead(l &Lexer) Bool {
+    mut n = 0
+    for l.peek(n).is_alpha() {
+        n += 1
+    }
+    for l.peek(n) == '#' {
+        n += 1
+    }
+    l.peek(n) == '"'
+}
+
+fun Lexer.read_string(l &mut Lexer) !void {
+    let start = l.pos
+    mut is_format = false
+    for l.peek().is_alpha() {
+        is_format = is_format or l.peek() == 'f'
+        l.pos += 1
+    }
+    mut hashes = 0
+    for l.peek() == '#' {
+        hashes += 1
+        l.pos += 1
+    }
+    l.pos += 1
+    if is_format {
+        return l.read_fstring(start, hashes)
+    }
+    let text_start = l.pos
+    for l.pos < l.bytes.len {
+        when {
+            case l.peek() == '\\': l.pos += 2
+            case l.peek() == '"' and l.has_hashes(1, hashes):
+                let text_end = l.pos
+                l.pos += 1 + hashes
+                l.push_text(tok.TokenKind.string, start, text_start, text_end)
+                return void
+            else: l.pos += 1
+        }
+    }
+    l.pos = l.bytes.len
+    l.reject(start, "unterminated string literal")
+}
+
+--- Return whether there are `count` times `#`, starting `n` bytes ahead. ---
+fun Lexer.has_hashes(l &Lexer, n Int, count Int) Bool {
+    for i in n..n + count {
+        if l.peek(i) != '#' {
+            return false
+        }
+    }
+    true
+}
+
+--- Read a format string after its opening quote.
+
+    The result is `fstring_start`, then texts and interpolations in any order,
+    and then `fstring_end`. An interpolation is `fexpr_start`, the tokens of the
+    expression, and `fexpr_end`:
+
+        f"a {x}"  becomes  fstring_start fstring_text fexpr_start ident fexpr_end fstring_end
+
+    An interpolation starts with as many `#` as there are in front of the quote,
+    so in `f#"{a} #{b}"#` only `b` is one. ---
+fun Lexer.read_fstring(l &mut Lexer, start Int, hashes Int) !void {
+    l.push(tok.TokenKind.fstring_start, start)
+    mut text_start = l.pos
+    for l.pos < l.bytes.len {
+        when {
+            case l.peek() == '"' and l.has_hashes(1, hashes) and (hashes == 0 or l.peek(1 + hashes) != '{'):
+                l.push_fstring_text(text_start)
+                let end = l.pos
+                l.pos += 1 + hashes
+                l.push(tok.TokenKind.fstring_end, end)
+                return void
+            case l.has_hashes(0, hashes) and l.peek(hashes) == '{':
+                l.push_fstring_text(text_start)
+                try l.read_interpolation(start, hashes)
+                text_start = l.pos
+            case hashes == 0 and l.peek() == '}':
+                l.pos += 1
+                return l.reject(l.pos - 1, ##"unmatched '}' in format string (use f#"..."# for literal braces)"##)
+            case l.bytes[l.pos..].starts_with(b"\\u{"):
+                -- The brace of this escape is not the start of an interpolation.
+                for l.pos < l.bytes.len and l.peek() != '}' {
+                    l.pos += 1
+                }
+                l.pos += 1
+            case l.peek() == '\\': l.pos += 2
+            else: l.pos += 1
+        }
+    }
+    l.pos = l.bytes.len
+    l.reject(start, "unterminated string literal")
+}
+
+fun Lexer.push_fstring_text(l &mut Lexer, start Int) void {
+    if l.pos > start {
+        l.push(tok.TokenKind.fstring_text, start)
+    }
+}
+
+--- Read an interpolation up to and including the brace that closes it.
+
+    `string_start` is where the format string around it starts. ---
+fun Lexer.read_interpolation(l &mut Lexer, string_start Int, hashes Int) !void {
+    let start = l.pos
+    l.pos += hashes + 1
+    l.push(tok.TokenKind.fexpr_start, start)
+    mut depth = 0
+    for {
+        l.skip_trivia()
+        if l.pos == l.bytes.len {
+            return l.reject(string_start, "unterminated string literal")
+        }
+        when {
+            case l.peek() == '{': depth += 1
+            case l.peek() == '}' and depth == 0: break
+            case l.peek() == '}': depth -= 1
+            else: {}
+        }
+        try l.read_token()
+    }
+    l.pos += 1
+    l.push(tok.TokenKind.fexpr_end, l.pos - 1)
+}
+
+--- Read the longest symbol at the current position. ---
+fun Lexer.read_symbol(l &mut Lexer) !void {
+    let start = l.pos
+    let rest = l.bytes[l.pos..]
+    let kind = when {
+        case rest.starts_with(b"+%="): tok.TokenKind.plus_percent_eq
+        case rest.starts_with(b"-%="): tok.TokenKind.minus_percent_eq
+        case rest.starts_with(b"*%="): tok.TokenKind.star_percent_eq
+        case rest.starts_with(b"<<="): tok.TokenKind.lt_lt_eq
+        case rest.starts_with(b"..."): tok.TokenKind.ellipsis
+        case rest.starts_with(b"+%"): tok.TokenKind.plus_percent
+        case rest.starts_with(b"-%"): tok.TokenKind.minus_percent
+        case rest.starts_with(b"*%"): tok.TokenKind.star_percent
+        case rest.starts_with(b"<<"): tok.TokenKind.lt_lt
+        case rest.starts_with(b".."): tok.TokenKind.dot_dot
+        case rest.starts_with(b"&="): tok.TokenKind.amp_eq
+        case rest.starts_with(b"^="): tok.TokenKind.caret_eq
+        case rest.starts_with(b"=="): tok.TokenKind.equal_equal
+        case rest.starts_with(b"<="): tok.TokenKind.lte
+        case rest.starts_with(b"-="): tok.TokenKind.minus_eq
+        case rest.starts_with(b"!="): tok.TokenKind.neq
+        case rest.starts_with(b"%="): tok.TokenKind.percent_eq
+        case rest.starts_with(b"|="): tok.TokenKind.pipe_eq
+        case rest.starts_with(b"+="): tok.TokenKind.plus_eq
+        case rest.starts_with(b"/="): tok.TokenKind.slash_eq
+        case rest.starts_with(b"*="): tok.TokenKind.star_eq
+        case rest[0] == '&': tok.TokenKind.amp
+        case rest[0] == '^': tok.TokenKind.caret
+        case rest[0] == ':': tok.TokenKind.colon
+        case rest[0] == ',': tok.TokenKind.comma
+        case rest[0] == '.': tok.TokenKind.dot
+        case rest[0] == '=': tok.TokenKind.equal
+        case rest[0] == '!': tok.TokenKind.excl
+        case rest[0] == '>': tok.TokenKind.gt
+        case rest[0] == '[': tok.TokenKind.lbracket
+        case rest[0] == '{': tok.TokenKind.lcurly
+        case rest[0] == '(': tok.TokenKind.lparen
+        case rest[0] == '<': tok.TokenKind.lt
+        case rest[0] == '-': tok.TokenKind.minus
+        case rest[0] == '%': tok.TokenKind.percent
+        case rest[0] == '|': tok.TokenKind.pipe
+        case rest[0] == '+': tok.TokenKind.plus
+        case rest[0] == '?': tok.TokenKind.question
+        case rest[0] == ']': tok.TokenKind.rbracket
+        case rest[0] == '}': tok.TokenKind.rcurly
+        case rest[0] == ')': tok.TokenKind.rparen
+        case rest[0] == '/': tok.TokenKind.slash
+        case rest[0] == '*': tok.TokenKind.star
+        case rest[0] == '~': tok.TokenKind.tilde
+        else:
+            l.pos += 1
+            return l.reject(start, f"unexpected character: {l.source.slice(start, l.pos)}")
+    }
+    -- The text of a symbol is itself between two backticks.
+    l.pos += kind.text.bytes_len() - 2
+    l.push(kind, start)
+}
+
+--- Return the keyword that is spelled like `word`, or `None` if it is a plain name. ---
+fun find_keyword(word Str) ?tok.TokenKind {
+    when word {
+        case "and": tok.TokenKind.kw_and
+        case "break": tok.TokenKind.kw_break
+        case "case": tok.TokenKind.kw_case
+        case "continue": tok.TokenKind.kw_continue
+        case "defer": tok.TokenKind.kw_defer
+        case "else": tok.TokenKind.kw_else
+        case "enum": tok.TokenKind.kw_enum
+        case "export": tok.TokenKind.kw_export
+        case "extern": tok.TokenKind.kw_extern
+        case "false": tok.TokenKind.kw_false
+        case "for": tok.TokenKind.kw_for
+        case "fun": tok.TokenKind.kw_fun
+        case "if": tok.TokenKind.kw_if
+        case "in": tok.TokenKind.kw_in
+        case "is": tok.TokenKind.kw_is
+        case "let": tok.TokenKind.kw_let
+        case "match": tok.TokenKind.kw_match
+        case "mut": tok.TokenKind.kw_mut
+        case "nocopy": tok.TokenKind.kw_nocopy
+        case "noescape": tok.TokenKind.kw_noescape
+        case "nostore": tok.TokenKind.kw_nostore
+        case "not": tok.TokenKind.kw_not
+        case "or": tok.TokenKind.kw_or
+        case "pub": tok.TokenKind.kw_pub
+        case "return": tok.TokenKind.kw_return
+        case "shape": tok.TokenKind.kw_shape
+        case "struct": tok.TokenKind.kw_struct
+        case "sync": tok.TokenKind.kw_sync
+        case "true": tok.TokenKind.kw_true
+        case "try": tok.TokenKind.kw_try
+        case "union": tok.TokenKind.kw_union
+        case "unsafe": tok.TokenKind.kw_unsafe
+        case "unsync": tok.TokenKind.kw_unsync
+        case "use": tok.TokenKind.kw_use
+        case "when": tok.TokenKind.kw_when
+        else: None()
+    }
+}

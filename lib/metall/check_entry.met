@@ -1,0 +1,101 @@
+--- The entry of a program, which is the function that the operating system starts. ---
+use std.list.List
+use metall.check_enums
+use metall.check_names
+use metall.check_places
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use typ = metall.types
+
+--- Make a C function `main` that calls the `main` of the program and returns 0.
+
+    It has the parameters of `runtime.entry.start`, and it calls that one first. Then it calls
+    `std.cpu.init` if the program has it. An `extern` with the same symbol would be this function, so a call of it
+    would start the program again. ---
+pub fun program_entry(s &mut chk.State, main &check_names.DeclaredFun, id typ.FunId) !&cor.Fun {
+    for f in s.names.funs.iter() {
+        let x = try f.fun_.extern_ else { continue }
+        if x.symbol == "main" {
+            return s.report.reject(f.decl.span, "an `extern` function cannot have the symbol `main` in a program with a `fun main`")
+        }
+    }
+    let @local = Arena()
+    let origin = src.Origin(main.decl.span, src.Made("the entry of the program", "it calls `main`"))
+    let name = typ.DeclName.new("", None(), "main")
+    let int = s.types.int(32, true)
+    let b = chk.Body.new(main.scope, name, chk.FunCode(int), [], @local)
+    let start = s.known.start
+    let args = List<&cor.Expr>.new(2, @local)
+    for type_, i in s.signature(start).params {
+        let param = cor.Local(typ.LocalId(i), origin, start.fun_.params[i].name.text, type_, false)
+        b.locals.push(param)
+        args.push(b.new_expr(origin, type_, cor.LocalRef(param.id), s.@a))
+    }
+    let exprs = List<&cor.Expr>.new(4, @local)
+    exprs.push(b.new_expr(origin, s.types.void(), cor.Call(start.id, args.to_slice(s.@a)), s.@a))
+    match s.known.cpu_init {
+        case &check_names.DeclaredFun init: exprs.push(b.new_expr(origin, s.types.void(), cor.Call(init.id, []), s.@a))
+        case None: {}
+    }
+    let result = s.signature(main).result
+    let call = b.new_expr(origin, result, cor.Call(main.id, []), s.@a)
+    let success = b.new_expr(origin, int, cor.IntConst(false, 0), s.@a)
+    if result.is_union() {
+        exprs.push(check_result(s, b, call, success, origin))
+    } else {
+        exprs.push(call)
+        exprs.push(success)
+    }
+    let body = b.new_expr(origin, int, cor.Block(exprs.to_slice(s.@a)), s.@a)
+    let marks = typ.FunMarks.none(args.len, s.@a)
+    let locals = b.locals.to_slice(s.@a)
+    s.@a.new(cor.Fun(id, origin, name, locals, args.len, int, marks, false, cor.Code(body), "main", [], []))
+}
+
+--- Make a `match` on the result of a `main` that can fail. It prints the error and gives the status 1:
+
+        match test.main() {
+            case void: 0
+            case Err error: {
+                DebugIntern.print_str("failed: ", 2, false)
+                DebugIntern.print_str(error.debug_name, 2, true)
+                std$errors.dump()
+                1
+            }
+        }
+
+    `dump` prints the trace of the error. The call is missing if the program has no trace. ---
+fun check_result(s &mut chk.State, b &mut chk.Body, call &cor.Expr, success &cor.Expr, origin src.Origin) &cor.Expr {
+    let int = success.type_
+    let err = s.declared_type(s.known.err)
+    let error = cor.Local(typ.LocalId(b.locals.len), origin, "error", err, false)
+    b.locals.push(error)
+    let prefix = b.new_expr(origin, s.declared_type(s.known.str_), cor.StrConst("failed: ".as_bytes()), s.@a)
+    let value = b.new_expr(origin, err, cor.LocalRef(error.id), s.@a)
+    let data = check_enums.find_data(s, b, value)
+    let field = s.data_of(err).fields[0]
+    let debug_name = check_places.field(s, b, data, 0, field.type_, origin.span)
+    let @local = Arena()
+    let steps = List<&cor.Expr>.new(4, @local)
+    steps.push(print_error_text(s, b, prefix, false, origin))
+    steps.push(print_error_text(s, b, debug_name, true, origin))
+    match s.known.trace {
+        case check_names.TraceFuns t: steps.push(b.new_expr(origin, s.types.void(), cor.Call(t.dump, []), s.@a))
+        case None: {}
+    }
+    steps.push(b.new_expr(origin, int, cor.IntConst(false, 1), s.@a))
+    let report = b.new_expr(origin, int, cor.Block(steps.to_slice(s.@a)), s.@a)
+    let on_success = cor.Case([cor.Pattern(cor.UnionPattern(0))][..].copy(s.@a), None(), None(), success)
+    let binding = cor.Binding(error.id, 1, false)
+    let on_error = cor.Case([cor.Pattern(cor.UnionPattern(1))][..].copy(s.@a), binding, None(), report)
+    b.new_expr(origin, int, cor.Match(call, [on_success, on_error][..].copy(s.@a)), s.@a)
+}
+
+--- Make a call that prints a text to stderr. ---
+fun print_error_text(s &chk.State, b &mut chk.Body, text &cor.Expr, new_line Bool, origin src.Origin) &cor.Expr {
+    let fd = b.new_expr(origin, s.types.int(64, true), cor.IntConst(false, 2), s.@a)
+    let ends_line = b.new_expr(origin, s.types.bool(), cor.BoolConst(new_line), s.@a)
+    let args = [text, fd, ends_line][..].copy(s.@a)
+    b.new_expr(origin, s.types.void(), cor.Call(s.known.print_str.id, args), s.@a)
+}

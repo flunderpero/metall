@@ -1,0 +1,72 @@
+use std.test
+use dia = metall.diag
+use metall.lex
+use metall.load
+use metall.parse
+use src = metall.source
+use syn = metall.syntax
+use tgt = metall.target
+
+fun linux(@a Arena) tgt.Env {
+    let target = tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", "")
+    tgt.Env.new(&target, [], false, @a)
+}
+
+fun parse_file(path Str, text Str, @a Arena) !&syn.File {
+    let source = src.Source.new(path, text, @a)
+    let report = dia.Report.new(@a)
+    let tokens = try lex.lex(source, report, @a)
+    let env = linux(@a)
+    parse.parse(tokens, source, &env, syn.Ids.new(@a), report, @a)
+}
+
+fun load_program(
+    entry &syn.File, entry_name Str, prelude load.Prelude, provide fun(Str) !?&syn.File, @a Arena,
+) !&syn.Program {
+    let env = linux(@a)
+    load.load(entry, entry_name, prelude, provide, &env, dia.Report.new(@a), @a)
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("load", @local)
+
+    suite.test("The prelude is one file, or two if it is full", fun() {
+        let @a = Arena()
+        let empty = try parse_file("empty.met", "", @a)
+        let provide = fun[empty](_ Str) !?&syn.File { Option(empty) }
+        let minimal = try load_program(empty, "main", load.Prelude.minimal, provide, @a)
+        try test.eq(1, minimal.prelude.len)
+        let full = try load_program(empty, "main", load.Prelude.full, provide, @a)
+        try test.eq(2, full.prelude.len)
+    })
+    suite.test("A prelude that does not exist is an error of its own", fun() {
+        let @a = Arena()
+        let empty = try parse_file("empty.met", "", @a)
+        let nothing = fun(_ Str) !?&syn.File { Option<&syn.File>(None()) }
+        try test.err(load_program(empty, "main", load.Prelude.minimal, nothing, @a), load.LoadErr.no_minimal_prelude)
+        let only_minimal = fun[empty](name Str) !?&syn.File {
+            if name == "prelude.prelude_min" { Option(empty) } else { Option<&syn.File>(None()) }
+        }
+        try test.err(load_program(empty, "main", load.Prelude.full, only_minimal, @a), load.LoadErr.no_full_prelude)
+    })
+    suite.test("A `local` module of `std.main` is a module of `std`", fun() {
+        let @a = Arena()
+        let entry = try parse_file("main.met", "use local.util", @a)
+        let util = try parse_file("util.met", "", @a)
+        let provide = fun[util](_ Str) !?&syn.File { Option(util) }
+        let program = try load_program(entry, "std.main", load.Prelude.minimal, provide, @a)
+        try test.eq("std.util", program.modules[0].name)
+    })
+    suite.test("A file that is found under two names is one module", fun() {
+        let @a = Arena()
+        let entry = try parse_file("main.met", "use a = local.util use b = other.util", @a)
+        let util = try parse_file("util.met", "", @a)
+        let provide = fun[util](_ Str) !?&syn.File { Option(util) }
+        let program = try load_program(entry, "main", load.Prelude.minimal, provide, @a)
+        try test.eq(2, program.modules.len)
+        try test.eq("util", program.modules[0].name)
+        try test.eq("main", program.modules[1].name)
+    })
+    _ = suite.run()
+}

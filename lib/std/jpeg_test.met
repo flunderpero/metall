@@ -196,9 +196,9 @@ let end_of_image = b"\xFF\xD9"
 --- Return the bytes of one of the images above. ---
 fun load(text Str, @a Arena) []mut U8 {
     let @local = Arena()
-    let packed = @local.slice.<U8>(text.data.len, 0)
+    let packed = @local.slice.<U8>(text.as_bytes().len, 0)
     mut len = 0
-    for c in text.data {
+    for c in text.as_bytes() {
         if c != '\n' {
             packed[len] = c
             len += 1

@@ -1,0 +1,118 @@
+--- The patterns of a `when` with a subject. ---
+use std.list.List
+use metall.check_operators
+use chk = metall.check_state
+use cor = metall.core
+use metall.evaluate
+use src = metall.source
+use typ = metall.types
+
+--- One value, or all numbers from `lo` to `hi`. ---
+pub struct Pattern {
+    pub span src.Span
+    --- The pattern as a message shows it. ---
+    pub text Str
+    --- This is a constant, and so is `hi`. ---
+    pub lo &cor.Expr
+    pub hi ?&cor.Expr
+    pub is_inclusive Bool
+}
+
+--- Check that a range is one of integers, and that it has a number in it. ---
+pub fun check_range(s &mut chk.State, p Pattern, subject &typ.Type) !void {
+    let end = try p.hi else { return void }
+    let lo = try p.lo.kind is cor.IntConst else {
+        return s.report.reject(p.span, f"a range pattern needs an integer type, got {s.shown(subject)}")
+    }
+    let hi = try end.kind is cor.IntConst else { panic("both ends of a range have the same type") }
+    let is_empty = if p.is_inclusive { hi.is_less(lo) } else { not lo.is_less(hi) }
+    if is_empty {
+        return s.report.reject(p.span, f"range pattern {p.text} holds no value")
+    }
+}
+
+--- Report whether one of the patterns `taken` has the same values as this one.
+
+    The values count, and not how they are written: `5..=5` is `5`, and `'a'` is `97`. ---
+pub fun is_taken(s &chk.State, b &chk.Body, taken &List<Pattern>, p Pattern) Bool {
+    for t in taken.iter() {
+        if evaluate.is_equal(s, b, t.lo, p.lo) and t.has_same_end(p) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether a value that is known is one of these. ---
+pub fun has(s &chk.State, b &chk.Body, patterns &List<Pattern>, value &cor.Expr) Bool {
+    for p in patterns.iter() {
+        let is_it = match value.kind {
+            case cor.IntConst v:
+                let start = try p.lo.kind is cor.IntConst else { panic("a pattern has the type of the subject") }
+                not v.is_less(start) and not p.last(start).is_less(v)
+            else: evaluate.is_equal(s, b, p.lo, value)
+        }
+        if is_it {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether one of the patterns `taken` is this `Bool`. ---
+pub fun is_bool_taken(taken &List<Pattern>, value Bool) Bool {
+    for t in taken.iter() {
+        let bool = try t.lo.kind is cor.BoolConst else { panic("a pattern has the type of the subject") }
+        if bool.value == value {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether two patterns that start with the same value end with the same one too. ---
+fun Pattern.has_same_end(p Pattern, other Pattern) Bool {
+    let start = try p.lo.kind is cor.IntConst else { return true }
+    p.last(start).eq(other.last(start))
+}
+
+--- Return the last number of a pattern that starts with `start`. ---
+fun Pattern.last(p Pattern, start cor.IntConst) cor.IntConst {
+    let hi = try p.hi else { return start }
+    let end = try hi.kind is cor.IntConst else { panic("a range has integers") }
+    when {
+        case p.is_inclusive: end
+        case end.is_negative or end.magnitude == 0: cor.IntConst(true, end.magnitude + 1)
+        else: cor.IntConst(false, end.magnitude - 1)
+    }
+}
+
+--- Make the condition that is true if the subject is one of these values. ---
+pub fun one_of(s &mut chk.State, b &mut chk.Body, subject cor.Local, patterns []Pattern) !&cor.Expr {
+    mut any ?&cor.Expr = None()
+    for p in patterns {
+        let first = if p.hi.is_some() { cor.BinaryOp.greater_equal } else { cor.BinaryOp.equal }
+        let from = try compare(s, b, subject, first, p.lo, p.span)
+        let matches = match p.hi {
+            case &cor.Expr hi:
+                let last = if p.is_inclusive { cor.BinaryOp.less_equal } else { cor.BinaryOp.less }
+                let to = try compare(s, b, subject, last, hi, p.span)
+                check_operators.and_or(s, b, false, from, to, p.span)
+            case None: from
+        }
+        any = match any {
+            case &cor.Expr before: check_operators.and_or(s, b, true, before, matches, p.span)
+            case None: matches
+        }
+    }
+    try any else { panic("a case has a pattern") }
+}
+
+fun compare(
+    s &mut chk.State, b &mut chk.Body, subject cor.Local, op cor.BinaryOp, value &cor.Expr, span src.Span,
+) !&cor.Expr {
+    let lhs = b.new_expr(src.Origin(span, None()), subject.type_, cor.LocalRef(subject.id), s.@a)
+    -- Several cases can compare with the same value, so each one gets nodes of its own.
+    let rhs = try evaluate.evaluate(s, b, value)
+    check_operators.binary(s, b, op, lhs, rhs, span)
+}

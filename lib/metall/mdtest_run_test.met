@@ -1,0 +1,117 @@
+use std.test
+use metall.host
+use metall.mdtest_run
+use tgt = metall.target
+
+fun config(includes []Str) mdtest_run.Config {
+    mdtest_run.Config("metallc", "native", "none", false, "", includes, "", "")
+}
+
+fun main() void {
+    let @local = Arena()
+
+    let ends = test.Suite.new("how a program ends", @local)
+    ends.test("A program that should succeed ends with 0", fun() {
+        let @local = Arena()
+        try test.eq(Option<Str>(None()), mdtest_run.wrong_end(0, false, false, @local))
+        try test.eq(Option<Str>(None()), mdtest_run.wrong_end(0, false, true, @local))
+        try test.eq(Option<Str>("the program ended with exit code 1"), mdtest_run.wrong_end(1, false, false, @local))
+        try test.eq(Option<Str>("the program ended with exit code 133"), mdtest_run.wrong_end(133, false, false, @local))
+    })
+    ends.test("A program that should panic does not end with 0", fun() {
+        let @local = Arena()
+        try test.eq(Option<Str>("the program ended with exit code 0"), mdtest_run.wrong_end(0, true, false, @local))
+        try test.eq(Option<Str>("the program ended with exit code 0"), mdtest_run.wrong_end(0, true, true, @local))
+    })
+    ends.test("An error that `main` returns counts as a panic", fun() {
+        let @local = Arena()
+        try test.eq(Option<Str>(None()), mdtest_run.wrong_end(1, true, false, @local))
+        try test.eq(Option<Str>(None()), mdtest_run.wrong_end(1, true, true, @local))
+    })
+    ends.test("The trap of this CPU is a panic of a native program", fun() {
+        let @local = Arena()
+        let trap = if host.current_arch() == tgt.Arch.aarch64 { 133 } else { 132 }
+        let other = if host.current_arch() == tgt.Arch.aarch64 { 132 } else { 133 }
+        try test.ok(mdtest_run.wrong_end(trap, true, false, @local).is_none())
+        try test.ok(mdtest_run.wrong_end(other, true, false, @local).is_some())
+        try test.ok(mdtest_run.wrong_end(trap, true, true, @local).is_some())
+    })
+    ends.test("A crash is no panic", fun() {
+        let @local = Arena()
+        try test.eq(Option<Str>("the program ended with exit code 139"), mdtest_run.wrong_end(139, true, false, @local))
+        try test.eq(Option<Str>("the program ended with exit code 134"), mdtest_run.wrong_end(134, true, false, @local))
+        try test.eq(Option<Str>("the program ended with exit code 2"), mdtest_run.wrong_end(2, true, true, @local))
+    })
+    ends.test("A program that cannot be started is no panic", fun() {
+        let @local = Arena()
+        try test.eq(Option<Str>("the program cannot be started (exit code 127)"), mdtest_run.wrong_end(127, true, false, @local))
+        try test.eq(Option<Str>("the program cannot be started (exit code 126)"), mdtest_run.wrong_end(126, true, false, @local))
+        try test.eq(Option<Str>("the program cannot be started (exit code 127)"), mdtest_run.wrong_end(127, false, false, @local))
+    })
+    _ = ends.run()
+
+    let reports = test.Suite.new("memory_error", @local)
+    reports.test("The name of the error is the only part of a report that stays", fun() {
+        let report = "5\n==7==ERROR: AddressSanitizer: heap-use-after-free on address 0x60 at pc 0x10\nREAD of size 8"
+        try test.eq(Option<Str>("heap-use-after-free"), mdtest_run.memory_error(report))
+    })
+    reports.test("An output without a report has no memory error", fun() {
+        try test.eq(Option<Str>(None()), mdtest_run.memory_error("5\n"))
+    })
+    _ = reports.run()
+
+    let positions = test.Suite.new("redact_positions", @local)
+    positions.test("A position in `std` and in the prelude is hidden", fun() {
+        let @local = Arena()
+        let c = config([])
+        try test.eq("std/list.met:<ignored in test>: x", mdtest_run.redact_positions("std/list.met:12:5: x", &c, @local))
+        try test.eq("prelude.met:<ignored in test>: x", mdtest_run.redact_positions("prelude.met:7:1: x", &c, @local))
+    })
+    positions.test("The path in front of `std` is cut off", fun() {
+        let @local = Arena()
+        let c = config([])
+        try test.eq("at std/list.met:<ignored in test>", mdtest_run.redact_positions("at lib/std/list.met:12:5", &c, @local))
+        try test.eq("at std/list.met:<ignored in test>", mdtest_run.redact_positions("at ../../lib/std/list.met:12:5", &c, @local))
+    })
+    positions.test("The path in front of the prelude is cut off", fun() {
+        let @local = Arena()
+        let c = config([])
+        try test.eq("at prelude.met:<ignored in test>", mdtest_run.redact_positions("at lib/prelude/prelude.met:7:1", &c, @local))
+    })
+    positions.test("An include path in front of `std` is cut off", fun() {
+        let @local = Arena()
+        let c = config(["/work/override/", "over"][..])
+        try test.eq("at std/list.met:<ignored in test>", mdtest_run.redact_positions("at /work/override/std/list.met:12:5", &c, @local))
+        try test.eq("at std/list.met:<ignored in test>", mdtest_run.redact_positions("at over/std/list.met:12:5", &c, @local))
+    })
+    positions.test("A position in another file stays", fun() {
+        let @local = Arena()
+        let c = config([])
+        try test.eq("test.met:1:2: x", mdtest_run.redact_positions("test.met:1:2: x", &c, @local))
+        try test.eq("my/list.met:1:2: x", mdtest_run.redact_positions("my/list.met:1:2: x", &c, @local))
+    })
+    positions.test("A name of a file without a position stays", fun() {
+        let @local = Arena()
+        let c = config([])
+        try test.eq("std/list.met: x", mdtest_run.redact_positions("std/list.met: x", &c, @local))
+        try test.eq("std/list.met:12 x", mdtest_run.redact_positions("std/list.met:12 x", &c, @local))
+    })
+    positions.test("Every position in a text is hidden", fun() {
+        let @local = Arena()
+        let c = config([])
+        let got = mdtest_run.redact_positions("std/a.met:1:2: x\ntest.met:3:4: y\nstd/b.met:5:6: z\n", &c, @local)
+        try test.eq("std/a.met:<ignored in test>: x\ntest.met:3:4: y\nstd/b.met:<ignored in test>: z\n", got)
+    })
+    _ = positions.run()
+
+    let messages = test.Suite.new("strip_more_messages", @local)
+    messages.test("The line that counts more messages is removed", fun() {
+        try test.eq("test.met:1:1: x\n", mdtest_run.strip_more_messages("test.met:1:1: x\n\n... 1 more message (run with '--error-limit n' to see more)\n"))
+        try test.eq("test.met:1:1: x\n", mdtest_run.strip_more_messages("test.met:1:1: x\n\n... 2 more messages (run with '--error-limit n' to see more)\n"))
+    })
+    messages.test("A text without that line stays", fun() {
+        try test.eq("test.met:1:1: x\n", mdtest_run.strip_more_messages("test.met:1:1: x\n"))
+        try test.eq("test.met:1:1: x\n... and so on", mdtest_run.strip_more_messages("test.met:1:1: x\n... and so on"))
+    })
+    _ = messages.run()
+}

@@ -1,0 +1,205 @@
+--- Whether an operator works on a type, and the node that it becomes. ---
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Return the operation of an operator that evaluates both of its sides. ---
+pub fun operation(op syn.BinaryOp) cor.BinaryOp {
+    match op {
+        case syn.BinaryOp.add: cor.BinaryOp.add
+        case syn.BinaryOp.sub: cor.BinaryOp.sub
+        case syn.BinaryOp.mul: cor.BinaryOp.mul
+        case syn.BinaryOp.div: cor.BinaryOp.div
+        case syn.BinaryOp.mod: cor.BinaryOp.mod
+        case syn.BinaryOp.wrap_add: cor.BinaryOp.wrap_add
+        case syn.BinaryOp.wrap_sub: cor.BinaryOp.wrap_sub
+        case syn.BinaryOp.wrap_mul: cor.BinaryOp.wrap_mul
+        case syn.BinaryOp.equal: cor.BinaryOp.equal
+        case syn.BinaryOp.not_equal: cor.BinaryOp.not_equal
+        case syn.BinaryOp.less: cor.BinaryOp.less
+        case syn.BinaryOp.less_equal: cor.BinaryOp.less_equal
+        case syn.BinaryOp.greater: cor.BinaryOp.greater
+        case syn.BinaryOp.greater_equal: cor.BinaryOp.greater_equal
+        case syn.BinaryOp.bit_and: cor.BinaryOp.bit_and
+        case syn.BinaryOp.bit_or: cor.BinaryOp.bit_or
+        case syn.BinaryOp.bit_xor: cor.BinaryOp.bit_xor
+        case syn.BinaryOp.shl: cor.BinaryOp.shl
+        case syn.BinaryOp.shr: cor.BinaryOp.shr
+        case syn.BinaryOp.and_ or syn.BinaryOp.or_: panic("an `and` or an `or` is an `if`")
+    }
+}
+
+--- Report whether `==` compares two values of a type. ---
+pub fun is_comparable(s &chk.State, type_ &typ.Type) Bool {
+    match type_.kind {
+        case typ.BoolType or typ.IntType or typ.FloatType or typ.EnumType: true
+        case typ.StructType: type_.id == s.declared_type(s.known.str_).id
+        case typ.ArrayType array: is_comparable(s, array.elem)
+        case typ.SliceType slice: is_comparable(s, slice.elem)
+        case typ.ParamType: s.is_enum(type_)
+        case typ.VoidType or typ.NeverType or typ.UnionType or typ.RefType or typ.PtrType or typ.FunType or
+            typ.ArenaType or typ.ValueType: false
+    }
+}
+
+--- Check that an operation works on the type of its left side. ---
+pub fun check_domain(s &mut chk.State, op cor.BinaryOp, lhs &cor.Expr) !void {
+    let type_ = lhs.type_
+    let expected = match op {
+        case cor.BinaryOp.equal or cor.BinaryOp.not_equal:
+            if is_comparable(s, type_) {
+                return void
+            }
+            "an integer, float, Bool, enum, Str, or a slice or array of those"
+        case cor.BinaryOp.add or cor.BinaryOp.sub or cor.BinaryOp.mul or cor.BinaryOp.div or cor.BinaryOp.less or
+            cor.BinaryOp.less_equal or cor.BinaryOp.greater or cor.BinaryOp.greater_equal:
+            if type_.is_int() or type_.is_float() {
+                return void
+            }
+            "an integer or float"
+        case cor.BinaryOp.mod or cor.BinaryOp.wrap_add or cor.BinaryOp.wrap_sub or cor.BinaryOp.wrap_mul or
+            cor.BinaryOp.bit_and or cor.BinaryOp.bit_or or cor.BinaryOp.bit_xor or cor.BinaryOp.shl or cor.BinaryOp.shr:
+            if type_.is_int() {
+                return void
+            }
+            "an integer"
+    }
+    let message = f"type mismatch: binary operation '{op.text}' expects {expected}, got {s.shown(type_)}"
+    s.report.reject(lhs.origin.span, message)
+}
+
+--- Make the node of an operation. The left side decides the type of both sides. ---
+pub fun binary(
+    s &mut chk.State, b &mut chk.Body, op cor.BinaryOp, lhs &cor.Expr, rhs &cor.Expr, span src.Span,
+) !&cor.Expr {
+    let type_ = lhs.type_
+    try check_domain(s, op, lhs)
+    if not type_.takes(rhs.type_) and not rhs.type_.takes(type_) and not rhs.type_.shares_root(type_) {
+        return s.report.reject(span, f"type mismatch: {s.mismatch(type_, rhs.type_)}")
+    }
+    let origin = src.Origin(span, None())
+    let result = if op.is_comparison() { s.types.bool() } else { type_ }
+    if type_.is_int() or type_.is_float() or type_.is_bool() or type_.is_enum() {
+        return b.new_expr(origin, result, cor.Binary(op, lhs, rhs), s.@a)
+    }
+    -- One side can be a `[]mut Int` and the other one a `[]Int`.
+    let wider = if type_.takes(rhs.type_) { type_ } else { rhs.type_ }
+    let compared = s.types.weaker(wider)
+    let call = when {
+        case compared.is_bytes():
+            let made = src.Origin(span, src.Made("a `Str` with the bytes", "`str_equal` compares two `Str`"))
+            let str_ = s.declared_type(s.known.str_)
+            let left = b.new_expr(made, str_, cor.Struct([lhs][..].copy(s.@a)), s.@a)
+            let right = b.new_expr(made, str_, cor.Struct([rhs][..].copy(s.@a)), s.@a)
+            cor.Call(str_equal_id, [left, right][..].copy(s.@a))
+        case compared.is_array() or compared.is_slice():
+            cor.Call(equal_fun(s, b, compared, span), [lhs, rhs][..].copy(s.@a))
+        else:
+            let callee = match compared.kind {
+                -- `a == b` on two values of a `E Enum` is `a.eq(b)`.
+                case typ.ParamType p: cor.Callee(cor.Requirement(p.param, "eq"))
+                else: cor.Callee(str_equal_id)
+            }
+            cor.Call(callee, [lhs, rhs][..].copy(s.@a))
+    }
+    let is_equal = b.new_expr(origin, result, call, s.@a)
+    if op == cor.BinaryOp.equal {
+        return is_equal
+    }
+    inverse(s, b, is_equal, "`x != y` is `(x == y) == false` if `==` is a call", span)
+}
+
+--- Return the function that compares two arrays or slices of a type. `check_equal.met` writes it later.
+
+    For a type like `[n]Int` it is generic, and the call passes the `n` on. For a `[]E` with an `E Enum` it passes
+    on what `E` satisfies, too. ---
+fun equal_fun(s &mut chk.State, b &chk.Body, type_ &typ.Type, span src.Span) cor.Callee {
+    for f in s.equal_funs.iter() {
+        if f.type_.id == type_.id {
+            return f.callee
+        }
+    }
+    let params = typ.params_in([type_][..], s.@a)
+    let id = s.names.new_fun_id()
+    let callee = s.pass_on(id, params)
+    s.equal_funs.push(chk.EqualFun(id, params, callee, type_, b.module, span))
+    callee
+}
+
+--- Make the node of `not value`, which is `value == false`. ---
+pub fun inverse(s &chk.State, b &mut chk.Body, value &cor.Expr, reason Str, span src.Span) &cor.Expr {
+    let false_ = b.new_expr(src.Origin(span, src.Made("`false`", reason)), s.types.bool(), cor.BoolConst(false), s.@a)
+    b.new_expr(src.Origin(span, None()), s.types.bool(), cor.Binary(cor.BinaryOp.equal, value, false_), s.@a)
+}
+
+--- Make the node of `-value`. For an integer it is `0 - value`. ---
+pub fun negative(s &mut chk.State, b &mut chk.Body, value &cor.Expr, span src.Span) !&cor.Expr {
+    if value.type_.is_float() {
+        return b.new_expr(src.Origin(span, None()), value.type_, cor.Negate(value), s.@a)
+    }
+    if not value.type_.is_signed() {
+        let message = f"type mismatch: unary minus expects a signed integer or float, got {s.shown(value.type_)}"
+        return s.report.reject(value.origin.span, message)
+    }
+    let origin = src.Origin(span, src.Made("`0`", "`-x` is `0 - x`"))
+    let zero = b.new_expr(origin, value.type_, cor.IntConst(false, 0), s.@a)
+    b.new_expr(src.Origin(span, None()), value.type_, cor.Binary(cor.BinaryOp.sub, zero, value), s.@a)
+}
+
+--- Make the node of `~value`, which is `value ^ n` with an `n` that has all bits set. ---
+pub fun complement(s &mut chk.State, b &mut chk.Body, value &cor.Expr, span src.Span) !&cor.Expr {
+    let i = try value.type_.kind is typ.IntType else {
+        let message = f"type mismatch: bitwise NOT expects an integer, got {s.shown(value.type_)}"
+        return s.report.reject(value.origin.span, message)
+    }
+    let all_ones = if i.is_signed {
+        cor.IntConst(true, 1)
+    } else {
+        cor.IntConst(false, i.max())
+    }
+    let origin = src.Origin(span, src.Made("a number with all bits set", "`~x` is `x ^ n` with it"))
+    let mask = b.new_expr(origin, value.type_, all_ones, s.@a)
+    b.new_expr(src.Origin(span, None()), value.type_, cor.Binary(cor.BinaryOp.bit_xor, value, mask), s.@a)
+}
+
+--- Make the node of an `and` or an `or`. The right side is one side of an `if`, so it runs only when it counts. ---
+pub fun and_or(s &chk.State, b &mut chk.Body, is_or Bool, lhs &cor.Expr, rhs &cor.Expr, span src.Span) &cor.Expr {
+    let reason = if is_or { "the left side of `or` decides it" } else { "the left side of `and` decides it" }
+    let known = b.new_expr(src.Origin(span, src.Made("the result", reason)), s.types.bool(), cor.BoolConst(is_or), s.@a)
+    let if_ = if is_or { cor.If(lhs, known, rhs) } else { cor.If(lhs, rhs, known) }
+    b.new_expr(src.Origin(span, None()), s.types.bool(), if_, s.@a)
+}
+
+--- The id of the function that `str_equal_fun` makes. `Names.new_fun_id` never returns it. ---
+pub let str_equal_id = typ.FunId(0)
+
+--- Make the runtime function `str_equal(a Str, b Str) Bool`, which no prelude declares. ---
+pub fun str_equal_fun(s &chk.State) &cor.Fun {
+    let str_ = s.declared_type(s.known.str_)
+    let made = src.Made("the runtime function `str_equal`", "the builtin IR defines it")
+    let origin = src.Origin(s.known.str_.decl.span, made)
+    let a = cor.Local(typ.LocalId(0), origin, "a", str_, false)
+    let b = cor.Local(typ.LocalId(1), origin, "b", str_, false)
+    let name = typ.DeclName.new("", None(), "str_equal")
+    let params = [a, b][..].copy(s.@a)
+    let marks = typ.FunMarks.none(2, s.@a)
+    s.@a.new(cor.Fun(str_equal_id, origin, name, params, 2, s.types.bool(), marks, false, cor.Runtime(), None(), [], []))
+}
+
+--- The id of the function that `rune_from_u32_fun` makes. `Names.new_fun_id` never returns it. ---
+pub let rune_from_u32_id = typ.FunId(1)
+
+--- Make the runtime function `Rune.from_u32(v U32) Rune`, which no prelude declares.
+
+    A `Rune(n)` in the prelude calls it. It does not check the number. ---
+pub fun rune_from_u32_fun(s &chk.State) &cor.Fun {
+    let made = src.Made("the runtime function `Rune.from_u32`", "the builtin IR defines it")
+    let origin = src.Origin(s.known.str_.decl.span, made)
+    let v = cor.Local(typ.LocalId(0), origin, "v", s.types.int(32, false), false)
+    let name = typ.DeclName.new("", "Rune", "from_u32")
+    let params = [v][..].copy(s.@a)
+    let marks = typ.FunMarks.none(1, s.@a)
+    s.@a.new(cor.Fun(rune_from_u32_id, origin, name, params, 1, s.types.rune(), marks, false, cor.Runtime(), None(), [], []))
+}

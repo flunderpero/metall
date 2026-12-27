@@ -2497,19 +2497,28 @@ func reachesFun(t *types.Type, seen map[*types.Type]bool) bool {
 //	fun set(a &mut &Int, b &Int) void { a.* = b }    -- {0,0} receives {1,0}
 //	set(&mut y, &z)                                  -- reach(slot of y) grows by {slot of z}
 func (g *graph) replayWrites(h *handover) {
+	// Many stores of one body hold the same set, and binding it names the same
+	// regions each time. A trace keeps the steps of every store apart, so it
+	// is built for each one.
+	bound := map[string]*Regions{}
 	for _, w := range h.callee.effects.Writes {
-		val := g.none()
-		for src := range w.val.each() {
-			named := g.bound(h, src)
-			if !g.trace {
-				val.add(named)
-				continue
-			}
-			for x := range named.each() {
-				if !val.has(x) {
-					val.put(x, &Hop{prev: named.hop(x), span: base.Span{}, what: "", inside: w.val.hop(src)})
+		key := w.val.key()
+		val, known := bound[key]
+		if g.trace || !known {
+			val = g.none()
+			for src := range w.val.each() {
+				named := g.bound(h, src)
+				if !g.trace {
+					val.add(named)
+					continue
+				}
+				for x := range named.each() {
+					if !val.has(x) {
+						val.put(x, &Hop{prev: named.hop(x), span: base.Span{}, what: "", inside: w.val.hop(src)})
+					}
 				}
 			}
+			bound[key] = val
 		}
 		g.store(g.bound(h, w.into), val, escMutation, h.site.Span(), "")
 	}

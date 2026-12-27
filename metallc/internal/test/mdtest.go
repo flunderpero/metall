@@ -287,7 +287,7 @@ func Parse(content string) []TestCase { //nolint:funlen
 				if strings.HasPrefix(nextTrimmed, "```") && nextTrimmed != "```" {
 					lang := strings.TrimPrefix(nextTrimmed, "```")
 					lang = strings.TrimSpace(lang)
-					wantLines[lang] = i + 1 // 1-indexed
+					fenceLine := i + 1 // 1-indexed
 					i++
 					var expectLines []string
 					for i < len(lines) {
@@ -298,7 +298,11 @@ func Parse(content string) []TestCase { //nolint:funlen
 						i++
 					}
 					i++ // skip closing ```
-					want[lang] = strings.Join(expectLines, "\n")
+					// The compiler written in Metall has its own expectations.
+					if !strings.HasSuffix(lang, ":self-host") {
+						wantLines[lang] = fenceLine
+						want[lang] = strings.Join(expectLines, "\n")
+					}
 					continue
 				}
 				// Skip non-code-block lines (prose, blank lines).

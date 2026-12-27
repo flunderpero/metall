@@ -1,0 +1,1263 @@
+--- Print MIR as LLVM IR.
+
+    A scalar is a register. A struct, a union, an array or a slice is an aggregate, which is the
+    address of its storage. A function takes one as a `byval` pointer to a copy that it owns, and returns
+    one through an `sret` pointer to storage of the caller.
+
+    A parameter without a value, like one of the type `void`, is not passed. Without optimization, LLVM for
+    arm64 passes a `byval` pointer wrongly if an empty parameter is in front of it. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.mir
+use tgt = metall.target
+use typ = metall.types
+
+--- Return the names of the builtin IR files that a target needs. ---
+pub fun builtin_files(target &tgt.Target, @a Arena) []Str {
+    match target.arch {
+        case tgt.Arch.aarch64 or tgt.Arch.x86_64:
+            ["builtins.ll", "builtins_posix.ll"][..].copy(@a)
+        case tgt.Arch.wasm32:
+            ["builtins.ll", "builtins_wasm.ll", "builtins_wasm32.ll"][..].copy(@a)
+        case tgt.Arch.wasm64:
+            ["builtins.ll", "builtins_wasm.ll", "builtins_wasm64.ll"][..].copy(@a)
+    }
+}
+
+struct Emitter {
+    program &mir.Program
+    --- The functions. ---
+    sw &mut StrWriter
+    --- The size of a pointer in bytes. ---
+    pointer_size Int
+    --- Whether the program runs on x86_64. Its assembly has two syntaxes, and flags of its own. ---
+    is_x86 Bool
+    --- Whether the program runs on WebAssembly. Its allocator has to be started. ---
+    is_wasm Bool
+    --- The functions that the IR mentions, in the order of their first use. ---
+    funs &mut List<typ.FunId>
+    --- The same functions, to look one up. ---
+    known_funs &mut Set<Int>
+    --- The structs and unions that the IR mentions, in the order of their first use. ---
+    named_types &mut List<&typ.Type>
+    --- The ids of the same types, to look one up. ---
+    known_types &mut Set<Int>
+    --- The layouts that `layout` has worked out, by the id of the type. ---
+    layouts &mut Map<Int, Layout>
+    --- The statics that the IR mentions, in the order of their first use. ---
+    statics &mut List<typ.StaticId>
+    --- The same statics, to look one up. ---
+    known_statics &mut Set<Int>
+    --- The globals of the string constants and of the new arrays of constants, in the order of their first use. ---
+    constants &mut StrWriter
+    --- The number of each string constant. ---
+    string_ids &mut Map<Str, Int>
+    --- The types of the statements of the function so far. A `mir.StmtId` is an index into this list. ---
+    stmt_types &mut List<&typ.Type>
+}
+
+--- Return the LLVM IR of a program.
+
+    `roots` are the functions that something outside of the program calls. The IR has only them and what they
+    need, so it has no function that nobody calls. `builtins` are the texts of the files that `builtin_files`
+    names. ---
+pub fun emit(program &mir.Program, roots []typ.FunId, target &tgt.Target, builtins []Str, @a Arena) Str {
+    let @local = Arena()
+    let code = StrWriter.new(65536, @local)
+    let pointer_size = if target.arch == tgt.Arch.wasm32 { 4 } else { 8 }
+    let funs = List<typ.FunId>.new(256, @local)
+    let known_funs = Set<Int>.new(256, @local)
+    let named_types = List<&typ.Type>.new(64, @local)
+    let known_types = Set<Int>.new(64, @local)
+    let layouts = Map<Int, Layout>.new(64, @local)
+    let statics = List<typ.StaticId>.new(64, @local)
+    let known_statics = Set<Int>.new(64, @local)
+    let constants = StrWriter.new(4096, @local)
+    let string_ids = Map<Str, Int>.new(64, @local)
+    let stmt_types = List<&typ.Type>.new(256, @local)
+    mut e = Emitter(
+        program, code, pointer_size, target.arch == tgt.Arch.x86_64, target.os == tgt.OS.wasm, funs, known_funs,
+        named_types, known_types, layouts, statics, known_statics, constants, string_ids, stmt_types,
+    )
+    -- LLVM refuses a second declaration of a symbol, and one of a symbol that has a definition.
+    let known_symbols = Set<Str>.new(512, @local)
+    for text in builtins {
+        for line in text.lsplit("\n") {
+            if not line.starts_with("define ") and not line.starts_with("declare ") {
+                continue
+            }
+            let at = try line.lfind("@") else { panic("a function of the builtin IR has no symbol") }
+            let rest = line.substr(at.end)
+            let paren = try rest.lfind("(") else { panic("a function of the builtin IR has no parameters") }
+            let name = unsafe rest.as_bytes()[..paren.start].as_str()
+            _ = known_symbols.add(name.trim(['"'][..]))
+        }
+    }
+    let funs_by_symbol = Map<Str, typ.FunId>.new(512, @local)
+    for f in program.funs {
+        match f.body {
+            case mir.Code: funs_by_symbol.set(f.export_.or_default(f"{f.name}".build(@local)), f.id)
+            case mir.Extern: {}
+            case mir.Runtime:
+                -- The builtin IR defines the function, and it mentions the types too.
+                for p in f.locals[..f.param_count] {
+                    _ = e.type_ir(p.type_, @local)
+                }
+                _ = e.type_ir(f.result, @local)
+        }
+    }
+    for id in roots {
+        _ = e.symbol(id, @local)
+    }
+    -- `__wasmalloc_start` in the builtin IR calls this function.
+    match funs_by_symbol.get("runtime$wasmalloc.init") {
+        case typ.FunId id: _ = e.symbol(id, @local)
+        case None: {}
+    }
+    let data = StrWriter.new(4096, @local)
+    -- Both lists grow, because a function and a static can each mention functions and statics that are new.
+    mut next_fun = 0
+    mut next_static = 0
+    for next_fun < funs.len or next_static < statics.len {
+        if next_fun == funs.len {
+            let id = statics.get(next_static)
+            next_static += 1
+            let static_ = program.statics[id.index]
+            let name = e.static_symbol(id, @local)
+            let value = e.static_value(static_.value, @local)
+            data.write(f"{name} = internal constant {value.type_} {value.text}\n")
+            continue
+        }
+        let f = program.funs[funs.get(next_fun).index]
+        next_fun += 1
+        match f.body {
+            case mir.Code c: e.define(f, c.block)
+            case mir.Extern x:
+                match funs_by_symbol.get(x.symbol) {
+                    case typ.FunId id: _ = e.symbol(id, @local)
+                    case None:
+                        if known_symbols.add(x.symbol) {
+                            e.declare(f, x)
+                        }
+                }
+            case mir.Runtime: {}
+        }
+    }
+    let sw = StrWriter.new(65536, @local)
+    sw.write(f#"target triple = "#{target.triple}"\n"#)
+    sw.write(f#"target datalayout = "#{target.data_layout}"\n\n"#)
+    -- The list grows while a field mentions a type that is new.
+    mut next = 0
+    for next < named_types.len {
+        let named = named_types.get(next)
+        next += 1
+        let name = e.type_ir(named, @local)
+        if named.is_union() {
+            let payload = e.payload(named)
+            sw.write(f#"#{name} = type { i64, #{payload.padding()}, [#{payload.size / 8} x i64] }"#)
+            sw.write("\n")
+            continue
+        }
+        sw.write(f#"#{name} = type {"#)
+        for field, i in program.types.fields(named) {
+            let type_ = e.type_ir(field.type_, @local)
+            sw.write(if i > 0 { ", " } else { " " })
+            sw.write(type_)
+        }
+        sw.write(" }\n")
+    }
+    sw.write(code.as_str())
+    sw.write("\n")
+    sw.write(data.as_str())
+    sw.write(constants.as_str())
+    sw.write("\n")
+    for text in builtins {
+        sw.write(text)
+    }
+    sw.as_str().copy(@a)
+}
+
+--- Return the name of a function or a type in the IR.
+
+    It is the full name of the declaration and nothing else, like
+    `std$list.List.push`. The builtin IR defines its functions under these names. LLVM reads a name
+    with an `@`, or with type arguments like `Option<Int>`, only in quotes. ---
+fun linker_name(name Str, @a Arena) Str {
+    if name.contains("@") or name.contains("<") { f#""#{name}""#.build(@a) } else { name }
+}
+
+--- Report whether a value of this type is the address of its storage. ---
+fun is_aggregate(type_ &typ.Type) Bool {
+    match type_.kind {
+        case typ.VoidType: false
+        case typ.NeverType: false
+        case typ.BoolType: false
+        case typ.IntType: false
+        case typ.FloatType: false
+        case typ.StructType: true
+        case typ.EnumType: false
+        case typ.UnionType: true
+        case typ.ArrayType: true
+        case typ.SliceType: true
+        case typ.RefType: false
+        case typ.PtrType: false
+        case typ.FunType: true
+        case typ.ArenaType: false
+        case typ.ParamType: panic("the stage `mono` replaces every type parameter")
+        case typ.ValueType: panic("no value has a number as its type")
+    }
+}
+
+--- The space that LLVM gives a type, in bytes. ---
+struct Layout {
+    size Int
+    align Int
+}
+
+--- Return the layout of a type in the IR, which `type_ir` writes.
+
+    LLVM knows it too, but a union is written with the size of its largest variant. ---
+fun Emitter.layout(e &mut Emitter, type_ &typ.Type) Layout {
+    match e.layouts.get(type_.id) {
+        case Layout known: return known
+        case None: {}
+    }
+    let layout = match type_.kind {
+        case typ.VoidType or typ.NeverType: Layout(0, 1)
+        case typ.BoolType: Layout(1, 1)
+        case typ.IntType i: Layout(i.bits / 8, i.bits / 8)
+        case typ.FloatType f: Layout(f.bits / 8, f.bits / 8)
+        case typ.EnumType x: e.layout(e.program.types.enum_def(x.enum_).backing)
+        case typ.ArrayType a:
+            -- The size of a type is a multiple of its alignment, so the elements have no gaps.
+            let elem = e.layout(a.elem)
+            Layout(elem.size * a.count(), elem.align)
+        case typ.SliceType: Layout(16, 8)
+        case typ.RefType or typ.PtrType or typ.ArenaType: Layout(e.pointer_size, e.pointer_size)
+        case typ.FunType: Layout(2 * e.pointer_size, e.pointer_size)
+        case typ.ParamType: panic("the stage `mono` replaces every type parameter")
+        case typ.ValueType: panic("no value has a number as its type")
+        case typ.StructType:
+            mut size = 0
+            mut align = 1
+            for field in e.program.types.fields(type_) {
+                let l = e.layout(field.type_)
+                size = round_up(size, l.align) + l.size
+                align = if l.align > align { l.align } else { align }
+            }
+            Layout(round_up(size, align), align)
+        case typ.UnionType:
+            let payload = e.payload(type_)
+            -- The tag has the space in front of the payload.
+            Layout(round_up(payload.align + payload.size, payload.align), payload.align)
+    }
+    e.layouts.set(type_.id, layout)
+    layout
+}
+
+--- Return the layout of the space in a union that holds the value. It has the size of whole `i64`. ---
+fun Emitter.payload(e &mut Emitter, union_ &typ.Type) Layout {
+    mut size = 0
+    mut align = 8
+    for variant in e.program.types.variants(union_) {
+        let l = e.layout(variant)
+        size = if l.size > size { l.size } else { size }
+        align = if l.align > align { l.align } else { align }
+    }
+    Layout(round_up(size, 8), align)
+}
+
+--- Return the type between the tag and the payload of a union.
+
+    It has no size, but it moves the payload to the next address with its alignment. ---
+fun Layout.padding(payload Layout) Str {
+    if payload.align == 16 { "[0 x i128]" } else { "[0 x i8]" }
+}
+
+--- Return the next multiple of `align`. ---
+fun round_up(size Int, align Int) Int {
+    (size + align - 1) / align * align
+}
+
+--- Return the LLVM type of what is stored for a value, and note a struct or a union at its first use.
+
+    A union is its tag, the padding, and the payload. ---
+fun Emitter.type_ir(e &mut Emitter, type_ &typ.Type, @a Arena) Str {
+    match type_.kind {
+        case typ.VoidType: "{}"
+        case typ.NeverType: "{}"
+        case typ.BoolType: "i1"
+        case typ.IntType i: f"i{i.bits}".build(@a)
+        case typ.FloatType f: if f.bits == 64 { "double" } else { "float" }
+        case typ.StructType or typ.UnionType: e.named_type(type_, @a)
+        case typ.EnumType x: e.type_ir(e.program.types.enum_def(x.enum_).backing, @a)
+        case typ.ArrayType a:
+            let elem = e.type_ir(a.elem, @a)
+            f"[{a.count()} x {elem}]".build(@a)
+        case typ.SliceType: "{ptr, i64}"
+        case typ.RefType or typ.PtrType or typ.ArenaType: "ptr"
+        -- The function and its captures.
+        case typ.FunType: "{ptr, ptr}"
+        case typ.ParamType: panic("the stage `mono` replaces every type parameter")
+        case typ.ValueType: panic("no value has a number as its type")
+    }
+}
+
+--- Return the name of a struct or a union in the IR, and note the type at its first use. ---
+fun Emitter.named_type(e &mut Emitter, type_ &typ.Type, @a Arena) Str {
+    if e.known_types.add(type_.id) {
+        e.named_types.push(type_)
+    }
+    let name = f"{e.program.types.name(type_)}".build(@a)
+    f"%{linker_name(name, @a)}".build(@a)
+}
+
+--- Return the global of a static, and note the static at its first use. ---
+fun Emitter.static_symbol(e &mut Emitter, id typ.StaticId, @a Arena) Str {
+    if e.known_statics.add(id.index) {
+        e.statics.push(id)
+    }
+    let name = f"{e.program.statics[id.index].name}".build(@a)
+    f"@{linker_name(name, @a)}".build(@a)
+}
+
+--- A value of a static in the IR.
+
+    A constant of LLVM has to fit its type exactly, but the type of a union names no variant. So a union is
+    written with a type of its own, which has the variant and the same layout. A struct or an array with a union
+    in it gets such a type too. The code reads all of them with the type that `type_ir` writes. ---
+struct StaticIR {
+    type_ Str
+    --- The value without the type. ---
+    text Str
+    --- Whether the value is a union or has one in it, so that its type is not the one of `type_ir`. ---
+    has_union Bool
+}
+
+fun Emitter.static_value(e &mut Emitter, value mir.StaticValue, @a Arena) StaticIR {
+    match value {
+        case mir.Const c:
+            let text = match c.value {
+                case mir.IntConst i: f"{i}".build(@a)
+                case mir.FloatConst x: f"{FloatBits(x.value)}".build(@a)
+                case mir.BoolConst b: f"{b}".build(@a)
+                case mir.StrConst s:
+                    -- A struct holds the string itself, and not the address of one.
+                    let id = e.string_id(unsafe s.value.as_str())
+                    let bytes = f#"{ ptr @.str.#{id}.data, i64 #{s.value.len} }"#.build(@a)
+                    if c.type_.is_slice() { bytes } else { f#"{ {ptr, i64} #{bytes} }"#.build(@a) }
+                case mir.EmptySlice: "zeroinitializer"
+                case mir.VoidConst or mir.NullPtr or mir.SizeOf or mir.AlignOf: panic("a static has only numbers, strings and empty slices")
+            }
+            StaticIR(e.type_ir(c.type_, @a), text, false)
+        case mir.StaticStruct s:
+            let own_type = StrWriter.new(64, @a)
+            let text = StrWriter.new(64, @a)
+            own_type.write("{")
+            text.write("{")
+            mut has_union = false
+            for value, i in s.fields {
+                let field = e.static_value(value, @a)
+                has_union = has_union or field.has_union
+                let comma = if i > 0 { ", " } else { " " }
+                own_type.write(f"{comma}{field.type_}")
+                text.write(f"{comma}{field.type_} {field.text}")
+            }
+            own_type.write(" }")
+            text.write(" }")
+            let type_ = if has_union { own_type.as_str() } else { e.type_ir(s.type_, @a) }
+            StaticIR(type_, text.as_str(), has_union)
+        case mir.StaticArray a:
+            let own_types = StrWriter.new(64, @a)
+            let text = StrWriter.new(64, @a)
+            mut has_union = false
+            for value, i in a.elems {
+                let elem = e.static_value(value, @a)
+                has_union = has_union or elem.has_union
+                let comma = if i > 0 { ", " } else { "" }
+                own_types.write(f"{comma}{elem.type_}")
+                text.write(f"{comma}{elem.type_} {elem.text}")
+            }
+            if has_union {
+                -- Two variants have two types, and all elements of an array of LLVM have the same one.
+                StaticIR(f#"{ #{own_types.as_str()} }"#.build(@a), f#"{ #{text.as_str()} }"#.build(@a), true)
+            } else {
+                StaticIR(e.type_ir(a.type_, @a), f"[{text.as_str()}]".build(@a), false)
+            }
+        case mir.StaticFill f:
+            let array = try f.type_.kind is typ.ArrayType else { panic("a new array has the type of an array") }
+            -- All elements hold the same variant, so they have one type, also if there is a union in them.
+            let elem = e.static_value(f.value.*, @a)
+            let count = array.count()
+            let type_ = f"[{count} x {elem.type_}]".build(@a)
+            if count == 0 or is_zero(f.value.*) {
+                return StaticIR(type_, "zeroinitializer", elem.has_union)
+            }
+            let text = StrWriter.new(64, @a)
+            text.write("[")
+            for i in 0..count {
+                let comma = if i > 0 { ", " } else { "" }
+                text.write(f"{comma}{elem.type_} {elem.text}")
+            }
+            text.write("]")
+            StaticIR(type_, text.as_str(), elem.has_union)
+        case mir.StaticUnion u:
+            let held = e.static_value(u.value.*, @a)
+            let payload = e.payload(u.type_)
+            let padding = payload.padding()
+            let variant = e.program.types.variants(u.type_)[u.variant]
+            let rest = payload.size - e.layout(variant).size
+            let type_ = f#"{ i64, #{padding}, #{held.type_}, [#{rest} x i8] }"#.build(@a)
+            let tag = f"i64 {u.variant}, {padding} zeroinitializer".build(@a)
+            StaticIR(type_, f#"{ #{tag}, #{held.type_} #{held.text}, [#{rest} x i8] zeroinitializer }"#.build(@a), true)
+        case mir.StaticAddress a:
+            let address = e.static_address(a.place, @a)
+            StaticIR("ptr", address, false)
+        case mir.StaticSlice s:
+            let start = mir.Const(e.program.types.int(64, true), mir.IntConst(false, s.start.to_u128_wrapping()))
+            let first = e.static_address(s.place.then(mir.IndexStep(start), @a), @a)
+            StaticIR(e.type_ir(s.type_, @a), f#"{ ptr #{first}, i64 #{s.len} }"#.build(@a), false)
+        case mir.StaticFun f:
+            let name = e.symbol(f.fun_, @a)
+            StaticIR("{ptr, ptr}", f#"{ ptr @#{name}, ptr null }"#.build(@a), false)
+    }
+}
+
+--- Return the elements of a new array as LLVM writes them in a constant, or `None` if a static cannot hold one of them. ---
+fun Emitter.constant_elems(e &mut Emitter, elems []mir.Operand, @a Arena) ?Str {
+    let text = StrWriter.new(64, @a)
+    for elem, i in elems {
+        let c = try elem is mir.Const else { return None() }
+        match c.value {
+            case mir.IntConst or mir.FloatConst or mir.BoolConst or mir.StrConst or mir.EmptySlice: {}
+            case mir.VoidConst or mir.NullPtr or mir.SizeOf or mir.AlignOf: return None()
+        }
+        let value = e.static_value(c, @a)
+        let comma = if i > 0 { ", " } else { "" }
+        text.write(f"{comma}{value.type_} {value.text}")
+    }
+    text.as_str()
+}
+
+--- Report whether all bytes of a value in a static are 0. ---
+fun is_zero(value mir.StaticValue) Bool {
+    match value {
+        case mir.Const c:
+            match c.value {
+                case mir.IntConst i: i.magnitude == 0
+                -- The `-0.0` is equal to 0, but it has a bit that is set.
+                case mir.FloatConst x: x.value.to_bits() == 0
+                case mir.BoolConst b: not b.value
+                case mir.EmptySlice: true
+                case mir.StrConst or mir.VoidConst or mir.NullPtr or mir.SizeOf or mir.AlignOf: false
+            }
+        case mir.StaticStruct s: are_zero(s.fields)
+        case mir.StaticArray a: are_zero(a.elems)
+        case mir.StaticFill f: is_zero(f.value.*)
+        case mir.StaticUnion u: u.variant == 0 and is_zero(u.value.*)
+        case mir.StaticAddress or mir.StaticSlice or mir.StaticFun: false
+    }
+}
+
+fun are_zero(values []mir.StaticValue) Bool {
+    for value in values {
+        if not is_zero(value) {
+            return false
+        }
+    }
+    true
+}
+
+--- Return the address of a place in a static, as a constant of LLVM. ---
+fun Emitter.static_address(e &mut Emitter, place mir.Place, @a Arena) Str {
+    let root = try place.root is typ.StaticId else { panic("a static refers to a local") }
+    let symbol = e.static_symbol(root, @a)
+    if place.steps.len == 0 {
+        return symbol
+    }
+    let sw = StrWriter.new(64, @a)
+    let type_ = e.type_ir(e.program.statics[root.index].type_, @a)
+    sw.write(f"getelementptr ({type_}, ptr {symbol}, i32 0")
+    for step in place.steps {
+        match step {
+            case mir.FieldStep s: sw.write(f", i32 {s.index}")
+            case mir.IndexStep s: sw.write(f", i64 {e.operand(s.index, @a)}")
+            case mir.LenStep or mir.PtrStep or mir.DerefStep or mir.TagStep or mir.VariantStep or mir.SubsetStep:
+                panic("a static refers only to a field or an element")
+        }
+    }
+    sw.write(")")
+    sw.as_str()
+}
+
+--- Return the symbol of a function, and note the function at its first use. ---
+fun Emitter.symbol(e &mut Emitter, id typ.FunId, @a Arena) Str {
+    if e.known_funs.add(id.index) {
+        e.funs.push(id)
+    }
+    let f = e.program.funs[id.index]
+    match f.body {
+        case mir.Extern x: extern_name(x.symbol, @a)
+        case mir.Code or mir.Runtime:
+            match f.export_ {
+                case Str name: name
+                case None: linker_name(f"{f.name}".build(@a), @a)
+            }
+    }
+}
+
+--- Return the symbol of an extern function as LLVM reads any text, like `"printf"`. ---
+fun extern_name(symbol Str, @a Arena) Str {
+    let sw = StrWriter.new(symbol.bytes_len() + 2, @a)
+    sw.write('"')
+    for r in symbol.iter() {
+        when r {
+            case '"': sw.write("\\22")
+            case '\\': sw.write("\\5C")
+            else: sw.write(r)
+        }
+    }
+    sw.write('"')
+    sw.as_str()
+}
+
+--- Return how C widens an integer below 32 bits: ` signext` or ` zeroext`. Any other type gets no such word. ---
+fun Emitter.extension(e &Emitter, type_ &typ.Type) Str {
+    match type_.kind {
+        case typ.BoolType: " zeroext"
+        case typ.IntType i if i.bits < 32: if i.is_signed { " signext" } else { " zeroext" }
+        case typ.EnumType x: e.extension(e.program.types.enum_def(x.enum_).backing)
+        case typ.IntType or typ.VoidType or typ.NeverType or typ.FloatType or typ.StructType or typ.UnionType or
+            typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or typ.ArenaType or
+            typ.ParamType or typ.ValueType: ""
+    }
+}
+
+--- Write the declaration of a function of another language. ---
+fun Emitter.declare(e &mut Emitter, f &mir.Fun, x mir.Extern) void {
+    let @local = Arena()
+    let sw = e.sw
+    let result = if f.result.has_result() { e.type_ir(f.result, @local) } else { "void" }
+    sw.write(f"\ndeclare{e.extension(f.result)} {result} @{e.symbol(f.id, @local)}(")
+    mut comma = ""
+    for param in f.locals[..x.variadic.or_default(f.param_count)] {
+        if param.type_.has_result() {
+            let type_ = e.type_ir(param.type_, @local)
+            sw.write(f"{comma}{type_}{e.extension(param.type_)}")
+            comma = ", "
+        }
+    }
+    if x.variadic.is_some() {
+        sw.write(f"{comma}...")
+    }
+    sw.write(")\n")
+}
+
+--- A float as LLVM reads it exactly, like `0x3ff8000000000000`.
+
+    These are the bits of a `double`, also for a `float`. ---
+struct FloatBits {
+    value Float
+}
+
+pub fun FloatBits.fmt(b FloatBits, sw &mut StrWriter) void {
+    sw.write(f"0x{b.value.to_bits():base=16, width=16, fill='0'}")
+}
+
+--- Return an operand without its type. ---
+fun Emitter.operand(e &mut Emitter, o mir.Operand, @a Arena) Str {
+    match o {
+        case mir.Const c:
+            match c.value {
+                case mir.IntConst i: f"{i}".build(@a)
+                case mir.FloatConst x: f"{FloatBits(x.value)}".build(@a)
+                case mir.BoolConst b: f"{b}".build(@a)
+                case mir.StrConst s:
+                    let id = e.string_id(unsafe s.value.as_str())
+                    f"@.str.{id}".build(@a)
+                case mir.EmptySlice: "@__empty_slice"
+                case mir.VoidConst: "zeroinitializer"
+                case mir.NullPtr: "null"
+                case mir.SizeOf x: f"{e.layout(x.type_).size}".build(@a)
+                case mir.AlignOf x: f"{e.layout(x.type_).align}".build(@a)
+            }
+        case mir.StmtResult r: f"%s{r.stmt.index}".build(@a)
+    }
+}
+
+fun Emitter.operand_type(e &Emitter, o mir.Operand) &typ.Type {
+    match o {
+        case mir.Const c: c.type_
+        case mir.StmtResult r: e.stmt_types.get(r.stmt.index)
+    }
+}
+
+--- Return the number of a string constant, and write its globals at the first use. ---
+fun Emitter.string_id(e &mut Emitter, text Str) Int {
+    match e.string_ids.get(text) {
+        case Int id: return id
+        case None: {}
+    }
+    let id = e.string_ids.len
+    e.string_ids.set(text, id)
+    let value = text.as_bytes()
+    let sw = e.constants
+    sw.write(f#"@.str.#{id}.data = private unnamed_addr constant [#{value.len} x i8] c""#)
+    write_escaped(value, sw)
+    sw.write("\"\n")
+    sw.write(f#"@.str.#{id} = private unnamed_addr constant {ptr, i64} { ptr @.str.#{id}.data, i64 #{value.len} }\n"#)
+    id
+}
+
+--- Write bytes as LLVM reads them between quotes. ---
+fun write_escaped(bytes []U8, sw &mut StrWriter) void {
+    for b, i in bytes {
+        if b < 0x20 or b > 0x7e or b == '"' or b == '\\' {
+            sw.write(f"\\{b:base=16, upper=true, width=2, fill='0'}")
+        } else {
+            unsafe sw.write_utf8_unchecked(bytes[i..i + 1])
+        }
+    }
+}
+
+--- Write the definition of a function.
+
+    The storage of local 1 is `%l1`. The result of statement 2 is `%s2`, which is a register or the address of a
+    slot. The registers on the way to its target start with `%s2.to`. If statement 2 copies a small struct to
+    `%l1`, the struct is in the register `%l1.value2` on the way. Block 3 is behind the label `b3`, if there
+    is a jump to it. The label `b3.end` is behind a loop with this block, behind an `if` with this `else`, behind
+    a `switch` with this last block, or behind a checked operation with this block for the overflow. The label
+    `b3.none` is where a `switch` without an `else` never goes.
+
+    If statement 2 fills an array or a slice, it has four labels. `s2.start` is in front of the loop, `s2.next`
+    compares the index with the length, `s2.fill` stores one element, and `s2.end` is behind the loop. ---
+fun Emitter.define(e &mut Emitter, f &mir.Fun, body &mir.Block) void {
+    let @local = Arena()
+    let sw = e.sw
+    let params = f.locals[..f.param_count]
+    let name = e.symbol(f.id, @local)
+    let result = if f.result.has_result() { e.type_ir(f.result, @local) } else { "void" }
+    let is_exported = f.export_.is_some()
+    let linkage = if is_exported { "" } else { "internal " }
+    -- Nothing else points to new memory of an arena, but LLVM loses that when it inlines the function.
+    let is_alloc = f.id.index == e.program.arena_funs.alloc.index
+    if is_aggregate(f.result) {
+        sw.write(f"\ndefine {linkage}void @{name}(ptr sret({result}) %result")
+    } else {
+        let alias = if is_alloc { "noalias " } else { "" }
+        let extension = if is_exported { e.extension(f.result) } else { "" }
+        sw.write(f"\ndefine{extension} {linkage}{alias}{result} @{name}(")
+    }
+    let types = List<&typ.Type>.new(8, @local)
+    let registers = List<Str>.new(8, @local)
+    for p, i in params {
+        types.push(p.type_)
+        -- The function owns the copy of a large value, so the copy is the storage of the local.
+        let register = if is_aggregate(p.type_) { f"%l{i}" } else { f"%p{i}" }
+        registers.push(register.build(@local))
+    }
+    e.args(types.to_slice(@local), registers.to_slice(@local), is_aggregate(f.result), is_exported)
+    sw.write(if is_alloc { " noinline {\n" } else { " {\n" })
+    for l, i in f.locals {
+        if i >= f.param_count or not is_aggregate(l.type_) {
+            let type_ = e.type_ir(l.type_, @local)
+            sw.write(f"    %l{i} = alloca {type_}\n")
+        }
+    }
+    e.result_storage(body)
+    for p, i in params {
+        if p.type_.has_result() and not is_aggregate(p.type_) {
+            let type_ = e.type_ir(p.type_, @local)
+            sw.write(f"    store {type_} %p{i}, ptr %l{i}\n")
+        }
+    }
+    if e.is_wasm and is_exported {
+        -- A host can call any of these functions first.
+        sw.write("    call void @__wasmalloc_start()\n")
+    }
+    e.stmt_types.len = 0
+    for s in body.stmts {
+        e.stmt(f, s)
+    }
+    sw.write("}\n")
+}
+
+--- Write the storage for the large results of the statements in a block and in the blocks inside it.
+
+    All storage is at the start of the function, so a loop does not allocate it again. ---
+fun Emitter.result_storage(e &mut Emitter, b &mir.Block) void {
+    let @local = Arena()
+    for s in b.stmts {
+        match s.kind {
+            case mir.Copy or mir.Move or mir.Look or mir.Struct or mir.Array or mir.ArrayFill or mir.ArrayUninit or
+                mir.SubSlice or mir.PtrSlice or mir.Asm or mir.Union or mir.Call or mir.FunValue or mir.CallValue:
+                if s.to.is_none() and is_aggregate(s.type_) {
+                    let type_ = e.type_ir(s.type_, @local)
+                    e.sw.write(f"    %s{s.id.index} = alloca {type_}\n")
+                }
+            case &mir.Block inner: e.result_storage(inner)
+            case mir.If i:
+                e.result_storage(i.then)
+                e.result_storage(i.else_)
+            case mir.Switch x:
+                for c in x.cases {
+                    e.result_storage(c.body)
+                }
+                match x.else_ {
+                    case &mir.Block else_: e.result_storage(else_)
+                    case None: {}
+                }
+            case mir.Loop l: e.result_storage(l.body)
+            case mir.Checked o: e.result_storage(o.overflow)
+            case mir.Address or mir.Use or mir.Cast or mir.PtrOffset or mir.PtrToInt or mir.Fill or mir.Negate or
+                mir.Binary or mir.Unsigned or mir.Break or mir.Continue or mir.Return or mir.Unreachable or
+                mir.NewArena or mir.SubArena or mir.ArenaNew or mir.ArenaSlice or mir.ArenaGrow or mir.DestroyArena: {}
+        }
+    }
+}
+
+--- Write what it takes to get to a place, and return the address of the place.
+
+    The registers on the way start with `name`. ---
+fun Emitter.address(e &mut Emitter, f &mir.Fun, name Str, place mir.Place, @a Arena) Str {
+    mut address = match place.root {
+        case typ.LocalId id: f"%l{id.index}".build(@a)
+        case typ.StaticId id: e.static_symbol(id, @a)
+    }
+    mut type_ = match place.root {
+        case typ.LocalId id: f.locals[id.index].type_
+        case typ.StaticId id: e.program.statics[id.index].type_
+    }
+    for step, i in place.steps {
+        let from = e.type_ir(type_, @a)
+        let is_slice = type_.is_slice()
+        type_ = step.target(type_, e.program.types)
+        let next = f"{name}.step{i}".build(@a)
+        match step {
+            case mir.FieldStep x:
+                e.sw.write(f"    {next} = getelementptr {from}, ptr {address}, i32 0, i32 {x.index}\n")
+            case mir.IndexStep x if is_slice:
+                let elem = e.type_ir(type_, @a)
+                let index = e.operand(x.index, @a)
+                e.sw.write(f"    {next}.data = load ptr, ptr {address}\n")
+                e.sw.write(f"    {next} = getelementptr {elem}, ptr {next}.data, i64 {index}\n")
+            case mir.IndexStep x:
+                let index = e.operand(x.index, @a)
+                e.sw.write(f"    {next} = getelementptr {from}, ptr {address}, i32 0, i64 {index}\n")
+            case mir.LenStep: e.sw.write(f"    {next} = getelementptr {from}, ptr {address}, i32 0, i32 1\n")
+            case mir.DerefStep: e.sw.write(f"    {next} = load ptr, ptr {address}\n")
+            case mir.PtrStep or mir.TagStep:
+                e.sw.write(f"    {next} = getelementptr {from}, ptr {address}, i32 0, i32 0\n")
+            case mir.VariantStep: e.sw.write(f"    {next} = getelementptr {from}, ptr {address}, i32 0, i32 2\n")
+            case mir.SubsetStep: continue
+        }
+        address = next
+    }
+    address
+}
+
+--- Write the store of a value to an address. ---
+fun Emitter.store(e &mut Emitter, value mir.Operand, to Str) void {
+    let @local = Arena()
+    let type_ = e.operand_type(value)
+    let from = e.operand(value, @local)
+    if is_aggregate(type_) {
+        e.copy(type_, from, to)
+    } else {
+        let scalar_ir = e.type_ir(type_, @local)
+        e.sw.write(f"    store {scalar_ir} {from}, ptr {to}\n")
+    }
+}
+
+--- Write the copy of an aggregate from one address to another. The two can overlap.
+
+    In `p.write(q.read())` the two raw pointers can point at parts of the same memory.
+
+    A struct or a union of up to 128 bytes is loaded and stored. LLVM can then keep its fields in registers.
+    The load ends before the store begins, so this is right for two places that overlap. Everything else is
+    copied as a block. LLVM takes a loaded value apart, which is slow for a large one, and it writes worse code
+    for a slice that is loaded. The limit is a choice for LLVM and no rule of the language.
+
+    The load and the store claim no alignment, because a place behind a raw pointer can lie at any address. ---
+fun Emitter.copy(e &mut Emitter, type_ &typ.Type, from Str, to Str) void {
+    let size = e.layout(type_).size
+    if (type_.is_struct() or type_.is_union()) and size <= 128 {
+        let @local = Arena()
+        let type_ir = e.type_ir(type_, @local)
+        -- A statement never copies two values to the same address, so its number makes the name unique.
+        let value = f"{to}.value{e.stmt_types.len - 1}".build(@local)
+        e.sw.write(f"    {value} = load {type_ir}, ptr {from}, align 1\n")
+        e.sw.write(f"    store {type_ir} {value}, ptr {to}, align 1\n")
+        return void
+    }
+    e.sw.write(f"    call void @llvm.memmove.p0.p0.i64(ptr {to}, ptr {from}, i64 {size}, i1 false)\n")
+}
+
+--- Write the loop of `s` that stores a value `count` times, from the address `first` on. ---
+fun Emitter.fill(e &mut Emitter, s &mir.Stmt, first Str, count Str, value mir.Operand) void {
+    let @local = Arena()
+    let sw = e.sw
+    let id = s.id.index
+    let elem = e.type_ir(e.operand_type(value), @local)
+    let to = f"%s{id}.elem".build(@local)
+    -- The `phi` names the block in front of the loop, so that one has a label of its own.
+    sw.write(f"    br label %s{id}.start\n")
+    sw.write(f"s{id}.start:\n")
+    sw.write(f"    br label %s{id}.next\n")
+    sw.write(f"s{id}.next:\n")
+    sw.write(f"    %s{id}.index = phi i64 [ 0, %s{id}.start ], [ %s{id}.after, %s{id}.fill ]\n")
+    sw.write(f"    %s{id}.is_inside = icmp ult i64 %s{id}.index, {count}\n")
+    sw.write(f"    br i1 %s{id}.is_inside, label %s{id}.fill, label %s{id}.end\n")
+    sw.write(f"s{id}.fill:\n")
+    sw.write(f"    {to} = getelementptr {elem}, ptr {first}, i64 %s{id}.index\n")
+    e.store(value, to)
+    sw.write(f"    %s{id}.after = add i64 %s{id}.index, 1\n")
+    sw.write(f"    br label %s{id}.next\n")
+    sw.write(f"s{id}.end:\n")
+}
+
+--- Write the read of a place, which is the value of `s`. A large value goes to the address `to`. ---
+fun Emitter.read(e &mut Emitter, f &mir.Fun, s &mir.Stmt, place mir.Place, to Str) void {
+    let @local = Arena()
+    let id = s.id.index
+    let from = e.address(f, f"%s{id}".build(@local), place, @local)
+    if is_aggregate(s.type_) {
+        e.copy(s.type_, from, to)
+        return void
+    }
+    let type_ = e.type_ir(s.type_, @local)
+    mut range = ""
+    if place.steps.len > 0 {
+        match place.steps[place.steps.len - 1] {
+            -- A length is not negative. LLVM cannot know that, and it can drop more bounds checks with it.
+            case mir.LenStep: range = ", !range !{i64 0, i64 -9223372036854775808}"
+            else: {}
+        }
+    }
+    e.sw.write(f"    %s{id} = load {type_}, ptr {from}{range}\n")
+}
+
+--- Write the parameters of a function or the arguments of a call, and the `)` behind them.
+
+    An operand is a value, or the address of a large one. One without a value is left out. With `has_first`
+    something is written in front of them already. With `is_c` the caller is a C function, which widens small
+    numbers. ---
+fun Emitter.args(
+    e &mut Emitter, types []&typ.Type, operands []Str, has_first Bool, is_c Bool = false,
+) void {
+    let @local = Arena()
+    mut comma = if has_first { ", " } else { "" }
+    for type_, i in types {
+        if type_.has_result() {
+            let ir = e.type_ir(type_, @local)
+            let passed = if is_aggregate(type_) { f"ptr byval({ir})".build(@local) } else { ir }
+            let extension = if is_c { e.extension(type_) } else { "" }
+            e.sw.write(f"{comma}{passed}{extension} {operands[i]}")
+            comma = ", "
+        }
+    }
+    e.sw.write(")")
+}
+
+--- Write the call of a Metall function, which is the value of `s`. A large value goes to the address `to`. ---
+fun Emitter.call(e &mut Emitter, s &mir.Stmt, to Str, callee Str, types []&typ.Type, operands []Str) void {
+    let @local = Arena()
+    let type_ = e.type_ir(s.type_, @local)
+    when {
+        case is_aggregate(s.type_): e.sw.write(f"    call void {callee}(ptr sret({type_}) {to}")
+        case s.type_.has_result(): e.sw.write(f"    %s{s.id.index} = call {type_} {callee}(")
+        else: e.sw.write(f"    call void {callee}(")
+    }
+    e.args(types, operands, is_aggregate(s.type_))
+    e.sw.write("\n")
+}
+
+fun Emitter.stmt(e &mut Emitter, f &mir.Fun, s &mir.Stmt) void {
+    let @local = Arena()
+    let sw = e.sw
+    let id = s.id.index
+    e.stmt_types.push(s.type_)
+    let result = f"%s{id}".build(@local)
+    -- This is where a large value goes. A scalar is in the register `result` first.
+    let to = match s.to {
+        case mir.Target t: e.address(f, f"{result}.to".build(@local), t.place, @local)
+        case None: result
+    }
+    match s.kind {
+        case mir.Copy c: e.read(f, s, c.place, to)
+        case mir.Move m: e.read(f, s, m.place, to)
+        case mir.Look l: e.read(f, s, l.place, to)
+        case mir.Address a:
+            let address = e.address(f, result, a.place, @local)
+            -- LLVM has no instruction that only gives a value another name. This one adds 0.
+            sw.write(f"    %s{id} = getelementptr i8, ptr {address}, i64 0\n")
+        case &mir.Block b:
+            for inner in b.stmts {
+                e.stmt(f, inner)
+            }
+        case mir.If i:
+            let cond = e.operand(i.cond, @local)
+            let then = i.then.id.index
+            let else_ = i.else_.id.index
+            sw.write(f"    br i1 {cond}, label %b{then}, label %b{else_}\n")
+            for side in [i.then, i.else_] {
+                sw.write(f"b{side.id.index}:\n")
+                for inner in side.stmts {
+                    e.stmt(f, inner)
+                }
+                if side.reaches_end() {
+                    sw.write(f"    br label %b{else_}.end\n")
+                }
+            }
+            sw.write(f"b{else_}.end:\n")
+        case mir.Switch x:
+            let sides = List<&mir.Block>.new(16, @local)
+            for c in x.cases {
+                sides.push(c.body)
+            }
+            match x.else_ {
+                case &mir.Block else_: sides.push(else_)
+                case None: {}
+            }
+            let last = sides.get(sides.len - 1).id.index
+            let type_ = e.type_ir(e.operand_type(x.value), @local)
+            let value = e.operand(x.value, @local)
+            let none = if x.else_.is_some() { "" } else { ".none" }
+            sw.write(f"    switch {type_} {value}, label %b{last}{none} [\n")
+            for c in x.cases {
+                for number in c.numbers {
+                    sw.write(f"        {type_} {number}, label %b{c.body.id.index}\n")
+                }
+            }
+            sw.write("    ]\n")
+            if x.else_.is_none() {
+                sw.write(f"b{last}.none:\n    unreachable\n")
+            }
+            for side in sides.iter() {
+                sw.write(f"b{side.id.index}:\n")
+                for inner in side.stmts {
+                    e.stmt(f, inner)
+                }
+                if side.reaches_end() {
+                    sw.write(f"    br label %b{last}.end\n")
+                }
+            }
+            sw.write(f"b{last}.end:\n")
+        case mir.Loop l:
+            let body = l.body.id.index
+            sw.write(f"    br label %b{body}\n")
+            sw.write(f"b{body}:\n")
+            for inner in l.body.stmts {
+                e.stmt(f, inner)
+            }
+            if l.body.reaches_end() {
+                sw.write(f"    br label %b{body}\n")
+            }
+            sw.write(f"b{body}.end:\n")
+        case mir.Break b: sw.write(f"    br label %b{b.loop_.index}.end\n")
+        case mir.Continue c: sw.write(f"    br label %b{c.loop_.index}\n")
+        case mir.Negate n:
+            let type_ = e.type_ir(s.type_, @local)
+            let value = e.operand(n.value, @local)
+            sw.write(f"    %s{id} = fneg {type_} {value}\n")
+        case mir.Binary o:
+            let operand = e.operand_type(o.lhs)
+            let type_ = e.type_ir(operand, @local)
+            let lhs = e.operand(o.lhs, @local)
+            let rhs = e.operand(o.rhs, @local)
+            let is_signed = operand.is_signed()
+            let instruction = if operand.is_float() {
+                match o.op {
+                    case mir.BinaryOp.add: "fadd"
+                    case mir.BinaryOp.sub: "fsub"
+                    case mir.BinaryOp.mul: "fmul"
+                    case mir.BinaryOp.div: "fdiv"
+                    -- All comparisons with a NaN are false, except for this one.
+                    case mir.BinaryOp.not_equal: "fcmp une"
+                    case mir.BinaryOp.equal: "fcmp oeq"
+                    case mir.BinaryOp.less: "fcmp olt"
+                    case mir.BinaryOp.less_equal: "fcmp ole"
+                    case mir.BinaryOp.greater: "fcmp ogt"
+                    case mir.BinaryOp.greater_equal: "fcmp oge"
+                    case mir.BinaryOp.mod or mir.BinaryOp.wrap_add or mir.BinaryOp.wrap_sub or mir.BinaryOp.wrap_mul or
+                        mir.BinaryOp.bit_and or mir.BinaryOp.bit_or or mir.BinaryOp.bit_xor or mir.BinaryOp.shl or
+                        mir.BinaryOp.shr:
+                        panic("floats do not have this operator")
+                }
+            } else {
+                match o.op {
+                    case mir.BinaryOp.add or mir.BinaryOp.sub or mir.BinaryOp.mul:
+                        panic("`flatten` decides what an overflow does")
+                    case mir.BinaryOp.wrap_add: "add"
+                    case mir.BinaryOp.wrap_sub: "sub"
+                    case mir.BinaryOp.wrap_mul: "mul"
+                    case mir.BinaryOp.div: if is_signed { "sdiv" } else { "udiv" }
+                    case mir.BinaryOp.mod: if is_signed { "srem" } else { "urem" }
+                    case mir.BinaryOp.equal: "icmp eq"
+                    case mir.BinaryOp.not_equal: "icmp ne"
+                    case mir.BinaryOp.less: if is_signed { "icmp slt" } else { "icmp ult" }
+                    case mir.BinaryOp.less_equal: if is_signed { "icmp sle" } else { "icmp ule" }
+                    case mir.BinaryOp.greater: if is_signed { "icmp sgt" } else { "icmp ugt" }
+                    case mir.BinaryOp.greater_equal: if is_signed { "icmp sge" } else { "icmp uge" }
+                    case mir.BinaryOp.bit_and: "and"
+                    case mir.BinaryOp.bit_or: "or"
+                    case mir.BinaryOp.bit_xor: "xor"
+                    case mir.BinaryOp.shl: "shl"
+                    case mir.BinaryOp.shr: if is_signed { "ashr" } else { "lshr" }
+                }
+            }
+            sw.write(f"    %s{id} = {instruction} {type_} {lhs}, {rhs}\n")
+        case mir.Unsigned o:
+            let operand = e.operand_type(o.lhs)
+            let type_ = e.type_ir(operand, @local)
+            let lhs = e.operand(o.lhs, @local)
+            let rhs = e.operand(o.rhs, @local)
+            let condition = match o.op {
+                case mir.BinaryOp.less: "ult"
+                case mir.BinaryOp.less_equal: "ule"
+                case mir.BinaryOp.greater: "ugt"
+                case mir.BinaryOp.greater_equal: "uge"
+                case mir.BinaryOp.add or mir.BinaryOp.sub or mir.BinaryOp.mul or mir.BinaryOp.div or
+                    mir.BinaryOp.mod or mir.BinaryOp.wrap_add or mir.BinaryOp.wrap_sub or mir.BinaryOp.wrap_mul or
+                    mir.BinaryOp.equal or mir.BinaryOp.not_equal or mir.BinaryOp.bit_and or mir.BinaryOp.bit_or or
+                    mir.BinaryOp.bit_xor or mir.BinaryOp.shl or mir.BinaryOp.shr:
+                    panic("this operator does not order two numbers")
+            }
+            sw.write(f"    %s{id} = icmp {condition} {type_} {lhs}, {rhs}\n")
+        case mir.Checked o:
+            let type_ = e.type_ir(s.type_, @local)
+            let lhs = e.operand(o.lhs, @local)
+            let rhs = e.operand(o.rhs, @local)
+            let sign = if s.type_.is_signed() { "s" } else { "u" }
+            let overflow = o.overflow.id.index
+            let operation = match o.op {
+                case mir.BinaryOp.add: "add"
+                case mir.BinaryOp.sub: "sub"
+                case mir.BinaryOp.mul: "mul"
+                case mir.BinaryOp.wrap_add or mir.BinaryOp.wrap_sub or mir.BinaryOp.wrap_mul or mir.BinaryOp.div or
+                    mir.BinaryOp.mod or mir.BinaryOp.equal or mir.BinaryOp.not_equal or mir.BinaryOp.less or
+                    mir.BinaryOp.less_equal or mir.BinaryOp.greater or mir.BinaryOp.greater_equal or
+                    mir.BinaryOp.bit_and or mir.BinaryOp.bit_or or mir.BinaryOp.bit_xor or mir.BinaryOp.shl or
+                    mir.BinaryOp.shr: panic("this operator cannot overflow")
+            }
+            let intrinsic = f"@llvm.{sign}{operation}.with.overflow.{type_}".build(@local)
+            sw.write(f#"    %s#{id}.pair = call {#{type_}, i1} #{intrinsic}(#{type_} #{lhs}, #{type_} #{rhs})\n"#)
+            sw.write(f#"    %s#{id} = extractvalue {#{type_}, i1} %s#{id}.pair, 0\n"#)
+            sw.write(f#"    %s#{id}.overflow = extractvalue {#{type_}, i1} %s#{id}.pair, 1\n"#)
+            sw.write(f"    br i1 %s{id}.overflow, label %b{overflow}, label %b{overflow}.end\n")
+            sw.write(f"b{overflow}:\n")
+            for inner in o.overflow.stmts {
+                e.stmt(f, inner)
+            }
+            sw.write(f"b{overflow}.end:\n")
+        case mir.Use u:
+            e.store(u.value, to)
+            return void
+        case mir.Struct n:
+            let struct_ir = e.type_ir(s.type_, @local)
+            for value, i in n.fields {
+                let field = f"%s{id}.field{i}".build(@local)
+                sw.write(f"    {field} = getelementptr {struct_ir}, ptr {to}, i32 0, i32 {i}\n")
+                e.store(value, field)
+            }
+        case mir.Array a:
+            let array_ir = e.type_ir(s.type_, @local)
+            match e.constant_elems(a.elems, @local) {
+                case Str elems:
+                    let name = linker_name(f".array.{f.name}.{id}".build(@local), @local)
+                    let from = f"@{name}".build(@local)
+                    e.constants.write(f"{from} = private unnamed_addr constant {array_ir} [{elems}]\n")
+                    e.copy(s.type_, from, to)
+                case None:
+                    for value, i in a.elems {
+                        let elem = f"%s{id}.elem{i}".build(@local)
+                        sw.write(f"    {elem} = getelementptr {array_ir}, ptr {to}, i32 0, i64 {i}\n")
+                        e.store(value, elem)
+                    }
+            }
+        case mir.ArrayFill x:
+            let array = try s.type_.kind is typ.ArrayType else { panic("a new array has the type of an array") }
+            let count = f"{array.count()}".build(@local)
+            e.fill(s, to, count, x.value)
+        case mir.ArrayUninit: {}
+        case mir.SubSlice x:
+            let first = e.address(f, result, x.place.then(mir.IndexStep(x.start), @local), @local)
+            let len = e.operand(x.len, @local)
+            sw.write(f"    store ptr {first}, ptr {to}\n")
+            sw.write(f#"    %s#{id}.len = getelementptr {ptr, i64}, ptr #{to}, i32 0, i32 1\n"#)
+            sw.write(f"    store i64 {len}, ptr %s{id}.len\n")
+        case mir.Cast c:
+            let value = e.operand(c.value, @local)
+            sw.write(f"    %s{id} = getelementptr i8, ptr {value}, i64 0\n")
+        case mir.PtrSlice x:
+            let ptr = e.operand(x.ptr, @local)
+            let len = e.operand(x.len, @local)
+            sw.write(f"    store ptr {ptr}, ptr {to}\n")
+            sw.write(f#"    %s#{id}.len = getelementptr {ptr, i64}, ptr #{to}, i32 0, i32 1\n"#)
+            sw.write(f"    store i64 {len}, ptr %s{id}.len\n")
+        case mir.PtrOffset o:
+            let pointer = try s.type_.kind is typ.PtrType else { panic("only a raw pointer moves") }
+            let elem = e.type_ir(pointer.elem, @local)
+            let ptr = e.operand(o.ptr, @local)
+            let count = e.operand(o.count, @local)
+            -- There is no `inbounds`, because nobody has checked where the pointer goes.
+            sw.write(f"    %s{id} = getelementptr {elem}, ptr {ptr}, i64 {count}\n")
+        case mir.PtrToInt i:
+            let ptr = e.operand(i.ptr, @local)
+            sw.write(f"    %s{id} = ptrtoint ptr {ptr} to i64\n")
+        case mir.Fill x:
+            let first = e.operand(x.ptr, @local)
+            let count = e.operand(x.count, @local)
+            e.fill(s, first, count, x.value)
+        case mir.Asm a:
+            let array = try s.type_.kind is typ.ArrayType else { panic("the values of assembly are an array") }
+            let count = array.count()
+            let array_ir = e.type_ir(s.type_, @local)
+            let values = e.operand(a.values, @local)
+            let results = StrWriter.new(64, @local)
+            let args = StrWriter.new(64, @local)
+            let constraints = StrWriter.new(64, @local)
+            for i in 0..count {
+                let comma = if i > 0 { ", " } else { "" }
+                sw.write(f"    %s{id}.from{i} = getelementptr {array_ir}, ptr {values}, i32 0, i64 {i}\n")
+                sw.write(f"    %s{id}.arg{i} = load i64, ptr %s{id}.from{i}\n")
+                results.write(f"{comma}i64")
+                args.write(f"{comma}i64 %s{id}.arg{i}")
+                constraints.write("=&r,")
+            }
+            -- Each argument starts in the register of the result with the same number.
+            for i in 0..count {
+                constraints.write(f"{i},")
+            }
+            for name in a.scratch {
+                constraints.write(f#"~{#{name}},"#)
+            }
+            constraints.write(if e.is_x86 { "~{memory},~{dirflag},~{fpsr},~{flags}" } else { "~{memory},~{cc}" })
+            let code = StrWriter.new(256, @local)
+            -- If an instruction is wrong, LLVM shows its line and does not know the function. A space in front
+            -- of the comment would belong to the last argument of a macro.
+            let comment = f"// in {f.name.module}.{f.name.path(@local)}".build(@local)
+            for part in a.code {
+                match part {
+                    case mir.AsmText t:
+                        for r in t.text.iter() {
+                            when r {
+                                case '$': code.write("$$")
+                                case '\n': code.write(f"{comment}\n")
+                                else: code.write(r)
+                            }
+                        }
+                    case mir.AsmValue v: code.write(f#"${#{v.index}}"#)
+                }
+            }
+            code.write(comment)
+            when {
+                case count == 0: sw.write("    call void")
+                case count == 1: sw.write(f"    %s{id}.result0 = call i64")
+                else: sw.write(f#"    %s#{id}.results = call {#{results.as_str()}}"#)
+            }
+            let dialect = if e.is_x86 { " inteldialect" } else { "" }
+            sw.write(f#" asm sideeffect alignstack#{dialect} ""#)
+            write_escaped(code.as_str().as_bytes(), sw)
+            sw.write(f#"", "#{constraints.as_str()}"(#{args.as_str()})"#)
+            sw.write("\n")
+            for i in 0..count {
+                if count > 1 {
+                    sw.write(f#"    %s#{id}.result#{i} = extractvalue {#{results.as_str()}} %s#{id}.results, #{i}"#)
+                    sw.write("\n")
+                }
+                sw.write(f"    %s{id}.to{i} = getelementptr {array_ir}, ptr {to}, i32 0, i64 {i}\n")
+                sw.write(f"    store i64 %s{id}.result{i}, ptr %s{id}.to{i}\n")
+            }
+        case mir.Union u:
+            let union_ir = e.type_ir(s.type_, @local)
+            let payload = f"%s{id}.payload".build(@local)
+            sw.write(f"    %s{id}.tag = getelementptr {union_ir}, ptr {to}, i32 0, i32 0\n")
+            sw.write(f"    store i64 {u.variant}, ptr %s{id}.tag\n")
+            sw.write(f"    {payload} = getelementptr {union_ir}, ptr {to}, i32 0, i32 2\n")
+            e.store(u.value, payload)
+        case mir.Call c:
+            let callee = e.program.funs[c.fun_.index]
+            let symbol = e.symbol(c.fun_, @local)
+            let type_ = e.type_ir(s.type_, @local)
+            match callee.body {
+                case mir.Extern x:
+                    let result_type = if s.type_.has_result() { type_ } else { "void" }
+                    let head = if s.type_.has_result() { f"%s{id} = ".build(@local) } else { "" }
+                    sw.write(f"    {head}call{e.extension(s.type_)} {result_type} ")
+                    match x.variadic {
+                        case Int first:
+                            sw.write("(")
+                            for param in callee.locals[..first] {
+                                if param.type_.has_result() {
+                                    let param_type = e.type_ir(param.type_, @local)
+                                    sw.write(f"{param_type}, ")
+                                }
+                            }
+                            sw.write("...) ")
+                        case None: {}
+                    }
+                    sw.write(f"@{symbol}(")
+                    mut comma = ""
+                    for arg, i in c.args {
+                        let param = callee.locals[i].type_
+                        if param.has_result() {
+                            let param_type = e.type_ir(param, @local)
+                            let value = e.operand(arg, @local)
+                            sw.write(f"{comma}{param_type}{e.extension(param)} {value}")
+                            comma = ", "
+                        }
+                    }
+                    sw.write(")\n")
+                case mir.Code or mir.Runtime:
+                    let types = List<&typ.Type>.new(8, @local)
+                    let operands = List<Str>.new(8, @local)
+                    for arg, i in c.args {
+                        types.push(callee.locals[i].type_)
+                        operands.push(e.operand(arg, @local))
+                    }
+                    let name = f"@{symbol}".build(@local)
+                    e.call(s, to, name, types.to_slice(@local), operands.to_slice(@local))
+            }
+        case mir.FunValue x:
+            let name = e.symbol(x.fun_, @local)
+            let captures = e.operand(x.captures, @local)
+            sw.write(f"    store ptr @{name}, ptr {to}\n")
+            sw.write(f#"    %s#{id}.captures = getelementptr {ptr, ptr}, ptr #{to}, i32 0, i32 1\n"#)
+            sw.write(f"    store ptr {captures}, ptr %s{id}.captures\n")
+        case mir.CallValue c:
+            let type_ = e.operand_type(c.callee)
+            let fun_type = try type_.kind is typ.FunType else { panic("only a function is called") }
+            let callee = e.operand(c.callee, @local)
+            sw.write(f"    %s{id}.fun = load ptr, ptr {callee}\n")
+            sw.write(f#"    %s#{id}.field = getelementptr {ptr, ptr}, ptr #{callee}, i32 0, i32 1\n"#)
+            sw.write(f"    %s{id}.captures = load ptr, ptr %s{id}.field\n")
+            let types = List<&typ.Type>.new(8, @local)
+            types.push(e.program.types.ptr(e.program.types.void(), false))
+            types.push_all(fun_type.params)
+            let operands = List<Str>.new(8, @local)
+            operands.push(f"%s{id}.captures".build(@local))
+            for arg in c.args {
+                operands.push(e.operand(arg, @local))
+            }
+            let name = f"%s{id}.fun".build(@local)
+            e.call(s, to, name, types.to_slice(@local), operands.to_slice(@local))
+        case mir.Return r:
+            let type_ = e.type_ir(f.result, @local)
+            let value = e.operand(r.value, @local)
+            when {
+                case is_aggregate(f.result):
+                    e.copy(f.result, value, "%result")
+                    sw.write("    ret void\n")
+                case f.result.has_result(): sw.write(f"    ret {type_} {value}\n")
+                else: sw.write("    ret void\n")
+            }
+        case mir.Unreachable: sw.write("    unreachable\n")
+        case mir.NewArena or mir.SubArena or mir.ArenaNew or mir.ArenaSlice or mir.ArenaGrow or mir.DestroyArena:
+            panic("an arena operation is a call by now")
+    }
+    if s.to.is_some() and not is_aggregate(s.type_) {
+        e.store(mir.StmtResult(s.id), to)
+    }
+}

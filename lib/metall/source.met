@@ -1,0 +1,111 @@
+--- Source files, places in them, and where a part of the program came from. ---
+use std.cmp
+use std.list.List
+
+pub struct Source {
+    pub file_name Str
+    pub text Str
+    --- Where each line starts in `text`, in ascending order. ---
+    lines []Int
+}
+
+pub fun Source.new(file_name Str, text Str, @a Arena) &Source {
+    let @local = Arena()
+    let lines = List<Int>.new(256, @local)
+    lines.push(0)
+    for b, i in text.as_bytes() {
+        if b == '\n' {
+            lines.push(i + 1)
+        }
+    }
+    @a.new(Source(file_name, text, lines.to_slice(@a)))
+}
+
+pub fun Source.line_count(s &Source) Int {
+    s.lines.len
+}
+
+--- Return the text of a line without its line break. The first row is 1. ---
+pub fun Source.line(s &Source, row Int) Str {
+    let end = if row < s.lines.len { s.lines[row] - 1 } else { s.text.bytes_len() }
+    s.slice(s.lines[row - 1], end)
+}
+
+--- A row and a column as people count them, so both start at 1. ---
+pub struct Position {
+    pub row Int
+    pub col Int
+}
+
+--- Return the position of the byte at `offset`.
+
+    A column counts runes and not bytes. ---
+pub fun Source.position(s &Source, offset Int) Position {
+    -- `lines[lo]` starts at or before `offset`, and `lines[hi]` after it.
+    mut lo = 0
+    mut hi = s.lines.len
+    for hi - lo > 1 {
+        let middle = lo + (hi - lo) / 2
+        if s.lines[middle] <= offset {
+            lo = middle
+        } else {
+            hi = middle
+        }
+    }
+    let before = s.slice(s.lines[lo], offset)
+    Position(lo + 1, before.runes_len() + 1)
+}
+
+--- Return the text between two offsets. Both have to be at the start of a rune. ---
+pub fun Source.slice(s &Source, start Int, end Int) Str {
+    unsafe s.text.as_bytes()[start..end].as_str()
+}
+
+--- The bytes from `start` up to but not including `end`. ---
+pub struct Span {
+    pub source &Source
+    pub start Int
+    pub end Int
+}
+
+pub fun Span.text(s Span) Str {
+    s.source.slice(s.start, s.end)
+}
+
+--- Return the span from the start of this one to the end of `last`. ---
+pub fun Span.to(s Span, last Span) Span {
+    Span(s.source, s.start, last.end)
+}
+
+--- Return the position of the last rune, or of the start if the span is empty. ---
+pub fun Span.last_position(s Span) Position {
+    let bytes = s.source.text.as_bytes()
+    mut last = s.end - 1
+    -- The bytes of a rune after its first one are `10xxxxxx`.
+    for last > s.start and bytes[last] & 0xC0 == 0x80 {
+        last -= 1
+    }
+    s.source.position(cmp.max(last, s.start))
+}
+
+--- Write the place as `file:row:column`. ---
+pub fun Span.fmt(s Span, sw &mut StrWriter) void {
+    let p = s.source.position(s.start)
+    sw.write(f"{s.source.file_name}:{p.row}:{p.col}")
+}
+
+--- Where a node came from, and what to call it in a message.
+
+    An origin only words messages. No stage decides anything from it. ---
+pub struct Origin {
+    pub span Span
+    --- Set for a thing that the compiler made and the user did not write. ---
+    pub made ?Made
+}
+
+pub struct Made {
+    --- What to call the thing, like "temporary" or "the captures of a closure". ---
+    pub noun Str
+    --- Why the compiler made it, like "instance of `f`, asked for here". ---
+    pub reason Str
+}

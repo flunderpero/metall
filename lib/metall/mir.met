@@ -1,0 +1,1103 @@
+--- The program as rows of small statements in nested blocks.
+
+    Every local belongs to a block, and its storage dies with that block. ---
+use std.list.List
+use src = metall.source
+use typ = metall.types
+pub use metall.types.AlignOf
+pub use metall.types.ArenaFuns
+pub use metall.types.AsmPart
+pub use metall.types.AsmText
+pub use metall.types.AsmValue
+pub use metall.types.BinaryOp
+pub use metall.types.BoolConst
+pub use metall.types.EmptySlice
+pub use metall.types.Extern
+pub use metall.types.FloatConst
+pub use metall.types.IntConst
+pub use metall.types.NullPtr
+pub use metall.types.SizeOf
+pub use metall.types.StrConst
+pub use metall.types.VoidConst
+
+pub struct Program {
+    pub types typ.Types
+    --- A `typ.StaticId` is an index into this list. ---
+    pub statics []&Static
+    --- A `typ.FunId` is an index into this list. ---
+    pub funs []&Fun
+    --- The function that the operating system starts, or `None` for a program without `main`. ---
+    pub entry ?typ.FunId
+    pub arena_funs ArenaFuns
+}
+
+--- The storage of a constant. It exists once, and nothing changes it.
+
+    The value refers only to statics that stand in front of this one. ---
+pub struct Static {
+    pub id typ.StaticId
+    pub origin src.Origin
+    pub name typ.DeclName
+    pub type_ &typ.Type
+    pub value StaticValue
+}
+
+--- A value that is data of the program, so nothing runs to make it. ---
+pub union StaticValue =
+    | Const
+    | StaticStruct
+    | StaticArray
+    | StaticFill
+    | StaticUnion
+    | StaticAddress
+    | StaticSlice
+    | StaticFun
+
+--- A struct, with one value per field in the order of the declaration. ---
+pub struct StaticStruct {
+    pub type_ &typ.Type
+    pub fields []StaticValue
+}
+
+--- An array with these elements. ---
+pub struct StaticArray {
+    pub type_ &typ.Type
+    pub elems []StaticValue
+}
+
+--- An array in which every element is this value. ---
+pub struct StaticFill {
+    pub type_ &typ.Type
+    pub value &StaticValue
+}
+
+--- A union that holds a value. ---
+pub struct StaticUnion {
+    pub type_ &typ.Type
+    --- The position in the declaration of the union. ---
+    pub variant Int
+    pub value &StaticValue
+}
+
+--- A reference to a static, or to something inside of it.
+
+    The steps of the place are fields and constant indexes only. ---
+pub struct StaticAddress {
+    pub place Place
+}
+
+--- A slice of an array in a static. All of its elements exist. ---
+pub struct StaticSlice {
+    pub type_ &typ.Type
+    --- The array. The steps are fields and constant indexes only. ---
+    pub place Place
+    --- The index of the first element. ---
+    pub start Int
+    pub len Int
+}
+
+--- A function that captures nothing. ---
+pub struct StaticFun {
+    pub fun_ typ.FunId
+}
+
+pub struct Fun {
+    pub id typ.FunId
+    pub origin src.Origin
+    pub name typ.DeclName
+    --- A `typ.LocalId` is an index into this list. The parameters come first. ---
+    pub locals []Local
+    pub param_count Int
+    pub result &typ.Type
+    --- The marks that the program wrote. The captures of a function literal are a parameter without marks. ---
+    pub marks typ.FunMarks
+    --- Whether the first parameter has the captures. This is so for every function that a `FunValue` names. ---
+    pub takes_captures Bool
+    pub body FunBody
+    --- The C symbol under which the function is visible outside the program. ---
+    pub export_ ?Str
+}
+
+pub union FunBody = Code | Runtime | Extern
+
+pub struct Code {
+    pub block &Block
+}
+
+--- The body is in the builtin IR of the compiler. ---
+pub struct Runtime {}
+
+pub struct Local {
+    pub id typ.LocalId
+    pub origin src.Origin
+    pub name Str
+    pub type_ &typ.Type
+    --- Whether the program declared it with `mut`. A temporary is not. ---
+    pub is_mut Bool
+}
+
+--- This is unique in the function and counts from 0. ---
+pub struct BlockId {
+    pub index Int
+}
+
+--- Statements that run in order. A block has no value. ---
+pub struct Block {
+    pub id BlockId
+    --- Whether this is a block of the program.
+
+        That is the body of a function, `{ .. }`, the body of a loop, a branch of an `if`, or an arm. The
+        condition of a `for` belongs to the body of its loop.
+
+        The condition behind a `case` is no block of the program. It is in a block with the name of the
+        `case`, and the arm is a block inside of that one. Without a condition the two are the same block.
+        A block that `flatten` needs for itself is none either. ---
+    pub is_program_block Bool
+    --- The locals whose storage dies with this block.
+
+        A local is in the list of at most one block. The parameters are in the list of the body.
+
+        A local that is in no list belongs to code that control never reaches. There are no statements for
+        such code, so nothing uses the local. ---
+    pub locals []typ.LocalId
+    pub stmts []&Stmt
+}
+
+--- Report whether control can reach the end of the block. ---
+pub fun Block.reaches_end(b &Block) Bool {
+    if b.stmts.len == 0 {
+        return true
+    }
+    match b.stmts[b.stmts.len - 1].kind {
+        case Break or Continue or Return or Unreachable: false
+        case Copy or Move or Look or Address or Use or Struct or Array or ArrayFill or ArrayUninit or SubSlice or
+            Cast or PtrSlice or PtrOffset or PtrToInt or Fill or Asm or Union or Negate or Binary or Unsigned or
+            Checked or Call or FunValue or CallValue or &Block or If or Switch or Loop or NewArena or SubArena or
+            ArenaNew or ArenaSlice or ArenaGrow or DestroyArena: true
+    }
+}
+
+--- This counts the statements of the function in their order from 0. ---
+pub struct StmtId {
+    pub index Int
+}
+
+pub struct Stmt {
+    pub id StmtId
+    pub origin src.Origin
+    --- The type of the value. It is `void` or `never` if the statement makes none. ---
+    pub type_ &typ.Type
+    --- The place that gets the value. Without one the value is the result, and later statements name it. ---
+    pub to ?Target
+    pub kind StmtKind
+}
+
+--- The place that gets the value of a statement.
+
+    The statement has read all that it needs before it changes the place. ---
+pub struct Target {
+    pub place Place
+    --- What stores the value, like a whole `let`. The origin of the statement is only the value. ---
+    pub origin src.Origin
+    --- Whether the place gets its first value. Then it is a whole local.
+
+        What a `Look` puts there is not a value of the local yet. So the `Move` behind it has this too. ---
+    pub is_new Bool
+}
+
+pub union StmtKind =
+    | Copy
+    | Move
+    | Look
+    | Address
+    | Use
+    | Struct
+    | Array
+    | ArrayFill
+    | ArrayUninit
+    | SubSlice
+    | Cast
+    | PtrSlice
+    | PtrOffset
+    | PtrToInt
+    | Fill
+    | Asm
+    | Union
+    | Negate
+    | Binary
+    | Unsigned
+    | Checked
+    | Call
+    | FunValue
+    | CallValue
+    | &Block
+    | If
+    | Switch
+    | Loop
+    | Break
+    | Continue
+    | Return
+    | Unreachable
+    | NewArena
+    | SubArena
+    | ArenaNew
+    | ArenaSlice
+    | ArenaGrow
+    | DestroyArena
+
+--- Read a place by value. The type can be copied, or the place is behind a raw pointer. ---
+pub struct Copy {
+    pub place Place
+}
+
+--- Take a value out of a place. The type cannot be copied.
+
+    At run time this is the same as a `Copy`. ---
+pub struct Move {
+    pub place Place
+    --- The type argument that keeps the value from being copied, if one does. Only the text of an error needs it. ---
+    pub blame ?&typ.Blame
+}
+
+--- Read a value that cannot be copied, and leave it where it is.
+
+    It goes to a new local, which holds the bytes but does not own the value. A later `Move` into the same local
+    gives it a value of its own.
+
+    Only a `match` with a guard does this, because the guard runs before an arm takes the value. ---
+pub struct Look {
+    pub place Place
+}
+
+--- Make a reference to a place. The type of the statement says whether it is a `&` or a `&mut`. ---
+pub struct Address {
+    pub place Place
+}
+
+--- A value that exists already. It always goes to a place. ---
+pub struct Use {
+    pub value Operand
+}
+
+--- Make a struct, with one value per field in the order of the declaration. ---
+pub struct Struct {
+    pub fields []Operand
+}
+
+--- Make an array with these elements. ---
+pub struct Array {
+    pub elems []Operand
+}
+
+--- Make an array. Every element is this value. ---
+pub struct ArrayFill {
+    pub value Operand
+    --- This is as for a `Move`. ---
+    pub blame ?&typ.Blame
+}
+
+--- Make an array with undefined elements. ---
+pub struct ArrayUninit {}
+
+--- Make a slice of a part of an array or a slice. Nothing checks that the elements exist.
+
+    The elements are not copied. ---
+pub struct SubSlice {
+    --- The array or the slice. ---
+    pub place Place
+    --- The index of the first element. It is the end of the array or the slice if the part is empty there. ---
+    pub start Operand
+    pub len Operand
+}
+
+--- The same address with another type.
+
+    One type is a raw pointer, and the other one is a raw pointer or a reference. The result is mutable
+    only if the value is.
+
+    The stage `arenas` also casts to an `Arena` and from one. The other type is then what the runtime takes or
+    returns, which is a `&mut` or a `PtrMut`. ---
+pub struct Cast {
+    pub value Operand
+}
+
+--- Make a slice that starts at a raw pointer. Nothing checks the length. ---
+pub struct PtrSlice {
+    pub ptr Operand
+    pub len Operand
+}
+
+--- The raw pointer that is `count` elements further. ---
+pub struct PtrOffset {
+    pub ptr Operand
+    pub count Operand
+}
+
+--- The address in a raw pointer, as a `U64`. ---
+pub struct PtrToInt {
+    pub ptr Operand
+    --- Whether the program gets the number. It can make a pointer of it again, so nobody can follow the pointer from
+        then on. ---
+    pub is_handed_out Bool
+}
+
+--- Write the same value to `count` elements from a raw pointer on.
+
+    Nothing checks that they exist. Only the stage `arenas` makes this. ---
+pub struct Fill {
+    pub ptr Operand
+    pub count Operand
+    pub value Operand
+}
+
+--- Run instructions of the CPU. The result is what the registers of the values hold at the end.
+
+    It has the type of the values. ---
+pub struct Asm {
+    --- One instruction per line, with its comment. ---
+    pub code []AsmPart
+    --- An array of `U64`. Each element is in a register of its own when the code starts. ---
+    pub values Operand
+    --- The names of the registers that the code overwrites. ---
+    pub scratch []Str
+}
+
+--- Make a union that holds a value. Its tag is the position of the variant. ---
+pub struct Union {
+    --- The position in the declaration of the union. ---
+    pub variant Int
+    pub value Operand
+}
+
+--- A float with the other sign, also if it is zero or a NaN.
+
+    The negation of an integer is a subtraction from 0, because that can overflow. ---
+pub struct Negate {
+    pub value Operand
+}
+
+--- One operation on two scalars of the same type.
+
+    Nothing checks it. An integer that does not fit wraps around, and the sides of a
+    division or a shift have to be ones that it is defined for. ---
+pub struct Binary {
+    pub op BinaryOp
+    pub lhs Operand
+    pub rhs Operand
+}
+
+--- One comparison of two integers of the same type as if they had no sign.
+
+    It is a `<`, `<=`, `>` or `>=`. A negative number is above every number that is not negative. ---
+pub struct Unsigned {
+    pub op BinaryOp
+    pub lhs Operand
+    pub rhs Operand
+}
+
+--- An addition, a subtraction or a multiplication of two integers. ---
+pub struct Checked {
+    pub op BinaryOp
+    pub lhs Operand
+    pub rhs Operand
+    --- This runs if the result does not fit its type. Control never reaches the end of it. ---
+    pub overflow &Block
+}
+
+--- A call of a function that is known. The arguments are in the order of the parameters. ---
+pub struct Call {
+    pub fun_ typ.FunId
+    pub args []Operand
+}
+
+--- Make a function that is a value.
+
+    A call of the value passes the captures to the function in front of the arguments. ---
+pub struct FunValue {
+    pub fun_ typ.FunId
+    --- A raw pointer. It is null for a function that captures nothing. ---
+    pub captures Operand
+}
+
+--- A call of a function that is a value. The arguments are in the order of the parameters. ---
+pub struct CallValue {
+    pub callee Operand
+    pub args []Operand
+}
+
+--- Run one of two blocks. ---
+pub struct If {
+    pub cond Operand
+    pub then &Block
+    pub else_ &Block
+}
+
+--- Run the block for a number. ---
+pub struct Switch {
+    --- An enum, which is stored as the number of its variant, or the tag of a union, which is an `Int`. ---
+    pub value Operand
+    --- No number is in two cases. ---
+    pub cases []SwitchCase
+    --- This runs for every other number. It is `None` if the value cannot be another one there. ---
+    pub else_ ?&Block
+}
+
+pub struct SwitchCase {
+    pub numbers []IntConst
+    pub body &Block
+}
+
+--- Run a block again and again, until something in it leaves the loop. ---
+pub struct Loop {
+    --- One iteration. ---
+    pub body &Block
+}
+
+--- Leave the loop with this body. ---
+pub struct Break {
+    pub loop_ BlockId
+}
+
+--- Start the next iteration of the loop with this body. ---
+pub struct Continue {
+    pub loop_ BlockId
+}
+
+pub struct Return {
+    pub value Operand
+}
+
+--- The end of a block that control does not reach.
+
+    It stands behind a statement that never ends, like a call of `panic`, a copy of a place of the type `never`,
+    a loop without a `break` or a `switch` whose blocks all leave it. ---
+pub struct Unreachable {}
+
+--- Make an arena. It always goes to a new local of the same block.
+
+    The stage `arenas` turns it into calls. ---
+pub struct NewArena {}
+
+--- Make an arena inside of another one. It ends with that one, so nothing destroys it. ---
+pub struct SubArena {
+    pub parent Operand
+}
+
+--- Put a value into an arena. The result is a `&mut` to it. ---
+pub struct ArenaNew {
+    pub arena Operand
+    pub value Operand
+}
+
+--- Make a slice in an arena. The result is a `[]mut T`.
+
+    The statements in front of it have checked that the length is not below 0 and that an `Int` can count the
+    bytes. ---
+pub struct ArenaSlice {
+    pub arena Operand
+    pub len Operand
+    --- The value of every element. If it is `None`, the elements are undefined. ---
+    pub fill ?Operand
+    --- This is as for a `Move`, and about the fill. ---
+    pub blame ?&typ.Blame
+}
+
+--- Make a longer slice in an arena that starts with the elements of `slice`. Both have the same type.
+
+    The elements stay where they are if there is room behind them. The statements in front of it have checked the
+    length like the one of an `ArenaSlice`, and that the slice gets longer. ---
+pub struct ArenaGrow {
+    pub arena Operand
+    pub slice Place
+    pub len Operand
+    --- The value of every new element. If it is `None`, the new elements are undefined. ---
+    pub fill ?Operand
+    --- This is as for a `Move`, and about the fill. ---
+    pub blame ?&typ.Blame
+}
+
+--- Free what is in an arena. ---
+pub struct DestroyArena {
+    pub arena Operand
+}
+
+--- A piece of storage that is read and written. ---
+pub struct Place {
+    pub root Root
+    --- Where the program names the root. For a temporary it is the expression that needs one. ---
+    pub origin src.Origin
+    --- The way from the root to the storage, in order. Without a step it is the root itself. ---
+    pub steps []Step
+}
+
+--- Return the place one step behind this one. ---
+pub fun Place.then(p Place, next Step, @a Arena) Place {
+    let @local = Arena()
+    let steps = List<Step>.new(4, @local)
+    steps.push_all(p.steps)
+    steps.push(next)
+    Place(p.root, p.origin, steps.to_slice(@a))
+}
+
+--- Return what is gone when a value is moved out of a place.
+
+    This is the part in front of the first step that goes to no field. So a move out of a union takes all of it. ---
+pub fun Place.cut(p Place) Place {
+    for step, i in p.steps {
+        _ = try step is FieldStep else {
+            return Place(p.root, p.origin, p.steps[..i])
+        }
+    }
+    p
+}
+
+--- Return where the program names a place that has only fields. ---
+pub fun Place.span(p Place) src.Span {
+    if p.steps.len == 0 {
+        return p.origin.span
+    }
+    let last = try p.steps[p.steps.len - 1] is FieldStep else { panic("the place has only fields") }
+    last.origin.span
+}
+
+--- Return the name of a place that has only fields, like `pair.left`. Its root is one of the locals. ---
+pub fun Place.name(p Place, locals []Local, types typ.Types, @a Arena) Str {
+    let root = try p.root is typ.LocalId else { panic("the place is in a local") }
+    let local = locals[root.index]
+    let sw = StrWriter.new(16, @a)
+    sw.write(local.name)
+    mut type_ = local.type_
+    for step in p.steps {
+        let field = try step is FieldStep else { panic("the place has only fields") }
+        sw.write(f".{types.fields(type_)[field.index].name}")
+        type_ = step.target(type_, types)
+    }
+    sw.as_str()
+}
+
+pub union Root = typ.LocalId | typ.StaticId
+
+pub union Step = FieldStep | IndexStep | LenStep | PtrStep | DerefStep | TagStep | VariantStep | SubsetStep
+
+--- Return the type of what is stored behind the step. In front of it is a value of the type `from`. ---
+pub fun Step.target(s Step, from &typ.Type, types typ.Types) &typ.Type {
+    match s {
+        case FieldStep x: types.fields(from)[x.index].type_
+        case IndexStep: try from.elem() else { panic("only an array and a slice have elements") }
+        case PtrStep x: x.type_
+        case DerefStep:
+            match from.kind {
+                case typ.RefType r: r.elem
+                case typ.PtrType p: p.elem
+                else: panic("only a reference and a raw pointer point at something")
+            }
+        case LenStep or TagStep: types.int(64, true)
+        case VariantStep x: types.variants(from)[x.index]
+        case SubsetStep x: x.type_
+    }
+}
+
+--- Go to a field of the struct that is stored there. ---
+pub struct FieldStep {
+    --- The index of the field in the declaration. ---
+    pub index Int
+    --- Where the program names the field, from the root on, like `pair.left` in `pair.left.fd`. ---
+    pub origin src.Origin
+}
+
+--- Go to an element of the array or the slice that is stored there. Nothing checks the index. ---
+pub struct IndexStep {
+    pub index Operand
+}
+
+--- Go to the length of the slice that is stored there.
+
+    It is an `Int`. This is always the last step, and the length is only read. ---
+pub struct LenStep {}
+
+--- Go to the raw pointer to the first element of the slice that is stored there.
+
+    This is always the last step, and the pointer is only read. ---
+pub struct PtrStep {
+    --- The type of the pointer. It is a `Ptr` or, if the elements can be written, a `PtrMut`. ---
+    pub type_ &typ.Type
+}
+
+--- Go to the storage that a reference or a raw pointer points at. ---
+pub struct DerefStep {}
+
+--- Go to the tag of the union that is stored there.
+
+    It is an `Int` with the position of the variant that the union holds. This is always the last step, and
+    the tag is only read. ---
+pub struct TagStep {}
+
+--- Go to the value that the union holds, which is one of this variant.
+
+    Nothing checks the tag. Only a `Switch` on it knows which variant the union holds. ---
+pub struct VariantStep {
+    --- The position in the declaration of the union. ---
+    pub index Int
+}
+
+--- Read the enum that is stored there as a subset of it, which has the same storage.
+
+    The step checks nothing. For an enum in a union, a `Switch` behind it finds out whether the value is in the
+    subset. ---
+pub struct SubsetStep {
+    --- The type of the subset. ---
+    pub type_ &typ.Type
+}
+
+pub union Operand = Const | StmtResult
+
+pub struct Const {
+    pub type_ &typ.Type
+    pub value ConstValue
+}
+
+pub union ConstValue =
+    | IntConst
+    | FloatConst
+    | BoolConst
+    | StrConst
+    | EmptySlice
+    | VoidConst
+    | NullPtr
+    | SizeOf
+    | AlignOf
+
+--- The result of an earlier statement of the same block, or of a block around it. ---
+pub struct StmtResult {
+    pub stmt StmtId
+}
+
+--- Write the program with one statement on each line. ---
+pub fun Program.fmt(p Program, sw &mut StrWriter) void {
+    for s in p.statics {
+        s.print(&p, sw)
+    }
+    for f, i in p.funs {
+        if i > 0 or p.statics.len > 0 {
+            sw.write("\n")
+        }
+        f.print(&p, sw)
+    }
+}
+
+pub fun Static.print(s &Static, program &Program, sw &mut StrWriter) void {
+    mut p = Printer(program, [], sw)
+    sw.write(f"static {s.name} {program.types.name(s.type_)} = ")
+    p.static_value(s.value)
+    sw.write("\n")
+}
+
+pub fun Fun.print(f &Fun, program &Program, sw &mut StrWriter) void {
+    mut p = Printer(program, f.locals, sw)
+    if program.entry.eq(f.id) {
+        sw.write("entry\n")
+    }
+    match f.export_ {
+        case Str symbol: sw.write(f"export {symbol}\n")
+        case None: {}
+    }
+    mut variadic ?Int = None()
+    match f.body {
+        case Code: {}
+        case Runtime: sw.write("runtime ")
+        case Extern x:
+            sw.write(f#"extern("#{x.symbol}") "#)
+            variadic = x.variadic
+    }
+    sw.write(f"fun {f.name}(")
+    for l, i in f.locals[..f.param_count] {
+        if i > 0 {
+            sw.write(", ")
+        }
+        if variadic.eq(i) {
+            sw.write("... ")
+        }
+        let marks = f.marks.params[i]
+        sw.write(f"{l.name}#{i}")
+        sw.write(if marks.is_noescape { " noescape" } else { "" })
+        sw.write(if marks.is_nostore { " nostore" } else { "" })
+        sw.write(f" {program.types.name(l.type_)}")
+    }
+    sw.write(if f.marks.is_result_noescape { ") noescape " } else { ") " })
+    sw.write(program.types.name(f.result))
+    match f.body {
+        case Code c:
+            sw.write(" {\n    block ")
+            p.block(c.block, 1)
+            sw.write("\n}")
+        case Runtime or Extern: {}
+    }
+    sw.write("\n")
+}
+
+--- Write a place of the function in the form that `Fun.print` gives it. ---
+pub fun Fun.print_place(f &Fun, place Place, program &Program, sw &mut StrWriter) void {
+    mut p = Printer(program, f.locals, sw)
+    p.place(place)
+}
+
+struct Printer {
+    program &Program
+    --- The locals of the function. ---
+    locals []Local
+    sw &mut StrWriter
+}
+
+--- Write a block from its id on. Its statements are one step deeper than `depth`. ---
+fun Printer.block(p &mut Printer, b &Block, depth Int) void {
+    let sw = p.sw
+    sw.write(f"b{b.id.index}")
+    for id, i in b.locals {
+        sw.write(if i == 0 { " locals " } else { ", " })
+        p.declaration(id)
+    }
+    sw.write(" {\n")
+    for s in b.stmts {
+        for _ in 0..=depth {
+            sw.write("    ")
+        }
+        p.stmt(s, depth + 1)
+        sw.write("\n")
+    }
+    for _ in 0..depth {
+        sw.write("    ")
+    }
+    sw.write("}")
+}
+
+fun Printer.stmt(p &mut Printer, s &Stmt, depth Int) void {
+    let sw = p.sw
+    match s.to {
+        case Target t:
+            p.place(t.place)
+            sw.write(" = ")
+        case None if s.type_.has_result(): sw.write(f"s{s.id.index} = ")
+        case None: {}
+    }
+    match s.kind {
+        case Copy c:
+            sw.write("copy ")
+            p.place(c.place)
+        case Move m:
+            sw.write("move ")
+            p.place(m.place)
+        case Look l:
+            sw.write("look ")
+            p.place(l.place)
+        case Address a:
+            sw.write("address ")
+            p.place(a.place)
+        case Use u: p.operand(u.value)
+        case Call c:
+            sw.write(f"call {p.program.funs[c.fun_.index].name}(")
+            for arg, i in c.args {
+                if i > 0 {
+                    sw.write(", ")
+                }
+                p.operand(arg)
+            }
+            sw.write(")")
+        case FunValue f:
+            sw.write(f"fun_value {p.program.funs[f.fun_.index].name}, ")
+            p.operand(f.captures)
+        case CallValue c:
+            sw.write("call_value ")
+            p.operand(c.callee)
+            sw.write("(")
+            for arg, i in c.args {
+                if i > 0 {
+                    sw.write(", ")
+                }
+                p.operand(arg)
+            }
+            sw.write(")")
+        case Struct n:
+            sw.write(f"struct {p.program.types.name(s.type_)}(")
+            for value, i in n.fields {
+                if i > 0 {
+                    sw.write(", ")
+                }
+                p.operand(value)
+            }
+            sw.write(")")
+        case Array a:
+            sw.write(f"array {p.program.types.name(s.type_)}(")
+            for value, i in a.elems {
+                if i > 0 {
+                    sw.write(", ")
+                }
+                p.operand(value)
+            }
+            sw.write(")")
+        case ArrayFill x:
+            sw.write(f"fill {p.program.types.name(s.type_)}(")
+            p.operand(x.value)
+            sw.write(")")
+        case ArrayUninit: sw.write(f"uninit {p.program.types.name(s.type_)}")
+        case SubSlice x:
+            sw.write(f"slice {p.program.types.name(s.type_)}(")
+            p.place(x.place)
+            sw.write(", ")
+            p.operand(x.start)
+            sw.write(", ")
+            p.operand(x.len)
+            sw.write(")")
+        case Cast c:
+            sw.write("cast ")
+            p.operand(c.value)
+            sw.write(f" to {p.program.types.name(s.type_)}")
+        case PtrSlice x:
+            sw.write("ptr_slice ")
+            p.operand(x.ptr)
+            sw.write(", ")
+            p.operand(x.len)
+        case PtrOffset o:
+            sw.write("ptr_offset ")
+            p.operand(o.ptr)
+            sw.write(", ")
+            p.operand(o.count)
+        case PtrToInt i:
+            sw.write("ptr_to_int ")
+            p.operand(i.ptr)
+            sw.write(if i.is_handed_out { " handed out" } else { "" })
+        case Fill x:
+            sw.write("fill ")
+            p.operand(x.ptr)
+            sw.write(", ")
+            p.operand(x.count)
+            sw.write(", ")
+            p.operand(x.value)
+        case Asm a:
+            let @local = Arena()
+            let code = StrWriter.new(256, @local)
+            for part in a.code {
+                code.write(part)
+            }
+            sw.write(f"asm {typ.StrLiteral(code.as_str().as_bytes(), false)}, ")
+            p.operand(a.values)
+            sw.write(", [")
+            for name, i in a.scratch {
+                sw.write(if i > 0 { ", " } else { "" })
+                sw.write(name)
+            }
+            sw.write("]")
+        case Union u:
+            sw.write(f"union {p.program.types.name(s.type_)}.{u.variant}(")
+            p.operand(u.value)
+            sw.write(")")
+        case Negate n:
+            sw.write("negate ")
+            p.operand(n.value)
+        case Binary o:
+            sw.write(f"{o.op.debug_name} ")
+            p.operand(o.lhs)
+            sw.write(", ")
+            p.operand(o.rhs)
+        case Unsigned o:
+            sw.write(f"unsigned {o.op.debug_name} ")
+            p.operand(o.lhs)
+            sw.write(", ")
+            p.operand(o.rhs)
+        case Checked o:
+            sw.write(f"checked {o.op.debug_name} ")
+            p.operand(o.lhs)
+            sw.write(", ")
+            p.operand(o.rhs)
+            sw.write(" else ")
+            p.block(o.overflow, depth)
+        case &Block b:
+            sw.write("block ")
+            p.block(b, depth)
+        case If i:
+            sw.write("if ")
+            p.operand(i.cond)
+            sw.write(" ")
+            p.block(i.then, depth)
+            sw.write(" else ")
+            p.block(i.else_, depth)
+        case Switch x:
+            sw.write("switch ")
+            p.operand(x.value)
+            sw.write(" {\n")
+            for c in x.cases {
+                for _ in 0..=depth {
+                    sw.write("    ")
+                }
+                for number, i in c.numbers {
+                    sw.write(if i > 0 { ", " } else { "" })
+                    sw.write(number)
+                }
+                sw.write(": ")
+                p.block(c.body, depth + 1)
+                sw.write("\n")
+            }
+            match x.else_ {
+                case &Block else_:
+                    for _ in 0..=depth {
+                        sw.write("    ")
+                    }
+                    sw.write("else: ")
+                    p.block(else_, depth + 1)
+                    sw.write("\n")
+                case None: {}
+            }
+            for _ in 0..depth {
+                sw.write("    ")
+            }
+            sw.write("}")
+        case Loop l:
+            sw.write("loop ")
+            p.block(l.body, depth)
+        case Break x: sw.write(f"break b{x.loop_.index}")
+        case Continue x: sw.write(f"continue b{x.loop_.index}")
+        case Return r:
+            sw.write("return")
+            let is_void = match r.value {
+                case Const c: not c.type_.has_result()
+                case StmtResult: false
+            }
+            if not is_void {
+                sw.write(" ")
+                p.operand(r.value)
+            }
+        case Unreachable: sw.write("unreachable")
+        case NewArena: sw.write("arena")
+        case SubArena a:
+            sw.write("sub_arena ")
+            p.operand(a.parent)
+        case ArenaNew n:
+            sw.write("new ")
+            p.operand(n.arena)
+            sw.write(", ")
+            p.operand(n.value)
+        case ArenaSlice x:
+            sw.write("new_slice ")
+            p.operand(x.arena)
+            sw.write(", ")
+            p.operand(x.len)
+            match x.fill {
+                case Operand value:
+                    sw.write(", ")
+                    p.operand(value)
+                case None: {}
+            }
+        case ArenaGrow g:
+            sw.write("grow ")
+            p.operand(g.arena)
+            sw.write(", ")
+            p.place(g.slice)
+            sw.write(", ")
+            p.operand(g.len)
+            match g.fill {
+                case Operand value:
+                    sw.write(", ")
+                    p.operand(value)
+                case None: {}
+            }
+        case DestroyArena d:
+            sw.write("destroy ")
+            p.operand(d.arena)
+    }
+}
+
+--- Write the value of a static in the form of the statement that makes such a value. ---
+fun Printer.static_value(p &mut Printer, value StaticValue) void {
+    match value {
+        case Const c: p.operand(c)
+        case StaticStruct s:
+            p.sw.write(f"struct {p.program.types.name(s.type_)}(")
+            for field, i in s.fields {
+                if i > 0 {
+                    p.sw.write(", ")
+                }
+                p.static_value(field)
+            }
+            p.sw.write(")")
+        case StaticArray a:
+            p.sw.write(f"array {p.program.types.name(a.type_)}(")
+            for elem, i in a.elems {
+                if i > 0 {
+                    p.sw.write(", ")
+                }
+                p.static_value(elem)
+            }
+            p.sw.write(")")
+        case StaticFill f:
+            p.sw.write(f"fill {p.program.types.name(f.type_)}(")
+            p.static_value(f.value.*)
+            p.sw.write(")")
+        case StaticUnion u:
+            p.sw.write(f"union {p.program.types.name(u.type_)}.{u.variant}(")
+            p.static_value(u.value.*)
+            p.sw.write(")")
+        case StaticAddress a:
+            p.sw.write("address ")
+            p.place(a.place)
+        case StaticSlice s:
+            p.sw.write(f"slice {p.program.types.name(s.type_)}(")
+            p.place(s.place)
+            p.sw.write(f", {s.start}, {s.len})")
+        case StaticFun f: p.sw.write(f"fun_value {p.program.funs[f.fun_.index].name}, null")
+    }
+}
+
+fun Printer.place(p &mut Printer, place Place) void {
+    mut type_ = match place.root {
+        case typ.LocalId id:
+            let local = p.locals[id.index]
+            p.sw.write(f"{local.name}#{id.index}")
+            local.type_
+        case typ.StaticId id:
+            let static_ = p.program.statics[id.index]
+            p.sw.write(static_.name)
+            static_.type_
+    }
+    for step in place.steps {
+        let target = step.target(type_, p.program.types)
+        match step {
+            case FieldStep s: p.sw.write(f".{p.program.types.fields(type_)[s.index].name}")
+            case IndexStep s:
+                p.sw.write("[")
+                p.operand(s.index)
+                p.sw.write("]")
+            case LenStep: p.sw.write(".len")
+            case PtrStep: p.sw.write(".ptr")
+            case DerefStep: p.sw.write(".*")
+            case TagStep: p.sw.write(".tag")
+            case VariantStep or SubsetStep: p.sw.write(f".as<{p.program.types.name(target)}>")
+        }
+        type_ = target
+    }
+}
+
+fun Printer.operand(p &mut Printer, o Operand) void {
+    match o {
+        case Const c:
+            match c.value {
+                case IntConst i: p.sw.write(i)
+                case FloatConst x: p.sw.write(x.literal(c.type_))
+                case BoolConst b: p.sw.write(b)
+                case StrConst s: p.sw.write(s.literal(c.type_))
+                case EmptySlice x: p.sw.write(x)
+                case VoidConst v: p.sw.write(v)
+                case NullPtr: p.sw.write("null")
+                case SizeOf x: p.sw.write(f"sizeof({p.program.types.name(x.type_)})")
+                case AlignOf x: p.sw.write(f"alignof({p.program.types.name(x.type_)})")
+            }
+        case StmtResult r: p.sw.write(f"s{r.stmt.index}")
+    }
+}
+
+--- Write the name, the id and the type of a local. ---
+fun Printer.declaration(p &mut Printer, id typ.LocalId) void {
+    let local = p.locals[id.index]
+    if local.is_mut {
+        p.sw.write("mut ")
+    }
+    p.sw.write(f"{local.name}#{id.index} {p.program.types.name(local.type_)}")
+}

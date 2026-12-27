@@ -19,8 +19,8 @@ let picture = m"
 
 --- Return the bytes of a test image. ---
 fun load(text Str, @a Arena) []U8 {
-    let out = @a.slice.<U8>(text.data.len, 0)
-    let data = try base64.std.decode(text.data, out) else { panic("a test image is not base64") }
+    let out = @a.slice.<U8>(text.as_bytes().len, 0)
+    let data = try base64.std.decode(text.as_bytes(), out) else { panic("a test image is not base64") }
     data
 }
 
@@ -151,8 +151,8 @@ fun main() !void {
         let rows = ccitt.decode(data, params(0, 8), @local)
         let text = draw(rows, 12, @local)
         -- Every row of the text has 13 bytes, and the third one is damaged.
-        try test.eq(picture.data[0..26], text.data[0..26])
-        try test.eq(picture.data[39..], text.data[39..])
+        try test.eq(picture.as_bytes()[0..26], text.as_bytes()[0..26])
+        try test.eq(picture.as_bytes()[39..], text.as_bytes()[39..])
     })
     s.test("a damaged row of group 4 ends the image", fun() {
         let @local = Arena()

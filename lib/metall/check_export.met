@@ -1,0 +1,168 @@
+--- The rules of an `export`, and the function that other languages call. ---
+use std.list.List
+use metall.check_names
+use chk = metall.check_state
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- The C functions that the builtin IR defines or calls, and the ones that LLVM calls.
+
+    LLVM writes calls of the last five by itself, for example to copy a large value. ---
+let runtime_symbols = [
+    "arena_debug_print", "dprintf", "fflush", "free", "malloc", "realloc", "snprintf", "str_equal", "strlen",
+    "strtod", "strtof", "wcslen", "write",
+    "bcmp", "memcmp", "memcpy", "memmove", "memset",
+]
+
+--- Report whether the binary can have a function with this symbol already, whatever the program declares. ---
+pub fun is_runtime_symbol(symbol Str) Bool {
+    for s in runtime_symbols {
+        if s == symbol {
+            return true
+        }
+    }
+    symbol.starts_with("__")
+}
+
+--- Check every `export`, and write its function. ---
+pub fun write_funs(s &mut chk.State) !void {
+    for i in 0..s.names.exports.len {
+        let target = try check_export(s, i)
+        let f = export_fun(s, s.names.exports.get(i), target)
+        s.funs.push(f)
+    }
+}
+
+--- Check the `export` with this index, and return the function that it names. ---
+fun check_export(s &mut chk.State, index Int) !&check_names.DeclaredFun {
+    let r = &mut s.report
+    let e = s.names.exports.get(index)
+    let name = e.export_.name
+    let target = e.export_.value
+    let found = try find_target(s, e.scope.module, target)
+    if name.text == "main" or name.text == "memory" {
+        let problem = "is reserved because it collides with the wasm module's built-in exports"
+        return r.reject(name.span, f#"export name "#{name.text}" #{problem}"#)
+    }
+    for i in 0..index {
+        let other = s.names.exports.get(i).export_.name
+        if other.text == name.text {
+            return r.reject(other.span, f"export name already used: {name.text}")
+        }
+    }
+    let meaning = try found else { return r.reject(target.span, "export target must be a function") }
+    let d = match meaning {
+        case &check_names.DeclaredFun d if d.fun_.extern_.is_none() and not d.is_runtime: d
+        case &check_names.DeclaredFun or &check_names.DeclaredStub:
+            return r.reject(target.span, "cannot export a builtin or extern function")
+        case &check_names.Module or &check_names.DeclaredType or &check_names.DeclaredShape or
+            &check_names.DeclaredConst or &typ.TypeParam or check_names.UnreadableParam:
+            return r.reject(target.span, "export target must be a function")
+    }
+    if d.scope.module.index != e.scope.module.index {
+        return r.reject(target.span, "export target must be declared in the current main module")
+    }
+    if d.fun_.type_params.len > 0 {
+        return r.reject(target.span, "cannot export a generic function")
+    }
+    match target.kind {
+        case syn.Ident i if i.type_args.len > 0:
+            return r.reject(target.span, f"type argument count mismatch: expected 0, got {i.type_args.len}")
+        else: {}
+    }
+    let signature = s.signature(d)
+    for type_, i in signature.params {
+        if not has_c_form(type_, false) {
+            let p = d.fun_.params[i]
+            let span = p.name.span.to(p.type_.span)
+            return r.reject(span, f"parameter type '{s.shown(type_)}' is not exportable to C")
+        }
+    }
+    if not has_c_form(signature.result, true) {
+        return r.reject(d.fun_.result.span, f"return type '{s.shown(signature.result)}' is not exportable to C")
+    }
+    try check_symbol(s, name)
+    d
+}
+
+--- Return what the target of an `export` stands for, or `None` if it is no name of a module. ---
+fun find_target(s &mut chk.State, module &check_names.Module, e &syn.Expr) !?check_names.Meaning {
+    match e.kind {
+        case syn.Ident i:
+            let binding = try module.find(i.name) else {
+                return s.report.reject(e.span, f"symbol not defined: {i.name}")
+            }
+            Option<check_names.Meaning>(binding.meaning)
+        case &syn.FieldAccess f:
+            let subject = try try find_target(s, module, f.subject) else { return Option<check_names.Meaning>(None()) }
+            let other = try subject is &check_names.Module else { return Option<check_names.Meaning>(None()) }
+            let binding = try other.names.get(f.name.text) else {
+                return s.report.reject(e.span, f"symbol not defined in {f.subject.span.text()}: {f.name.text}")
+            }
+            Option<check_names.Meaning>(binding.meaning)
+        else: Option<check_names.Meaning>(None())
+    }
+}
+
+--- Report whether C has a counterpart for the type of a parameter or of a result. ---
+fun has_c_form(type_ &typ.Type, is_result Bool) Bool {
+    match type_.kind {
+        case typ.BoolType or typ.IntType or typ.FloatType: true
+        case typ.VoidType: is_result
+        case typ.PtrType: true
+        case typ.EnumType: true
+        case typ.NeverType or typ.StructType or typ.UnionType or typ.ArrayType or typ.SliceType or typ.RefType or
+            typ.FunType or typ.ArenaType or typ.ParamType or typ.ValueType: false
+    }
+}
+
+--- Check that nothing else in the binary has the symbol of an `export`.
+
+    A word of C or C++ is no error. A C compiler that reads the header of such a program refuses it. ---
+fun check_symbol(s &mut chk.State, name syn.Name) !void {
+    -- The names of the prelude have no module in front, so they are symbols as they are.
+    let prelude = s.known.panic_.scope.module
+    if is_runtime_symbol(name.text) or prelude.names.has(name.text) {
+        return s.report.reject(name.span, f"cannot export a function as `{name.text}`: the runtime uses this name")
+    }
+    for f in s.names.funs.iter() {
+        let x = try f.fun_.extern_ else { continue }
+        if x.symbol == name.text {
+            let problem = "an `extern` function of the program has this name"
+            return s.report.reject(name.span, f"cannot export a function as `{name.text}`: {problem}")
+        }
+    }
+}
+
+--- Make the function that has the C symbol. It calls `target` with its own parameters.
+
+    It calls `std.cpu.init` first if the program has it, because nothing runs before a function of a library. ---
+fun export_fun(s &mut chk.State, e check_names.DeclaredExport, target &check_names.DeclaredFun) &cor.Fun {
+    let @local = Arena()
+    let symbol = e.export_.name.text
+    let origin = src.Origin(e.decl.span, src.Made("the function of an `export`", "it calls the function of the program"))
+    let name = s.names.full_name(e.scope, None(), symbol)
+    let signature = s.signature(target)
+    let b = chk.Body.new(e.scope, name, chk.FunCode(signature.result), [], @local)
+    let args = List<&cor.Expr>.new(4, @local)
+    for type_, i in signature.params {
+        let param = cor.Local(typ.LocalId(i), origin, target.fun_.params[i].name.text, type_, false)
+        b.locals.push(param)
+        args.push(b.new_expr(origin, type_, cor.LocalRef(param.id), s.@a))
+    }
+    let exprs = List<&cor.Expr>.new(2, @local)
+    match s.known.cpu_init {
+        case &check_names.DeclaredFun init: exprs.push(b.new_expr(origin, s.types.void(), cor.Call(init.id, []), s.@a))
+        case None: {}
+    }
+    exprs.push(b.new_expr(origin, signature.result, cor.Call(target.id, args.to_slice(s.@a)), s.@a))
+    let body = b.new_expr(origin, signature.result, cor.Block(exprs.to_slice(s.@a)), s.@a)
+    let id = s.names.new_fun_id()
+    let locals = b.locals.to_slice(s.@a)
+    -- The function of the program keeps its own promises, so this one makes none.
+    let marks = typ.FunMarks.none(args.len, s.@a)
+    let code = cor.Code(body)
+    s.@a.new(cor.Fun(id, origin, name, locals, args.len, signature.result, marks, false, code, symbol, [], []))
+}

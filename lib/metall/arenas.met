@@ -1,0 +1,359 @@
+--- Turn every arena operation into a call of a function in `runtime/arena.met`.
+
+    This happens after the lifetime analysis, which has to see an allocation as
+    an allocation. ---
+use std.list.List
+use metall.mir
+use src = metall.source
+use typ = metall.types
+
+--- How every `Arena()` of the program gets its memory. The sizes are in bytes. ---
+pub struct ArenaOptions {
+    --- The size of the first page, which is on the stack. ---
+    pub stack Int
+    --- The size of the first page that comes from `malloc`. ---
+    pub min Int
+    --- The size of the largest page, except for one that holds a single larger value. ---
+    pub max Int
+    --- Whether an arena prints what it does. ---
+    pub is_debug Bool
+}
+
+--- Return the options of a compile that does not say anything about arenas. ---
+pub fun ArenaOptions.default() ArenaOptions {
+    ArenaOptions(1024, 4096, 65536, false)
+}
+
+struct Lowering {
+    program &mir.Program
+    options ArenaOptions
+    --- The locals of the function, and behind them the new ones so far. ---
+    locals &mut List<mir.Local>
+    --- The result of each old statement so far. An old `mir.StmtId` is an index into this list. ---
+    results &mut List<mir.Operand>
+    next_stmt Int
+    @a Arena
+}
+
+--- The block that is written. ---
+struct OpenBlock {
+    locals &mut List<typ.LocalId>
+    stmts &mut List<&mir.Stmt>
+}
+
+--- Return the program without arena operations. ---
+pub fun arenas(program &mir.Program, options ArenaOptions, @a Arena) &mir.Program {
+    let @local = Arena()
+    let funs = List<&mir.Fun>.new(256, @local)
+    for f in program.funs {
+        match f.body {
+            case mir.Code c:
+                let lowered = lower_fun(program, f, c.block, options, @a)
+                funs.push(lowered)
+            case mir.Runtime or mir.Extern: funs.push(f)
+        }
+    }
+    @a.new(mir.Program(program.types, program.statics, funs.to_slice(@a), program.entry, program.arena_funs))
+}
+
+fun lower_fun(program &mir.Program, f &mir.Fun, body &mir.Block, options ArenaOptions, @a Arena) &mir.Fun {
+    let @local = Arena()
+    let locals = List<mir.Local>.new(32, @local)
+    locals.push_all(f.locals)
+    let results = List<mir.Operand>.new(64, @local)
+    mut l = Lowering(program, options, locals, results, 0, @a)
+    let block = l.block(body)
+    @a.new(mir.Fun(
+        f.id, f.origin, f.name, locals.to_slice(@a), f.param_count, f.result, f.marks, f.takes_captures,
+        mir.Code(block), f.export_,
+    ))
+}
+
+fun Lowering.block(l &mut Lowering, b &mir.Block) &mir.Block {
+    let @local = Arena()
+    let locals = List<typ.LocalId>.new(16, @local)
+    locals.push_all(b.locals)
+    let stmts = List<&mir.Stmt>.new(64, @local)
+    mut open = OpenBlock(locals, stmts)
+    for s in b.stmts {
+        match s.kind {
+            case mir.NewArena:
+                let handle = l.new_arena(&mut open, s)
+                l.results.push(handle)
+            case mir.SubArena a:
+                let handle = l.new_sub_arena(&mut open, s, a)
+                l.results.push(handle)
+            case mir.ArenaNew n:
+                let ref = l.new_value(&mut open, s, n)
+                l.results.push(ref)
+            case mir.ArenaSlice x:
+                let slice = l.new_slice(&mut open, s, x)
+                l.results.push(slice)
+            case mir.ArenaGrow g:
+                let slice = l.grown_slice(&mut open, s, g)
+                l.results.push(slice)
+            case mir.DestroyArena d:
+                let header = l.header(&mut open, s, d.arena)
+                let destroy = l.program.arena_funs.destroy
+                let count = l.program.funs[destroy.index].result
+                _ = l.push(&mut open, s.origin, count, mir.Call(destroy, [header][..].copy(l.@a)))
+                l.results.push(l.void())
+            case mir.Copy or mir.Move or mir.Look or mir.Address or mir.Use or mir.Struct or mir.Array or
+                mir.ArrayFill or mir.ArrayUninit or mir.SubSlice or mir.Cast or mir.PtrSlice or mir.PtrOffset or
+                mir.PtrToInt or mir.Fill or mir.Asm or mir.Union or mir.Negate or mir.Binary or mir.Unsigned or
+                mir.Checked or mir.Call or mir.FunValue or mir.CallValue or &mir.Block or mir.If or mir.Switch or
+                mir.Loop or mir.Break or mir.Continue or mir.Return or mir.Unreachable:
+                -- The statement counts in front of the ones in its blocks.
+                let id = mir.StmtId(l.next_stmt)
+                l.next_stmt += 1
+                l.results.push(mir.StmtResult(id))
+                let to = l.target(s)
+                let kind = l.kind(s.kind)
+                stmts.push(l.@a.new(mir.Stmt(id, s.origin, s.type_, to, kind)))
+        }
+    }
+    l.@a.new(mir.Block(b.id, b.is_program_block, locals.to_slice(l.@a), stmts.to_slice(l.@a)))
+}
+
+--- Add a statement without a target, and return its result. ---
+fun Lowering.push(
+    l &mut Lowering, b &mut OpenBlock, origin src.Origin, type_ &typ.Type, kind mir.StmtKind,
+) mir.Operand {
+    l.give(b, origin, type_, None(), kind)
+}
+
+--- Add a statement whose value goes to `to`. Without a target, return its result.
+
+    The result is `void` if there is a target. ---
+fun Lowering.give(
+    l &mut Lowering, b &mut OpenBlock, origin src.Origin, type_ &typ.Type, to ?mir.Target, kind mir.StmtKind,
+) mir.Operand {
+    let id = mir.StmtId(l.next_stmt)
+    l.next_stmt += 1
+    b.stmts.push(l.@a.new(mir.Stmt(id, origin, type_, to, kind)))
+    if to.is_some() { l.void() } else { mir.StmtResult(id) }
+}
+
+--- Return the target of an old statement with the new operands. ---
+fun Lowering.target(l &Lowering, s &mir.Stmt) ?mir.Target {
+    let to = try s.to else { return None() }
+    mir.Target(l.place(to.place), to.origin, to.is_new)
+}
+
+fun Lowering.void(l &Lowering) mir.Operand {
+    mir.Const(l.program.types.void(), mir.VoidConst())
+}
+
+fun Lowering.int(l &Lowering, number Int) mir.Operand {
+    mir.Const(l.program.types.int(64, true), mir.IntConst(false, number.to_u128_wrapping()))
+}
+
+--- Add a local whose storage dies with the block. ---
+fun Lowering.local(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, name Str, type_ &typ.Type, reason Str) mir.Place {
+    let id = typ.LocalId(l.locals.len)
+    let origin = src.Origin(s.origin.span, src.Made("temporary", reason))
+    l.locals.push(mir.Local(id, origin, name, type_, false))
+    b.locals.push(id)
+    mir.Place(id, s.origin, [])
+}
+
+--- Add the storage of an arena and the call that makes it, and return the handle. ---
+fun Lowering.new_arena(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt) mir.Operand {
+    let types = l.program.types
+    let create = l.program.arena_funs.create
+    let params = l.program.funs[create.index].locals
+    let head_ref = params[0].type_
+    let page_ptr = params[1].type_
+    -- The runtime needs an address that is a multiple of 16.
+    let word_count = (l.options.stack + 15) / 16
+    let page_type = types.array(types.int(128, false), word_count)
+    let head = l.local(b, s, "head", head_ref.behind_ref(), "it is the header of an arena")
+    let page = l.local(b, s, "page", page_type, "it is the first page of an arena")
+    let head_address = l.push(b, s.origin, head_ref, mir.Address(head))
+    let page_address = l.push(b, s.origin, types.ref(page_type, true), mir.Address(page))
+    let first_page = l.push(b, s.origin, page_ptr, mir.Cast(page_address))
+    let args = [
+        head_address, first_page, l.int(word_count * 16), l.int(l.options.min), l.int(l.options.max),
+        mir.Operand(mir.Const(types.bool(), mir.BoolConst(l.options.is_debug))),
+    ]
+    _ = l.push(b, s.origin, types.void(), mir.Call(create, args[..].copy(l.@a)))
+    l.give(b, s.origin, s.type_, l.target(s), mir.Cast(head_address))
+}
+
+--- Add the call that makes an arena inside of another one, and return the handle. ---
+fun Lowering.new_sub_arena(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, a mir.SubArena) mir.Operand {
+    let sub = l.program.arena_funs.sub
+    let parent = l.header(b, s, a.parent)
+    -- The first page comes out of the page of the parent, so it is only a quarter of a page on the stack. The
+    -- runtime needs a multiple of 16, and room for a pointer in front of the values.
+    let quarter = (l.options.stack + 63) / 64 * 16
+    let first_page = if quarter < 32 { 32 } else { quarter }
+    let args = [parent, l.int(first_page), l.int(l.options.min)]
+    let head = l.push(b, s.origin, l.program.funs[sub.index].result, mir.Call(sub, args[..].copy(l.@a)))
+    l.give(b, s.origin, s.type_, l.target(s), mir.Cast(head))
+}
+
+--- Turn a handle of an old statement into a reference to the header of the arena. ---
+fun Lowering.header(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, arena mir.Operand) mir.Operand {
+    let alloc = l.program.arena_funs.alloc
+    let head_ref = l.program.funs[alloc.index].locals[0].type_
+    l.push(b, s.origin, head_ref, mir.Cast(l.operand(arena)))
+}
+
+--- Add the allocation of a value and the statement that writes it there, and return the reference to it. ---
+fun Lowering.new_value(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, n mir.ArenaNew) mir.Operand {
+    let types = l.program.types
+    let alloc = l.program.arena_funs.alloc
+    let header = l.header(b, s, n.arena)
+    let value_type = s.type_.behind_ref()
+    let size = mir.Operand(mir.Const(types.int(64, true), mir.SizeOf(value_type)))
+    let ptr_type = l.program.funs[alloc.index].result
+    let ptr = l.push(b, s.origin, ptr_type, mir.Call(alloc, [header, size][..].copy(l.@a)))
+    let temp = l.local(b, s, "temp", s.type_, "it refers to a new value in an arena")
+    _ = l.give(b, s.origin, s.type_, mir.Target(temp, s.origin, true), mir.Cast(ptr))
+    let stored = mir.Target(temp.then(mir.DerefStep(), l.@a), s.origin, false)
+    _ = l.give(b, s.origin, value_type, stored, mir.Use(l.operand(n.value)))
+    l.give(b, s.origin, s.type_, l.target(s), mir.Copy(temp))
+}
+
+--- Add the allocation of a slice and the statement that fills it, and return the slice. ---
+fun Lowering.new_slice(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, x mir.ArenaSlice) mir.Operand {
+    let types = l.program.types
+    let alloc = l.program.arena_funs.alloc
+    let elem = try s.type_.elem() else { panic("a new slice has elements") }
+    let header = l.header(b, s, x.arena)
+    let len = l.operand(x.len)
+    let size = l.size(b, s, elem, len)
+    let bytes = l.push(b, s.origin, l.program.funs[alloc.index].result, mir.Call(alloc, [header, size][..].copy(l.@a)))
+    let first = l.push(b, s.origin, types.ptr(elem, true), mir.Cast(bytes))
+    match x.fill {
+        case mir.Operand value: _ = l.push(b, s.origin, types.void(), mir.Fill(first, len, l.operand(value)))
+        case None: {}
+    }
+    l.give(b, s.origin, s.type_, l.target(s), mir.PtrSlice(first, len))
+}
+
+--- Add the call that gives a slice more memory and the statement that fills it, and return the longer slice. ---
+fun Lowering.grown_slice(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, g mir.ArenaGrow) mir.Operand {
+    let types = l.program.types
+    let int = types.int(64, true)
+    let realloc = l.program.arena_funs.realloc
+    let elem = try s.type_.elem() else { panic("a new slice has elements") }
+    let ptr = types.ptr(elem, true)
+    let old = l.place(g.slice)
+    let old_first = l.push(b, s.origin, ptr, mir.Copy(old.then(mir.PtrStep(ptr), l.@a)))
+    let old_len = l.push(b, s.origin, int, mir.Copy(old.then(mir.LenStep(), l.@a)))
+    let len = l.operand(g.len)
+    let first = if types.has_size(elem) {
+        let header = l.header(b, s, g.arena)
+        let byte_ptr = l.program.funs[realloc.index].result
+        let old_bytes = l.push(b, s.origin, byte_ptr, mir.Cast(old_first))
+        let old_size = l.size(b, s, elem, old_len)
+        let args = [header, old_bytes, old_size, l.size(b, s, elem, len)]
+        let bytes = l.push(b, s.origin, byte_ptr, mir.Call(realloc, args[..].copy(l.@a)))
+        l.push(b, s.origin, ptr, mir.Cast(bytes))
+    } else {
+        -- The slice needs no more bytes than before, and the runtime refuses that.
+        old_first
+    }
+    match g.fill {
+        case mir.Operand value:
+            let first_new = l.push(b, s.origin, ptr, mir.PtrOffset(first, old_len))
+            let count = l.push(b, s.origin, int, mir.Binary(mir.BinaryOp.wrap_sub, len, old_len))
+            _ = l.push(b, s.origin, types.void(), mir.Fill(first_new, count, l.operand(value)))
+        case None: {}
+    }
+    l.give(b, s.origin, s.type_, l.target(s), mir.PtrSlice(first, len))
+}
+
+--- Add the size of `count` elements in bytes. `flatten` has checked that an `Int` can hold it. ---
+fun Lowering.size(l &mut Lowering, b &mut OpenBlock, s &mir.Stmt, elem &typ.Type, count mir.Operand) mir.Operand {
+    let int = l.program.types.int(64, true)
+    l.push(b, s.origin, int, mir.Binary(mir.BinaryOp.wrap_mul, count, mir.Const(int, mir.SizeOf(elem))))
+}
+
+--- Return a statement with the new operands and blocks. ---
+fun Lowering.kind(l &mut Lowering, kind mir.StmtKind) mir.StmtKind {
+    match kind {
+        case mir.Copy c: mir.Copy(l.place(c.place))
+        case mir.Move m: mir.Move(l.place(m.place), m.blame)
+        case mir.Look x: mir.Look(l.place(x.place))
+        case mir.Address a: mir.Address(l.place(a.place))
+        case mir.Use u: mir.Use(l.operand(u.value))
+        case mir.Struct s: mir.Struct(l.operands(s.fields))
+        case mir.Array a: mir.Array(l.operands(a.elems))
+        case mir.ArrayFill f: mir.ArrayFill(l.operand(f.value), f.blame)
+        case mir.ArrayUninit a: a
+        case mir.SubSlice x: mir.SubSlice(l.place(x.place), l.operand(x.start), l.operand(x.len))
+        case mir.Cast c: mir.Cast(l.operand(c.value))
+        case mir.PtrSlice x: mir.PtrSlice(l.operand(x.ptr), l.operand(x.len))
+        case mir.PtrOffset o: mir.PtrOffset(l.operand(o.ptr), l.operand(o.count))
+        case mir.PtrToInt i: mir.PtrToInt(l.operand(i.ptr), i.is_handed_out)
+        case mir.Fill x: mir.Fill(l.operand(x.ptr), l.operand(x.count), l.operand(x.value))
+        case mir.Asm a: mir.Asm(a.code, l.operand(a.values), a.scratch)
+        case mir.Union u: mir.Union(u.variant, l.operand(u.value))
+        case mir.Negate n: mir.Negate(l.operand(n.value))
+        case mir.Binary o: mir.Binary(o.op, l.operand(o.lhs), l.operand(o.rhs))
+        case mir.Unsigned o: mir.Unsigned(o.op, l.operand(o.lhs), l.operand(o.rhs))
+        case mir.Checked o: mir.Checked(o.op, l.operand(o.lhs), l.operand(o.rhs), l.block(o.overflow))
+        case mir.Call c: mir.Call(c.fun_, l.operands(c.args))
+        case mir.FunValue f: mir.FunValue(f.fun_, l.operand(f.captures))
+        case mir.CallValue c: mir.CallValue(l.operand(c.callee), l.operands(c.args))
+        case &mir.Block b: l.block(b)
+        case mir.If i:
+            let cond = l.operand(i.cond)
+            let then = l.block(i.then)
+            mir.If(cond, then, l.block(i.else_))
+        case mir.Switch x:
+            let value = l.operand(x.value)
+            let @local = Arena()
+            let cases = List<mir.SwitchCase>.new(16, @local)
+            for c in x.cases {
+                let body = l.block(c.body)
+                cases.push(mir.SwitchCase(c.numbers, body))
+            }
+            let else_ ?&mir.Block = match x.else_ {
+                case &mir.Block b: l.block(b)
+                case None: None()
+            }
+            mir.Switch(value, cases.to_slice(l.@a), else_)
+        case mir.Loop x: mir.Loop(l.block(x.body))
+        case mir.Break b: b
+        case mir.Continue c: c
+        case mir.Return r: mir.Return(l.operand(r.value))
+        case mir.Unreachable u: u
+        case mir.NewArena or mir.SubArena or mir.ArenaNew or mir.ArenaSlice or mir.ArenaGrow or mir.DestroyArena:
+            panic("an arena operation is a call by now")
+    }
+}
+
+fun Lowering.operand(l &Lowering, o mir.Operand) mir.Operand {
+    match o {
+        case mir.Const c: c
+        case mir.StmtResult r: l.results.get(r.stmt.index)
+    }
+}
+
+fun Lowering.operands(l &Lowering, operands []mir.Operand) []mir.Operand {
+    let @local = Arena()
+    let result = List<mir.Operand>.new(8, @local)
+    for o in operands {
+        let operand = l.operand(o)
+        result.push(operand)
+    }
+    result.to_slice(l.@a)
+}
+
+fun Lowering.place(l &Lowering, place mir.Place) mir.Place {
+    let @local = Arena()
+    let steps = List<mir.Step>.new(4, @local)
+    for step in place.steps {
+        let new_step = match step {
+            case mir.IndexStep x: mir.Step(mir.IndexStep(l.operand(x.index)))
+            case mir.FieldStep or mir.LenStep or mir.PtrStep or mir.DerefStep or mir.TagStep or mir.VariantStep or
+                mir.SubsetStep: step
+        }
+        steps.push(new_step)
+    }
+    mir.Place(place.root, place.origin, steps.to_slice(l.@a))
+}

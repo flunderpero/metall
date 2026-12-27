@@ -1,0 +1,74 @@
+use std.test
+use src = metall.source
+
+--- Return the position as `row:column`. ---
+fun place(p src.Position, @a Arena) Str {
+    f"{p.row}:{p.col}".build(@a)
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("source", @local)
+
+    suite.test("A position counts rows and columns from 1", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "ab\ncd\n", @a)
+        try test.eq("1:1", place(s.position(0), @a))
+        try test.eq("1:2", place(s.position(1), @a))
+        try test.eq("2:1", place(s.position(3), @a))
+        try test.eq("2:2", place(s.position(4), @a))
+    })
+    suite.test("A line break belongs to the line that it ends", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "ab\n\ncd", @a)
+        try test.eq("1:3", place(s.position(2), @a))
+        try test.eq("2:1", place(s.position(3), @a))
+    })
+    suite.test("The end of the text has a position", fun() {
+        let @a = Arena()
+        try test.eq("1:1", place(src.Source.new("a.met", "", @a).position(0), @a))
+        try test.eq("1:3", place(src.Source.new("a.met", "ab", @a).position(2), @a))
+        try test.eq("2:1", place(src.Source.new("a.met", "ab\n", @a).position(3), @a))
+    })
+    suite.test("A column counts runes and not bytes", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "é😀x", @a)
+        try test.eq("1:2", place(s.position(2), @a))
+        try test.eq("1:3", place(s.position(6), @a))
+    })
+    suite.test("A line has no line break", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "ab\n\ncd", @a)
+        try test.eq(3, s.line_count())
+        try test.eq("ab", s.line(1))
+        try test.eq("", s.line(2))
+        try test.eq("cd", s.line(3))
+    })
+    suite.test("A text that ends with a line break has an empty last line", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "ab\n", @a)
+        try test.eq(2, s.line_count())
+        try test.eq("", s.line(2))
+    })
+    suite.test("A span has the text between its ends", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "let x = 1", @a)
+        try test.eq("x", src.Span(s, 4, 5).text())
+        try test.eq("", src.Span(s, 4, 4).text())
+        try test.eq("let x", src.Span(s, 0, 3).to(src.Span(s, 4, 5)).text())
+    })
+    suite.test("The last position of a span is the one of its last rune", fun() {
+        let @a = Arena()
+        let s = src.Source.new("a.met", "aé\nb", @a)
+        try test.eq("1:1", place(src.Span(s, 0, 1).last_position(), @a))
+        try test.eq("1:2", place(src.Span(s, 0, 3).last_position(), @a))
+        try test.eq("2:1", place(src.Span(s, 0, 5).last_position(), @a))
+        try test.eq("1:2", place(src.Span(s, 1, 1).last_position(), @a))
+    })
+    suite.test("A span prints as its file, row and column", fun() {
+        let @a = Arena()
+        let s = src.Source.new("dir/a.met", "ab\ncd", @a)
+        try test.eq("dir/a.met:2:2", f"{src.Span(s, 4, 5)}".build(@a))
+    })
+    _ = suite.run()
+}

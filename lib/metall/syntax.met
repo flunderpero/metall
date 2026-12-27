@@ -1,0 +1,1639 @@
+--- The syntax tree, which is what the user wrote, and its printer.
+
+    A node has a span and a kind, and it refers to its children. A declaration, a type and an
+    expression have an id as well. Nobody changes a tree. A large kind is behind a reference, so
+    that every node stays small. ---
+use src = metall.source
+
+--- Hand out the ids of the nodes, which are unique in a whole program. ---
+pub struct Ids {
+    next Int
+}
+
+pub fun Ids.new(@a Arena) &mut Ids {
+    @a.new(Ids(1))
+}
+
+pub fun Ids.take(ids &mut Ids) Int {
+    let id = ids.next
+    ids.next += 1
+    id
+}
+
+pub struct Name {
+    pub text Str
+    pub span src.Span
+}
+
+--- All files of a program.
+
+    There is no `UseDecl` in it. The `use` lines are the `imports` of a module, and the prelude has none. ---
+pub struct Program {
+    --- The files of the prelude, with the minimal one first.
+
+        Together they are one module. All files see its names without a `use`. ---
+    pub prelude []&File
+    --- A module comes after the modules that it imports.
+
+        What stands behind the entry module is only there for the runtime. ---
+    pub modules []&Module
+    --- The index of the entry module in `modules`. ---
+    pub entry Int
+}
+
+pub struct Module {
+    --- The full name, like `std.list`. The module `local.x` has the name `x` if the
+        entry module is at the top level. ---
+    pub name Str
+    --- What the module imports, in the order of the `use` lines. ---
+    pub imports []Import
+    pub file &File
+}
+
+--- A `use` line, and what `load` found for it. ---
+pub struct Import {
+    --- The whole line. ---
+    pub span src.Span
+    --- The name that the module uses for what it imports. ---
+    pub name Str
+    --- The index of the imported module in `Program.modules`. ---
+    pub module Int
+    --- The symbol of that module, or `None` if the line imports the module itself. ---
+    pub symbol ?Name
+    pub is_pub Bool
+}
+
+pub struct File {
+    pub source &src.Source
+    pub decls []&Decl
+}
+
+pub struct Decl {
+    pub id Int
+    pub span src.Span
+    pub is_pub Bool
+    pub kind DeclKind
+}
+
+pub union DeclKind =
+    | &FunDecl
+    | &StructDecl
+    | &UnionDecl
+    | &EnumDecl
+    | &ShapeDecl
+    | &LetDecl
+    | &UseDecl
+    | &ExportDecl
+
+pub enum SyncMode U8 =
+    --- Neither `sync` nor `unsync` is written. ---
+    | inferred = 1
+    | sync_ = 2
+    | unsync_ = 3
+
+pub struct FunDecl {
+    --- The type in front of the name of a method, like the `Str` of `Str.len`. ---
+    pub owner ?Name
+    pub name Name
+    pub type_params []TypeParam
+    pub params []Param
+    pub result &TypeExpr
+    pub result_marks Marks
+    pub is_unsafe Bool
+    pub sync_mode SyncMode
+    --- `None` for an extern function and for a function of a shape. ---
+    pub body ?&Expr
+    pub extern_ ?Extern
+}
+
+--- What only an extern function has. ---
+pub struct Extern {
+    --- The name of the C function. ---
+    pub symbol Str
+    --- The index of the parameter that `...` stands in front of. ---
+    pub variadic ?Int
+}
+
+--- What `noescape` and `nostore` promise about a parameter or a result. ---
+pub struct Marks {
+    pub is_noescape Bool
+    pub is_nostore Bool
+}
+
+pub struct Param {
+    pub id Int
+    pub name Name
+    pub type_ &TypeExpr
+    pub marks Marks
+    pub default ?&Expr
+}
+
+pub struct TypeParam {
+    pub id Int
+    pub name Name
+    pub is_sync Bool
+    --- True for a parameter like `size Int`, which stands for a value and not for a type. ---
+    pub is_value Bool
+    --- The shape of a type, or the type of a value. ---
+    pub constraint ?&TypeExpr
+}
+
+pub struct StructDecl {
+    pub name Name
+    pub type_params []TypeParam
+    pub fields []Field
+    pub is_nocopy Bool
+    pub is_unsafe Bool
+    pub sync_mode SyncMode
+}
+
+pub struct Field {
+    pub name Name
+    pub type_ &TypeExpr
+    pub is_pub Bool
+}
+
+pub struct UnionDecl {
+    pub name Name
+    pub type_params []TypeParam
+    pub variants []&TypeExpr
+    pub is_nocopy Bool
+    pub is_unsafe Bool
+    pub sync_mode SyncMode
+}
+
+pub struct EnumDecl {
+    pub name Name
+    --- The integer type, or the open enum that this one is a subset of. ---
+    pub backing &TypeExpr
+    pub params []Param
+    --- `None` for an open enum. ---
+    pub variants ?[]Variant
+}
+
+pub struct Variant {
+    pub span src.Span
+    pub name Name
+    pub args []Arg
+    pub value ?&Expr
+}
+
+pub struct ShapeDecl {
+    pub name Name
+    pub type_params []TypeParam
+    pub funs []&Decl
+}
+
+--- A `let` of a module, like `let limit = 10` or `pub let I8.min_value I8 = -128`. ---
+pub struct LetDecl {
+    pub owner ?Name
+    pub name Name
+    pub type_ ?&TypeExpr
+    pub value &Expr
+}
+
+pub struct UseDecl {
+    pub alias ?Name
+    pub path []Name
+}
+
+pub struct ExportDecl {
+    pub name Name
+    pub value &Expr
+}
+
+pub struct TypeExpr {
+    pub id Int
+    pub span src.Span
+    pub kind TypeExprKind
+}
+
+--- `NamedType` is large and not behind a reference, because most types are one. ---
+pub union TypeExprKind =
+    | NamedType
+    | &QualifiedType
+    | &ProjectedType
+    | OptionType
+    | ResultType
+    | ArrayType
+    | SliceType
+    | RefType
+    | FunType
+    | &IntLit
+    | InferredType
+
+--- A type like `Str` or `List<Int>`.
+
+    As a type argument it can be the lowercase name of a value parameter. ---
+pub struct NamedType {
+    pub name Name
+    pub args []&TypeExpr
+}
+
+--- A type of a module, like `io.Writer`. ---
+pub struct QualifiedType {
+    pub module Name
+    pub name Name
+    pub args []&TypeExpr
+}
+
+--- A type that belongs to another one, like `T.Item`. ---
+pub struct ProjectedType {
+    pub base &TypeExpr
+    pub name Name
+    pub args []&TypeExpr
+}
+
+pub struct OptionType {
+    pub elem &TypeExpr
+}
+
+pub struct ResultType {
+    pub elem &TypeExpr
+}
+
+pub struct ArrayType {
+    pub elem &TypeExpr
+    pub len &TypeExpr
+}
+
+pub struct SliceType {
+    pub elem &TypeExpr
+    pub is_mut Bool
+}
+
+pub struct RefType {
+    pub elem &TypeExpr
+    pub is_mut Bool
+}
+
+pub struct FunType {
+    pub params []FunTypeParam
+    pub result &TypeExpr
+    pub result_marks Marks
+    pub sync_mode SyncMode
+}
+
+pub struct FunTypeParam {
+    pub type_ &TypeExpr
+    pub marks Marks
+}
+
+--- The type that a function literal leaves out. ---
+pub struct InferredType {}
+
+pub struct Expr {
+    pub id Int
+    pub span src.Span
+    pub kind ExprKind
+}
+
+pub union ExprKind =
+    | Ident
+    | &FieldAccess
+    | Call
+    | Construct
+    | &IntLit
+    | FloatLit
+    | BoolLit
+    | StrLit
+    | RuneLit
+    | FStrLit
+    | ArrayLit
+    | ArrayFill
+    | ArrayUninit
+    | EmptySlice
+    | Index
+    | SubSlice
+    | RangeLit
+    | Unary
+    | Binary
+    | Ref
+    | Deref
+    | &FunLit
+    | Block
+    | If
+    | When
+    | ValueWhen
+    | Match
+    | Try
+
+--- A name with its type arguments, like `x`, `@a`, `List<Int>` or `max.<Int>`. ---
+pub struct Ident {
+    pub name Str
+    pub type_args []&TypeExpr
+}
+
+pub struct FieldAccess {
+    pub subject &Expr
+    pub name Name
+    pub type_args []&TypeExpr
+}
+
+pub struct Call {
+    pub callee &Expr
+    pub args []Arg
+    pub is_unsafe Bool
+}
+
+--- A type with arguments, like `Point(1, 2)`. ---
+pub struct Construct {
+    pub type_ &Expr
+    pub args []Arg
+}
+
+pub struct Arg {
+    pub name ?Name
+    pub value &Expr
+}
+
+pub struct IntLit {
+    pub is_negative Bool
+    --- This is `None` if no integer type can hold the number. ---
+    pub magnitude ?U128
+}
+
+--- A float as it is written, because its digits are rounded once the type is known. ---
+pub struct FloatLit {
+    pub text Str
+}
+
+pub struct BoolLit {
+    pub value Bool
+}
+
+--- A string without its quotes and escapes. ---
+pub struct StrLit {
+    pub value []U8
+    --- True for `b"..."`, which is a `[]U8` and no `Str`. ---
+    pub is_bytes Bool
+}
+
+pub struct RuneLit {
+    pub value Rune
+}
+
+pub struct FStrLit {
+    pub parts []FStrPart
+    --- True for `fb"..."`, which builds a `[]U8` and no `Str`. ---
+    pub is_bytes Bool
+}
+
+pub union FStrPart = FStrText | Interpolation
+
+--- The text between two interpolations without its escapes. ---
+pub struct FStrText {
+    pub value []U8
+}
+
+--- An expression in a format string and the settings behind its `:`. ---
+pub struct Interpolation {
+    pub value &Expr
+    pub args []Arg
+}
+
+pub struct ArrayLit {
+    pub elems []&Expr
+}
+
+--- `[4 of 0]`. ---
+pub struct ArrayFill {
+    pub len &TypeExpr
+    pub value &Expr
+}
+
+--- `unsafe [4 uninit Int]`. ---
+pub struct ArrayUninit {
+    pub len &TypeExpr
+    pub elem &TypeExpr
+    pub is_unsafe Bool
+}
+
+pub struct EmptySlice {}
+
+pub struct Index {
+    pub subject &Expr
+    pub index &Expr
+}
+
+pub struct SubSlice {
+    pub subject &Expr
+    pub range &RangeLit
+}
+
+--- `lo..hi`. A bound can only be left out in a `SubSlice`. ---
+pub struct RangeLit {
+    pub lo ?&Expr
+    pub hi ?&Expr
+    pub is_inclusive Bool
+}
+
+pub enum UnaryOp(text Str) U8 =
+    | not_("not") = 1
+    | neg("-") = 2
+    | bit_not("~") = 3
+
+pub struct Unary {
+    pub op UnaryOp
+    pub operand &Expr
+}
+
+--- An operator with a higher precedence binds its operands first. ---
+pub enum BinaryOp(text Str, precedence Int) U8 =
+    | add("+", 7) = 1
+    | sub("-", 7) = 2
+    | mul("*", 8) = 3
+    | div("/", 8) = 4
+    | mod("%", 8) = 5
+    | wrap_add("+%", 7) = 6
+    | wrap_sub("-%", 7) = 7
+    | wrap_mul("*%", 8) = 8
+    | equal("==", 2) = 9
+    | not_equal("!=", 2) = 10
+    | less("<", 2) = 11
+    | less_equal("<=", 2) = 12
+    | greater(">", 2) = 13
+    | greater_equal(">=", 2) = 14
+    | and_("and", 1) = 15
+    | or_("or", 0) = 16
+    | bit_and("&", 5) = 17
+    | bit_or("|", 3) = 18
+    | bit_xor("^", 4) = 19
+    | shl("<<", 6) = 20
+    | shr(">>", 6) = 21
+
+pub struct Binary {
+    pub op BinaryOp
+    pub lhs &Expr
+    pub rhs &Expr
+}
+
+pub struct Ref {
+    pub place &Expr
+    pub is_mut Bool
+}
+
+pub struct Deref {
+    pub subject &Expr
+}
+
+pub enum CaptureMode U8 =
+    | by_value = 1
+    | by_ref = 2
+    | by_mut_ref = 3
+
+pub struct Capture {
+    --- The whole capture, like `&mut n`. ---
+    pub span src.Span
+    pub name Name
+    pub mode CaptureMode
+}
+
+pub struct FunLit {
+    pub captures []Capture
+    pub params []Param
+    pub result &TypeExpr
+    pub result_marks Marks
+    pub sync_mode SyncMode
+    pub body &Expr
+}
+
+pub struct Block {
+    pub stmts []&Stmt
+}
+
+pub struct If {
+    pub cond &Expr
+    pub then &Expr
+    pub else_ ?&Expr
+}
+
+--- A `when` with a condition in each case. ---
+pub struct When {
+    pub cases []WhenCase
+    pub else_ ?&Expr
+}
+
+pub struct WhenCase {
+    pub cond &Expr
+    pub body &Expr
+}
+
+--- A `when` that compares a subject with the values of each case. ---
+pub struct ValueWhen {
+    pub subject &Expr
+    pub cases []ValueCase
+    pub else_ ?&Expr
+}
+
+pub struct ValueCase {
+    pub patterns []ValuePattern
+    pub guard ?&Expr
+    pub body &Expr
+}
+
+--- A value, or all values from `lo` to `hi`. ---
+pub struct ValuePattern {
+    pub lo &Expr
+    pub hi ?&Expr
+    pub is_inclusive Bool
+}
+
+pub struct Match {
+    pub subject &Expr
+    pub cases []MatchCase
+    pub else_ ?&MatchElse
+}
+
+pub struct MatchCase {
+    pub patterns []MatchPattern
+    pub binding ?Binding
+    pub guard ?&Expr
+    pub body &Expr
+}
+
+pub struct MatchElse {
+    pub binding ?Binding
+    pub body &Expr
+}
+
+--- A type, or one variant of an enum type like `Color.red`. ---
+pub struct MatchPattern {
+    pub type_ &TypeExpr
+    pub variant ?Name
+}
+
+pub fun MatchPattern.span(p MatchPattern) src.Span {
+    match p.variant {
+        case Name name: p.type_.span.to(name.span)
+        case None: p.type_.span
+    }
+}
+
+--- The name that a loop or a case gives a value, like `x`, `&x` or `&mut x`. ---
+pub struct Binding {
+    pub id Int
+    pub name Name
+    pub mode CaptureMode
+}
+
+pub struct Try {
+    pub value &Expr
+    --- The type behind `is`. ---
+    pub pattern ?&TypeExpr
+    pub else_ ?&TryElse
+}
+
+pub struct TryElse {
+    pub binding ?Binding
+    pub body &Expr
+}
+
+--- What a block holds. Only a statement that is an expression has a value. ---
+pub struct Stmt {
+    pub span src.Span
+    pub kind StmtKind
+}
+
+pub union StmtKind =
+    | &Expr
+    | &Let
+    | &AllocatorLet
+    | For
+    | &ForIn
+    | Assign
+    | Discard
+    | Return
+    | Break
+    | Continue
+    | Defer
+    | LocalDecl
+
+--- A loop with a condition, or without one if it only ends by a `break`. ---
+pub struct For {
+    pub cond ?&Expr
+    pub body &Expr
+}
+
+pub struct ForIn {
+    pub elem Binding
+    pub index ?Binding
+    pub iterable &Expr
+    pub body &Expr
+}
+
+pub struct Let {
+    pub name Name
+    pub type_ ?&TypeExpr
+    pub value &Expr
+    pub is_mut Bool
+}
+
+pub struct AllocatorLet {
+    pub name Name
+    pub value &Expr
+}
+
+pub struct Assign {
+    pub place &Expr
+    pub value &Expr
+    --- The operator of an assignment like `+=`. ---
+    pub op ?BinaryOp
+}
+
+--- `_ = value`. ---
+pub struct Discard {
+    pub value &Expr
+}
+
+pub struct Return {
+    pub value &Expr
+}
+
+pub struct Break {}
+
+pub struct Continue {}
+
+pub struct Defer {
+    pub body &Expr
+}
+
+--- A function or a type that is declared in a block. ---
+pub struct LocalDecl {
+    pub decl &Decl
+}
+
+-- ---------------------------------------------------------------------------
+-- The printer
+
+--- Writes one node per line, and the children of a node below it.
+
+        label=Kind(attribute=value,...)
+          label=Kind()
+          label[0]=Kind()
+
+    The kinds, labels and attributes are the names of this file, except that the statements
+    have the label `exprs`. A statement that is an expression is written as the expression. A
+    `Bool` is only written if it is true, and an optional child only if there is one. ---
+struct Printer {
+    sw &mut StrWriter
+    depth Int
+    has_attributes Bool
+}
+
+pub fun Program.print(program &Program, sw &mut StrWriter) void {
+    mut p = Printer(sw, 0, false)
+    p.open("Program")
+    p.close()
+    for f, i in program.prelude {
+        p.item("prelude", i)
+        f.write(&mut p)
+    }
+    for m, i in program.modules {
+        p.item("modules", i)
+        p.open("Module")
+        p.text("name", m.name)
+        p.close()
+        for import_, n in m.imports {
+            p.item("imports", n)
+            p.open("Import")
+            p.text("name", import_.name)
+            p.text("module", program.modules[import_.module].name)
+            p.name("symbol", import_.symbol)
+            p.flag("pub", import_.is_pub)
+            p.close()
+            p.end()
+        }
+        p.child("file")
+        m.file.write(&mut p)
+        p.end()
+    }
+    p.end()
+}
+
+pub fun File.print(f &File, sw &mut StrWriter) void {
+    mut p = Printer(sw, 0, false)
+    f.write(&mut p)
+}
+
+pub fun Stmt.print(s &Stmt, sw &mut StrWriter) void {
+    mut p = Printer(sw, 0, false)
+    s.write(&mut p)
+}
+
+--- Start the line of a child. ---
+fun Printer.child(p &mut Printer, label Str) void {
+    for _ in 0..p.depth {
+        p.sw.write("  ")
+    }
+    p.sw.write(label)
+    p.sw.write("=")
+}
+
+--- Start the line of a child that is one of several. ---
+fun Printer.item(p &mut Printer, label Str, index Int) void {
+    for _ in 0..p.depth {
+        p.sw.write("  ")
+    }
+    p.sw.write(f"{label}[{index}]=")
+}
+
+--- Write the kind of a node. The attributes follow, then `close`, the children and `end`. ---
+fun Printer.open(p &mut Printer, kind Str) void {
+    p.sw.write(kind)
+    p.sw.write("(")
+    p.has_attributes = false
+}
+
+fun Printer.close(p &mut Printer) void {
+    p.sw.write(")\n")
+    p.depth += 1
+}
+
+fun Printer.end(p &mut Printer) void {
+    p.depth -= 1
+}
+
+fun Printer.attribute<V HasFmt>(p &mut Printer, name Str, value V) void {
+    if p.has_attributes {
+        p.sw.write(",")
+    }
+    p.has_attributes = true
+    p.sw.write(name)
+    p.sw.write("=")
+    p.sw.write(value)
+}
+
+fun Printer.flag(p &mut Printer, name Str, value Bool) void {
+    if value {
+        p.attribute(name, true)
+    }
+}
+
+fun Printer.text(p &mut Printer, name Str, value Str) void {
+    p.attribute(name, Quoted(value.as_bytes(), '"', false))
+}
+
+fun Printer.name(p &mut Printer, name Str, value ?Name) void {
+    match value {
+        case Name n: p.text(name, n.text)
+        case None: {}
+    }
+}
+
+fun Printer.sync_mode(p &mut Printer, mode SyncMode) void {
+    match mode {
+        case SyncMode.inferred: {}
+        case SyncMode.sync_: p.flag("sync", true)
+        case SyncMode.unsync_: p.flag("unsync", true)
+    }
+}
+
+fun Printer.marks(p &mut Printer, marks Marks) void {
+    p.flag("noescape", marks.is_noescape)
+    p.flag("nostore", marks.is_nostore)
+}
+
+fun Printer.result_marks(p &mut Printer, marks Marks) void {
+    p.flag("result_noescape", marks.is_noescape)
+    p.flag("result_nostore", marks.is_nostore)
+}
+
+fun Printer.capture_mode(p &mut Printer, mode CaptureMode) void {
+    match mode {
+        case CaptureMode.by_value: {}
+        case CaptureMode.by_ref: p.attribute("mode", "&")
+        case CaptureMode.by_mut_ref: p.attribute("mode", "&mut")
+    }
+}
+
+--- A text between quotes, in which every byte that cannot be printed is an escape. ---
+pub struct Quoted {
+    pub text []U8
+    pub quote U8
+    --- True if a byte outside of ASCII is an escape as well. ---
+    pub is_bytes Bool
+}
+
+pub fun Quoted.fmt(q Quoted, sw &mut StrWriter) void {
+    let quote = [q.quote]
+    unsafe sw.write_utf8_unchecked(quote[..])
+    for b, i in q.text {
+        when {
+            case b == q.quote or b == '\\':
+                sw.write("\\")
+                unsafe sw.write_utf8_unchecked(q.text[i..i + 1])
+            case b == '\n': sw.write("\\n")
+            case b == '\t': sw.write("\\t")
+            case b == '\r': sw.write("\\r")
+            case b == '\0': sw.write("\\0")
+            case b.is_cntrl() or (b >= 0x80 and q.is_bytes): sw.write(f"\\x{b:base=16, upper=true, width=2, fill='0'}")
+            else: unsafe sw.write_utf8_unchecked(q.text[i..i + 1])
+        }
+    }
+    unsafe sw.write_utf8_unchecked(quote[..])
+}
+
+fun Printer.type_(p &mut Printer, label Str, type_ ?&TypeExpr) void {
+    match type_ {
+        case &TypeExpr t:
+            p.child(label)
+            t.write(p)
+        case None: {}
+    }
+}
+
+fun Printer.types(p &mut Printer, label Str, types []&TypeExpr) void {
+    for t, i in types {
+        p.item(label, i)
+        t.write(p)
+    }
+}
+
+fun Printer.expr(p &mut Printer, label Str, expr ?&Expr) void {
+    match expr {
+        case &Expr e:
+            p.child(label)
+            e.write(p)
+        case None: {}
+    }
+}
+
+fun Printer.exprs(p &mut Printer, label Str, exprs []&Expr) void {
+    for e, i in exprs {
+        p.item(label, i)
+        e.write(p)
+    }
+}
+
+fun Printer.stmts(p &mut Printer, stmts []&Stmt) void {
+    for s, i in stmts {
+        p.item("exprs", i)
+        s.write(p)
+    }
+}
+
+fun Printer.decls(p &mut Printer, label Str, decls []&Decl) void {
+    for d, i in decls {
+        p.item(label, i)
+        d.write(p)
+    }
+}
+
+fun Printer.params(p &mut Printer, params []Param) void {
+    for param, i in params {
+        p.item("params", i)
+        p.open("Param")
+        p.text("name", param.name.text)
+        p.marks(param.marks)
+        p.close()
+        p.type_("type", param.type_)
+        p.expr("default", param.default)
+        p.end()
+    }
+}
+
+fun Printer.type_params(p &mut Printer, params []TypeParam) void {
+    for param, i in params {
+        p.item("type_params", i)
+        p.open("TypeParam")
+        p.text("name", param.name.text)
+        p.flag("sync", param.is_sync)
+        p.flag("value", param.is_value)
+        p.close()
+        p.type_("constraint", param.constraint)
+        p.end()
+    }
+}
+
+fun Printer.args(p &mut Printer, args []Arg) void {
+    for a, i in args {
+        p.item("args", i)
+        p.open("Arg")
+        p.name("name", a.name)
+        p.close()
+        p.expr("value", a.value)
+        p.end()
+    }
+}
+
+fun Printer.binding(p &mut Printer, label Str, binding ?Binding) void {
+    match binding {
+        case Binding b:
+            p.child(label)
+            p.open("Binding")
+            p.text("name", b.name.text)
+            p.capture_mode(b.mode)
+            p.close()
+            p.end()
+        case None: {}
+    }
+}
+
+fun File.write(f &File, p &mut Printer) void {
+    p.open("File")
+    p.text("name", f.source.file_name)
+    p.close()
+    p.decls("decls", f.decls)
+    p.end()
+}
+
+fun Decl.write(d &Decl, p &mut Printer) void {
+    match d.kind {
+        case &FunDecl k: k.write(d.is_pub, p)
+        case &StructDecl k: k.write(d.is_pub, p)
+        case &UnionDecl k: k.write(d.is_pub, p)
+        case &EnumDecl k: k.write(d.is_pub, p)
+        case &ShapeDecl k: k.write(d.is_pub, p)
+        case &LetDecl k: k.write(d.is_pub, p)
+        case &UseDecl k: k.write(d.is_pub, p)
+        case &ExportDecl k: k.write(p)
+    }
+}
+
+fun FunDecl.write(d &FunDecl, is_pub Bool, p &mut Printer) void {
+    p.open("FunDecl")
+    p.name("owner", d.owner)
+    p.text("name", d.name.text)
+    p.flag("pub", is_pub)
+    p.flag("unsafe", d.is_unsafe)
+    p.sync_mode(d.sync_mode)
+    p.result_marks(d.result_marks)
+    p.close()
+    match d.extern_ {
+        case Extern e:
+            p.child("extern")
+            p.open("Extern")
+            p.text("symbol", e.symbol)
+            match e.variadic {
+                case Int index: p.attribute("variadic", index)
+                case None: {}
+            }
+            p.close()
+            p.end()
+        case None: {}
+    }
+    p.type_params(d.type_params)
+    p.params(d.params)
+    p.type_("result", d.result)
+    p.expr("body", d.body)
+    p.end()
+}
+
+fun StructDecl.write(d &StructDecl, is_pub Bool, p &mut Printer) void {
+    p.open("StructDecl")
+    p.text("name", d.name.text)
+    p.flag("pub", is_pub)
+    p.flag("nocopy", d.is_nocopy)
+    p.flag("unsafe", d.is_unsafe)
+    p.sync_mode(d.sync_mode)
+    p.close()
+    p.type_params(d.type_params)
+    for f, i in d.fields {
+        p.item("fields", i)
+        p.open("Field")
+        p.text("name", f.name.text)
+        p.flag("pub", f.is_pub)
+        p.close()
+        p.type_("type", f.type_)
+        p.end()
+    }
+    p.end()
+}
+
+fun UnionDecl.write(d &UnionDecl, is_pub Bool, p &mut Printer) void {
+    p.open("UnionDecl")
+    p.text("name", d.name.text)
+    p.flag("pub", is_pub)
+    p.flag("nocopy", d.is_nocopy)
+    p.flag("unsafe", d.is_unsafe)
+    p.sync_mode(d.sync_mode)
+    p.close()
+    p.type_params(d.type_params)
+    p.types("variants", d.variants)
+    p.end()
+}
+
+fun EnumDecl.write(d &EnumDecl, is_pub Bool, p &mut Printer) void {
+    p.open("EnumDecl")
+    p.text("name", d.name.text)
+    p.flag("pub", is_pub)
+    p.flag("open", d.variants.is_none())
+    p.close()
+    p.params(d.params)
+    p.type_("backing", d.backing)
+    match d.variants {
+        case []Variant variants:
+            for v, i in variants {
+                p.item("variants", i)
+                p.open("Variant")
+                p.text("name", v.name.text)
+                p.close()
+                p.args(v.args)
+                p.expr("value", v.value)
+                p.end()
+            }
+        case None: {}
+    }
+    p.end()
+}
+
+fun ShapeDecl.write(d &ShapeDecl, is_pub Bool, p &mut Printer) void {
+    p.open("ShapeDecl")
+    p.text("name", d.name.text)
+    p.flag("pub", is_pub)
+    p.close()
+    p.type_params(d.type_params)
+    p.decls("funs", d.funs)
+    p.end()
+}
+
+fun LetDecl.write(d &LetDecl, is_pub Bool, p &mut Printer) void {
+    p.open("LetDecl")
+    p.name("owner", d.owner)
+    p.text("name", d.name.text)
+    p.flag("pub", is_pub)
+    p.close()
+    p.type_("type", d.type_)
+    p.expr("value", d.value)
+    p.end()
+}
+
+fun UseDecl.write(d &UseDecl, is_pub Bool, p &mut Printer) void {
+    let @local = Arena()
+    let path = StrWriter.new(32, @local)
+    for segment, i in d.path {
+        if i > 0 {
+            path.write(".")
+        }
+        path.write(segment.text)
+    }
+    p.open("UseDecl")
+    p.name("alias", d.alias)
+    p.text("path", path.as_str())
+    p.flag("pub", is_pub)
+    p.close()
+    p.end()
+}
+
+fun ExportDecl.write(d &ExportDecl, p &mut Printer) void {
+    p.open("ExportDecl")
+    p.text("name", d.name.text)
+    p.close()
+    p.expr("value", d.value)
+    p.end()
+}
+
+fun TypeExpr.write(t &TypeExpr, p &mut Printer) void {
+    match t.kind {
+        case NamedType k: k.write(p)
+        case &QualifiedType k: k.write(p)
+        case &ProjectedType k: k.write(p)
+        case OptionType k: k.write(p)
+        case ResultType k: k.write(p)
+        case ArrayType k: k.write(p)
+        case SliceType k: k.write(p)
+        case RefType k: k.write(p)
+        case FunType k: k.write(p)
+        case &IntLit k: k.write(p)
+        case InferredType k: k.write(p)
+    }
+}
+
+fun NamedType.write(t NamedType, p &mut Printer) void {
+    p.open("NamedType")
+    p.text("name", t.name.text)
+    p.close()
+    p.types("args", t.args)
+    p.end()
+}
+
+fun QualifiedType.write(t &QualifiedType, p &mut Printer) void {
+    p.open("QualifiedType")
+    p.text("module", t.module.text)
+    p.text("name", t.name.text)
+    p.close()
+    p.types("args", t.args)
+    p.end()
+}
+
+fun ProjectedType.write(t &ProjectedType, p &mut Printer) void {
+    p.open("ProjectedType")
+    p.text("name", t.name.text)
+    p.close()
+    p.type_("base", t.base)
+    p.types("args", t.args)
+    p.end()
+}
+
+fun OptionType.write(t OptionType, p &mut Printer) void {
+    p.open("OptionType")
+    p.close()
+    p.type_("elem", t.elem)
+    p.end()
+}
+
+fun ResultType.write(t ResultType, p &mut Printer) void {
+    p.open("ResultType")
+    p.close()
+    p.type_("elem", t.elem)
+    p.end()
+}
+
+fun ArrayType.write(t ArrayType, p &mut Printer) void {
+    p.open("ArrayType")
+    p.close()
+    p.type_("len", t.len)
+    p.type_("elem", t.elem)
+    p.end()
+}
+
+fun SliceType.write(t SliceType, p &mut Printer) void {
+    p.open("SliceType")
+    p.flag("mut", t.is_mut)
+    p.close()
+    p.type_("elem", t.elem)
+    p.end()
+}
+
+fun RefType.write(t RefType, p &mut Printer) void {
+    p.open("RefType")
+    p.flag("mut", t.is_mut)
+    p.close()
+    p.type_("elem", t.elem)
+    p.end()
+}
+
+fun FunType.write(t FunType, p &mut Printer) void {
+    p.open("FunType")
+    p.sync_mode(t.sync_mode)
+    p.result_marks(t.result_marks)
+    p.close()
+    for param, i in t.params {
+        p.item("params", i)
+        p.open("FunTypeParam")
+        p.marks(param.marks)
+        p.close()
+        p.type_("type", param.type_)
+        p.end()
+    }
+    p.type_("result", t.result)
+    p.end()
+}
+
+fun InferredType.write(t InferredType, p &mut Printer) void {
+    p.open("InferredType")
+    p.close()
+    p.end()
+}
+
+fun Expr.write(e &Expr, p &mut Printer) void {
+    match e.kind {
+        case Ident k: k.write(p)
+        case &FieldAccess k: k.write(p)
+        case Call k: k.write(p)
+        case Construct k: k.write(p)
+        case &IntLit k: k.write(p)
+        case FloatLit k: k.write(p)
+        case BoolLit k: k.write(p)
+        case StrLit k: k.write(p)
+        case RuneLit k: k.write(p)
+        case FStrLit k: k.write(p)
+        case ArrayLit k: k.write(p)
+        case ArrayFill k: k.write(p)
+        case ArrayUninit k: k.write(p)
+        case EmptySlice k: k.write(p)
+        case Index k: k.write(p)
+        case SubSlice k: k.write(p)
+        case RangeLit k: k.write(p)
+        case Unary k: k.write(p)
+        case Binary k: k.write(p)
+        case Ref k: k.write(p)
+        case Deref k: k.write(p)
+        case &FunLit k: k.write(p)
+        case Block k: k.write(p)
+        case If k: k.write(p)
+        case When k: k.write(p)
+        case ValueWhen k: k.write(p)
+        case Match k: k.write(p)
+        case Try k: k.write(p)
+    }
+}
+
+fun Ident.write(e Ident, p &mut Printer) void {
+    p.open("Ident")
+    p.text("name", e.name)
+    p.close()
+    p.types("type_args", e.type_args)
+    p.end()
+}
+
+fun FieldAccess.write(e &FieldAccess, p &mut Printer) void {
+    p.open("FieldAccess")
+    p.text("name", e.name.text)
+    p.close()
+    p.expr("subject", e.subject)
+    p.types("type_args", e.type_args)
+    p.end()
+}
+
+fun Call.write(e Call, p &mut Printer) void {
+    p.open("Call")
+    p.flag("unsafe", e.is_unsafe)
+    p.close()
+    p.expr("callee", e.callee)
+    p.args(e.args)
+    p.end()
+}
+
+fun Construct.write(e Construct, p &mut Printer) void {
+    p.open("Construct")
+    p.close()
+    p.expr("type", e.type_)
+    p.args(e.args)
+    p.end()
+}
+
+fun IntLit.write(e &IntLit, p &mut Printer) void {
+    p.open("IntLit")
+    match e.magnitude {
+        case U128 magnitude: p.attribute("value", f"{if e.is_negative { "-" } else { "" }}{magnitude}")
+        case None: p.flag("too_large", true)
+    }
+    p.close()
+    p.end()
+}
+
+fun FloatLit.write(e FloatLit, p &mut Printer) void {
+    p.open("FloatLit")
+    p.attribute("value", e.text)
+    p.close()
+    p.end()
+}
+
+fun BoolLit.write(e BoolLit, p &mut Printer) void {
+    p.open("BoolLit")
+    p.attribute("value", e.value)
+    p.close()
+    p.end()
+}
+
+fun StrLit.write(e StrLit, p &mut Printer) void {
+    p.open("StrLit")
+    p.attribute("value", Quoted(e.value, '"', e.is_bytes))
+    p.flag("bytes", e.is_bytes)
+    p.close()
+    p.end()
+}
+
+fun RuneLit.write(e RuneLit, p &mut Printer) void {
+    let bytes = e.value.to_bytes()
+    p.open("RuneLit")
+    p.attribute("value", Quoted(bytes.as_slice(), '\'', false))
+    p.close()
+    p.end()
+}
+
+fun FStrLit.write(e FStrLit, p &mut Printer) void {
+    p.open("FStrLit")
+    p.flag("bytes", e.is_bytes)
+    p.close()
+    for part, i in e.parts {
+        p.item("parts", i)
+        match part {
+            case FStrText t:
+                p.open("FStrText")
+                p.attribute("value", Quoted(t.value, '"', e.is_bytes))
+                p.close()
+                p.end()
+            case Interpolation t:
+                p.open("Interpolation")
+                p.close()
+                p.expr("value", t.value)
+                p.args(t.args)
+                p.end()
+        }
+    }
+    p.end()
+}
+
+fun ArrayLit.write(e ArrayLit, p &mut Printer) void {
+    p.open("ArrayLit")
+    p.close()
+    p.exprs("elems", e.elems)
+    p.end()
+}
+
+fun ArrayFill.write(e ArrayFill, p &mut Printer) void {
+    p.open("ArrayFill")
+    p.close()
+    p.type_("len", e.len)
+    p.expr("value", e.value)
+    p.end()
+}
+
+fun ArrayUninit.write(e ArrayUninit, p &mut Printer) void {
+    p.open("ArrayUninit")
+    p.flag("unsafe", e.is_unsafe)
+    p.close()
+    p.type_("len", e.len)
+    p.type_("elem", e.elem)
+    p.end()
+}
+
+fun EmptySlice.write(e EmptySlice, p &mut Printer) void {
+    p.open("EmptySlice")
+    p.close()
+    p.end()
+}
+
+fun Index.write(e Index, p &mut Printer) void {
+    p.open("Index")
+    p.close()
+    p.expr("subject", e.subject)
+    p.expr("index", e.index)
+    p.end()
+}
+
+fun SubSlice.write(e SubSlice, p &mut Printer) void {
+    p.open("SubSlice")
+    p.close()
+    p.expr("subject", e.subject)
+    p.child("range")
+    e.range.*.write(p)
+    p.end()
+}
+
+fun RangeLit.write(e RangeLit, p &mut Printer) void {
+    p.open("RangeLit")
+    p.flag("inclusive", e.is_inclusive)
+    p.close()
+    p.expr("lo", e.lo)
+    p.expr("hi", e.hi)
+    p.end()
+}
+
+fun Unary.write(e Unary, p &mut Printer) void {
+    p.open("Unary")
+    p.attribute("op", e.op.text)
+    p.close()
+    p.expr("operand", e.operand)
+    p.end()
+}
+
+fun Binary.write(e Binary, p &mut Printer) void {
+    p.open("Binary")
+    p.attribute("op", e.op.text)
+    p.close()
+    p.expr("lhs", e.lhs)
+    p.expr("rhs", e.rhs)
+    p.end()
+}
+
+fun Ref.write(e Ref, p &mut Printer) void {
+    p.open("Ref")
+    p.flag("mut", e.is_mut)
+    p.close()
+    p.expr("place", e.place)
+    p.end()
+}
+
+fun Deref.write(e Deref, p &mut Printer) void {
+    p.open("Deref")
+    p.close()
+    p.expr("subject", e.subject)
+    p.end()
+}
+
+fun FunLit.write(e &FunLit, p &mut Printer) void {
+    p.open("FunLit")
+    p.sync_mode(e.sync_mode)
+    p.result_marks(e.result_marks)
+    p.close()
+    for c, i in e.captures {
+        p.item("captures", i)
+        p.open("Capture")
+        p.text("name", c.name.text)
+        p.capture_mode(c.mode)
+        p.close()
+        p.end()
+    }
+    p.params(e.params)
+    p.type_("result", e.result)
+    p.expr("body", e.body)
+    p.end()
+}
+
+fun Block.write(e Block, p &mut Printer) void {
+    p.open("Block")
+    p.close()
+    p.stmts(e.stmts)
+    p.end()
+}
+
+fun If.write(e If, p &mut Printer) void {
+    p.open("If")
+    p.close()
+    p.expr("cond", e.cond)
+    p.expr("then", e.then)
+    p.expr("else", e.else_)
+    p.end()
+}
+
+fun When.write(e When, p &mut Printer) void {
+    p.open("When")
+    p.close()
+    for c, i in e.cases {
+        p.item("cases", i)
+        p.open("WhenCase")
+        p.close()
+        p.expr("cond", c.cond)
+        p.expr("body", c.body)
+        p.end()
+    }
+    p.expr("else", e.else_)
+    p.end()
+}
+
+fun ValueWhen.write(e ValueWhen, p &mut Printer) void {
+    p.open("ValueWhen")
+    p.close()
+    p.expr("subject", e.subject)
+    for c, i in e.cases {
+        p.item("cases", i)
+        p.open("ValueCase")
+        p.close()
+        for pattern, n in c.patterns {
+            p.item("patterns", n)
+            p.open("ValuePattern")
+            p.flag("inclusive", pattern.is_inclusive)
+            p.close()
+            p.expr("lo", pattern.lo)
+            p.expr("hi", pattern.hi)
+            p.end()
+        }
+        p.expr("guard", c.guard)
+        p.expr("body", c.body)
+        p.end()
+    }
+    p.expr("else", e.else_)
+    p.end()
+}
+
+fun Match.write(e Match, p &mut Printer) void {
+    p.open("Match")
+    p.close()
+    p.expr("subject", e.subject)
+    for c, i in e.cases {
+        p.item("cases", i)
+        p.open("MatchCase")
+        p.close()
+        for pattern, n in c.patterns {
+            p.item("patterns", n)
+            p.open("MatchPattern")
+            p.name("variant", pattern.variant)
+            p.close()
+            p.type_("type", pattern.type_)
+            p.end()
+        }
+        p.binding("binding", c.binding)
+        p.expr("guard", c.guard)
+        p.expr("body", c.body)
+        p.end()
+    }
+    match e.else_ {
+        case &MatchElse m:
+            p.child("else")
+            p.open("MatchElse")
+            p.close()
+            p.binding("binding", m.binding)
+            p.expr("body", m.body)
+            p.end()
+        case None: {}
+    }
+    p.end()
+}
+
+fun Try.write(e Try, p &mut Printer) void {
+    p.open("Try")
+    p.close()
+    p.expr("value", e.value)
+    p.type_("pattern", e.pattern)
+    match e.else_ {
+        case &TryElse t:
+            p.child("else")
+            p.open("TryElse")
+            p.close()
+            p.binding("binding", t.binding)
+            p.expr("body", t.body)
+            p.end()
+        case None: {}
+    }
+    p.end()
+}
+
+fun Stmt.write(s &Stmt, p &mut Printer) void {
+    match s.kind {
+        case &Expr k: k.write(p)
+        case &Let k: k.write(p)
+        case &AllocatorLet k: k.write(p)
+        case For k: k.write(p)
+        case &ForIn k: k.write(p)
+        case Assign k: k.write(p)
+        case Discard k: k.write(p)
+        case Return k: k.write(p)
+        case Break k: k.write(p)
+        case Continue k: k.write(p)
+        case Defer k: k.write(p)
+        case LocalDecl k: k.write(p)
+    }
+}
+
+fun For.write(s For, p &mut Printer) void {
+    p.open("For")
+    p.close()
+    p.expr("cond", s.cond)
+    p.expr("body", s.body)
+    p.end()
+}
+
+fun ForIn.write(s &ForIn, p &mut Printer) void {
+    p.open("ForIn")
+    p.close()
+    p.binding("elem", s.elem)
+    p.binding("index", s.index)
+    p.expr("iterable", s.iterable)
+    p.expr("body", s.body)
+    p.end()
+}
+
+fun Let.write(s &Let, p &mut Printer) void {
+    p.open("Let")
+    p.text("name", s.name.text)
+    p.flag("mut", s.is_mut)
+    p.close()
+    p.type_("type", s.type_)
+    p.expr("value", s.value)
+    p.end()
+}
+
+fun AllocatorLet.write(s &AllocatorLet, p &mut Printer) void {
+    p.open("AllocatorLet")
+    p.text("name", s.name.text)
+    p.close()
+    p.expr("value", s.value)
+    p.end()
+}
+
+fun Assign.write(s Assign, p &mut Printer) void {
+    p.open("Assign")
+    match s.op {
+        case BinaryOp op: p.attribute("op", op.text)
+        case None: {}
+    }
+    p.close()
+    p.expr("place", s.place)
+    p.expr("value", s.value)
+    p.end()
+}
+
+fun Discard.write(s Discard, p &mut Printer) void {
+    p.open("Discard")
+    p.close()
+    p.expr("value", s.value)
+    p.end()
+}
+
+fun Return.write(s Return, p &mut Printer) void {
+    p.open("Return")
+    p.close()
+    p.expr("value", s.value)
+    p.end()
+}
+
+fun Break.write(s Break, p &mut Printer) void {
+    p.open("Break")
+    p.close()
+    p.end()
+}
+
+fun Continue.write(s Continue, p &mut Printer) void {
+    p.open("Continue")
+    p.close()
+    p.end()
+}
+
+fun Defer.write(s Defer, p &mut Printer) void {
+    p.open("Defer")
+    p.close()
+    p.expr("body", s.body)
+    p.end()
+}
+
+fun LocalDecl.write(s LocalDecl, p &mut Printer) void {
+    p.open("LocalDecl")
+    p.close()
+    p.child("decl")
+    s.decl.write(p)
+    p.end()
+}

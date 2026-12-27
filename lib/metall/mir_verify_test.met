@@ -1,0 +1,2639 @@
+use std.test
+use metall.mir
+use metall.mir_verify
+use src = metall.source
+use typ = metall.types
+
+--- This names the first function of a program five times. The verifier only checks that it exists. ---
+let arena_funs = mir.ArenaFuns(typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0))
+
+fun origin(@a Arena) src.Origin {
+    src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+}
+
+fun stmt(id Int, type_ &typ.Type, kind mir.StmtKind, @a Arena) &mir.Stmt {
+    @a.new(mir.Stmt(mir.StmtId(id), origin(@a), type_, None(), kind))
+}
+
+--- Return a statement whose value goes to `place`, which has a value already. ---
+fun assign(id Int, place mir.Place, type_ &typ.Type, kind mir.StmtKind, @a Arena) &mir.Stmt {
+    @a.new(mir.Stmt(mir.StmtId(id), origin(@a), type_, mir.Target(place, origin(@a), false), kind))
+}
+
+--- Return a statement whose value is the first one of the local with the id 1. ---
+fun let_a(id Int, type_ &typ.Type, kind mir.StmtKind, @a Arena) &mir.Stmt {
+    let place = mir.Place(typ.LocalId(1), origin(@a), [])
+    @a.new(mir.Stmt(mir.StmtId(id), origin(@a), type_, mir.Target(place, origin(@a), true), kind))
+}
+
+fun one(types typ.Types) mir.Operand {
+    mir.Const(types.int(64, true), mir.IntConst(false, 1))
+}
+
+fun yes(types typ.Types) mir.Operand {
+    mir.Const(types.bool(), mir.BoolConst(true))
+}
+
+fun nothing(types typ.Types) mir.Operand {
+    mir.Const(types.void(), mir.VoidConst())
+}
+
+fun result_of(id Int) mir.Operand {
+    mir.StmtResult(mir.StmtId(id))
+}
+
+--- Return a program with these two functions.
+
+        runtime fun test.take(n Int) Int
+        fun test.main(p Int) void { ... }
+
+    `main` has the local `a Int` with the id 1. ---
+fun program_of(types typ.Types, stmts []&mir.Stmt, @a Arena) &mir.Program {
+    program_with_locals(types, [typ.LocalId(0), typ.LocalId(1)][..].copy(@a), stmts, @a)
+}
+
+fun program_with_locals(types typ.Types, block_locals []typ.LocalId, stmts []&mir.Stmt, @a Arena) &mir.Program {
+    let int = types.int(64, true)
+    let take_locals = [mir.Local(typ.LocalId(0), origin(@a), "n", int, false)][..].copy(@a)
+    let take &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "take"), take_locals, 1, int, typ.FunMarks.none(1, @a), false, mir.Runtime(), None()))
+    let p = mir.Local(typ.LocalId(0), origin(@a), "p", int, false)
+    let a = mir.Local(typ.LocalId(1), origin(@a), "a", int, false)
+    let block = @a.new(mir.Block(mir.BlockId(0), true, block_locals, stmts))
+    let main_fun &mir.Fun = @a.new(mir.Fun(typ.FunId(1), origin(@a), typ.DeclName.new("test", None(), "main"), [p, a][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Code(block), "main"))
+    @a.new(mir.Program(types, [], [take, main_fun][..].copy(@a), typ.FunId(1), arena_funs))
+}
+
+--- Return a program with one function that has the result `Int`. ---
+fun program_with_result(types typ.Types, stmts []&mir.Stmt, @a Arena) &mir.Program {
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [], stmts))
+    let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.int(64, true), typ.FunMarks.none(0, @a), false, mir.Code(block), None()))
+    @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs))
+}
+
+--- Return a program with one function that has a parameter of the type `param` with the id 0. ---
+fun program_with_param(types typ.Types, param &typ.Type, first &mir.Stmt, @a Arena) &mir.Program {
+    let locals = [mir.Local(typ.LocalId(0), origin(@a), "p", param, false)][..].copy(@a)
+    let return_ = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0)][..].copy(@a), [first, return_][..].copy(@a)))
+    let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Code(block), None()))
+    @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs))
+}
+
+--- Return a program with `fun test.f(@a Arena) void`. Statement 0 copies `@a`, and `second` has the id 1. ---
+fun program_with_arena(types typ.Types, second &mir.Stmt, @a Arena) &mir.Program {
+    let locals = [mir.Local(typ.LocalId(0), origin(@a), "@a", types.arena(), false)][..].copy(@a)
+    let copy = stmt(0, types.arena(), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+    let return_ = stmt(2, types.void(), mir.Return(nothing(types)), @a)
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0)][..].copy(@a), [copy, second, return_][..].copy(@a)))
+    let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Code(block), None()))
+    @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs))
+}
+
+--- Return a program with `static test.limit Int = <value>` and a function with these statements. ---
+fun program_with_static(types typ.Types, value mir.StaticValue, stmts []&mir.Stmt, @a Arena) &mir.Program {
+    let limit = static_of(0, "limit", types.int(64, true), value, @a)
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [], stmts))
+    let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Code(block), None()))
+    @a.new(mir.Program(types, [limit][..].copy(@a), [f][..].copy(@a), None(), arena_funs))
+}
+
+--- Return a program with these two functions.
+
+        fun test.small(captures Ptr<void>, n Int) Int { 1 }
+        fun test.f() void { ... } ---
+fun program_with_small(types typ.Types, stmts []&mir.Stmt, @a Arena) &mir.Program {
+    let int_type = types.int(64, true)
+    let captures = mir.Local(typ.LocalId(0), origin(@a), "captures", types.ptr(types.void(), false), false)
+    let n = mir.Local(typ.LocalId(1), origin(@a), "n", int_type, false)
+    let return_ = stmt(0, types.void(), mir.Return(one(types)), @a)
+    let small_block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0), typ.LocalId(1)][..].copy(@a), [return_][..].copy(@a)))
+    let small &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "small"), [captures, n][..].copy(@a), 2, int_type, typ.FunMarks.none(2, @a), true, mir.Code(small_block), None()))
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [], stmts))
+    let f &mir.Fun = @a.new(mir.Fun(typ.FunId(1), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Code(block), None()))
+    @a.new(mir.Program(types, [], [small, f][..].copy(@a), None(), arena_funs))
+}
+
+--- Return the function with this id as a value of the type `type_`. The statement has the id 0. ---
+fun fun_value(types typ.Types, id Int, type_ &typ.Type, @a Arena) &mir.Stmt {
+    let captures = mir.Const(types.ptr(types.void(), false), mir.NullPtr())
+    stmt(0, type_, mir.FunValue(typ.FunId(id), captures), @a)
+}
+
+--- Return the type `fun(Int) Int`. ---
+fun fun_type(types typ.Types, @a Arena) &typ.Type {
+    let int_type = types.int(64, true)
+    types.fun_type([int_type][..].copy(@a), int_type, false, false)
+}
+
+--- Return a static of the module `test`. ---
+fun static_of(id Int, name Str, type_ &typ.Type, value mir.StaticValue, @a Arena) &mir.Static {
+    @a.new(mir.Static(typ.StaticId(id), origin(@a), typ.DeclName.new("test", None(), name), type_, value))
+}
+
+--- Return a function of the module `test` that only returns. ---
+fun fun_of(id Int, name Str, types typ.Types, block_id Int, export_ ?Str, @a Arena) &mir.Fun {
+    let return_ = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+    let block = @a.new(mir.Block(mir.BlockId(block_id), true, [], [return_][..].copy(@a)))
+    let decl_name = typ.DeclName.new("test", None(), name)
+    @a.new(mir.Fun(typ.FunId(id), origin(@a), decl_name, [], 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Code(block), export_))
+}
+
+--- Return the type of `struct Cell { n Int }` in the module `test`. ---
+fun cell_type(types typ.Types, @a Arena) &typ.Type {
+    let cell = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Cell"), [])
+    types.set_fields(cell, [typ.Field("n", types.int(64, true))][..].copy(@a))
+    cell
+}
+
+--- Return the type of `union Number = Int | Bool` in the module `test`. ---
+fun number_type(types typ.Types, @a Arena) &typ.Type {
+    let number = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Number"), [])
+    types.set_union_variants(number, [types.int(64, true), types.bool()][..].copy(@a))
+    number
+}
+
+--- Return a variant of `enum Color U8 = red | blue` in the module `test`. ---
+fun color(types typ.Types, number U128, @a Arena) mir.Operand {
+    let type_ = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "Color"))
+    let red = typ.EnumVariant("red", mir.IntConst(false, 0))
+    let blue = typ.EnumVariant("blue", mir.IntConst(false, 1))
+    types.set_variants(type_, types.int(8, false), [red, blue][..].copy(@a))
+    mir.Const(type_, mir.IntConst(false, number))
+}
+
+--- Return the type of `nocopy struct Conn {}` in the module `test`. ---
+fun conn_type(types typ.Types, @a Arena) &typ.Type {
+    let conn = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Conn"), [], true)
+    types.set_fields(conn, [])
+    conn
+}
+
+--- Return a program with `fun test.f(p Conn) void`. The function has the local `a Conn` with the id 1. ---
+fun program_with_conn(types typ.Types, conn &typ.Type, stmts []&mir.Stmt, @a Arena) &mir.Program {
+    let p = mir.Local(typ.LocalId(0), origin(@a), "p", conn, false)
+    let a = mir.Local(typ.LocalId(1), origin(@a), "a", conn, false)
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0), typ.LocalId(1)][..].copy(@a), stmts))
+    let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [p, a][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Code(block), None()))
+    @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs))
+}
+
+fun case_of(number U128, body &mir.Block, @a Arena) mir.SwitchCase {
+    mir.SwitchCase([mir.IntConst(false, number)][..].copy(@a), body)
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("mir_verify", @local)
+    suite.test("A correct program passes after every stage", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let int = types.int(64, true)
+        let copy = stmt(0, int, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+        let call = stmt(1, int, mir.Call(typ.FunId(0), [result_of(0)][..].copy(@a)), @a)
+        let store = let_a(2, int, mir.Use(result_of(1)), @a)
+        let call_one = stmt(3, int, mir.Call(typ.FunId(0), [one(types)][..].copy(@a)), @a)
+        let inner_copy = stmt(5, int, mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+        let inner = @a.new(mir.Block(mir.BlockId(1), true, [], [inner_copy][..].copy(@a)))
+        let block = stmt(4, types.void(), inner, @a)
+        let return_ = stmt(6, types.void(), mir.Return(nothing(types)), @a)
+        let program = program_of(types, [copy, call, store, call_one, block, return_][..].copy(@a), @a)
+        mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        mir_verify.verify(program, mir_verify.MIRStage.arenas)
+    })
+    suite.test("A `return` with the result of the function passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let return_ = stmt(0, types.void(), mir.Return(one(types)), @a)
+        mir_verify.verify(program_with_result(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+    })
+    suite.test("A correct program with control flow passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let equal = stmt(1, types.bool(), mir.Binary(mir.BinaryOp.equal, yes(types), yes(types)), @a)
+        let break_ = stmt(3, types.void(), mir.Break(mir.BlockId(1)), @a)
+        let then = @a.new(mir.Block(mir.BlockId(2), true, [], [break_][..].copy(@a)))
+        let else_ = @a.new(mir.Block(mir.BlockId(3), true, [], []))
+        let if_ = stmt(2, types.void(), mir.If(result_of(1), then, else_), @a)
+        let continue_ = stmt(4, types.void(), mir.Continue(mir.BlockId(1)), @a)
+        let loop_body = @a.new(mir.Block(mir.BlockId(1), true, [], [equal, if_, continue_][..].copy(@a)))
+        let loop = stmt(0, types.void(), mir.Loop(loop_body), @a)
+        let return_ = stmt(5, types.void(), mir.Return(nothing(types)), @a)
+        mir_verify.verify(program_of(types, [loop, return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+    })
+    suite.test("The message names the stage and the function", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(program_of(types, [], @a), mir_verify.MIRStage.arenas)
+        }, "MIR is broken after `arenas`, in `test.main`: the body does not end with a `return`")
+    })
+    suite.test("A function that is not at the index of its id panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let program = program_of(types, [], @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [program.funs[1]][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.main`: the function has the id 1 and the index 0")
+    })
+    suite.test("A function with a parameter and without its marks panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let n = mir.Local(typ.LocalId(0), origin(@a), "n", types.int(64, true), false)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [n][..].copy(@a), 1, types.void(), typ.FunMarks.none(0, @a), false, mir.Runtime(), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: the function has marks for 0 parameters, but it has 1")
+    })
+    suite.test("A function that takes captures as an `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let n = mir.Local(typ.LocalId(0), origin(@a), "n", types.int(64, true), false)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [n][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), true, mir.Runtime(), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: the function takes captures, but its first parameter cannot have them")
+    })
+    suite.test("A local that is not at the index of its id panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let locals = [mir.Local(typ.LocalId(1), origin(@a), "a", types.bool(), false)][..].copy(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Runtime(), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: local 0 has the id 1")
+    })
+    suite.test("Two functions with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", types, 0, None(), @a)
+            let g = fun_of(1, "f", types, 0, None(), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f, g][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "MIR is broken after `flatten`: two functions or statics have the name `test.f`")
+    })
+    suite.test("A static that refers to itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.StaticAddress(mir.Place(typ.StaticId(0), origin(@a), [])), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static refers to static 0, which does not stand in front")
+    })
+    suite.test("A static with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.Const(types.bool(), mir.BoolConst(true)), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static gives a `Bool` to a `Int`")
+    })
+    suite.test("Two statics with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = static_of(
+                0, "limit", types.int(64, true), mir.Const(types.int(64, true), mir.IntConst(false, 1)), @a,
+            )
+            let second = static_of(
+                1, "limit", types.int(64, true), mir.Const(types.int(64, true), mir.IntConst(false, 1)), @a,
+            )
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first, second][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "MIR is broken after `flatten`: two statics have the name `test.limit`")
+    })
+    suite.test("A static that is not at the index of its id panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let limit = static_of(
+                1, "limit", types.int(64, true), mir.Const(types.int(64, true), mir.IntConst(false, 1)), @a,
+            )
+            mir_verify.verify(
+                @a.new(mir.Program(types, [limit][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static has the id 1 and the index 0")
+    })
+    suite.test("A static with a struct whose type is no struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.StaticStruct(types.int(64, true), []), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static has a struct of type `Int`")
+    })
+    suite.test("A static with a struct that lacks a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cell = cell_type(types, @a)
+            let first = static_of(0, "first", cell, mir.StaticStruct(cell, []), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.first`: the static has a `test.Cell` with 0 values, but it has 1 fields")
+    })
+    suite.test("A static with the address of a local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.StaticAddress(mir.Place(typ.LocalId(0), origin(@a), [])), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static refers to a local")
+    })
+    suite.test("A static with an address behind a reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let limit = static_of(0, "limit", int, mir.Const(int, mir.IntConst(false, 1)), @a)
+            let place = mir.Place(typ.StaticId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let ref = static_of(1, "ref", types.ref(int, false), mir.StaticAddress(place), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [limit, ref][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.ref`: the static dereferences something")
+    })
+    suite.test("A static with an address and a type that is no reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let limit = static_of(0, "limit", int, mir.Const(int, mir.IntConst(false, 1)), @a)
+            let ref = static_of(1, "ref", int, mir.StaticAddress(mir.Place(typ.StaticId(0), origin(@a), [])), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [limit, ref][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.ref`: the static gives an address to a `Int`")
+    })
+    suite.test("A static with an address and a reference to another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let limit = static_of(0, "limit", int, mir.Const(int, mir.IntConst(false, 1)), @a)
+            let ref = static_of(
+                1, "ref", types.ref(types.bool(), false), mir.StaticAddress(mir.Place(typ.StaticId(0), origin(@a), [])), @a,
+            )
+            mir_verify.verify(
+                @a.new(mir.Program(types, [limit, ref][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.ref`: the static gives the address of a `Int` to a `&Bool`")
+    })
+    suite.test("A use of a static that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.StaticId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 uses static 0, which does not exist")
+    })
+    suite.test("A write into a static panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = assign(0, mir.Place(typ.StaticId(0), origin(@a), []), types.int(64, true), mir.Use(one(types)), @a)
+            let limit = mir.Const(types.int(64, true), mir.IntConst(false, 1))
+            mir_verify.verify(program_with_static(types, limit, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 writes to `test.limit`, which is a static")
+    })
+    suite.test("Two functions with the same C symbol panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", types, 0, "same", @a)
+            let g = fun_of(1, "g", types, 0, "same", @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f, g][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "MIR is broken after `flatten`: two functions are exported as `same`")
+    })
+    suite.test("Two structs with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            mir_verify.verify(@a.new(mir.Program(types, [], [], None(), arena_funs)), mir_verify.MIRStage.flatten)
+        }, "MIR is broken after `flatten`: two structs have the name `test.Point`")
+    })
+    suite.test("A struct and a union with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            _ = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            mir_verify.verify(@a.new(mir.Program(types, [], [], None(), arena_funs)), mir_verify.MIRStage.flatten)
+        }, "MIR is broken after `flatten`: two structs or unions have the name `test.Point`")
+    })
+    suite.test("An entry that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", types, 0, None(), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), typ.FunId(1), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "MIR is broken after `flatten`: the entry is function 1, which does not exist")
+    })
+    suite.test("An entry without code panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Runtime(), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), typ.FunId(0), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "MIR is broken after `flatten`: the entry `test.f` has no code")
+    })
+    suite.test("A struct without its fields panics if a function uses it", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let point = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            let locals = [mir.Local(typ.LocalId(0), origin(@a), "p", point, false)][..].copy(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Runtime(), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: the fields of the struct `test.Point` are not set")
+    })
+    suite.test("A struct without its fields panics if it is part of a type that a function uses", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let point = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            let shape_ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Shape"), [])
+            types.set_fields(shape_, [typ.Field("points", types.slice(point, false))][..].copy(@a))
+            let locals = [mir.Local(typ.LocalId(0), origin(@a), "s", shape_, false)][..].copy(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Runtime(), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: the fields of the struct `test.Point` are not set")
+    })
+    suite.test("A struct that contains itself behind a slice passes, and so does an unused one without fields", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let node = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Node"), [])
+        types.set_fields(node, [typ.Field("children", types.slice(node, false))][..].copy(@a))
+        _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Unused"), [])
+        let locals = [mir.Local(typ.LocalId(0), origin(@a), "n", node, false)][..].copy(@a)
+        let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Runtime(), None()))
+        mir_verify.verify(
+            @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+            mir_verify.MIRStage.flatten,
+        )
+    })
+    suite.test("A block id that is left out panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", types, 9, None(), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: no block has the id 0, but there are 1")
+    })
+    suite.test("Two blocks with the same id panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let block = stmt(0, types.void(), @a.new(mir.Block(mir.BlockId(0), true, [], [])), @a)
+            mir_verify.verify(program_of(types, [block][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "in `test.main`: block 0 occurs twice")
+    })
+    suite.test("A `return` in the middle of the body panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+            let second = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_of(types, [first, second][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "in `test.main`: statement 0 ends the block, but the block goes on")
+    })
+    suite.test("A body without a `return` at its end panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "the body does not end with a `return`")
+    })
+    suite.test("A parameter that is not in the list of the body panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(
+                program_with_locals(types, [typ.LocalId(1)][..].copy(@a), [return_][..].copy(@a), @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "the parameter `p` is not in the list of the body")
+    })
+    suite.test("A local that no block lists passes if nothing uses it", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let return_ = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+        mir_verify.verify(
+            program_with_locals(types, [typ.LocalId(0)][..].copy(@a), [return_][..].copy(@a), @a),
+            mir_verify.MIRStage.flatten,
+        )
+    })
+    suite.test("A local that is listed twice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+            let block_locals = [typ.LocalId(0), typ.LocalId(1), typ.LocalId(1)][..].copy(@a)
+            mir_verify.verify(
+                program_with_locals(types, block_locals, [return_][..].copy(@a), @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "block 0 lists local 1, which is listed already")
+    })
+    suite.test("A block that lists a local that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+            let block_locals = [typ.LocalId(0), typ.LocalId(1), typ.LocalId(2)][..].copy(@a)
+            mir_verify.verify(
+                program_with_locals(types, block_locals, [return_][..].copy(@a), @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "block 0 lists local 2, which does not exist")
+    })
+    suite.test("A statement with an id out of order panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_of(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the id 1")
+    })
+    suite.test("A `copy` with another type than its place panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(0, types.bool(), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `Bool`, but it reads a `Int`")
+    })
+    suite.test("A place of a local that no block around the statement lists panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(2), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 uses local 2, which no block around it lists")
+    })
+    suite.test("A use of a local in front of its first value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 uses local 1, which has no value yet")
+    })
+    suite.test("A use of a local behind an `if` that stores it on one side only panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(1, types.int(64, true), mir.Use(one(types)), @a)
+            let then = @a.new(mir.Block(mir.BlockId(1), true, [], [store][..].copy(@a)))
+            let else_ = @a.new(mir.Block(mir.BlockId(2), true, [], []))
+            let if_ = stmt(0, types.void(), mir.If(yes(types), then, else_), @a)
+            let copy = stmt(2, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [if_, copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 2 uses local 1, which has no value yet")
+    })
+    suite.test("A value of another type than its place panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.bool(), mir.Use(yes(types)), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 stores a `Bool` into a `Int`")
+    })
+    suite.test("A `Use` of another type than its value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.int(64, true), mir.Use(yes(types)), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `Int`, but its value is a `Bool`")
+    })
+    suite.test("A `Use` without a place for its value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let use_ = stmt(0, types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(program_of(types, [use_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has no place for its value")
+    })
+    suite.test("A statement without a value panics if it has a place for one", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = let_a(0, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_of(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has no value for its place")
+    })
+    suite.test("An assignment to a local without a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = assign(0, mir.Place(typ.LocalId(1), origin(@a), []), types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 uses local 1, which has no value yet")
+    })
+    suite.test("A second first value of a local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = let_a(0, types.int(64, true), mir.Use(one(types)), @a)
+            let second = let_a(1, types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(program_of(types, [first, second][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 writes a first value, but its place is not a whole local without a value")
+    })
+    suite.test("A first value of a part of a local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.IndexStep(one(types)))][..].copy(@a))
+            let store = @a.new(
+                mir.Stmt(mir.StmtId(0), origin(@a), int, mir.Target(place, origin(@a), true), mir.Use(one(types))),
+            )
+            mir_verify.verify(program_with_param(types, types.array(int, 2), store, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 writes a first value, but its place is not a whole local without a value")
+    })
+    suite.test("A call that writes to a place with a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let take = mir.Call(typ.FunId(0), [one(types)][..].copy(@a))
+            let call = assign(0, mir.Place(typ.LocalId(0), origin(@a), []), types.int(64, true), take, @a)
+            mir_verify.verify(program_of(types, [call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a call that writes to a place with a value")
+    })
+    suite.test("A second value for a local that is not `mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = assign(0, mir.Place(typ.LocalId(0), origin(@a), []), types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 writes to local 0 again, which is not `mut`")
+    })
+    suite.test("A comparison of two types panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let equal = stmt(0, types.bool(), mir.Binary(mir.BinaryOp.equal, one(types), yes(types)), @a)
+            mir_verify.verify(program_of(types, [equal][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a `Int` on the left and a `Bool` on the right")
+    })
+    suite.test("A negation of an integer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let negate = stmt(0, types.int(64, true), mir.Negate(one(types)), @a)
+            mir_verify.verify(program_of(types, [negate][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 negates a `Int`")
+    })
+    suite.test("A negation with another type than its value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let half = mir.Const(types.float(64), mir.FloatConst(0.5))
+            let negate = stmt(0, types.float(32), mir.Negate(half), @a)
+            mir_verify.verify(program_of(types, [negate][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `F32`, but it negates a `Float`")
+    })
+    suite.test("A `%` of floats panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let half = mir.Const(types.float(64), mir.FloatConst(0.5))
+            let mod = stmt(0, types.float(64), mir.Binary(mir.BinaryOp.mod, half, half), @a)
+            mir_verify.verify(program_of(types, [mod][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is `mod` with a `Float`")
+    })
+    suite.test("A comparison of two `void` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let equal = stmt(0, types.bool(), mir.Binary(mir.BinaryOp.equal, nothing(types), nothing(types)), @a)
+            mir_verify.verify(program_of(types, [equal][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is `equal` with a `void`")
+    })
+    suite.test("A comparison that is no `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let equal = stmt(0, types.int(64, true), mir.Binary(mir.BinaryOp.equal, one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [equal][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is `equal` of type `Int`")
+    })
+    suite.test("An addition that neither wraps around nor checks for an overflow panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let op = stmt(0, types.int(64, true), mir.Binary(mir.BinaryOp.add, one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [op][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is `add` with a `Int`")
+    })
+    suite.test("An unsigned comparison of two types panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let less = stmt(0, types.bool(), mir.Unsigned(mir.BinaryOp.less, one(types), yes(types)), @a)
+            mir_verify.verify(program_of(types, [less][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a `Int` on the left and a `Bool` on the right")
+    })
+    suite.test("An unsigned comparison of something that is no integer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let half = mir.Const(types.float(64), mir.FloatConst(0.5))
+            let less = stmt(0, types.bool(), mir.Unsigned(mir.BinaryOp.less, half, half), @a)
+            mir_verify.verify(program_of(types, [less][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is an unsigned `less` with a `Float`")
+    })
+    suite.test("An unsigned operation that does not order two numbers panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let equal = stmt(0, types.bool(), mir.Unsigned(mir.BinaryOp.equal, one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [equal][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is an unsigned `equal`, which does not order two numbers")
+    })
+    suite.test("An unsigned comparison that is no `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let less = stmt(0, types.int(64, true), mir.Unsigned(mir.BinaryOp.less, one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [less][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is an unsigned `less` of type `Int`")
+    })
+    suite.test("A checked operation that cannot overflow panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let overflow = @a.new(
+                mir.Block(mir.BlockId(1), true, [], [stmt(1, types.void(), mir.Unreachable(), @a)][..].copy(@a)),
+            )
+            let op = stmt(0, types.int(64, true), mir.Checked(mir.BinaryOp.div, one(types), one(types), overflow), @a)
+            mir_verify.verify(program_of(types, [op][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a checked `div`, which cannot overflow")
+    })
+    suite.test("A checked operation on something that is no integer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let overflow = @a.new(
+                mir.Block(mir.BlockId(1), true, [], [stmt(1, types.void(), mir.Unreachable(), @a)][..].copy(@a)),
+            )
+            let op = stmt(0, types.bool(), mir.Checked(mir.BinaryOp.add, yes(types), yes(types), overflow), @a)
+            mir_verify.verify(program_of(types, [op][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a checked `add` with a `Bool`")
+    })
+    suite.test("A checked operation with another type than its sides panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let overflow = @a.new(
+                mir.Block(mir.BlockId(1), true, [], [stmt(1, types.void(), mir.Unreachable(), @a)][..].copy(@a)),
+            )
+            let op = stmt(0, types.bool(), mir.Checked(mir.BinaryOp.add, one(types), one(types), overflow), @a)
+            mir_verify.verify(program_of(types, [op][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a checked `add` of type `Bool`")
+    })
+    suite.test("A checked operation that goes on after an overflow panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let overflow = @a.new(mir.Block(mir.BlockId(1), true, [], []))
+            let op = stmt(0, types.int(64, true), mir.Checked(mir.BinaryOp.add, one(types), one(types), overflow), @a)
+            mir_verify.verify(program_of(types, [op][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 goes on after an overflow")
+    })
+    suite.test("An `if` with a condition that is no `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let then = @a.new(mir.Block(mir.BlockId(1), true, [], []))
+            let else_ = @a.new(mir.Block(mir.BlockId(2), true, [], []))
+            let if_ = stmt(0, types.void(), mir.If(one(types), then, else_), @a)
+            mir_verify.verify(program_of(types, [if_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a condition of type `Int`")
+    })
+    suite.test("An `if` that has a type itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let then = @a.new(mir.Block(mir.BlockId(1), true, [], []))
+            let else_ = @a.new(mir.Block(mir.BlockId(2), true, [], []))
+            let if_ = stmt(0, types.bool(), mir.If(yes(types), then, else_), @a)
+            mir_verify.verify(program_of(types, [if_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has no result, but the type `Bool`")
+    })
+    suite.test("A loop that has a type itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = stmt(0, types.bool(), mir.Loop(@a.new(mir.Block(mir.BlockId(1), true, [], []))), @a)
+            mir_verify.verify(program_of(types, [loop][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has no result, but the type `Bool`")
+    })
+    suite.test("An end that cannot be reached behind a loop with a `break` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = stmt(1, types.void(), mir.Break(mir.BlockId(1)), @a)
+            let loop = stmt(0, types.void(), mir.Loop(@a.new(mir.Block(mir.BlockId(1), true, [], [break_][..].copy(@a)))), @a)
+            let end = stmt(2, types.void(), mir.Unreachable(), @a)
+            mir_verify.verify(program_of(types, [loop, end][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 2 cannot be reached, but statement 0 can end")
+    })
+    suite.test("An end that cannot be reached in an empty block panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let end = stmt(0, types.void(), mir.Unreachable(), @a)
+            mir_verify.verify(program_of(types, [end][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 cannot be reached, but nothing stands before it")
+    })
+    suite.test("A block that goes on behind a loop without a `break` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = stmt(0, types.void(), mir.Loop(@a.new(mir.Block(mir.BlockId(1), true, [], []))), @a)
+            let return_ = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_of(types, [loop, return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 never ends, but the block goes on")
+    })
+    suite.test("A block that ends with a loop without a `break` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = stmt(0, types.void(), mir.Loop(@a.new(mir.Block(mir.BlockId(1), true, [], []))), @a)
+            mir_verify.verify(program_of(types, [loop][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 never ends, but nothing stands behind it")
+    })
+    suite.test("A copy of the type `never` with `unreachable` behind it passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let locals = [mir.Local(typ.LocalId(0), origin(@a), "p", types.never(), false)][..].copy(@a)
+        let copy = stmt(0, types.never(), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+        let end = stmt(1, types.void(), mir.Unreachable(), @a)
+        let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0)][..].copy(@a), [copy, end][..].copy(@a)))
+        let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Code(block), None()))
+        mir_verify.verify(
+            @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+            mir_verify.MIRStage.flatten,
+        )
+    })
+    suite.test("A copy of the type `never` without `unreachable` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(0, types.never(), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_with_param(types, types.never(), copy, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 never ends, but the block goes on")
+    })
+    suite.test("A `break` of a loop that is not around it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = stmt(1, types.void(), mir.Break(mir.BlockId(1)), @a)
+            let loop = stmt(0, types.void(), mir.Loop(@a.new(mir.Block(mir.BlockId(1), true, [], [break_][..].copy(@a)))), @a)
+            let outside = stmt(2, types.void(), mir.Break(mir.BlockId(1)), @a)
+            mir_verify.verify(program_of(types, [loop, outside][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 2 names block 1, which is not the body of a loop around it")
+    })
+    suite.test("A `break` that has a type itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = stmt(1, types.never(), mir.Break(mir.BlockId(1)), @a)
+            let loop = stmt(0, types.void(), mir.Loop(@a.new(mir.Block(mir.BlockId(1), true, [], [break_][..].copy(@a)))), @a)
+            mir_verify.verify(program_of(types, [loop][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 has no result, but the type `never`")
+    })
+    suite.test("A call of a function that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = stmt(0, types.void(), mir.Call(typ.FunId(2), []), @a)
+            mir_verify.verify(program_of(types, [call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 calls function 2, which does not exist")
+    })
+    suite.test("A call with a missing argument panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = stmt(0, types.int(64, true), mir.Call(typ.FunId(0), []), @a)
+            mir_verify.verify(program_of(types, [call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 calls `test.take` with 0 arguments, but it has 1 parameters")
+    })
+    suite.test("A call with an argument of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = stmt(0, types.int(64, true), mir.Call(typ.FunId(0), [yes(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Bool` to the parameter `n` of type `Int`")
+    })
+    suite.test("A call with another type than the result of the function panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = stmt(0, types.void(), mir.Call(typ.FunId(0), [one(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `void`, but the result of `test.take` is `Int`")
+    })
+    suite.test("A `return` of a value in a function without a result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(0, types.void(), mir.Return(one(types)), @a)
+            mir_verify.verify(program_of(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 returns a `Int`, but the result is `void`")
+    })
+    suite.test("A `return` without a value in a function with a result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(0, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_with_result(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 returns a `void`, but the result is `Int`")
+    })
+    suite.test("A `return` that has a type itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(0, types.never(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_of(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has no result, but the type `never`")
+    })
+    suite.test("An integer of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.bool(), mir.Use(mir.Const(types.bool(), mir.IntConst(false, 1))), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "an integer has the type `Bool`")
+    })
+    suite.test("An integer that does not fit its type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(
+                0, types.int(8, false), mir.Use(mir.Const(types.int(8, false), mir.IntConst(false, 256))), @a,
+            )
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "the number 256 does not fit a `U8`")
+    })
+    suite.test("A number that no `F32` can be panics as an `F32`", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.float(32), mir.Use(mir.Const(types.float(32), mir.FloatConst(0.1))), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "the number 0.1 is no `F32`")
+    })
+    suite.test("A float of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.int(64, true), mir.Use(mir.Const(types.int(64, true), mir.FloatConst(0.5))), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a float has the type `Int`")
+    })
+    suite.test("A string of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(
+                0, types.int(64, true), mir.Use(mir.Const(types.int(64, true), mir.StrConst("a".as_bytes()))), @a,
+            )
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a string has the type `Int`")
+    })
+    suite.test("A `Bool` of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.int(64, true), mir.Use(mir.Const(types.int(64, true), mir.BoolConst(true))), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a `Bool` has the type `Int`")
+    })
+    suite.test("A `void` of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.int(64, true), mir.Use(mir.Const(types.int(64, true), mir.VoidConst())), @a)
+            mir_verify.verify(program_of(types, [store][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a `void` has the type `Int`")
+    })
+    suite.test("A use of the result of a later statement panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(0, types.int(64, true), mir.Use(result_of(1)), @a)
+            let copy = stmt(1, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [store, copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 uses the result of statement 1, which does not come before it")
+    })
+    suite.test("A use of a result from the block around the statement passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+        let call = stmt(2, types.int(64, true), mir.Call(typ.FunId(0), [result_of(0)][..].copy(@a)), @a)
+        let inner = @a.new(mir.Block(mir.BlockId(1), true, [], [call][..].copy(@a)))
+        let block = stmt(1, types.void(), inner, @a)
+        let return_ = stmt(3, types.void(), mir.Return(nothing(types)), @a)
+        mir_verify.verify(program_of(types, [copy, block, return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+    })
+    suite.test("A use of a result behind the block of its statement panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(1, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            let inner = @a.new(mir.Block(mir.BlockId(1), true, [], [copy][..].copy(@a)))
+            let block = stmt(0, types.void(), inner, @a)
+            let call = stmt(2, types.int(64, true), mir.Call(typ.FunId(0), [result_of(1)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [block, call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 2 uses the result of statement 1, which does not come before it in its block or in one around it")
+    })
+    suite.test("A use of a local behind the nested block that lists it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let inner = @a.new(mir.Block(mir.BlockId(1), true, [typ.LocalId(1)][..].copy(@a), []))
+            let block = stmt(0, types.void(), inner, @a)
+            let copy = stmt(1, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+            mir_verify.verify(program_with_locals(types, [typ.LocalId(0)][..].copy(@a), [block, copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 uses local 1, which no block around it lists")
+    })
+    suite.test("A use of the result of a statement panics if its value went to a place", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let first = let_a(0, int, mir.Use(one(types)), @a)
+            let second = assign(1, mir.Place(typ.LocalId(1), origin(@a), []), int, mir.Use(result_of(0)), @a)
+            mir_verify.verify(program_of(types, [first, second][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 uses the result of statement 0, which has none")
+    })
+    suite.test("An address with a type that is no reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let address = stmt(0, types.int(64, true), mir.Address(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [address][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is an address of type `Int`")
+    })
+    suite.test("An address with a reference to another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let address = stmt(0, types.ref(types.bool(), true), mir.Address(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [address][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `&mut Bool`, but it is the address of a `Int`")
+    })
+    suite.test("A place that dereferences a value that is no reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let copy = stmt(0, types.int(64, true), mir.Copy(place), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place dereferences a `Int`")
+    })
+    suite.test("A `&mut` that is copied through a `&` can stay a `&mut`, because an instance reads its `T` as it is", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let mut_ref = types.ref(types.int(64, true), true)
+        let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+        let copy = stmt(0, mut_ref, mir.Copy(place), @a)
+        mir_verify.verify(program_with_param(types, types.ref(mut_ref, false), copy, @a), mir_verify.MIRStage.flatten)
+    })
+    suite.test("A `&mut` that is copied through a `&` panics if it points at another type", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let mut_ref = types.ref(types.int(64, true), true)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let copy = stmt(0, types.ref(types.bool(), true), mir.Copy(place), @a)
+            mir_verify.verify(
+                program_with_param(types, types.ref(mut_ref, false), copy, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 has the type `&mut Bool`, but it reads a `&mut Int` through a `&` or a `[]`")
+    })
+    suite.test("A place can read an open enum as a subset", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let u32 = types.int(32, false)
+        let app_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "AppErr"))
+        types.set_variants(app_err, u32, [])
+        let io_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "IOErr"), app_err)
+        types.set_variants(io_err, u32, [typ.EnumVariant("broken", mir.IntConst(false, 0))][..].copy(@a))
+        let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.SubsetStep(io_err))][..].copy(@a))
+        mir_verify.verify(
+            program_with_param(types, app_err, stmt(0, io_err, mir.Copy(place), @a), @a),
+            mir_verify.MIRStage.flatten,
+        )
+    })
+    suite.test("A copy of an open enum panics if only its type is a subset", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let u32 = types.int(32, false)
+            let app_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "AppErr"))
+            types.set_variants(app_err, u32, [])
+            let io_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "IOErr"), app_err)
+            types.set_variants(io_err, u32, [typ.EnumVariant("broken", mir.IntConst(false, 0))][..].copy(@a))
+            let copy = stmt(0, io_err, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_with_param(types, app_err, copy, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `test.IOErr`, but it reads a `test.AppErr`")
+    })
+    suite.test("A place that reads a value as a type that is no subset of it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let bool = types.bool()
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.SubsetStep(bool))][..].copy(@a))
+            mir_verify.verify(
+                program_of(types, [stmt(0, bool, mir.Copy(place), @a)][..].copy(@a), @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "a place reads a `Int` as a `Bool`, which is no subset of it")
+    })
+    suite.test("A write through a `&` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let store = assign(0, place, types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.ref(types.int(64, true), false), store, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 stores through a `&` or a `[]`")
+    })
+    suite.test("An address that is a `&mut` to something behind a `&` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let address = stmt(0, types.ref(int, true), mir.Address(place), @a)
+            mir_verify.verify(
+                program_with_param(types, types.ref(int, false), address, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 is a `&mut` to something behind a `&` or a `[]`")
+    })
+    suite.test("A place with a field of a value that is no struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.FieldStep(0, origin(@a)))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place uses a field of a `Int`")
+    })
+    suite.test("A place with a field that the struct does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.FieldStep(1, origin(@a)))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_with_param(types, cell_type(types, @a), copy, @a), mir_verify.MIRStage.flatten)
+        }, "a place uses field 1 of a `test.Cell`, which has 1")
+    })
+    suite.test("A new struct whose type is no struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = stmt(0, types.bool(), mir.Struct([one(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [value][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a struct of type `Bool`")
+    })
+    suite.test("A new struct with a missing value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = stmt(0, cell_type(types, @a), mir.Struct([]), @a)
+            mir_verify.verify(program_of(types, [value][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a `test.Cell` with 0 values, but it has 1 fields")
+    })
+    suite.test("A new struct with a value of another type than its field panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = stmt(0, cell_type(types, @a), mir.Struct([yes(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [value][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Bool` to the field `n` of type `Int`")
+    })
+    suite.test("An enum without its variants panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let empty = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "Empty"))
+            let copy = stmt(0, empty, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_with_param(types, empty, copy, @a), mir_verify.MIRStage.flatten)
+        }, "the variants of the enum `test.Empty` are not set")
+    })
+    suite.test("A number that no variant has panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let red = color(types, 0, @a)
+            let third = color(types, 2, @a)
+            let equal = stmt(0, types.bool(), mir.Binary(mir.BinaryOp.equal, third, red), @a)
+            mir_verify.verify(program_of(types, [equal][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "the number 2 does not fit a `test.Color`")
+    })
+    suite.test("A new union whose type is no union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = stmt(0, types.bool(), mir.Union(0, one(types)), @a)
+            mir_verify.verify(program_of(types, [value][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a union of type `Bool`")
+    })
+    suite.test("A new union with a variant that the union does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = stmt(0, number_type(types, @a), mir.Union(2, one(types)), @a)
+            mir_verify.verify(program_of(types, [value][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes variant 2 of a `test.Number`, which has 2")
+    })
+    suite.test("A new union with a value of another type than its variant panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = stmt(0, number_type(types, @a), mir.Union(1, one(types)), @a)
+            mir_verify.verify(program_of(types, [value][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Int` to the variant `Bool`")
+    })
+    suite.test("A union without its variants panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let empty = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Empty"), [])
+            let copy = stmt(0, empty, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_with_param(types, empty, copy, @a), mir_verify.MIRStage.flatten)
+        }, "the variants of the union `test.Empty` are not set")
+    })
+    suite.test("An instance of a struct with too many type arguments panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cell = try cell_type(types, @a).kind is typ.StructType else { panic("not a struct") }
+            let wrong = types.struct_type(cell.struct_, [types.bool()][..])
+            let copy = stmt(0, wrong, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_with_param(types, wrong, copy, @a), mir_verify.MIRStage.flatten)
+        }, "the struct `test.Cell` has 0 type parameters and 1 arguments")
+    })
+    suite.test("An instance of a union with too many type arguments panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let number = try number_type(types, @a).kind is typ.UnionType else { panic("not a union") }
+            let wrong = types.union_type(number.union_, [types.bool()][..])
+            let copy = stmt(0, wrong, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_with_param(types, wrong, copy, @a), mir_verify.MIRStage.flatten)
+        }, "the union `test.Number` has 0 type parameters and 1 arguments")
+    })
+    suite.test("A static with a union whose type is no union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let held mir.StaticValue = mir.Const(int, mir.IntConst(false, 1))
+            mir_verify.verify(
+                program_with_static(types, mir.StaticUnion(int, 0, @a.new(held)), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static has a union of type `Int`")
+    })
+    suite.test("A static with a variant that the union does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let number = number_type(types, @a)
+            let held mir.StaticValue = mir.Const(types.int(64, true), mir.IntConst(false, 1))
+            let first = static_of(0, "first", number, mir.StaticUnion(number, 2, @a.new(held)), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.first`: the static has variant 2 of a `test.Number`, which has 2")
+    })
+    suite.test("A place with the tag of a value that is no union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.TagStep())][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place uses the tag of a `Int`")
+    })
+    suite.test("A place that goes on behind the tag of a union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.TagStep()), mir.DerefStep()][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_with_param(types, number_type(types, @a), copy, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 goes on behind the tag of a union")
+    })
+    suite.test("A copy into the tag of a union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let tag = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.TagStep())][..].copy(@a))
+            let store = assign(0, tag, types.int(64, true), mir.Copy(tag), @a)
+            mir_verify.verify(program_with_param(types, number_type(types, @a), store, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 does not only read the tag of a union")
+    })
+    suite.test("A place with a variant of a value that is no union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.VariantStep(0))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place uses a variant of a `Int`")
+    })
+    suite.test("A place with a variant that the union does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.VariantStep(2))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_with_param(types, number_type(types, @a), copy, @a), mir_verify.MIRStage.flatten)
+        }, "a place uses variant 2 of a `test.Number`, which has 2")
+    })
+    suite.test("A `switch` on an integer that is no tag of a union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let else_ = @a.new(mir.Block(mir.BlockId(1), true, [], []))
+            let switch_ = stmt(0, types.void(), mir.Switch(one(types), [], else_), @a)
+            mir_verify.verify(program_of(types, [switch_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a `switch` on a `Int`, which is no enum and no tag of a union")
+    })
+    suite.test("A `switch` with a case for a variant that the union does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let number = number_type(types, @a)
+            let int = types.int(64, true)
+            let p = mir.Local(typ.LocalId(0), origin(@a), "p", number, false)
+            let tag = stmt(0, int, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.TagStep())][..].copy(@a))), @a)
+            let cases = [case_of(2, @a.new(mir.Block(mir.BlockId(1), true, [], [])), @a)][..].copy(@a)
+            let switch_ = stmt(1, types.void(), mir.Switch(result_of(0), cases, None()), @a)
+            let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0)][..].copy(@a), [tag, switch_][..].copy(@a)))
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [p][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Code(block), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 1 has a case for variant 2 of a `test.Number`, which has 2")
+    })
+    suite.test("A `switch` with two cases for a number panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = case_of(1, @a.new(mir.Block(mir.BlockId(1), true, [], [])), @a)
+            let second = case_of(1, @a.new(mir.Block(mir.BlockId(2), true, [], [])), @a)
+            let cases = [first, second][..].copy(@a)
+            let switch_ = stmt(0, types.void(), mir.Switch(color(types, 0, @a), cases, None()), @a)
+            mir_verify.verify(program_of(types, [switch_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has two cases for 1")
+    })
+    suite.test("A `switch` with a case for a number that no variant has panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cases = [case_of(2, @a.new(mir.Block(mir.BlockId(1), true, [], [])), @a)][..].copy(@a)
+            let switch_ = stmt(0, types.void(), mir.Switch(color(types, 0, @a), cases, None()), @a)
+            mir_verify.verify(program_of(types, [switch_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "the number 2 does not fit a `test.Color`")
+    })
+    suite.test("A `switch` that has a type itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let else_ = @a.new(mir.Block(mir.BlockId(1), true, [], []))
+            let switch_ = stmt(0, types.bool(), mir.Switch(color(types, 0, @a), [], else_), @a)
+            mir_verify.verify(program_of(types, [switch_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has no result, but the type `Bool`")
+    })
+    suite.test("A block that goes on behind a `switch` whose blocks all leave it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+            let second = stmt(2, types.void(), mir.Return(nothing(types)), @a)
+            let red = case_of(0, @a.new(mir.Block(mir.BlockId(1), true, [], [first][..].copy(@a))), @a)
+            let else_ = @a.new(mir.Block(mir.BlockId(2), true, [], [second][..].copy(@a)))
+            let switch_ = stmt(0, types.void(), mir.Switch(color(types, 0, @a), [red][..].copy(@a), else_), @a)
+            let return_ = stmt(3, types.void(), mir.Return(nothing(types)), @a)
+            mir_verify.verify(program_of(types, [switch_, return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 never ends, but the block goes on")
+    })
+    suite.test("A use of a local behind a `switch` that stores it in one block only panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let store = let_a(1, types.int(64, true), mir.Use(one(types)), @a)
+            let red = case_of(0, @a.new(mir.Block(mir.BlockId(1), true, [], [store][..].copy(@a))), @a)
+            let blue = case_of(1, @a.new(mir.Block(mir.BlockId(2), true, [], [])), @a)
+            let cases = [red, blue][..].copy(@a)
+            let switch_ = stmt(0, types.void(), mir.Switch(color(types, 0, @a), cases, None()), @a)
+            let copy = stmt(2, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [switch_, copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 2 uses local 1, which has no value yet")
+    })
+    suite.test("A use of a local behind a loop passes if it has a value in front of every `break`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let first_store = let_a(2, types.int(64, true), mir.Use(one(types)), @a)
+        let first_break = stmt(3, types.void(), mir.Break(mir.BlockId(1)), @a)
+        let then = @a.new(mir.Block(mir.BlockId(2), true, [], [first_store, first_break][..].copy(@a)))
+        let else_ = @a.new(mir.Block(mir.BlockId(3), true, [], []))
+        let if_ = stmt(1, types.void(), mir.If(yes(types), then, else_), @a)
+        let second_store = let_a(4, types.int(64, true), mir.Use(one(types)), @a)
+        let second_break = stmt(5, types.void(), mir.Break(mir.BlockId(1)), @a)
+        let body = @a.new(mir.Block(mir.BlockId(1), true, [], [if_, second_store, second_break][..].copy(@a)))
+        let loop = stmt(0, types.void(), mir.Loop(body), @a)
+        let copy = stmt(6, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+        let return_ = stmt(7, types.void(), mir.Return(nothing(types)), @a)
+        mir_verify.verify(program_of(types, [loop, copy, return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+    })
+    suite.test("A use of a local behind a loop panics if it has no value in front of one `break`", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first_break = stmt(2, types.void(), mir.Break(mir.BlockId(1)), @a)
+            let then = @a.new(mir.Block(mir.BlockId(2), true, [], [first_break][..].copy(@a)))
+            let else_ = @a.new(mir.Block(mir.BlockId(3), true, [], []))
+            let if_ = stmt(1, types.void(), mir.If(yes(types), then, else_), @a)
+            let store = let_a(3, types.int(64, true), mir.Use(one(types)), @a)
+            let second_break = stmt(4, types.void(), mir.Break(mir.BlockId(1)), @a)
+            let body = @a.new(mir.Block(mir.BlockId(1), true, [], [if_, store, second_break][..].copy(@a)))
+            let loop = stmt(0, types.void(), mir.Loop(body), @a)
+            let copy = stmt(5, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [loop, copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 5 uses local 1, which has no value yet")
+    })
+    suite.test("A new array with another type than an array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = stmt(0, types.bool(), mir.Array([one(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [array][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes an array of type `Bool`")
+    })
+    suite.test("A new array with fewer values than its length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.array(types.int(64, true), 2)
+            let array = stmt(0, ints, mir.Array([one(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [array][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a `[2]Int` with 1 values")
+    })
+    suite.test("A new array with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.array(types.int(64, true), 1)
+            let array = stmt(0, ints, mir.Array([yes(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_of(types, [array][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Bool` to an element of type `Int`")
+    })
+    suite.test("A filled array with another type than an array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = stmt(0, types.bool(), mir.ArrayFill(one(types), None()), @a)
+            mir_verify.verify(program_of(types, [array][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 fills an array of type `Bool`")
+    })
+    suite.test("A filled array with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = stmt(0, types.array(types.int(64, true), 3), mir.ArrayFill(yes(types), None()), @a)
+            mir_verify.verify(program_of(types, [array][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Bool` to elements of type `Int`")
+    })
+    suite.test("An array without values panics with another type than an array", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = stmt(0, types.bool(), mir.ArrayUninit(), @a)
+            mir_verify.verify(program_of(types, [array][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes an array without values of type `Bool`")
+    })
+    suite.test("A place with an element of something that is no array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.IndexStep(one(types)))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place uses an element of a `Int`")
+    })
+    suite.test("A place with an index that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.IndexStep(yes(types)))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.array(types.int(64, true), 2), copy, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 has an index of type `Bool`")
+    })
+    suite.test("A place with a constant index that is not below the length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let steps = [mir.Step(mir.IndexStep(one(types)))][..].copy(@a)
+            let copy = stmt(0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.array(types.int(64, true), 1), copy, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "a place uses element 1 of a `[1]Int`")
+    })
+    suite.test("A static array with fewer values than its length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let ints = types.array(int, 2)
+            let elems = [mir.StaticValue(mir.Const(int, mir.IntConst(false, 1)))][..].copy(@a)
+            let first = static_of(0, "first", ints, mir.StaticArray(ints, elems), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.first`: the static has a `[2]Int` with 1 values")
+    })
+    suite.test("A static that is filled with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.array(types.int(64, true), 2)
+            let elem mir.StaticValue = mir.Const(types.bool(), mir.BoolConst(true))
+            let first = static_of(0, "first", ints, mir.StaticFill(ints, @a.new(elem)), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.first`: the static gives a `Bool` to a `Int`")
+    })
+    suite.test("A static that is filled with another length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let elem mir.StaticValue = mir.Const(int, mir.IntConst(false, 1))
+            let first = static_of(
+                0, "first", types.array(int, 2), mir.StaticFill(types.array(int, 3), @a.new(elem)), @a,
+            )
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.first`: the static gives a `[3]Int` to a `[2]Int`")
+    })
+    suite.test("A static that is filled panics with another type than an array", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let elem mir.StaticValue = mir.Const(int, mir.IntConst(false, 1))
+            mir_verify.verify(
+                program_with_static(types, mir.StaticFill(int, @a.new(elem)), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static fills an array of type `Int`")
+    })
+    suite.test("A static with an array that has another type than an array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.StaticArray(types.int(64, true), []), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static has an array of type `Int`")
+    })
+    suite.test("A static with an array of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let nothing_ = types.array(types.int(64, true), 0)
+            mir_verify.verify(
+                program_with_static(types, mir.StaticArray(nothing_, []), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static gives a `[0]Int` to a `Int`")
+    })
+    suite.test("A static with the address of an element that a statement finds panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let nothing_ = types.array(int, 0)
+            let first = static_of(0, "first", nothing_, mir.StaticArray(nothing_, []), @a)
+            let place = mir.Place(typ.StaticId(0), origin(@a), [mir.Step(mir.IndexStep(result_of(0)))][..].copy(@a))
+            let ref = static_of(1, "ref", types.ref(int, false), mir.StaticAddress(place), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first, ref][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.ref`: the static refers to an element that a statement finds")
+    })
+    suite.test("A new slice with another type than a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice = stmt(0, types.bool(), mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [slice][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a slice of type `Bool`")
+    })
+    suite.test("A slice of something that is no array and no slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let slice = stmt(0, ints, mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [slice][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a slice of a `Int`")
+    })
+    suite.test("A slice with other elements than its array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let bools = types.slice(types.bool(), false)
+            let slice = stmt(0, bools, mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), one(types)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.array(types.int(64, true), 2), slice, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 makes a `[]Bool` of a `[2]Int`")
+    })
+    suite.test("A `[]mut` of an array behind a `&` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let slice = stmt(0, types.slice(int, true), mir.SubSlice(place, one(types), one(types)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.ref(types.array(int, 2), false), slice, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 makes a `[]mut` of something behind a `&` or a `[]`")
+    })
+    suite.test("A `[]mut` of a `[]` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let slice = stmt(
+                0, types.slice(int, true), mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), one(types)), @a,
+            )
+            mir_verify.verify(
+                program_with_param(types, types.slice(int, false), slice, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 makes a `[]mut` of a `[]Int`")
+    })
+    suite.test("A `[]mut` of an array in a static panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let two = types.array(int, 2)
+            let elem mir.StaticValue = mir.Const(int, mir.IntConst(false, 1))
+            let slice = stmt(
+                0, types.slice(int, true), mir.SubSlice(mir.Place(typ.StaticId(0), origin(@a), []), one(types), one(types)), @a,
+            )
+            let block = @a.new(mir.Block(mir.BlockId(0), true, [], [slice][..].copy(@a)))
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Code(block), None()))
+            let first = static_of(0, "first", two, mir.StaticFill(two, @a.new(elem)), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first][..].copy(@a), [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 writes to `test.first`, which is a static")
+    })
+    suite.test("A slice of more elements than its array has panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let five = mir.Const(int, mir.IntConst(false, 5))
+            let slice = stmt(
+                0, types.slice(int, false), mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), five), @a,
+            )
+            mir_verify.verify(program_with_param(types, types.array(int, 2), slice, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a slice of at least 5 elements from 1 of a `[2]Int`")
+    })
+    suite.test("A slice that starts behind the end of its array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let array = types.array(int, 2)
+            let locals = [mir.Local(typ.LocalId(0), origin(@a), "a", array, false), mir.Local(typ.LocalId(1), origin(@a), "n", int, false)][..].copy(@a)
+            let copy = stmt(0, int, mir.Copy(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+            let three = mir.Const(int, mir.IntConst(false, 3))
+            let slice = stmt(
+                1, types.slice(int, false), mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), three, result_of(0)), @a,
+            )
+            let block = @a.new(
+                mir.Block(mir.BlockId(0), true, [typ.LocalId(0), typ.LocalId(1)][..].copy(@a), [copy, slice][..].copy(@a)),
+            )
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 2, types.void(), typ.FunMarks.none(2, @a), false, mir.Code(block), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 1 makes a slice of at least 0 elements from 3 of a `[2]Int`")
+    })
+    suite.test("A slice of a local in front of its first value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let locals = [mir.Local(typ.LocalId(0), origin(@a), "a", types.array(int, 2), false)][..].copy(@a)
+            let slice = stmt(
+                0, types.slice(int, false), mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), one(types)), @a,
+            )
+            let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0)][..].copy(@a), [slice][..].copy(@a)))
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Code(block), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 uses local 0, which has no value yet")
+    })
+    suite.test("A slice with a bound that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let slice = stmt(
+                0, types.slice(int, false), mir.SubSlice(mir.Place(typ.LocalId(0), origin(@a), []), one(types), yes(types)), @a,
+            )
+            mir_verify.verify(program_with_param(types, types.array(int, 2), slice, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a bound of type `Bool`")
+    })
+    suite.test("A write through a `[]` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.IndexStep(one(types)))][..].copy(@a))
+            let store = assign(0, place, types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.slice(types.int(64, true), false), store, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 stores through a `&` or a `[]`")
+    })
+    suite.test("A place with the length of a value that is no slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let copy = stmt(
+                0, types.int(64, true), mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.LenStep())][..].copy(@a))), @a,
+            )
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place uses the length of a `Int`")
+    })
+    suite.test("A place that goes on behind the length of a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let steps = [mir.Step(mir.LenStep()), mir.DerefStep()][..].copy(@a)
+            let copy = stmt(0, int, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), steps)), @a)
+            mir_verify.verify(program_with_param(types, types.slice(int, false), copy, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 goes on behind the length of a slice")
+    })
+    suite.test("A write to the length of a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.LenStep())][..].copy(@a))
+            let store = assign(0, place, types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.slice(types.int(64, true), true), store, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 does not only read the length of a slice")
+    })
+    suite.test("An empty slice with another type than a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.Const(types.int(64, true), mir.EmptySlice()), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "an empty slice has the type `Int`")
+    })
+    suite.test("A static with a slice of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            mir_verify.verify(program_with_static(types, mir.StaticSlice(ints, mir.Place(typ.StaticId(0), origin(@a), []), 0, 0), [], @a), mir_verify.MIRStage.flatten)
+        }, "in `test.limit`: the static gives a `[]Int` to a `Int`")
+    })
+    suite.test("A static with a slice that has another type than a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            mir_verify.verify(
+                program_with_static(types, mir.StaticSlice(int, mir.Place(typ.StaticId(0), origin(@a), []), 0, 0), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.limit`: the static has a slice of type `Int`")
+    })
+    suite.test("A static with a slice of something that is no array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let ints = types.slice(int, false)
+            let limit = static_of(0, "limit", int, mir.Const(int, mir.IntConst(false, 1)), @a)
+            let part = static_of(1, "part", ints, mir.StaticSlice(ints, mir.Place(typ.StaticId(0), origin(@a), []), 0, 0), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [limit, part][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.part`: the static has a slice of a `Int`")
+    })
+    suite.test("A static with a slice that has other elements than its array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let nothing_ = types.array(types.int(64, true), 0)
+            let bools = types.slice(types.bool(), false)
+            let first = static_of(0, "first", nothing_, mir.StaticArray(nothing_, []), @a)
+            let part = static_of(1, "part", bools, mir.StaticSlice(bools, mir.Place(typ.StaticId(0), origin(@a), []), 0, 0), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first, part][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.part`: the static has a `[]Bool` of a `[0]Int`")
+    })
+    suite.test("A static with a `[]mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let nothing_ = types.array(int, 0)
+            let ints = types.slice(int, true)
+            let first = static_of(0, "first", nothing_, mir.StaticArray(nothing_, []), @a)
+            let part = static_of(1, "part", ints, mir.StaticSlice(ints, mir.Place(typ.StaticId(0), origin(@a), []), 0, 0), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first, part][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.part`: the static has a `[]mut Int` of a `[0]Int`")
+    })
+    suite.test("A static with a slice of more elements than its array has panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let nothing_ = types.array(int, 0)
+            let ints = types.slice(int, false)
+            let first = static_of(0, "first", nothing_, mir.StaticArray(nothing_, []), @a)
+            let part = static_of(1, "part", ints, mir.StaticSlice(ints, mir.Place(typ.StaticId(0), origin(@a), []), 0, 1), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first, part][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.part`: the static has 1 elements from 0 of a `[0]Int`")
+    })
+    suite.test("A static with the address of an element of a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let ints = types.slice(int, false)
+            let first = static_of(0, "first", ints, mir.Const(ints, mir.EmptySlice()), @a)
+            let place = mir.Place(typ.StaticId(0), origin(@a), [mir.Step(mir.IndexStep(one(types)))][..].copy(@a))
+            let ref = static_of(1, "ref", types.ref(int, false), mir.StaticAddress(place), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [first, ref][..].copy(@a), [], None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.ref`: the static refers to an element of a slice")
+    })
+    suite.test("A cast of a value that is no pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cast = stmt(0, types.ptr(types.bool(), false), mir.Cast(one(types)), @a)
+            mir_verify.verify(program_of(types, [cast][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 casts a `Int` to a `Ptr<Bool>`")
+    })
+    suite.test("A cast of a `Ptr` to a `PtrMut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.bool(), false), mir.NullPtr())
+            let cast = stmt(0, types.ptr(types.bool(), true), mir.Cast(null), @a)
+            mir_verify.verify(program_of(types, [cast][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 casts a `Ptr<Bool>`, which is immutable, to a `PtrMut<Bool>`")
+    })
+    suite.test("A cast of a reference to another reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let address = stmt(0, types.ref(types.int(64, true), false), mir.Address(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            let cast = stmt(1, types.ref(types.bool(), false), mir.Cast(result_of(0)), @a)
+            mir_verify.verify(program_of(types, [address, cast][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 casts a `&Int` to a `&Bool`")
+    })
+    suite.test("A slice at a value that is no raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice = stmt(0, types.slice(types.int(64, true), false), mir.PtrSlice(one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [slice][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a slice at a `Int`")
+    })
+    suite.test("A slice at a raw pointer panics with another type than a slice", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.int(64, true), false), mir.NullPtr())
+            let slice = stmt(0, types.bool(), mir.PtrSlice(null, one(types)), @a)
+            mir_verify.verify(program_of(types, [slice][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a slice of type `Bool`")
+    })
+    suite.test("A `[]mut` at a `Ptr` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.int(64, true), false), mir.NullPtr())
+            let slice = stmt(0, types.slice(types.int(64, true), true), mir.PtrSlice(null, one(types)), @a)
+            mir_verify.verify(program_of(types, [slice][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 makes a `[]mut Int` from a `Ptr<Int>`")
+    })
+    suite.test("A slice at a raw pointer with a length that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.int(64, true), false), mir.NullPtr())
+            let slice = stmt(0, types.slice(types.int(64, true), false), mir.PtrSlice(null, yes(types)), @a)
+            mir_verify.verify(program_of(types, [slice][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a length of type `Bool`")
+    })
+    suite.test("An offset of a value that is no raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let offset = stmt(0, types.int(64, true), mir.PtrOffset(one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [offset][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 moves a `Int`")
+    })
+    suite.test("An offset with another type than its raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.int(64, true), false), mir.NullPtr())
+            let offset = stmt(0, types.ptr(types.bool(), false), mir.PtrOffset(null, one(types)), @a)
+            mir_verify.verify(program_of(types, [offset][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the type `Ptr<Bool>`, but it moves a `Ptr<Int>`")
+    })
+    suite.test("An offset with a count that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ptr = types.ptr(types.int(64, true), false)
+            let offset = stmt(0, ptr, mir.PtrOffset(mir.Const(ptr, mir.NullPtr()), yes(types)), @a)
+            mir_verify.verify(program_of(types, [offset][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a count of type `Bool`")
+    })
+    suite.test("The address of a value that is no raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let address = stmt(0, types.int(64, false), mir.PtrToInt(one(types), false), @a)
+            mir_verify.verify(program_of(types, [address][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is the address of a `Int`")
+    })
+    suite.test("An address that is no `U64` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.int(64, true), false), mir.NullPtr())
+            let address = stmt(0, types.int(64, true), mir.PtrToInt(null, false), @a)
+            mir_verify.verify(program_of(types, [address][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is an address of type `Int`")
+    })
+    suite.test("A write through a `Ptr` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let store = assign(0, place, types.int(64, true), mir.Use(one(types)), @a)
+            mir_verify.verify(
+                program_with_param(types, types.ptr(types.int(64, true), false), store, @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "statement 0 writes through a `Ptr`")
+    })
+    suite.test("A place that goes on behind the pointer of a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let step = mir.PtrStep(types.ptr(int, false))
+            let copy = stmt(
+                0, int, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [mir.Step(step), mir.DerefStep()][..].copy(@a))), @a,
+            )
+            mir_verify.verify(program_with_param(types, types.slice(int, false), copy, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 goes on behind the pointer of a slice")
+    })
+    suite.test("A write to the pointer of a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let ptr = types.ptr(int, true)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.PtrStep(ptr))][..].copy(@a))
+            let store = assign(0, place, ptr, mir.Use(mir.Const(ptr, mir.NullPtr())), @a)
+            mir_verify.verify(program_with_param(types, types.slice(int, true), store, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 does not only read the pointer of a slice")
+    })
+    suite.test("A place with the pointer of a value that is no slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ptr = types.ptr(types.int(64, true), false)
+            let copy = stmt(0, ptr, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.PtrStep(ptr))][..].copy(@a))), @a)
+            mir_verify.verify(program_of(types, [copy][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a place uses the pointer of a `Int`")
+    })
+    suite.test("A place with the pointer of a slice panics with another type than a raw pointer", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let copy = stmt(0, int, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.PtrStep(int))][..].copy(@a))), @a)
+            mir_verify.verify(program_with_param(types, types.slice(int, false), copy, @a), mir_verify.MIRStage.flatten)
+        }, "a place uses the pointer of a slice as a `Int`")
+    })
+    suite.test("A place with the `PtrMut` of a `[]` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int = types.int(64, true)
+            let ptr = types.ptr(int, true)
+            let copy = stmt(0, ptr, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.PtrStep(ptr))][..].copy(@a))), @a)
+            mir_verify.verify(program_with_param(types, types.slice(int, false), copy, @a), mir_verify.MIRStage.flatten)
+        }, "a place uses the pointer of a `[]Int` as a `PtrMut<Int>`")
+    })
+    suite.test("A null pointer with another type than a raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            mir_verify.verify(
+                program_with_static(types, mir.Const(types.int(64, true), mir.NullPtr()), [], @a),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "a null pointer has the type `Int`")
+    })
+    suite.test("A size that is no integer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = stmt(
+                0, types.void(), mir.Return(mir.Const(types.bool(), mir.SizeOf(types.int(64, true)))), @a,
+            )
+            mir_verify.verify(program_with_result(types, [return_][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "a size has the type `Bool`")
+    })
+    suite.test("An `extern` function with `...` behind its last parameter and one more panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, mir.Extern("f", 1), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: the `...` stands in front of parameter 1, but there are 0")
+    })
+    suite.test("An `extern` function that takes a struct by value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cell = mir.Local(typ.LocalId(0), origin(@a), "cell", cell_type(types, @a), false)
+            let locals = [cell][..].copy(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Extern("f", None()), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: C cannot pass a `test.Cell`")
+    })
+    suite.test("An `extern` function that returns a slice by value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, ints, typ.FunMarks.none(0, @a), false, mir.Extern("f", None()), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: C cannot pass a `[]Int`")
+    })
+    suite.test("An `extern` function with a `Bool` behind `...` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let flag = mir.Local(typ.LocalId(0), origin(@a), "flag", types.bool(), false)
+            let locals = [flag][..].copy(@a)
+            let f &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, mir.Extern("f", 0), None()))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "in `test.f`: C cannot pass a `Bool` behind `...`")
+    })
+    suite.test("A function for the arenas that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", types, 0, None(), @a)
+            let funs = mir.ArenaFuns(typ.FunId(0), typ.FunId(0), typ.FunId(1), typ.FunId(0), typ.FunId(0))
+            mir_verify.verify(
+                @a.new(mir.Program(types, [], [f][..].copy(@a), None(), funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "MIR is broken after `flatten`: a function of the arenas is function 1, which does not exist")
+    })
+    suite.test("A new arena that does not go to a new local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = stmt(0, types.arena(), mir.NewArena(), @a)
+            mir_verify.verify(program_of(types, [arena][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a new arena, but it does not go to a new local of the block")
+    })
+    suite.test("A new arena of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = stmt(0, types.int(64, true), mir.NewArena(), @a)
+            mir_verify.verify(program_of(types, [arena][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is a new arena of type `Int`")
+    })
+    suite.test("A new value in something that is no arena panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let new = stmt(0, types.ref(types.int(64, true), true), mir.ArenaNew(one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [new][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 uses a `Int` as an arena")
+    })
+    suite.test("A new value in an arena that has no reference type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let new = stmt(1, types.int(64, true), mir.ArenaNew(result_of(0), one(types)), @a)
+            mir_verify.verify(program_with_arena(types, new, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 is a new value in an arena, but it has the type `Int`")
+    })
+    suite.test("A new value in an arena with a reference that is not `&mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let new = stmt(1, types.ref(types.int(64, true), false), mir.ArenaNew(result_of(0), one(types)), @a)
+            mir_verify.verify(program_with_arena(types, new, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 is a `&Int` to a new `Int`")
+    })
+    suite.test("A sub-arena of something that is no arena panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let sub = stmt(1, types.arena(), mir.SubArena(one(types)), @a)
+            mir_verify.verify(program_with_arena(types, sub, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 uses a `Int` as an arena")
+    })
+    suite.test("A new slice that is not `[]mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice_type = types.slice(types.int(64, true), false)
+            let slice = stmt(1, slice_type, mir.ArenaSlice(result_of(0), one(types), None(), None()), @a)
+            mir_verify.verify(program_with_arena(types, slice, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 is a new slice of type `[]Int`")
+    })
+    suite.test("A new slice with a length of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice_type = types.slice(types.int(64, true), true)
+            let slice = stmt(1, slice_type, mir.ArenaSlice(result_of(0), yes(types), None(), None()), @a)
+            mir_verify.verify(program_with_arena(types, slice, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 has a length of type `Bool`")
+    })
+    suite.test("A new slice that is filled with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice_type = types.slice(types.bool(), true)
+            let slice = stmt(1, slice_type, mir.ArenaSlice(result_of(0), one(types), one(types), None()), @a)
+            mir_verify.verify(program_with_arena(types, slice, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 gives a `Int` to elements of type `Bool`")
+    })
+    suite.test("A slice that grows into another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice_type = types.slice(types.int(64, true), true)
+            let slice = stmt(
+                1, slice_type, mir.ArenaGrow(result_of(0), mir.Place(typ.LocalId(0), origin(@a), []), one(types), None(), None()), @a,
+            )
+            mir_verify.verify(program_with_arena(types, slice, @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 has the type `[]mut Int`, but it grows a `Arena`")
+    })
+    suite.test("A `fill` passes only after the stage `arenas`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let null = mir.Const(types.ptr(types.int(64, true), true), mir.NullPtr())
+        let fill = stmt(0, types.void(), mir.Fill(null, one(types), one(types)), @a)
+        let return_ = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+        let program = program_of(types, [fill, return_][..].copy(@a), @a)
+        mir_verify.verify(program, mir_verify.MIRStage.arenas)
+        try test.panics(fun[program]() {
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "statement 0 fills elements behind a raw pointer")
+    })
+    suite.test("A `fill` through a `Ptr` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = mir.Const(types.ptr(types.int(64, true), false), mir.NullPtr())
+            let fill = stmt(0, types.void(), mir.Fill(null, one(types), one(types)), @a)
+            mir_verify.verify(program_of(types, [fill][..].copy(@a), @a), mir_verify.MIRStage.arenas)
+        }, "statement 0 writes a `Int` to the elements at a `Ptr<Int>`")
+    })
+    suite.test("The end of an arena passes only in front of the stage `arenas`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let destroy = stmt(1, types.void(), mir.DestroyArena(result_of(0)), @a)
+        let program = program_with_arena(types, destroy, @a)
+        mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        try test.panics(fun[program]() {
+            mir_verify.verify(program, mir_verify.MIRStage.arenas)
+        }, "statement 1 is an arena operation")
+    })
+    suite.test("A `cast` of an arena passes only after the stage `arenas`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let cast = stmt(1, types.ref(types.int(64, true), true), mir.Cast(result_of(0)), @a)
+        let program = program_with_arena(types, cast, @a)
+        mir_verify.verify(program, mir_verify.MIRStage.arenas)
+        try test.panics(fun[program]() {
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "statement 1 casts a `Arena` to a `&mut Int`")
+    })
+    suite.test("The address of a local without a value passes only after the stage `arenas`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let address = stmt(0, types.ref(types.int(64, true), true), mir.Address(mir.Place(typ.LocalId(1), origin(@a), [])), @a)
+        let return_ = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+        let program = program_of(types, [address, return_][..].copy(@a), @a)
+        mir_verify.verify(program, mir_verify.MIRStage.arenas)
+        try test.panics(fun[program]() {
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "statement 0 uses local 1, which has no value yet")
+    })
+    suite.test("Assembly with values that are no array of `U64` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let node = stmt(0, types.int(64, true), mir.Asm([], one(types), []), @a)
+            mir_verify.verify(program_of(types, [node][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 is assembly with a `Int`")
+    })
+    suite.test("Assembly of another type than its values panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let values = stmt(0, types.array(types.int(64, false), 0), mir.Array([]), @a)
+            let node = stmt(1, types.int(64, false), mir.Asm([], result_of(0), []), @a)
+            mir_verify.verify(program_of(types, [values, node][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 has the type `U64`, but its values are a `[0]U64`")
+    })
+    suite.test("Assembly that uses a value it does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let none = types.array(types.int(64, false), 0)
+            let code = [mir.AsmPart(mir.AsmValue(0))][..].copy(@a)
+            let values = stmt(0, none, mir.Array([]), @a)
+            let node = stmt(1, none, mir.Asm(code, result_of(0), []), @a)
+            mir_verify.verify(program_of(types, [values, node][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 is assembly that uses value 0 of 0")
+    })
+    suite.test("A `move` out of a local passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let conn = conn_type(types, @a)
+        let move = let_a(0, conn, mir.Move(mir.Place(typ.LocalId(0), origin(@a), []), None()), @a)
+        let return_ = stmt(1, types.void(), mir.Return(nothing(types)), @a)
+        let program = program_with_conn(types, conn, [move, return_][..].copy(@a), @a)
+        mir_verify.verify(program, mir_verify.MIRStage.flatten)
+    })
+    suite.test("A `copy` of a value that cannot be copied panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let conn = conn_type(types, @a)
+            let copy = stmt(0, conn, mir.Copy(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            let program = program_with_conn(types, conn, [copy][..].copy(@a), @a)
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "statement 0 copies a `test.Conn`, which cannot be copied")
+    })
+    suite.test("A `copy` of a value that cannot be copied passes behind a raw pointer", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let conn = conn_type(types, @a)
+        let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+        let copy = stmt(0, conn, mir.Copy(place), @a)
+        mir_verify.verify(program_with_param(types, types.ptr(conn, false), copy, @a), mir_verify.MIRStage.flatten)
+    })
+    suite.test("A `copy` of a value that cannot be copied panics behind a reference", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let conn = conn_type(types, @a)
+            let place = mir.Place(typ.LocalId(0), origin(@a), [mir.Step(mir.DerefStep())][..].copy(@a))
+            let copy = stmt(0, conn, mir.Copy(place), @a)
+            mir_verify.verify(program_with_param(types, types.ref(conn, false), copy, @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 copies a `test.Conn`, which cannot be copied")
+    })
+    suite.test("A `move` of a value that can be copied panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let move = stmt(0, types.int(64, true), mir.Move(mir.Place(typ.LocalId(0), origin(@a), []), None()), @a)
+            mir_verify.verify(program_of(types, [move][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 does not copy a `Int`, which can be copied")
+    })
+    suite.test("A `look` at a value that can be copied panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let look = let_a(0, types.int(64, true), mir.Look(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            mir_verify.verify(program_of(types, [look][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 does not copy a `Int`, which can be copied")
+    })
+    suite.test("A `look` that does not go to a local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let conn = conn_type(types, @a)
+            let look = stmt(0, conn, mir.Look(mir.Place(typ.LocalId(0), origin(@a), [])), @a)
+            let program = program_with_conn(types, conn, [look][..].copy(@a), @a)
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "statement 0 looks at a value, but it does not go to a whole local without a value")
+    })
+    suite.test("A `move` gives the local of a `look` its first value, and a second `move` panics", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let conn = conn_type(types, @a)
+        let p = mir.Place(typ.LocalId(0), origin(@a), [])
+        let look = let_a(0, conn, mir.Look(p), @a)
+        let move = let_a(1, conn, mir.Move(p, None()), @a)
+        let return_ = stmt(2, types.void(), mir.Return(nothing(types)), @a)
+        let program = program_with_conn(types, conn, [look, move, return_][..].copy(@a), @a)
+        mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        let again = let_a(2, conn, mir.Move(p, None()), @a)
+        let wrong = program_with_conn(types, conn, [look, move, again][..].copy(@a), @a)
+        try test.panics(fun[wrong]() {
+            mir_verify.verify(wrong, mir_verify.MIRStage.flatten)
+        }, "statement 2 writes a first value, but its place is not a whole local without a value")
+    })
+    suite.test("A second use of a result that cannot be copied panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let conn = conn_type(types, @a)
+            let move = stmt(0, conn, mir.Move(mir.Place(typ.LocalId(0), origin(@a), []), None()), @a)
+            let row = stmt(1, types.array(conn, 2), mir.Array([result_of(0), result_of(0)][..].copy(@a)), @a)
+            let program = program_with_conn(types, conn, [move, row][..].copy(@a), @a)
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "statement 1 uses the result of statement 0 again, which cannot be copied")
+    })
+    suite.test("A function can be a value, and a call can go through the value", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let f = fun_value(types, 0, fun_type(types, @a), @a)
+        let call = stmt(1, types.int(64, true), mir.CallValue(result_of(0), [one(types)][..].copy(@a)), @a)
+        let return_ = stmt(2, types.void(), mir.Return(nothing(types)), @a)
+        let program = program_with_small(types, [f, call, return_][..].copy(@a), @a)
+        mir_verify.verify(program, mir_verify.MIRStage.flatten)
+    })
+    suite.test("A function that does not exist as a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 2, fun_type(types, @a), @a)
+            mir_verify.verify(program_with_small(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 names function 2, which does not exist")
+    })
+    suite.test("A function without code as a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 0, fun_type(types, @a), @a)
+            mir_verify.verify(program_of(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has the function `test.take`, which has no code")
+    })
+    suite.test("A function as a value of a type that is no function type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 0, types.int(64, true), @a)
+            mir_verify.verify(program_with_small(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a function of type `Int`")
+    })
+    suite.test("A function as a value of a type with another number of parameters panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 0, types.fun_type([], types.int(64, true), false, false), @a)
+            mir_verify.verify(program_with_small(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a `fun() Int`, but `test.small` has 2 parameters")
+    })
+    suite.test("A function as a value with captures of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = stmt(0, fun_type(types, @a), mir.FunValue(typ.FunId(0), one(types)), @a)
+            mir_verify.verify(program_with_small(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Int` to the parameter `captures` of type `Ptr<void>`")
+    })
+    suite.test("A function as a value of a type with another parameter panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let type_ = types.fun_type([types.bool()][..].copy(@a), types.int(64, true), false, false)
+            let f = fun_value(types, 0, type_, @a)
+            mir_verify.verify(program_with_small(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 gives a `Bool` to the parameter `n` of type `Int`")
+    })
+    suite.test("A function in a static that takes no captures panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let program = program_with_param(types, int_type, stmt(0, int_type, mir.Use(one(types)), @a), @a)
+            let type_ = types.fun_type([], types.void(), false, false)
+            let g = static_of(0, "g", type_, mir.StaticFun(typ.FunId(0)), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [g][..].copy(@a), program.funs, None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "the static has the function `test.f`, which takes no captures")
+    })
+    suite.test("A function in a static that needs its captures panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let name = typ.DeclName.new("test", None(), "Captures0")
+            let struct_ = types.new_struct(origin(@a), name, [], captures = typ.CapturesKind.closure)
+            types.set_fields(struct_, [typ.Field("n", int_type)][..].copy(@a))
+            let param = types.ref(struct_, true)
+            let program = program_with_param(types, param, stmt(0, int_type, mir.Use(one(types)), @a), @a)
+            let f = program.funs[0]
+            let closure &mir.Fun = @a.new(mir.Fun(f.id, f.origin, f.name, f.locals, 1, f.result, f.marks, true, f.body, None()))
+            let type_ = types.fun_type([], types.void(), false, false)
+            let g = static_of(0, "g", type_, mir.StaticFun(typ.FunId(0)), @a)
+            mir_verify.verify(
+                @a.new(mir.Program(types, [g][..].copy(@a), [closure][..].copy(@a), None(), arena_funs)),
+                mir_verify.MIRStage.flatten,
+            )
+        }, "the static gives a null pointer to the parameter `p` of type `&mut test.Captures0`")
+    })
+    suite.test("A function as a value of a type with another result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let type_ = types.fun_type([types.int(64, true)][..].copy(@a), types.bool(), false, false)
+            let f = fun_value(types, 0, type_, @a)
+            mir_verify.verify(program_with_small(types, [f][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 has a `fun(Int) Bool`, but the result of `test.small` is `Int`")
+    })
+    suite.test("A static with a function of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let program = program_with_static(types, mir.StaticFun(typ.FunId(0)), [], @a)
+            mir_verify.verify(program, mir_verify.MIRStage.flatten)
+        }, "the static has a function of type `Int`")
+    })
+    suite.test("A call through a value that is no function panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = stmt(0, types.void(), mir.CallValue(one(types), []), @a)
+            mir_verify.verify(program_with_small(types, [call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 0 calls a `Int`")
+    })
+    suite.test("A call through a value with a missing argument panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 0, fun_type(types, @a), @a)
+            let call = stmt(1, types.int(64, true), mir.CallValue(result_of(0), []), @a)
+            mir_verify.verify(program_with_small(types, [f, call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 calls a `fun(Int) Int` with 0 arguments")
+    })
+    suite.test("A call through a value with an argument of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 0, fun_type(types, @a), @a)
+            let call = stmt(1, types.int(64, true), mir.CallValue(result_of(0), [yes(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_with_small(types, [f, call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 gives a `Bool` to a parameter of type `Int`")
+    })
+    suite.test("A call through a value with another type than the result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, 0, fun_type(types, @a), @a)
+            let call = stmt(1, types.void(), mir.CallValue(result_of(0), [one(types)][..].copy(@a)), @a)
+            mir_verify.verify(program_with_small(types, [f, call][..].copy(@a), @a), mir_verify.MIRStage.flatten)
+        }, "statement 1 has the type `void`, but the result is `Int`")
+    })
+    _ = suite.run()
+}

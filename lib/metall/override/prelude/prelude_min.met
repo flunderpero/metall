@@ -1,0 +1,455 @@
+--- The part of the minimal prelude that the compiler in `lib/metall` can check so far.
+
+    Every declaration is an unchanged copy of the one in `lib/prelude/prelude_min.met`,
+    except for `Arena.grow` and `Arena.grow_uninit`. They take a `[]mut T` here and a
+    `[]T` there. The longer slice can lie in the same memory as the old one, so a `[]T`
+    would become writable. The shape `Enum` writes down its functions here, and there it
+    is empty.
+    This file goes away once the compiler can check that one. ---
+
+--- A placeholder type for the builtin `void` type. ---
+pub struct Void_ {}
+
+--- A placeholder type for the builtin `Never` type. ---
+pub struct Never_ {}
+
+pub struct Arena {}
+
+pub fun Arena.new<T>(@a Arena, value T) &mut T {}
+pub fun Arena.slice<T>(@a Arena, len Int, default T) []mut T {}
+pub unsafe fun Arena.slice_uninit<T>(@a Arena, len Int) []mut T {}
+pub fun Arena.grow<T>(@a Arena, s []mut T, new_len Int, default T) []mut T {}
+pub unsafe fun Arena.grow_uninit<T>(@a Arena, s []mut T, new_len Int) []mut T {}
+--- Box a closure. ---
+pub fun Arena.closure<F>(@a Arena, f F) F {}
+
+--- A placeholder type for the builtin `Bool` type. ---
+pub struct Bool {}
+
+--- A placeholder type for the builtin `I8` type. ---
+pub struct I8 {}
+
+pub let I8.min_value = I8(-128)
+pub let I8.max_value = I8(127)
+
+pub fun I8.to_i16(self I8) I16 {}
+pub fun I8.to_i32(self I8) I32 {}
+pub fun I8.to_int(self I8) Int {}
+pub fun I8.to_i128(self I8) I128 {}
+pub fun I8.to_u8_wrapping(self I8) U8 {}
+pub fun I8.to_u16_wrapping(self I8) U16 {}
+pub fun I8.to_u32_wrapping(self I8) U32 {}
+pub fun I8.to_u64_wrapping(self I8) U64 {}
+pub fun I8.to_u128_wrapping(self I8) U128 {}
+
+--- A placeholder type for the builtin `I16` type. ---
+pub struct I16 {}
+
+pub let I16.min_value = I16(-32768)
+pub let I16.max_value = I16(32767)
+
+pub fun I16.to_i32(self I16) I32 {}
+pub fun I16.to_int(self I16) Int {}
+pub fun I16.to_i128(self I16) I128 {}
+pub fun I16.to_i8_wrapping(self I16) I8 {}
+pub fun I16.to_u8_wrapping(self I16) U8 {}
+pub fun I16.to_u16_wrapping(self I16) U16 {}
+pub fun I16.to_u32_wrapping(self I16) U32 {}
+pub fun I16.to_u64_wrapping(self I16) U64 {}
+pub fun I16.to_u128_wrapping(self I16) U128 {}
+
+--- A placeholder type for the builtin `I32` type. ---
+pub struct I32 {}
+
+pub let I32.min_value = I32(-2147483648)
+pub let I32.max_value = I32(2147483647)
+
+pub fun I32.to_int(self I32) Int {}
+pub fun I32.to_i128(self I32) I128 {}
+pub fun I32.to_i8_wrapping(self I32) I8 {}
+pub fun I32.to_i16_wrapping(self I32) I16 {}
+pub fun I32.to_u8_wrapping(self I32) U8 {}
+pub fun I32.to_u16_wrapping(self I32) U16 {}
+pub fun I32.to_u32_wrapping(self I32) U32 {}
+pub fun I32.to_u64_wrapping(self I32) U64 {}
+pub fun I32.to_u128_wrapping(self I32) U128 {}
+
+--- A placeholder type for the builtin `Int` type. ---
+pub struct Int {}
+
+pub let Int.min_value = -9223372036854775808
+pub let Int.max_value = 9223372036854775807
+
+pub fun Int.to_i8_wrapping(self Int) I8 {}
+pub fun Int.to_i16_wrapping(self Int) I16 {}
+pub fun Int.to_i32_wrapping(self Int) I32 {}
+pub fun Int.to_u8_wrapping(self Int) U8 {}
+pub fun Int.to_u16_wrapping(self Int) U16 {}
+pub fun Int.to_u32_wrapping(self Int) U32 {}
+pub fun Int.to_u64_wrapping(self Int) U64 {}
+pub fun Int.to_float(self Int) Float {}
+pub fun Int.to_f32(self Int) F32 {}
+pub fun Int.to_i128(self Int) I128 {}
+pub fun Int.to_u128_wrapping(self Int) U128 {}
+
+--- A placeholder type for the builtin `U8` type. ---
+pub struct U8 {}
+
+pub let U8.min_value = U8(0)
+pub let U8.max_value = U8(255)
+
+pub fun U8.to_u16(self U8) U16 {}
+pub fun U8.to_u32(self U8) U32 {}
+pub fun U8.to_u64(self U8) U64 {}
+pub fun U8.to_i16(self U8) I16 {}
+pub fun U8.to_i32(self U8) I32 {}
+pub fun U8.to_int(self U8) Int {}
+pub fun U8.to_u128(self U8) U128 {}
+pub fun U8.to_i128(self U8) I128 {}
+pub fun U8.to_i8_wrapping(self U8) I8 {}
+
+--- A placeholder type for the builtin `U16` type. ---
+pub struct U16 {}
+
+pub let U16.min_value = U16(0)
+pub let U16.max_value = U16(65535)
+
+pub fun U16.to_u32(self U16) U32 {}
+pub fun U16.to_u64(self U16) U64 {}
+pub fun U16.to_i32(self U16) I32 {}
+pub fun U16.to_int(self U16) Int {}
+pub fun U16.to_u128(self U16) U128 {}
+pub fun U16.to_i128(self U16) I128 {}
+pub fun U16.to_u8_wrapping(self U16) U8 {}
+pub fun U16.to_i16_wrapping(self U16) I16 {}
+pub fun U16.to_i8_wrapping(self U16) I8 {}
+
+--- A placeholder type for the builtin `U32` type. ---
+pub struct U32 {}
+
+pub let U32.min_value = U32(0)
+pub let U32.max_value = U32(4294967295)
+
+pub fun U32.to_u64(self U32) U64 {}
+pub fun U32.to_int(self U32) Int {}
+pub fun U32.to_u128(self U32) U128 {}
+pub fun U32.to_i128(self U32) I128 {}
+pub fun U32.to_u8_wrapping(self U32) U8 {}
+pub fun U32.to_u16_wrapping(self U32) U16 {}
+pub fun U32.to_i32_wrapping(self U32) I32 {}
+pub fun U32.to_i16_wrapping(self U32) I16 {}
+pub fun U32.to_i8_wrapping(self U32) I8 {}
+
+--- A placeholder type for the builtin `U64` type. ---
+pub struct U64 {}
+
+pub let U64.min_value = U64(0)
+pub let U64.max_value = U64(18446744073709551615)
+
+pub fun U64.to_u128(self U64) U128 {}
+pub fun U64.to_i128(self U64) I128 {}
+pub fun U64.to_u8_wrapping(self U64) U8 {}
+pub fun U64.to_u16_wrapping(self U64) U16 {}
+pub fun U64.to_u32_wrapping(self U64) U32 {}
+pub fun U64.to_int_wrapping(self U64) Int {}
+pub fun U64.to_i32_wrapping(self U64) I32 {}
+
+--- A placeholder type for the builtin `I128` type. ---
+pub struct I128 {}
+
+-- The bit pattern 0x8000..0, which read as signed is the most negative value.
+pub let I128.min_value = I128(1) << I128(127)
+pub let I128.max_value = I128(0x7FFF_FFFF_FFFF_FFFF) << I128(64) | I128(0xFFFF_FFFF_FFFF_FFFF)
+
+pub fun I128.to_u8_wrapping(self I128) U8 {}
+pub fun I128.to_u16_wrapping(self I128) U16 {}
+pub fun I128.to_u32_wrapping(self I128) U32 {}
+pub fun I128.to_u64_wrapping(self I128) U64 {}
+pub fun I128.to_int_wrapping(self I128) Int {}
+pub fun I128.to_i8_wrapping(self I128) I8 {}
+pub fun I128.to_i16_wrapping(self I128) I16 {}
+pub fun I128.to_i32_wrapping(self I128) I32 {}
+pub fun I128.to_u128_wrapping(self I128) U128 {}
+
+--- A placeholder type for the builtin `U128` type. ---
+pub struct U128 {}
+
+pub let U128.min_value = U128(0)
+pub let U128.max_value = U128(0xFFFF_FFFF_FFFF_FFFF) << U128(64) | U128(0xFFFF_FFFF_FFFF_FFFF)
+
+pub fun U128.to_u8_wrapping(self U128) U8 {}
+pub fun U128.to_u16_wrapping(self U128) U16 {}
+pub fun U128.to_u32_wrapping(self U128) U32 {}
+pub fun U128.to_u64_wrapping(self U128) U64 {}
+pub fun U128.to_int_wrapping(self U128) Int {}
+pub fun U128.to_i8_wrapping(self U128) I8 {}
+pub fun U128.to_i16_wrapping(self U128) I16 {}
+pub fun U128.to_i32_wrapping(self U128) I32 {}
+pub fun U128.to_i128_wrapping(self U128) I128 {}
+
+--- A placeholder type for the builtin `Float` type.
+
+    Has no `hash`, so it is not a valid `map.Key`: IEEE `eq` makes a NaN key
+    unequal to itself, which a hash table cannot store or retrieve. Key on
+    `f.to_bits()` instead. ---
+pub struct Float {}
+
+pub fun Float.to_f32(self Float) F32 {}
+pub fun Float.to_int_clamped(self Float) Int {}
+pub fun Float.is_nan(self Float) Bool {}
+pub fun Float.is_inf(self Float) Bool {}
+pub fun Float.to_bits(self Float) U64 {}
+pub fun Float.from_bits(bits U64) Float {}
+
+--- A placeholder type for the builtin `F32` type.
+
+    Has no `hash`, so it is not a valid `map.Key`: IEEE `eq` makes a NaN key
+    unequal to itself, which a hash table cannot store or retrieve. Key on
+    `f.to_bits()` instead. ---
+pub struct F32 {}
+
+pub fun F32.to_float(self F32) Float {}
+pub fun F32.to_int_clamped(self F32) Int {}
+pub fun F32.is_nan(self F32) Bool {}
+pub fun F32.is_inf(self F32) Bool {}
+pub fun F32.to_bits(self F32) U32 {}
+pub fun F32.from_bits(bits U32) F32 {}
+
+--- A placeholder type for the builtin `Rune` type. ---
+pub struct Rune {}
+
+pub fun Rune.to_u32(r Rune) U32 {}
+
+--- A placeholder type for the builtin `Str` type. ---
+pub unsafe sync struct Str { data []U8 }
+
+--- A placeholder type for the builtin `None` type. ---
+pub struct None {}
+
+--- A placeholder type for the builtin `Option` type. ---
+pub union Option_<T> = T | None
+
+--- A placeholder type for the builtin `Result` type. ---
+pub union Result_<T> = T | Err
+
+--- Placeholder type for slice method namespace. ---
+pub struct Slice_<T> {}
+
+--- Return the address of the first element. ---
+fun Slice.address(s []T) U64 {}
+
+--- An iterator.
+
+    A `for` loop runs on this. `for x in it` copies `it` and calls `next()` on
+    the copy until it returns `None`. The loop only needs the method, so a type
+    does not have to mention this shape. The shape is for generic functions:
+
+        fun sum<I Iter<Int>>(it I) Int {
+            mut result = 0
+            for x in it {
+                result += x
+            }
+            result
+        }
+    ---
+pub shape Iter<T> {
+    pub fun Iter.next(it &mut Iter) ?T
+}
+
+--- An iterator that can hand out many elements at once, as a slice.
+
+    A `for` loop over a new iterator, such as the result of a call, calls
+    `next_slice()` instead of `next()` if there is one with this signature. It
+    still runs its body for every single element:
+
+        for x in list.iter() { ... }     -- This is what you write.
+
+        for s in slices {                -- This is what runs.
+            for x in s { ... }
+        }
+
+    The inner loop is a plain loop over a slice, so the compiler can vectorize
+    it. This makes loops such as a sum a lot faster.
+
+    A loop over an iterator that has a name calls `next()`. You can go on with
+    that iterator after a `break`, and no element may be missing then.
+
+    Add `next_slice()` if the elements already lie next to each other in memory,
+    but in several pieces. Examples are a list of segments and a ring buffer. It
+    is of no use if `next()` calculates each element.
+
+    Both methods move the same iterator forward. This is what they return for a
+    list with the segments [1, 2, 3, 4] and [5, 6]:
+
+        it.next()           -- 1
+        it.next_slice()     -- [2, 3, 4]
+        it.next()           -- 5
+        it.next_slice()     -- [6]
+        it.next_slice()     -- None
+
+    Only `None` ends the loop. An empty slice does not.
+
+    In a generic function, the shape decides which method the loop calls:
+
+        fun sum<I Iter<Int>>(it I) Int {            -- next()
+            for x in { it } { ... }
+        }
+        fun sum<I ChunkedIter<Int>>(it I) Int {     -- next_slice()
+            for x in { it } { ... }
+        }
+
+    `{ it }` is a new iterator without a name. A loop over a reference to an
+    iterator always calls `next()`.
+    ---
+pub shape ChunkedIter<T> {
+    pub fun ChunkedIter.next(it &mut ChunkedIter) ?T
+    pub fun ChunkedIter.next_slice(it &mut ChunkedIter) ?[]T
+}
+
+--- A range with `start` inclusive and `end` exclusive. ---
+pub struct Range {
+    pub start Int
+    pub end Int
+}
+
+--- Iterate over range modifying its `start`. ---
+pub fun Range.next(r &mut Range) ?Int {
+    if r.start >= r.end {
+        return None()
+    }
+    let ret = r.start
+    r.start += 1
+    ret
+}
+
+--- Format an object to Str. ---
+pub shape HasFmt {
+    pub fun HasFmt.fmt(f HasFmt, sw &mut StrWriter) void
+}
+
+--- Write to a Str.
+
+    Text can only be added. What was written once never changes. ---
+pub nocopy struct StrWriter {
+    out []mut U8
+    len Int
+    @a Arena
+}
+
+pub fun StrWriter.new(capacity Int, @a Arena) &mut StrWriter {
+    let out = unsafe @a.slice_uninit.<U8>(capacity)
+    @a.new(StrWriter(out, 0, @a))
+}
+
+pub fun StrWriter.write<T HasFmt>(sw &mut StrWriter, v T) void {
+    v.fmt(sw)
+}
+
+--- Write valid utf8 to the backing buffer directly.
+
+    This function is deemed unsafe because it relies on the caller
+    to actually write valid utf8. ---
+pub unsafe fun StrWriter.write_utf8_unchecked(sw &mut StrWriter, buf []U8) void {
+    sw.ensure_capacity(buf.len)
+    for x in buf {
+        sw.out[sw.len] = x
+        sw.len += 1
+    }
+}
+
+--- Let `f` write valid utf8 to the backing buffer directly.
+
+    `f` gets a slice of `n` bytes and returns how many of them it has written,
+    starting with the first. `f` must not use the `StrWriter`.
+
+    This function is unsafe because it relies on `f` to actually write valid
+    utf8 and to return the right number.
+
+    Panics if `f` returns a negative number or more than `n`. ---
+pub unsafe fun StrWriter.write_direct(
+    sw &mut StrWriter, n Int, f noescape fun(noescape []mut U8) Int) void {
+    sw.ensure_capacity(n)
+    let written = f(sw.out[sw.len..sw.len + n])
+    if written < 0 or written > n {
+        panic("StrWriter.write_direct() with a wrong number of bytes")
+    }
+    sw.len += written
+}
+
+--- Make sure the backing buffer has at least `n` bytes available. ---
+pub fun StrWriter.ensure_capacity(sw &mut StrWriter, n Int) void {
+    if sw.out.len - sw.len < n {
+        sw.out = unsafe sw.@a.grow_uninit.<U8>(sw.out, (sw.len + n) * 2)
+    }
+}
+
+--- Return the number of bytes written so far. ---
+pub fun StrWriter.bytes_len(sw &StrWriter) Int {
+    sw.len
+}
+
+--- Return the text written so far without copying it.
+
+    The returned text does not change when more is written. ---
+pub fun StrWriter.as_str(sw &StrWriter) Str {
+    Str(sw.out[0..sw.len])
+}
+
+--- Format strings (`f"look {here}"`) are lowered to this. ---
+pub struct FStr {
+    f fun(noescape &mut StrWriter) void
+}
+
+pub fun FStr.fmt(s FStr, sw &mut StrWriter) void {
+    s.f(sw)
+}
+
+pub fun FStr.build(s FStr, @a Arena) Str {
+    let sw = StrWriter.new(32, @a)
+    s.f(sw)
+    sw.as_str()
+}
+
+--- Format byte slices (`fb"look {here}"`) are lowered to this.
+
+    `FBStr` doesn't provide a `fmt` function because byte f-strings are
+    not necessarily valid utf-8 so they would be rendered as `[]U8` which
+    would be surprising and confusing at the same time. ---
+pub struct FBStr {
+    f fun(noescape &mut StrWriter) void
+}
+
+pub fun FBStr.build(s FBStr, @a Arena) []U8 {
+    let sw = StrWriter.new(32, @a)
+    s.f(sw)
+    sw.out[0..sw.len]
+}
+
+--- Built-in constraint satisfied by any enum. `T.Item` is the backing int.
+
+    The compiler writes these functions for each enum, and no enum can declare its own. ---
+pub shape Enum<Item> {
+    --- Return all variants. ---
+    pub fun Enum.variants() []Enum
+    --- Return the variant with this tag. ---
+    pub fun Enum.from_tag(tag Item) ?Enum
+    --- Report whether both are the same variant, like `==`. ---
+    pub fun Enum.eq(e Enum, other Enum) Bool
+}
+
+--- Built-in error enum. ---
+pub enum Err(code ?Int, description ?Str) U32
+
+--- A placeholder for all internal debug functions. ---
+pub struct DebugIntern {}
+
+pub fun DebugIntern.print_str(s Str, fd Int = 1, new_line Bool = true) void {}
+pub fun DebugIntern.print_int(n Int, fd Int = 1, new_line Bool = true) void {}
+pub fun DebugIntern.print_uint(n U64, fd Int = 1, new_line Bool = true) void {}
+pub fun DebugIntern.print_bool(b Bool, fd Int = 1, new_line Bool = true) void {}
+pub fun DebugIntern.print_float(n Float, fd Int = 1, new_line Bool = true) void {}
+pub fun DebugIntern.print_f32(n F32, fd Int = 1, new_line Bool = true) void {}
+
+--- Print the message to stderr and abort the program immediately
+    without unwinding the stack. ---
+pub fun panic_(s Str) never {}

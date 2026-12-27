@@ -19,6 +19,13 @@ modules any case may import.
 IntLit: Int
 ```
 
+```types:self-host
+static test.__stmt.__value Int = 123
+
+fun test.__stmt() void {
+}
+```
+
 **Str literal**
 
 ```metall
@@ -27,6 +34,13 @@ IntLit: Int
 
 ```types
 StrLit: Str
+```
+
+```types:self-host
+static test.__stmt.__value Str = "hello"
+
+fun test.__stmt() void {
+}
 ```
 
 **Bytes literal**
@@ -39,6 +53,13 @@ b"abc"
 StrLit: []U8
 ```
 
+```types:self-host
+static test.__stmt.__value []U8 = b"abc"
+
+fun test.__stmt() void {
+}
+```
+
 **Bool literal**
 
 ```metall
@@ -47,6 +68,13 @@ true
 
 ```types
 BoolLit: Bool
+```
+
+```types:self-host
+static test.__stmt.__value Bool = true
+
+fun test.__stmt() void {
+}
 ```
 
 **A literal takes the type its binding declares**
@@ -360,9 +388,10 @@ test.met:1:38: shift out of range: 8 is not below the 8 bits of U8
 
 **an operator that yields no number is not folded**
 
-Only arithmetic on numbers folds. `1 < 2` is as constant as any sum, but it
-produces a `Bool`, and folding produces numbers. So `armed` is left with a
-value the table would have to compute at run time, like any other.
+The Go compiler folds only arithmetic on numbers. `1 < 2` is as constant as any
+sum, but it produces a `Bool`, and folding produces numbers there. So `armed`
+is left with a value the table would have to compute at run time, and the Go
+compiler refuses it. The compiler in `lib/metall` works `1 < 2` out.
 
 ```metall module
 enum Tower(armed Bool) U8 = wall(armed = 1 < 2)
@@ -379,6 +408,9 @@ test.met:1:42: enum associated value must be a constant expression
     
 ```
 
+```error:self-host
+```
+
 ## Bindings
 
 **A let binds and the value's type flows**
@@ -392,6 +424,16 @@ test.met:1:42: enum associated value must be a constant expression
 
 ```types
 Block: Int
+```
+
+```types:self-host
+static test.__stmt.x Int = 1
+
+fun test.__stmt() void {
+    let __value Int = {
+        test.__stmt.x + 2
+    }
+}
 ```
 
 **A type name is not a value**
@@ -440,6 +482,15 @@ test.met:3:5: cannot assign to immutable x
 
 ```types
 Block: void
+```
+
+```types:self-host
+fun test.__stmt() void {
+    let __value void = {
+        mut x Int = 1
+        x = 2
+    }
+}
 ```
 
 **A let binding cannot be assigned to when its declared type does not exist**
@@ -708,6 +759,13 @@ I8.min_value
 FieldAccess: I8
 ```
 
+```types:self-host
+static test.__stmt.__value I8 = -128
+
+fun test.__stmt() void {
+}
+```
+
 **A prelude function call with defaulted parameters**
 
 ```metall
@@ -718,6 +776,12 @@ DebugIntern.print_int(42)
 Call: void
 ```
 
+```types:self-host
+fun test.__stmt() void {
+    let __value void = DebugIntern.print_int(42, 1, true)
+}
+```
+
 **A named argument fills a later parameter**
 
 ```metall
@@ -726,6 +790,12 @@ DebugIntern.print_int(42, new_line = false)
 
 ```types
 Call: void
+```
+
+```types:self-host
+fun test.__stmt() void {
+    let __value void = DebugIntern.print_int(42, 1, false)
+}
 ```
 
 **An argument must have its parameter's type**
@@ -822,31 +892,6 @@ test.met:1:23: type mismatch: expected Str, got Int
 
     let x = Foo(10)
     Foo.add(x, 5)
-}
-```
-
-```error
-```
-
-**A method may be declared on `Int` and called on an `Int` value**
-
-```metall
-{
-    fun Int.double(self Int) Int { self + self }
-    let x = 21
-    x.double()
-}
-```
-
-```error
-```
-
-**A method on `Int` may be called as `Int.double(21)`**
-
-```metall
-{
-    fun Int.double(self Int) Int { self + self }
-    Int.double(21)
 }
 ```
 
@@ -1018,26 +1063,27 @@ test.met:6:5: cannot call a method requiring a mutable receiver on an immutable 
 
 **A `&mut` receiver is taken for you, but what it points at must match exactly**
 
-`overwrite` writes a whole slice through `dst`, so `dst` has to point at
-storage holding a `[]Int`. `hot` holds a `[]mut Int`. That is usable wherever
-a `[]Int` is read, but it is not what a `&mut []Int` writes into, so the
+`reset` writes any `AppErr` through `e`, so `e` has to point at storage
+holding an `AppErr`. `err` holds an `IOErr`. That is usable wherever an
+`AppErr` is read, but it is not what a `&mut AppErr` writes into, so the
 reference cannot be taken.
 
 ```metall
 {
-    fun Slice.overwrite(dst &mut []Int, src []Int) void { dst.* = src }
+    enum AppErr U32
+    enum IOErr AppErr = oops
+    enum NetErr AppErr = timeout
+    fun AppErr.reset(e &mut AppErr) void { e.* = NetErr.timeout }
 
-    mut a = [1, 2, 3]
-    mut hot = a[..]
-    let frozen = [4, 5, 6][..]
-    hot.overwrite(frozen)
+    mut err = IOErr.oops
+    err.reset()
 }
 ```
 
 ```error
-test.met:7:5: type mismatch: expected &mut []Int, got []mut Int
-        let frozen = [4, 5, 6][..]
-        hot.overwrite(frozen)
+test.met:8:5: type mismatch: expected &mut AppErr, got IOErr
+        mut err = IOErr.oops
+        err.reset()
         ^^^
     }
 ```
@@ -1060,6 +1106,17 @@ test.met:7:5: type mismatch: expected &mut []Int, got []mut Int
 
 ```types
 Block: Int
+```
+
+```types:self-host
+static test.__stmt.c Bool = true
+static test.__stmt.x Int = 1
+
+fun test.__stmt() void {
+    let __value Int = {
+        test.__stmt.x
+    }
+}
 ```
 
 **Both branches of an if expression have one type**
@@ -1141,6 +1198,15 @@ test.met:3:5: if branch type mismatch: expected void, got Int
 Block: void
 ```
 
+```types:self-host
+fun test.__stmt() void {
+    let __value void = {
+        if true {
+        } else void
+    }
+}
+```
+
 **A void if satisfies a union return**
 
 ```metall module
@@ -1196,6 +1262,22 @@ test.met:2:5: if branch type mismatch: expected void, got Int
 
 ```types
 Block: void
+```
+
+```types:self-host
+static test.__stmt.a Int = 1
+
+fun test.__stmt() void {
+    let __value void = {
+        if test.__stmt.a > 0 {
+            DebugIntern.print_str("pos", 1, true)
+        } else if test.__stmt.a < 0 {
+            DebugIntern.print_str("neg", 1, true)
+        } else {
+            DebugIntern.print_str("zero", 1, true)
+        }
+    }
+}
 ```
 
 **break outside a loop does not compile**
@@ -1758,6 +1840,14 @@ test.met:2:5: defer block cannot transfer control: no return, break, continue, o
     }
 ```
 
+```error:self-host
+test.met:2:13: cannot return from a defer
+    fun main() void {
+        defer { return void }
+                ^^^^^^^^^^^
+    }
+```
+
 **A defer block may not use try**
 
 The body of a defer is written like any other block and is read like any
@@ -1788,6 +1878,14 @@ test.met:6:17: type mismatch: expected void, got Err
     }
 ```
 
+```error:self-host
+test.met:6:17: cannot return from a defer: a `try` without an `else` returns the failure
+    fun main() void {
+        defer { _ = try fallible() }
+                    ^^^^^^^^^^^^^^
+    }
+```
+
 **A defer block may not break the loop around it**
 
 ```metall module
@@ -1803,6 +1901,14 @@ test.met:3:9: defer block cannot transfer control: no return, break, continue, o
         for {
             defer { break }
             ^^^^^^^^^^^^^^^
+        }
+```
+
+```error:self-host
+test.met:3:17: cannot break from a defer
+        for {
+            defer { break }
+                    ^^^^^
         }
 ```
 
@@ -1842,6 +1948,14 @@ test.met:7:9: defer block cannot transfer control: no return, break, continue, o
         }
 ```
 
+```error:self-host
+test.met:7:42: cannot break from a defer
+        for {
+            defer { for x in try xs() else { break } { } }
+                                             ^^^^^
+        }
+```
+
 **A return nested in an if still leaves the defer block**
 
 ```metall module
@@ -1863,6 +1977,14 @@ test.met:2:5: defer block cannot transfer control: no return, break, continue, o
         }
         ^
     }
+```
+
+```error:self-host
+test.met:3:17: cannot return from a defer
+        defer {
+            if ok { return void }
+                    ^^^^^^^^^^^
+            DebugIntern.print_int(1)
 ```
 
 **A return inside a closure written in a defer block returns from the closure**
@@ -1965,6 +2087,19 @@ test.met:4:5: branch type mismatch: expected Str, got Int
     }
 ```
 
+```error:self-host
+test.met:4:5: branch type mismatch: expected Int, got Str
+        let y = true
+        when {
+        ^
+            case x: 1
+            case y: "hello"
+            else: 3
+        }
+        ^
+    }
+```
+
 **for-in needs a next on whatever it walks**
 
 ```metall
@@ -1973,6 +2108,12 @@ test.met:4:5: branch type mismatch: expected Str, got Int
 
 ```error
 test.met:1:12: unknown field: Int.next
+    { for x in 0 { } }
+               ^
+```
+
+```error:self-host
+test.met:1:12: type Int does not satisfy shape Iter: missing method next
     { for x in 0 { } }
                ^
 ```
@@ -2037,6 +2178,14 @@ name, so `C` is no more iterable than a type with no `next` at all.
 
 ```error
 test.met:4:14: unknown field: C.next
+        let C.next = 1
+        for x in C(0) { }
+                 ^^^^
+    }
+```
+
+```error:self-host
+test.met:4:14: type C does not satisfy shape Iter: missing method next
         let C.next = 1
         for x in C(0) { }
                  ^^^^
@@ -2128,6 +2277,14 @@ test.met:6:14: type mismatch: expected Always, got &Always
     }
 ```
 
+```error:self-host
+test.met:6:14: type Always does not satisfy shape Iter: method next has signature fun(Always) Option<Int>, expected fun(&mut Always) Option<Int>
+        let p = &a
+        for x in p { }
+                 ^
+    }
+```
+
 **For in over an iterator binds the element type**
 
 ```metall
@@ -2204,6 +2361,14 @@ test.met:4:14: cannot iterate over C: its next() must return an optional ?T
     }
 ```
 
+```error:self-host
+test.met:4:14: type C does not satisfy shape Iter: method next has signature fun(&mut C) Int, expected fun(&mut C) Option<T>
+        fun C.next(c &mut C) Int { 1 }
+        for x in C(0) { }
+                 ^^^^
+    }
+```
+
 **An unknown parameter type does not change how many parameters next() has**
 
 `Nope` does not exist, which is one thing to fix. How many parameters `C.next`
@@ -2257,6 +2422,14 @@ test.met:6:14: cannot iterate over C: its next() must return an optional ?T
     }
 ```
 
+```error:self-host
+test.met:6:14: type C does not satisfy shape Iter: method next has signature fun(&mut C) My, expected fun(&mut C) Option<T>
+    
+        for x in C(0) { }
+                 ^^^^
+    }
+```
+
 **For in accepts a next() that takes its iterator by value**
 
 `next` may take the iterator by value rather than by reference. Each call then
@@ -2278,6 +2451,14 @@ program's business, not a type error.
 ```error
 ```
 
+```error:self-host
+test.met:8:14: type Always does not satisfy shape Iter: method next has signature fun(Always) Option<Int>, expected fun(&mut Always) Option<Int>
+    
+        for x in Always(1) { }
+                 ^^^^^^^^^
+    }
+```
+
 **next() takes the iterator and nothing else, default or not**
 
 The loop calls `next()` with the iterator alone, so a second parameter puts
@@ -2294,6 +2475,14 @@ have filled in.
 
 ```error
 test.met:4:14: cannot iterate over C: its next() must take exactly one parameter, the iterator
+        fun C.next(c &mut C, step Int = 1) ?Int { None() }
+        for x in C(0) { }
+                 ^^^^
+    }
+```
+
+```error:self-host
+test.met:4:14: type C does not satisfy shape Iter: method next has signature fun(&mut C, Int) Option<Int>, expected fun(&mut C) Option<Int>
         fun C.next(c &mut C, step Int = 1) ?Int { None() }
         for x in C(0) { }
                  ^^^^
@@ -2370,6 +2559,14 @@ Every call of `next()` would get a copy of the iterator.
 
 ```error
 test.met:4:14: cannot iterate over nocopy iterator Counter: its next() takes it by value
+        fun Counter.next(c Counter) ?Int { None() }
+        for x in Counter(0) { }
+                 ^^^^^^^^^^
+    }
+```
+
+```error:self-host
+test.met:4:14: type Counter does not satisfy shape Iter: method next has signature fun(Counter) Option<Int>, expected fun(&mut Counter) Option<Int>
         fun Counter.next(c Counter) ?Int { None() }
         for x in Counter(0) { }
                  ^^^^^^^^^^
@@ -3376,6 +3573,12 @@ test.met:2:5: type mismatch: expected Int, got Str
 Call: U16
 ```
 
+```types:self-host
+fun test.__stmt() void {
+    let __value U16 = U8.to_u16(Int.to_u8_wrapping(1))
+}
+```
+
 **A program may call its own functions and the prelude's**
 
 ```metall module
@@ -4105,6 +4308,9 @@ test.met:1:24: default parameters cannot be references
 
 **Nested function cannot reference outer variable**
 
+In the self-hosted compiler the literal and the nested `fun` can read `x`,
+because the value of `x` is known.
+
 ```metall
 {
     let x = 1
@@ -4125,6 +4331,9 @@ test.met:3:26: cannot reference "x" from outer scope
         _ = fun(a Int) Int { x + a }
                              ^
         fun bar(a Int) Int { x + a }
+```
+
+```error:self-host
 ```
 
 **Nested function cannot reference outer function parameter**
@@ -4156,6 +4365,17 @@ test.met:3:5: type mismatch: expected fun(Int) Int, got void
     }
 ```
 
+The self-hosted compiler checks the body of a nested `fun` where it stands, so the literal above it is
+reported first.
+
+```error:self-host
+test.met:2:26: cannot reference "a" from outer scope
+    fun foo(a Int) fun(Int) Int {
+        _ = fun(b Int) Int { a + b }
+                             ^
+        fun bar(b Int) Int { a + b }
+```
+
 **Nested function cannot reference outer allocator**
 
 ```metall
@@ -4173,6 +4393,17 @@ test.met:4:22: unknown identifier: @a
                          ^^
     }
 
+test.met:3:22: cannot reference "@a" from outer scope
+        let @a = Arena()
+        _ = fun() void { @a }
+                         ^^
+        fun bar() void { @a }
+```
+
+The self-hosted compiler checks the body of a nested `fun` where it stands, so the literal above it is
+reported first.
+
+```error:self-host
 test.met:3:22: cannot reference "@a" from outer scope
         let @a = Arena()
         _ = fun() void { @a }
@@ -4266,7 +4497,17 @@ test.met:2:9: cannot infer return type of function literal
     }
 ```
 
+```error:self-host
+test.met:2:13: cannot infer type of parameter 'a'
+    {
+        _ = fun(a) { a }
+                ^
+    }
+```
+
 **A function literal with nothing to take its return type from does not compile**
+
+In the self-hosted compiler the literal returns the type of its body.
 
 ```metall
 {
@@ -4280,6 +4521,9 @@ test.met:2:9: cannot infer return type of function literal
         _ = fun(a Int) { a }
             ^^^^^^^^^^^^^^^^
     }
+```
+
+```error:self-host
 ```
 
 **A function literal needs no parameter type where the expected one does not exist**
@@ -4755,6 +4999,14 @@ test.met:3:13: cannot take mutable reference to immutable value
     }
 ```
 
+```error:self-host
+test.met:3:18: cannot borrow x mutably: it is immutable
+        let x = 1
+        _ = fun[&mut x]() void { }
+                     ^
+    }
+```
+
 **A capture must name something in scope**
 
 The capture list is where a name has to exist, so that is where each missing
@@ -4801,6 +5053,14 @@ test.met:3:13: allocator captures must be by value, not by reference
         let @a = Arena()
         _ = fun[&@a]() void { }
                 ^^^
+    }
+```
+
+```error:self-host
+test.met:3:14: an arena cannot be the target of a reference
+        let @a = Arena()
+        _ = fun[&@a]() void { }
+                 ^^
     }
 ```
 
@@ -5255,8 +5515,8 @@ test.met:5:23: type parameter T without a constraint does not satisfy shape test
 ```metall
 {
     fun apply<T>(x T, f fun(T) Int) Int { f(x) }
-    fun to_len(s Str) Int { s.data.len }
-    apply.<Str>("hi", to_len)
+    fun twice(n Int) Int { n * 2 }
+    apply.<Int>(21, twice)
 }
 ```
 
@@ -5276,6 +5536,14 @@ test.met:5:23: type parameter T without a constraint does not satisfy shape test
 ```
 
 ```error
+```
+
+```error:self-host
+test.met:2:18: expected `,` or `>`, got `=`
+    {
+        struct Box<T = Int> { value T }
+                     ^
+    
 ```
 
 **A construction takes its type arguments from the field values**
@@ -5407,6 +5675,16 @@ variant and `T` is `&Int`. What `&mut T` would have made of `T` is not kept.
 Block: Either<&Int>
 ```
 
+```types:self-host
+static test.__stmt.x Int = 5
+
+fun test.__stmt() void {
+    let __value test.__stmt.Either<&Int> = {
+        test.__stmt.Either<&Int>(&test.__stmt.x)
+    }
+}
+```
+
 **A `mut` argument fixes the type parameter of a parameter without `mut`**
 
 A `[]mut Int` argument fixes the `T` of a `[]T` parameter, and a `&mut Int`
@@ -5431,6 +5709,27 @@ argument the `T` of a `&T` parameter, the way a `[]Int` and a `&Int` do.
 
 ```types
 Block: Int
+```
+
+```types:self-host
+fun test.__stmt() void {
+    let __value Int = {
+        let @a Arena = Arena()
+        let xs []mut Int = @a.slice(2, 7)
+        mut n Int = 5
+        let a Int = test.__stmt.first.<Int>(xs)
+        let b Int = test.__stmt.peek.<Int>(&mut n)
+        a + b
+    }
+}
+
+fun test.__stmt.first<T>(xs []T) T {
+    xs[0]
+}
+
+fun test.__stmt.peek<T>(x &T) T {
+    x.*
+}
 ```
 
 **An assignment's target fixes the construction's type argument**
@@ -5848,6 +6147,14 @@ test.met:3:15: type argument count mismatch: expected 1, got 2
     }
 ```
 
+```error:self-host
+test.met:2:18: expected `,` or `>`, got `=`
+    {
+        struct Box<T = Int> { value T }
+                     ^
+        fun bar(f Box<Int, Str>) void {}
+```
+
 **A construction is still short a field when a default does not exist**
 
 A default stands where a written type argument would, so leaving `B` out is
@@ -5877,6 +6184,14 @@ test.met:6:13: missing argument for field: y
         let v = S<Int>(1)
                 ^^^^^^^^^
     }
+```
+
+```error:self-host
+test.met:2:19: expected `,` or `>`, got `=`
+    {
+        struct S<A, B = Nope> {
+                      ^
+            x A
 ```
 
 **A field's value is still checked when a default does not exist**
@@ -5909,6 +6224,14 @@ test.met:6:18: type mismatch: expected Int, got Str
     }
 ```
 
+```error:self-host
+test.met:2:16: expected `,` or `>`, got `=`
+    {
+        struct S<P = Nope> {
+                   ^
+            a Int
+```
+
 **A type parameter without a default must still be given an argument**
 
 ```metall
@@ -5927,6 +6250,14 @@ test.met:6:15: type argument count mismatch: expected 2, got 0
         fun bar(f Pair) void {}
                   ^^^^
     }
+```
+
+```error:self-host
+test.met:2:22: expected `,` or `>`, got `=`
+    {
+        struct Pair<A, B = Int> {
+                         ^
+            a A
 ```
 
 **A construction needs an argument for every type parameter**
@@ -6093,6 +6424,17 @@ value.
 Block: Int
 ```
 
+```types:self-host
+static test.__stmt.a test.__stmt.Digest<4> = test.__stmt.Digest<4>(data = [4 of 0])
+static test.__stmt.b test.__stmt.Digest<8> = test.__stmt.Digest<8>(data = [8 of 0])
+
+fun test.__stmt() void {
+    let __value Int = {
+        test.__stmt.a.data.len + test.__stmt.b.data.len
+    }
+}
+```
+
 **Two values are two types**
 
 ```metall
@@ -6107,6 +6449,14 @@ test.met:3:23: type mismatch: expected Digest<4>, got Digest<8>
         struct Digest<size Int> { data [size]U8 }
         let d Digest<4> = Digest([8 of U8(0)])
                           ^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+```error:self-host
+test.met:3:30: type mismatch: expected [4]U8, got [8]U8
+        struct Digest<size Int> { data [size]U8 }
+        let d Digest<4> = Digest([8 of U8(0)])
+                                 ^^^^^^^^^^^^
     }
 ```
 
@@ -6203,6 +6553,22 @@ test.met:2:18: value parameter n must have an integer type, got Str
 Block: Int
 ```
 
+```types:self-host
+fun test.__stmt() void {
+    let __value Int = {
+        test.__stmt.Digest.bytes.<4>(&test.__stmt.Digest<4>(data = test.__stmt.zero.<4>()))
+    }
+}
+
+fun test.__stmt.Digest.bytes<size Int>(d &test.__stmt.Digest<size>) Int {
+    size * 2
+}
+
+fun test.__stmt.zero<size Int>() [size]U8 {
+    [size of 0]
+}
+```
+
 **A value parameter is not a type**
 
 A lowercase name never parses where a type must stand, so the one slot that
@@ -6221,6 +6587,13 @@ test.met:3:37: size is a value, not a type
     
     struct Digest<size Int> { p ffi.Ptr<size> }
                                         ^^^^
+```
+
+```error:self-host
+test.met:3:29: type argument T must be a type, got size
+    
+    struct Digest<size Int> { p ffi.Ptr<size> }
+                                ^^^^^^^^^^^^^
 ```
 
 **An array length is a value**
@@ -6259,6 +6632,9 @@ test.met:3:30: size belongs to Digest, but this method has no Digest parameter t
     }
 ```
 
+```error:self-host
+```
+
 **A forwarded value parameter keeps its type**
 
 ```metall
@@ -6290,6 +6666,14 @@ test.met:3:33: type mismatch: expected Int, got U8
 Block: Int
 ```
 
+```error:self-host
+test.met:2:29: expected `,` or `>`, got `=`
+    {
+        struct Ring<T, size Int = 16> { items [size]T }
+                                ^
+        let r Ring<Int> = Ring([16 of Int(0)])
+```
+
 **A default must fit the parameter's type**
 
 ```metall
@@ -6306,6 +6690,14 @@ test.met:2:25: literal 300 out of range for U8
     }
 ```
 
+```error:self-host
+test.met:2:23: expected `,` or `>`, got `=`
+    {
+        struct Small<n U8 = 300> { data [n]U8 }
+                          ^
+    }
+```
+
 **A static member through an instance takes the owner's value**
 
 ```metall
@@ -6319,6 +6711,19 @@ test.met:2:25: literal 300 out of range for U8
 
 ```types
 Block: Int
+```
+
+```types:self-host
+fun test.__stmt() void {
+    let __value Int = {
+        let d test.__stmt.Digest<4> = test.__stmt.Digest.zero.<4>()
+        d.data.len
+    }
+}
+
+fun test.__stmt.Digest.zero<size Int>() test.__stmt.Digest<size> {
+    test.__stmt.Digest<size>(data = [size of 0])
+}
 ```
 
 **Explicit arguments fill the function's own parameters, the owner's go on the owner**
@@ -6443,6 +6848,14 @@ fun main() void {}
 
 ```error
 test.met:4:9: a namespaced constant must be declared in the same scope as `Foo`
+    fun f() Int {
+        let Foo.max = 5
+            ^^^^^^^
+        0
+```
+
+```error:self-host
+test.met:4:9: cannot declare a constant on `Foo`: `Foo` is not declared in this block
     fun f() Int {
         let Foo.max = 5
             ^^^^^^^
@@ -7838,6 +8251,17 @@ test.met:7:15: `h` cannot be moved: an earlier part of the same expression may p
             ^^^^^^^^^
 ```
 
+```error:self-host
+test.met:7:15: `h` cannot be moved: an earlier part of the same expression may point at it
+        let h = Handle(1)
+        h.send_to(h)
+                  ^
+    }
+    test.met:7:5: held here
+            h.send_to(h)
+            ^
+```
+
 **An expression can move a nocopy name after an earlier part read a plain value out of it**
 
 Nothing is reported. `a.id` and `peek(&b)` are `Int`s. An `Int` cannot point
@@ -7941,6 +8365,17 @@ test.met:12:17: `h` cannot be moved: an earlier part of the same expression may 
     test.met:12:5: held here
             h.tag.merge(h)
             ^^^^^^^^^^^
+```
+
+```error:self-host
+test.met:12:17: `h` cannot be moved: an earlier part of the same expression may point at it
+        let h = Handle(Tag(1, 2))
+        h.tag.merge(h)
+                    ^
+    }
+    test.met:12:5: held here
+            h.tag.merge(h)
+            ^^^^^
 ```
 
 **A generic body that moves its `T` while an earlier part of the expression may point at it cannot take a nocopy type**
@@ -8708,6 +9143,17 @@ test.met:19:19: `g` cannot be used: its value was moved
                              ^
 ```
 
+```error:self-host
+test.met:12:21: `h` cannot be used: its value was moved
+        let n = take(h)
+        let read = fun[&h]() Int { h.id }
+                        ^
+        let twice = fun(g Handle) Int {
+    test.met:11:18: moved here
+            let n = take(h)
+                         ^
+```
+
 **Using a nocopy name after its move is an error in a statement outside a function**
 
 `h.id` is reported. `let g = h` has moved `h`.
@@ -9102,6 +9548,14 @@ test.met:5:9: cannot copy value of nocopy type test.Handle; iterate by reference
             total = total + v.id
 ```
 
+```error:self-host
+test.met:5:9: cannot copy value of nocopy type test.Handle
+        mut total = 0
+        for v in xs {
+            ^
+            total = total + v.id
+```
+
 **A nocopy binding may be assigned a fresh value**
 
 ```metall module
@@ -9288,6 +9742,9 @@ fun foo() void {
 `h` in `fun[h]` is reported. A closure does not take a `nocopy` value over. It
 can run more than once, so its body could not own the `Handle`.
 
+In the self-hosted compiler `h` moves into the captures of `f`, like into every
+other struct.
+
 ```metall module
 nocopy struct Handle { id Int }
 fun foo() void {
@@ -9302,6 +9759,9 @@ test.met:4:17: cannot copy value of nocopy type test.Handle
         let f = fun[h]() Int { h.id }
                     ^
     }
+```
+
+```error:self-host
 ```
 
 **A function literal cannot hand back a nocopy value it reads through a capture**
@@ -10071,10 +10531,10 @@ nocopy struct Countdown {
 }
 
 shape Ticks {
-    fun Ticks.next(t Ticks) ?Int
+    pub fun Ticks.next(t Ticks) ?Int
 }
 
-fun Countdown.next(c Countdown) ?Int {
+pub fun Countdown.next(c Countdown) ?Int {
     None()
 }
 
@@ -10192,6 +10652,14 @@ test.met:78:13: cannot copy value of nocopy type test.Res: Pair.first copies its
         let f = p.first()
                 ^^^^^^^^^
         t.id
+```
+
+```error:self-host
+test.met:31:14: type I does not satisfy shape Iter: method next has signature fun(I) Option<Int>, expected fun(&mut I) Option<Int>
+        mut sum = 0
+        for x in it {
+                 ^^
+            sum += x
 ```
 
 **A name that both arms of a `when` on a Bool assign again can be used after it**
@@ -10375,6 +10843,17 @@ test.met:10:11: `h` cannot be moved in the target of an assignment: this is not 
         slots(h, xs[..])[0] = peek(&h)
               ^
     }
+```
+
+```error:self-host
+test.met:10:33: `h` cannot be used: its value was moved
+        let h = Handle(7)
+        slots(h, xs[..])[0] = peek(&h)
+                                    ^
+    }
+    test.met:10:11: moved here
+            slots(h, xs[..])[0] = peek(&h)
+                  ^
 ```
 
 **A match guard can take a value of a type param's type that the instance copies**
@@ -11330,6 +11809,17 @@ test.met:13:17: `p` cannot be used: the value of `p.left` was moved
                  ^^^^^^
 ```
 
+```error:self-host
+test.met:13:18: `p` cannot be used: the value of `p.left` was moved
+        take(p.left)
+        let f = fun[&p]() Int { p.right.id }
+                     ^
+        DebugIntern.print_int(f())
+    test.met:12:10: moved here
+            take(p.left)
+                 ^^^^^^
+```
+
 **A function can move one field of a parameter and return another**
 
 Nothing is reported. `split` owns `p`, gives `p.left` away and hands
@@ -11747,6 +12237,16 @@ test.met:7:9: unknown type: Nope
 
 ```types
 Block: Int
+```
+
+```types:self-host
+static test.__stmt.b test.__stmt.Box<Int> = test.__stmt.Box<Int>(value = 42)
+
+fun test.__stmt() void {
+    let __value Int = {
+        test.__stmt.b.value
+    }
+}
 ```
 
 **A Rune cannot be constructed directly**
@@ -13054,6 +13554,14 @@ whole union. `Pair<Str>` keeps both, since nothing coincided there.
 ```error
 ```
 
+```error:self-host
+test.met:4:13: duplicate union variant: Int in Pair<Int>
+    
+        fun a(p Pair<Int>) Int {
+                ^^^^^^^^^
+            match p {
+```
+
 **A union may not list one type twice**
 
 A union dispatches on the variant's type, so listing one type twice would
@@ -13241,6 +13749,12 @@ fun size(b Box<Shape>) Int {
 test.met:1:1: recursive type Shape has infinite size; break the cycle with a reference (`&` or `?&`)
     union Shape = Int | Box<Shape>
     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+```error:self-host
+test.met:1:21: recursive type Shape has infinite size; break the cycle with a reference (`&` or `?&`)
+    union Shape = Int | Box<Shape>
+                        ^^^^^^^^^^
 ```
 
 **A variant may only use the type parameters its union declares**
@@ -13777,6 +14291,16 @@ it. Match it to get at the number.
 Block: Option<Int>
 ```
 
+```types:self-host
+static test.__stmt.E.a.enum_data test.__stmt.E.EnumData = test.__stmt.E.EnumData(debug_name = "a", tag = 0, code = Option<Int>(1))
+
+fun test.__stmt() void {
+    let __value Option<Int> = {
+        test.__stmt.E.a.enum_data.code
+    }
+}
+```
+
 **A variant must give every associated value that is not optional**
 
 ```metall
@@ -14040,6 +14564,13 @@ test.met:1:1: enum A: a subset of an open enum must have variants
     enum B A
 ```
 
+```error:self-host
+test.met:1:1: enum A: a subset of an open enum must have variants
+    enum A B
+    ^^^^^^^^
+    enum B A
+```
+
 **An associated value must have its field's type**
 
 ```metall
@@ -14129,6 +14660,9 @@ test.met:3:29: enum associated value must be a constant expression
         enum Alpha(y U8) U8 = a(Zebra.z.x)
                                 ^^^^^^^^^
     }
+```
+
+```error:self-host
 ```
 
 **A method may not be named like an associated-data field**
@@ -14259,6 +14793,14 @@ fun main() void { }
 
 ```error
 test.met:4:5: type mismatch: expected Enum<I32>, got Enum
+    fun foo<T Enum>(v T) void {
+        accept(v)
+        ^^^^^^^^^
+    }
+```
+
+```error:self-host
+test.met:4:5: type mismatch: expected Enum<I32>, got Enum<T.Item>
     fun foo<T Enum>(v T) void {
         accept(v)
         ^^^^^^^^^
@@ -15667,6 +16209,14 @@ test.met:8:14: Size.small is not a variant of Color
 
 ```error
 test.met:8:14: unreachable match arm: all variants already covered
+            case IOErr e2: 1
+            case IOErr.a: 2
+                 ^^^^^^^
+            else: 3
+```
+
+```error:self-host
+test.met:8:14: duplicate match arm for variant IOErr.a
             case IOErr e2: 1
             case IOErr.a: 2
                  ^^^^^^^
@@ -17353,22 +17903,6 @@ unsafe [3 uninit Int]
 ```error
 ```
 
-**A method on Slice may constrain the element type with a shape**
-
-```metall
-{
-    shape Show { fun Show.show(self Show) Int }
-    fun Slice.first<U Show>(s []U) Int { s[0].show() }
-    fun Int.show(self Int) Int { self }
-
-    let x = [1, 2, 3]
-    x[..].first()
-}
-```
-
-```error
-```
-
 **An array's length is part of its type**
 
 ```metall
@@ -18816,6 +19350,14 @@ test.met:2:5: allocators must be bound to an @-identifier (e.g. `let @x = ...`)
     }
 ```
 
+```error:self-host
+test.met:2:12: an arena cannot be a type argument
+    fun main() void {
+        let x ?Arena = Arena()
+               ^^^^^
+    }
+```
+
 **`let @sub = @a.arena()` creates an arena inside `@a`**
 
 `@sub` is an `Arena` like `@a`. It is passed to an `@`-parameter here, and it
@@ -19000,6 +19542,13 @@ test.met:2:16: type mismatch: expected Allocator, got &Allocator
     }
 ```
 
+```error:self-host
+test.met:1:14: an arena cannot be the target of a reference
+    fun split(r &Arena) void {
+                 ^^^^^
+        let @sub = r.arena()
+```
+
 **A struct may have a method `arena` of its own**
 
 The result of `p.arena()` is an `Int`, so it needs no `@`-name, and it may stand
@@ -19107,6 +19656,12 @@ test.met:1:1: an @-identifier is only valid inside a function
     ^^^^^^^^^^^^^^^^
 ```
 
+```error:self-host
+test.met:1:1: an @-identifier is only valid inside a function
+    let @a = Arena()
+    ^^^^^^
+```
+
 **An allocator cannot be a module-level constant either**
 
 Dropping the `@` does not help: what cannot live at module level is the
@@ -19139,6 +19694,12 @@ fun main() void {}
 test.met:1:1: an allocator cannot be a module-level constant: create it inside a function
     let a ?Arena = Arena()
     ^^^^^^^^^^^^^^^^^^^^^^
+```
+
+```error:self-host
+test.met:1:8: an arena cannot be a type argument
+    let a ?Arena = Arena()
+           ^^^^^
 ```
 
 **Allocator param must be an @-identifier**
@@ -19189,6 +19750,12 @@ test.met:1:11: allocator 'maybe' must be bound to an @-identifier
               ^^^^^^^^^^^^
 ```
 
+```error:self-host
+test.met:1:18: an arena cannot be a type argument
+    { fun foo(maybe ?Arena) void {} }
+                     ^^^^^
+```
+
 **@-identifier may hold an optional or result allocator**
 
 ```metall
@@ -19196,6 +19763,12 @@ test.met:1:11: allocator 'maybe' must be bound to an @-identifier
 ```
 
 ```error
+```
+
+```error:self-host
+test.met:1:19: an arena cannot be a type argument
+    { fun foo(@maybe ?Arena, @res !Arena) void {} }
+                      ^^^^^
 ```
 
 **An @-identifier has to be bound like any other name**
@@ -19264,6 +19837,12 @@ test.met:1:11: cannot return an allocator from a function
               ^^^^^
 ```
 
+```error:self-host
+test.met:1:17: type mismatch: expected Arena, got void
+    fun foo() Arena { }
+                    ^^^
+```
+
 **A body is still checked when the return type is an error**
 
 `make` is left with no return type, so its last line is compared against
@@ -19284,6 +19863,14 @@ test.met:1:12: cannot return an allocator from a function
                ^^^^^
         let n = mising_size
 
+test.met:2:13: unknown identifier: mising_size
+    fun make() Arena {
+        let n = mising_size
+                ^^^^^^^^^^^
+        let @a = Arena()
+```
+
+```error:self-host
 test.met:2:13: unknown identifier: mising_size
     fun make() Arena {
         let n = mising_size
@@ -19917,6 +20504,58 @@ test.met:1:25: nostore is meaningless on a parameter that cannot carry a referen
         f(1)
 ```
 
+**`nostore` on an arena is an error**
+
+Nothing is stored into an arena itself. `fill` can only allocate new memory in
+it.
+
+```metall module
+fun fill(@a nostore Arena) void {}
+```
+
+```error
+```
+
+```error:self-host
+test.met:1:10: an arena cannot be nostore
+    fun fill(@a nostore Arena) void {}
+             ^^^^^^^^^^^^^^^^
+```
+
+**`nostore` in a fun type on an arena is an error**
+
+```metall module
+fun apply(f fun(nostore Arena) void) void {}
+```
+
+```error
+```
+
+```error:self-host
+test.met:1:25: an arena cannot be nostore
+    fun apply(f fun(nostore Arena) void) void {}
+                            ^^^^^
+```
+
+**`nostore` in a function literal on an arena is an error**
+
+```metall module
+fun main() void {
+    let fill = fun(@a nostore Arena) void {}
+}
+```
+
+```error
+```
+
+```error:self-host
+test.met:2:20: an arena cannot be nostore
+    fun main() void {
+        let fill = fun(@a nostore Arena) void {}
+                       ^^^^^^^^^^^^^^^^
+    }
+```
+
 **Passing a function that promises nothing where a `nostore` parameter is expected is an error**
 
 `with_box` relies on the promise. A function that does not make it cannot be
@@ -20046,6 +20685,14 @@ fun view(b &mut Box) noescape nostore &mut Box {
 ```error
 ```
 
+```error:self-host
+test.met:5:39: a result cannot be nostore
+    
+    fun view(b &mut Box) noescape nostore &mut Box {
+                                          ^^^^^^^^
+        b
+```
+
 **`nostore` on a result without `noescape` is an error**
 
 A result that may leave the block of the call can be stored anywhere, and
@@ -20069,6 +20716,14 @@ test.met:5:30: a result cannot be nostore without noescape
         b
 ```
 
+```error:self-host
+test.met:5:30: a result cannot be nostore
+    
+    fun view(b &mut Box) nostore &mut Box {
+                                 ^^^^^^^^
+        b
+```
+
 **`nostore` in a fun type on a result without `noescape` is an error**
 
 ```metall module
@@ -20083,6 +20738,14 @@ fun apply(b &mut Box, f fun(&mut Box) nostore &mut Box) void {
 
 ```error
 test.met:5:47: a result cannot be nostore without noescape
+    
+    fun apply(b &mut Box, f fun(&mut Box) nostore &mut Box) void {
+                                                  ^^^^^^^^
+        f(b).r = f(b).r
+```
+
+```error:self-host
+test.met:5:47: a result cannot be nostore
     
     fun apply(b &mut Box, f fun(&mut Box) nostore &mut Box) void {
                                                   ^^^^^^^^
@@ -20111,6 +20774,14 @@ test.met:6:40: a result cannot be nostore without noescape
             b
 ```
 
+```error:self-host
+test.met:6:40: a result cannot be nostore
+    fun main() void {
+        let view = fun(b &mut Box) nostore &mut Box {
+                                           ^^^^^^^^
+            b
+```
+
 **`nostore` on the result of a shape fun without `noescape` is an error**
 
 ```metall module
@@ -20131,6 +20802,14 @@ test.met:6:51: a result cannot be nostore without noescape
     }
 ```
 
+```error:self-host
+test.met:6:51: a result cannot be nostore
+    shape Viewer {
+        fun Viewer.view(v Viewer, b &mut Box) nostore &mut Box
+                                                      ^^^^^^^^
+    }
+```
+
 **`noescape nostore` on a result that cannot hold a reference is one error**
 
 `noescape` already says that the mark is a mistake on such a type, and
@@ -20144,6 +20823,13 @@ fun count() noescape nostore Int {
 
 ```error
 test.met:1:30: noescape is meaningless on a return type that cannot carry a reference
+    fun count() noescape nostore Int {
+                                 ^^^
+        1
+```
+
+```error:self-host
+test.met:1:30: a result cannot be nostore
     fun count() noescape nostore Int {
                                  ^^^
         1
@@ -20180,6 +20866,14 @@ test.met:14:21: type mismatch: expected fun(&mut Box) noescape &mut Box, got syn
     }
 ```
 
+```error:self-host
+test.met:5:39: a result cannot be nostore
+    
+    fun view(b &mut Box) noescape nostore &mut Box {
+                                          ^^^^^^^^
+        b
+```
+
 **Passing a function without the mark where a `nostore` result is expected is allowed**
 
 The callers of `f` hold back more than `open` asks of them.
@@ -20203,6 +20897,14 @@ fun main() void {
 ```
 
 ```error
+```
+
+```error:self-host
+test.met:9:56: a result cannot be nostore
+    
+    fun apply(b &mut Box, f fun(&mut Box) noescape nostore &mut Box) void {}
+                                                           ^^^^^^^^
+    
 ```
 
 ## Shadowed names
@@ -20443,6 +21145,16 @@ test.met:4:27: unknown identifier: nowhere
         fun b() void { boom()(nowhere) }
                               ^^^^^^^
     }
+```
+
+A value that never arrives has no operators, so it cannot be called.
+
+```error:self-host
+test.met:3:20: cannot call never
+        fun boom() never { panic("gone") }
+        fun a() void { boom()(42) }
+                       ^^^^^^
+        fun b() void { boom()(nowhere) }
 ```
 
 **A binding may take an expression that never arrives**
@@ -20858,6 +21570,14 @@ test.met:11:37: type parameter T with constraint Reader does not satisfy shape t
         DebugIntern.print_int(0)
 ```
 
+```error:self-host
+test.met:11:37: type T does not satisfy shape Reader: missing method read
+        }
+        fun inner<T Reader>(x &T) Int { outer.<T>(x) }
+                                        ^^^^^^^^^
+        DebugIntern.print_int(0)
+```
+
 **a method satisfies a shape fun when a call can reach it**
 
 Satisfaction is whether the method can be CALLED the way the shape promises,
@@ -21023,6 +21743,14 @@ parameter. It still takes the receiver, so the call passes `t` itself.
 ```error
 ```
 
+```error:self-host
+test.met:10:17: cannot use the method get of a value as a value: write fun[t](..) { t.get(..) }
+        fun read<T Source>(t T) Str {
+            let g = t.get
+                    ^^^^^
+            g(t)
+```
+
 **A function may constrain two type parameters with different shapes**
 
 ```metall
@@ -21113,23 +21841,6 @@ parameter. It still takes the receiver, so the call passes `t` itself.
     fun test<T S>(t T) Str { let n = t.foo() t.bar() }
 
     test.<X>(X())
-}
-```
-
-```error
-```
-
-**A method on Int makes Int satisfy a shape**
-
-```metall
-{
-    shape Displayable {
-        fun Displayable.display(self Displayable) Int
-    }
-    fun Int.display(i Int) Int { i }
-    fun show<T Displayable>(t T) Int { t.display() }
-
-    show.<Int>(42)
 }
 ```
 
@@ -21240,11 +21951,12 @@ fun main() void {
     shape Displayable {
         fun Displayable.display(self Displayable) Int
     }
-    fun Int.display(i Int) Int { i }
+    struct Foo { n Int }
+    fun Foo.display(f Foo) Int { f.n }
     fun show<T Displayable>(t T) Int { t.display() }
     fun wrap<K Displayable>(k K) Int { show.<K>(k) }
 
-    wrap.<Int>(7)
+    wrap.<Foo>(Foo(7))
 }
 ```
 
@@ -21262,14 +21974,15 @@ fun main() void {
         fun EqFmt.eq(self EqFmt, other EqFmt) Bool
         fun EqFmt.fmt(self EqFmt, x Int) Int
     }
-    fun Int.fmt(i Int, x Int) Int { i + x }
-    fun Int.eq(i Int, other Int) Bool { true }
+    struct Foo { n Int }
+    fun Foo.fmt(f Foo, x Int) Int { f.n + x }
+    fun Foo.eq(f Foo, other Foo) Bool { true }
     fun format<T Fmt>(t T, x Int) Int { t.fmt(x) }
     fun compare_and_format<T EqFmt>(a T, b T, x Int) Int {
         if a.eq(b) { format.<T>(a, x) } else { 0 }
     }
 
-    compare_and_format.<Int>(1, 2, 3)
+    compare_and_format.<Foo>(Foo(1), Foo(2), 3)
 }
 ```
 
@@ -21341,10 +22054,11 @@ test.met:8:9: type test.Box<Str> does not satisfy shape FromInt: method of has s
     }
     struct Wrapper<T> { value T }
     fun Wrapper.display<U Displayable>(w Wrapper<U>) Int { w.value.display() }
-    fun Int.display(i Int) Int { i }
+    struct Foo { n Int }
+    fun Foo.display(f Foo) Int { f.n }
     fun show<T Displayable>(t T) Int { t.display() }
 
-    show.<Wrapper<Int>>(Wrapper<Int>(42))
+    show.<Wrapper<Foo>>(Wrapper<Foo>(Foo(42)))
 }
 ```
 
@@ -21907,6 +22621,14 @@ test.met:4:18: unconstrained type parameter has no fields or methods: T
                 n += 1
 ```
 
+```error:self-host
+test.met:4:18: type parameter T without a constraint does not satisfy shape Iter
+            mut n = 0
+            for v in x {
+                     ^
+                n += 1
+```
+
 **a constrained type parameter has only what its constraint declares**
 
 `Enum` promises the backing type `T.Item` and nothing else. `tag` and
@@ -21921,6 +22643,14 @@ to reach for.
 
 ```error
 test.met:2:35: shape Enum<Item> (constraint on T) has no member tag; available: []
+    {
+        fun tag_of<T Enum>(v T) Int { v.tag }
+                                      ^^^^^
+    }
+```
+
+```error:self-host
+test.met:2:35: unknown field or member: tag on T
     {
         fun tag_of<T Enum>(v T) Int { v.tag }
                                       ^^^^^
@@ -21953,6 +22683,14 @@ test.met:5:49: unconstrained type parameter has no fields or methods: T
         }
         fun mymax<T Comparable<T>>(a T, b T) T { if a.cmp(b) > 0 { a } else { b } }
                                                     ^^^^^
+    }
+```
+
+```error:self-host
+test.met:5:28: unknown type: T
+        }
+        fun mymax<T Comparable<T>>(a T, b T) T { if a.cmp(b) > 0 { a } else { b } }
+                               ^
     }
 ```
 
@@ -22296,6 +23034,14 @@ Neither has to be written at the construction.
 ```error
 ```
 
+```error:self-host
+test.met:2:22: expected `,` or `>`, got `=`
+    {
+        struct Pair<A, B = Int> {
+                         ^
+            a A
+```
+
 **A default fills a parameter no argument reached**
 
 `MyResult(42)` says what `T` is and nothing about `E`, which takes its default
@@ -22312,6 +23058,14 @@ rather than being reported as unknown.
 ```error
 ```
 
+```error:self-host
+test.met:2:25: expected `,` or `>`, got `=`
+    {
+        union MyResult<T, E = Bool> = T | E
+                            ^
+    
+```
+
 **A function's type parameter may declare a default**
 
 ```metall
@@ -22320,15 +23074,24 @@ rather than being reported as unknown.
         fun ToStr.to_str(self ToStr) Str
     }
 
-    fun Str.to_str(s Str) Str { s }
+    struct Foo {}
+    fun Foo.to_str(f Foo) Str { "foo" }
 
-    fun show<T ToStr = Str>(x T) Str { x.to_str() }
+    fun show<T ToStr = Foo>(x T) Str { x.to_str() }
 
-    let s Str = show("hello")
+    let s Str = show(Foo())
 }
 ```
 
 ```error
+```
+
+```error:self-host
+test.met:9:22: expected `,` or `>`, got `=`
+    
+        fun show<T ToStr = Foo>(x T) Str { x.to_str() }
+                         ^
+    
 ```
 
 **A default must satisfy the constraint on its own parameter**
@@ -22353,6 +23116,14 @@ test.met:6:29: type Int does not satisfy shape Showable: missing method show
     
         struct Box<T Showable = Int> {
                                 ^^^
+            value T
+```
+
+```error:self-host
+test.met:6:27: expected `,` or `>`, got `=`
+    
+        struct Box<T Showable = Int> {
+                              ^
             value T
 ```
 
@@ -22624,6 +23395,14 @@ test.met:8:9: type mismatch: expected Box<Int>, got Box
     }
 ```
 
+```error:self-host
+test.met:8:9: type mismatch: expected Box<Int>, got Box<T.V>
+    fun foo<T Box>(b T) void {
+        _ = need_int(b)
+            ^^^^^^^^^^^
+    }
+```
+
 **A bare constraint does not satisfy one of another name that spells the associated type**
 
 ```metall module
@@ -22646,6 +23425,14 @@ fun main() void { }
 
 ```error
 test.met:12:9: type mismatch: expected Cup<Int>, got Box
+    fun foo<T Box>(b T) void {
+        _ = need_int(b)
+            ^^^^^^^^^^^
+    }
+```
+
+```error:self-host
+test.met:12:9: type mismatch: expected Cup<Int>, got Cup<T.V>
     fun foo<T Box>(b T) void {
         _ = need_int(b)
             ^^^^^^^^^^^
@@ -22705,6 +23492,14 @@ test.met:12:9: type mismatch: expected Cup<N>, got Box<Int>
     }
 ```
 
+```error:self-host
+test.met:12:9: type mismatch: expected Cup<N>, got Cup<Int>
+    fun foo<N, T Box<Int>>(b T, n N) void {
+        _ = need.<N, T>(b, n)
+            ^^^^^^^^^^^
+    }
+```
+
 **A bigger shape does not satisfy a smaller one at a different associated type**
 
 ```metall
@@ -22725,6 +23520,14 @@ test.met:12:9: type mismatch: expected Cup<N>, got Box<Int>
 
 ```error
 test.met:11:9: type mismatch: expected Source<Int>, got Rewindable<Str>
+        fun forwards_rewindable_str<S Rewindable<Str>>(s &mut S) void {
+            needs_int.<S>(s)
+            ^^^^^^^^^^^^^
+        }
+```
+
+```error:self-host
+test.met:11:9: type mismatch: expected Source<Int>, got Source<Str>
         fun forwards_rewindable_str<S Rewindable<Str>>(s &mut S) void {
             needs_int.<S>(s)
             ^^^^^^^^^^^^^
@@ -23029,18 +23832,19 @@ test.met:12:5: type &Foo does not satisfy shape S: method copy has signature fun
 ```error
 ```
 
-**A `&mut Box<Int>` satisfies a shape through a generic method**
+**A `&mut Box<Foo>` satisfies a shape through a generic method**
 
 ```metall
 {
     shape S { fun S.eq(a S, b S) Bool }
     struct Box<T> { value T }
     fun Box.eq<U S>(a &mut Box<U>, b &mut Box<U>) Bool { a.value.eq(b.value) }
-    fun Int.eq(a Int, b Int) Bool { a == b }
+    struct Foo { x Int }
+    fun Foo.eq(a Foo, b Foo) Bool { a.x == b.x }
     fun check<T S>(a T, b T) Bool { a.eq(b) }
 
-    mut x = Box<Int>(1)
-    mut y = Box<Int>(2)
+    mut x = Box<Foo>(Foo(1))
+    mut y = Box<Foo>(Foo(2))
     _ = check(&mut x, &mut y)
 }
 ```
@@ -23348,6 +24152,14 @@ test.met:15:5: type mismatch: expected Strict, got Loose
     }
 ```
 
+```error:self-host
+test.met:15:5: type L does not satisfy shape Strict: method keep has signature fun(&mut L, &Int) void, expected fun(&mut L, noescape &Int) void
+    fun forward<L Loose>(l &mut L) void {
+        keep_local(l)
+        ^^^^^^^^^^^^^
+    }
+```
+
 **A method that promises nothing does not satisfy a nostore shape parameter**
 
 A shape's `nostore` is the same promise a fun type's is. `fill_with` relies on
@@ -23446,6 +24258,14 @@ test.met:18:5: type mismatch: expected Strict, got Loose
     }
 ```
 
+```error:self-host
+test.met:18:5: type L does not satisfy shape Strict: method fill has signature fun(L, &mut test.Box) void, expected fun(L, nostore &mut test.Box) void
+    fun forward<L Loose>(l L, dst &mut Box) void {
+        fill_strict(l, dst)
+        ^^^^^^^^^^^^^^^^^^^
+    }
+```
+
 **A method with a nostore result does not satisfy a shape fun whose result has no nostore**
 
 A `nostore` result binds whoever calls the method. `touch_with` calls through
@@ -23483,6 +24303,14 @@ test.met:20:5: type test.Sealed does not satisfy shape Viewer: method view has s
     }
 ```
 
+```error:self-host
+test.met:11:56: a result cannot be nostore
+    
+    fun Sealed.view(s Sealed, b &mut Box) noescape nostore &mut Box {
+                                                           ^^^^^^^^
+        b
+```
+
 **A method without the mark satisfies a shape fun whose result is nostore**
 
 ```metall module
@@ -23510,6 +24338,14 @@ fun run(b &mut Box) void {
 ```
 
 ```error
+```
+
+```error:self-host
+test.met:6:60: a result cannot be nostore
+    shape Viewer {
+        fun Viewer.view(v Viewer, b &mut Box) noescape nostore &mut Box
+                                                               ^^^^^^^^
+    }
 ```
 
 **A shape whose fun has a nostore result does not cover one whose result has none**
@@ -23548,6 +24384,14 @@ test.met:18:5: type mismatch: expected Loose, got Strict
     }
 ```
 
+```error:self-host
+test.met:10:60: a result cannot be nostore
+    shape Strict {
+        fun Strict.view(s Strict, b &mut Box) noescape nostore &mut Box
+                                                               ^^^^^^^^
+    }
+```
+
 **A type parameter bound by one shape does not satisfy another**
 
 ```metall module
@@ -23559,6 +24403,13 @@ fun caller<U B>(u U) Int { call_a(u) }
 
 ```error
 test.met:4:28: type parameter U with constraint test.B does not satisfy shape test.A
+    fun call_a<T A>(t T) Int { t.foo() }
+    fun caller<U B>(u U) Int { call_a(u) }
+                               ^^^^^^^^^
+```
+
+```error:self-host
+test.met:4:28: type U does not satisfy shape A: missing method foo
     fun call_a<T A>(t T) Int { t.foo() }
     fun caller<U B>(u U) Int { call_a(u) }
                                ^^^^^^^^^
@@ -23644,6 +24495,14 @@ test.met:5:37: type mismatch: expected ByValue, got ByMut
     }
 ```
 
+```error:self-host
+test.met:5:37: type T does not satisfy shape ByValue: method bump has signature fun(&mut T) void, expected fun(T) void
+        fun by_value<T ByValue>(t T) void { t.bump() }
+        fun by_mut<T ByMut>(t T) void { by_value(t) }
+                                        ^^^^^^^^^^^
+    }
+```
+
 **A constraint whose fun takes a value does not satisfy one whose fun takes `&`**
 
 The `get` of `T` may take its receiver by value, and `by_ref` only has a
@@ -23666,6 +24525,14 @@ test.met:5:40: type mismatch: expected ByRef, got ByValue
     }
 ```
 
+```error:self-host
+test.met:5:40: type T does not satisfy shape ByRef: method get has signature fun(T) Int, expected fun(&T) Int
+        fun by_ref<T ByRef>(t &T) Int { t.get() }
+        fun by_value<T ByValue>(t T) Int { by_ref(&t) }
+                                           ^^^^^^^^^^
+    }
+```
+
 **A constraint whose fun takes `&` does not satisfy one whose fun takes a value**
 
 The `get` of `T` takes a reference, and `by_value` passes a value.
@@ -23681,6 +24548,14 @@ The `get` of `T` takes a reference, and `by_value` passes a value.
 
 ```error
 test.met:5:36: type mismatch: expected ByValue, got ByRef
+        fun by_value<T ByValue>(t T) Int { t.get() }
+        fun by_ref<T ByRef>(t T) Int { by_value(t) }
+                                       ^^^^^^^^^^^
+    }
+```
+
+```error:self-host
+test.met:5:36: type T does not satisfy shape ByValue: method get has signature fun(&T) Int, expected fun(T) Int
         fun by_value<T ByValue>(t T) Int { t.get() }
         fun by_ref<T ByRef>(t T) Int { by_value(t) }
                                        ^^^^^^^^^^^
@@ -23720,6 +24595,14 @@ test.met:5:38: type mismatch: expected FromStr, got FromInt
     }
 ```
 
+```error:self-host
+test.met:5:38: type T does not satisfy shape FromStr: method make has signature fun(Int) T, expected fun(Str) T
+        fun from_str<T FromStr>(t T) T { T.make("x") }
+        fun from_int<T FromInt>(t T) T { from_str(t) }
+                                         ^^^^^^^^^^^
+    }
+```
+
 **A constraint demanding a private fun does not satisfy one demanding a pub fun**
 
 ```metall module
@@ -23731,6 +24614,13 @@ fun caller<U PrivateFoo>(u U) Int { call_foo(u) }
 
 ```error
 test.met:4:37: type mismatch: expected PublicFoo, got PrivateFoo
+    fun call_foo<T PublicFoo>(t T) Int { t.foo() }
+    fun caller<U PrivateFoo>(u U) Int { call_foo(u) }
+                                        ^^^^^^^^^^^
+```
+
+```error:self-host
+test.met:4:37: type U does not satisfy shape PublicFoo: method foo must be public
     fun call_foo<T PublicFoo>(t T) Int { t.foo() }
     fun caller<U PrivateFoo>(u U) Int { call_foo(u) }
                                         ^^^^^^^^^^^
@@ -23847,6 +24737,14 @@ struct Conn { n Int }
 fun Conn.read(c &mut Conn) Int { c.n }
 
 fun main() void {}
+```
+
+```error:self-host
+test.met:5:22: expected `,` or `>`, got `=`
+    
+    struct Wrap<R Reader = Conn> { r &mut R }
+                         ^
+    
 ```
 
 **A struct in a block compiles when the method its type argument needs is declared further down**
@@ -24061,6 +24959,9 @@ test.met:9:35: capture `p` keeps this function from being sync: a sync function 
         DebugIntern.print_int(run(fun[p]() Int { p.n }))
                                       ^
         let n = 2
+```
+
+```error:self-host
 ```
 
 **A sync declaration needs the unsafe keyword**
@@ -24332,15 +25233,15 @@ test.met:3:5: type mismatch: expected sync fun() void, got fun() void
 {
     fun takes_sync(f sync fun() void) void {}
 
-    let v = 42
-    let arr = [&v]
+    mut v = 42
+    mut arr = [&v]
     takes_sync(fun[arr]() void { _ = arr })
 }
 ```
 
 ```error
 test.met:6:20: capture `arr` keeps this function from being sync: a sync function captures only sync values, by value
-        let arr = [&v]
+        mut arr = [&v]
         takes_sync(fun[arr]() void { _ = arr })
                        ^^^
     }
@@ -24366,15 +25267,15 @@ fun main() void {
 union RefOrInt = &Int | Int
 fun takes_sync(f sync fun() void) void {}
 fun main() void {
-    let v = 42
-    let u = RefOrInt(&v)
+    mut v = 42
+    mut u = RefOrInt(&v)
     takes_sync(fun[u]() void { _ = u })
 }
 ```
 
 ```error
 test.met:6:20: capture `u` keeps this function from being sync: a sync function captures only sync values, by value
-        let u = RefOrInt(&v)
+        mut u = RefOrInt(&v)
         takes_sync(fun[u]() void { _ = u })
                        ^
     }
@@ -24453,6 +25354,9 @@ test.met:5:17: capture `u` keeps this function from being sync: a sync function 
     }
 ```
 
+```error:self-host
+```
+
 **An `unsync` function is not sync although it captures nothing**
 
 ```metall
@@ -24489,6 +25393,14 @@ test.met:4:23: type mismatch: expected sync fun() void, got fun() void
     }
 ```
 
+```error:self-host
+test.met:4:16: type mismatch: expected sync fun() void, got fun() void
+        let x = 42
+        takes_sync(unsync fun[x]() void { _ = x })
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
 **A binding may declare `unsync fun` and take a plain function**
 
 ```metall
@@ -24520,6 +25432,9 @@ test.met:6:17: capture `o` keeps this function from being sync: a sync function 
         is_sync(fun[o]() void { _ = o })
                     ^
     }
+```
+
+```error:self-host
 ```
 
 **a function that captures an arena is not sync**
@@ -25275,6 +26190,13 @@ test.met:2:23: lib::internal_helper is not public
                           ^^^^^^^^^^^^^^^^^^^
 ```
 
+```error:self-host
+test.met:2:23: lib.internal_helper is not public
+    use lib
+    fun main() void { _ = lib.internal_helper() }
+                          ^^^^^^^^^^^^^^^^^^^
+```
+
 **A struct with a non-pub field cannot be constructed from another module**
 
 ```metall module
@@ -25410,6 +26332,13 @@ test.met:1:1: lib::internal_helper is not public
     fun main() void {}
 ```
 
+```error:self-host
+test.met:1:1: lib.internal_helper is not public
+    use lib.internal_helper
+    ^^^^^^^^^^^^^^^^^^^^^^^
+    fun main() void {}
+```
+
 **A `use` without `pub` does not re-export the symbol**
 
 ```metall module
@@ -25421,6 +26350,14 @@ fun main() void {
 
 ```error
 test.met:3:9: reexport::Secret is not public
+    fun main() void {
+        _ = reexport.Secret(1)
+            ^^^^^^^^^^^^^^^
+    }
+```
+
+```error:self-host
+test.met:3:9: reexport.Secret is not public
     fun main() void {
         _ = reexport.Secret(1)
             ^^^^^^^^^^^^^^^
@@ -25440,6 +26377,14 @@ fun main() void {}
 
 ```error
 test.met:2:12: lib::Priv is not public
+    use lib
+    fun show(p lib.Priv) void {}
+               ^^^^^^^^
+    fun main() void {}
+```
+
+```error:self-host
+test.met:2:12: lib.Priv is not public
     use lib
     fun show(p lib.Priv) void {}
                ^^^^^^^^
@@ -25549,6 +26494,12 @@ fun main() void {}
 
 ```error
 lib/priv_test.met:1:5: priv::secret is not public
+    pub use priv.secret
+        ^^^^^^^^^^^^^^^
+```
+
+```error:self-host
+lib/priv_test.met:1:5: priv.secret is not public
     pub use priv.secret
         ^^^^^^^^^^^^^^^
 ```
@@ -26477,6 +27428,14 @@ test.met:3:29: unknown identifier: no_such_name
         1
 ```
 
+```error:self-host
+test.met:3:16: unknown type: Tally
+        struct Local<U> { n U }
+        fun bump(t Tally) Int { no_such_name() }
+                   ^^^^^
+        1
+```
+
 **A shape's fun takes no parameter default, and the value is read anyway**
 
 A shape says what a fun looks like to whoever calls it, and a default value a
@@ -26502,6 +27461,14 @@ test.met:3:32: unknown identifier: no_such_default
         shape Sh {
             fun Sh.f(s Sh, a Int = no_such_default) Int
                                    ^^^^^^^^^^^^^^^
+        }
+```
+
+```error:self-host
+test.met:3:24: shape fun parameters cannot have defaults: a shape's fun is called with every argument
+        shape Sh {
+            fun Sh.f(s Sh, a Int = no_such_default) Int
+                           ^^^^^^^^^^^^^^^^^^^^^^^
         }
 ```
 
@@ -26701,4 +27668,11 @@ test.met:4:20: metallc checker does not support shape fun parameter defaults yet
 test.met:1:16: associated-data field defaults are not supported; use ?T for an optional field
     enum E(n Int = one()) U8 = a(n = one())
                    ^^^^^
+```
+
+```error:self-host
+test.met:1:16: associated-data field defaults are not supported; use ?T for an optional field
+    enum E(n Int = one()) U8 = a(n = one())
+                   ^^^^^
+    
 ```

@@ -136,6 +136,12 @@ test.met:1:7: unexpected token: expected <type identifier> or &, got <number>
           ^^^
 ```
 
+```error:self-host
+test.met:1:7: expected a type, got a number
+    let x 123 = "hello"
+          ^^^
+```
+
 **Assignment is a statement, not an expression**
 
 ```metall
@@ -144,6 +150,12 @@ let c = (a = b)
 
 ```error
 test.met:1:12: unexpected token: expected ), got =
+    let c = (a = b)
+               ^
+```
+
+```error:self-host
+test.met:1:12: expected `)`, got `=`
     let c = (a = b)
                ^
 ```
@@ -160,6 +172,12 @@ test.met:1:9: unexpected token: expected start of an expression, got =
             ^
 ```
 
+```error:self-host
+test.met:1:9: expected an expression, got `=`
+    { a = b = c }
+            ^
+```
+
 **An if condition cannot contain an assignment**
 
 ```metall
@@ -172,6 +190,12 @@ test.met:1:6: unexpected token: expected {, got =
          ^
 ```
 
+```error:self-host
+test.met:1:6: expected `{`, got `=`
+    if a = 2 { }
+         ^
+```
+
 **An array literal element cannot be an assignment**
 
 ```metall
@@ -180,6 +204,12 @@ test.met:1:6: unexpected token: expected {, got =
 
 ```error
 test.met:1:4: unexpected token: expected one of ']', ',', got =
+    [a = b]
+       ^
+```
+
+```error:self-host
+test.met:1:4: expected `,` or `]`, got `=`
     [a = b]
        ^
 ```
@@ -214,6 +244,12 @@ Block()
 
 ```error
 test.met:1:1: unexpected end of file
+    {
+    ^
+```
+
+```error:self-host
+test.met:1:1: expected `}`, got the end of the file
     {
     ^
 ```
@@ -648,6 +684,12 @@ test.met:1:15: expected ',' or ')' after parameter, got <identifier>
                   ^
 ```
 
+```error:self-host
+test.met:1:15: expected `,` or `)`, got an identifier
+    fun foo(a Int b Int) void {}
+                  ^
+```
+
 **A function literal's parameters must be separated by commas**
 
 ```metall
@@ -656,6 +698,12 @@ let f = fun(a Int b Int) { a }
 
 ```error
 test.met:1:19: expected ',' or ')' after parameter, got <identifier>
+    let f = fun(a Int b Int) { a }
+                      ^
+```
+
+```error:self-host
+test.met:1:19: expected `,` or `)`, got an identifier
     let f = fun(a Int b Int) { a }
                       ^
 ```
@@ -1716,6 +1764,12 @@ test.met:1:7: unexpected token: expected start of an expression, got <f-string i
           ^
 ```
 
+```error:self-host
+test.met:1:7: expected an expression, got the end of an interpolation
+    f"{a +}".build(@a)
+          ^
+```
+
 **Escapes are decoded in literal text**
 
 ```metall
@@ -2081,6 +2135,14 @@ test.met:2:5: unexpected token: expected start of an expression, got <pub>
     }
 ```
 
+```error:self-host
+test.met:2:5: `pub` cannot stand in front of `struct` in a block
+    {
+        pub struct Point { x Int }
+        ^^^
+    }
+```
+
 **Sync type parameter**
 
 ```metall
@@ -2124,6 +2186,12 @@ test.met:1:11: unexpected token: expected <type identifier> or &, got <unsafe>
 test.met:1:9: expected type, got <identifier>
     fun foo(f unsafe fun() void) void {}
             ^
+```
+
+```error:self-host
+test.met:1:11: expected a type, got `unsafe`
+    fun foo(f unsafe fun() void) void {}
+              ^^^^^^
 ```
 
 **Pub fun**
@@ -2176,6 +2244,12 @@ pub sync fun foo() void {}
 
 ```error
 test.met:1:5: unexpected token: expected <fun>, got <sync>
+    pub sync fun foo() void {}
+        ^^^^
+```
+
+```error:self-host
+test.met:1:5: `sync` cannot stand in front of `fun`
     pub sync fun foo() void {}
         ^^^^
 ```
@@ -2864,6 +2938,12 @@ test.met:1:6: unexpected end of file
          ^
 ```
 
+```error:self-host
+test.met:1:6: expected `]`, got the end of the file
+    x[1..2
+         ^
+```
+
 **Range expression lo..hi**
 
 ```metall
@@ -3483,6 +3563,13 @@ test.met:2:1: unexpected token: expected start of an expression, got +
     ^
 ```
 
+```error:self-host
+test.met:2:1: expected an expression, got `+`
+    { a
+    + b }
+    ^
+```
+
 **A line-leading dot continues a member chain**
 
 ```metall
@@ -3640,6 +3727,12 @@ test.met:1:5: break may only be used as a statement, not inside an expression
         ^^^^^
 ```
 
+```error:self-host
+test.met:1:5: `break` cannot be a value
+    1 + break
+        ^^^^^
+```
+
 **continue is a statement, not an expression**
 
 ```metall
@@ -3652,6 +3745,12 @@ test.met:1:5: continue may only be used as a statement, not inside an expression
         ^^^^^^^^
 ```
 
+```error:self-host
+test.met:1:5: `continue` cannot be a value
+    1 + continue
+        ^^^^^^^^
+```
+
 **return is a statement, not an expression**
 
 ```metall
@@ -3660,6 +3759,12 @@ test.met:1:5: continue may only be used as a statement, not inside an expression
 
 ```error
 test.met:1:5: return may only be used as a statement, not inside an expression
+    1 + return 0
+        ^^^^^^
+```
+
+```error:self-host
+test.met:1:5: `return` cannot be a value
     1 + return 0
         ^^^^^^
 ```
@@ -4191,6 +4296,12 @@ Struct(name="Ring")
       type=SimpleType(name="T")
 ```
 
+```error:self-host
+test.met:1:25: expected `,` or `>`, got `=`
+    struct Ring<T, size Int = 16> { items [size]T }
+                            ^
+```
+
 **A value param is written with its type**
 
 ```metall
@@ -4203,6 +4314,12 @@ test.met:1:19: unexpected token: expected <type identifier> or &, got >
                       ^
 ```
 
+```error:self-host
+test.met:1:19: expected a type, got `>`
+    struct Digest<size> { data [size]U8 }
+                      ^
+```
+
 **A negative literal is not a value argument**
 
 ```metall
@@ -4211,6 +4328,12 @@ let d Digest<-1> = x
 
 ```error
 test.met:1:14: unexpected token: expected <type identifier> or &, got -
+    let d Digest<-1> = x
+                 ^
+```
+
+```error:self-host
+test.met:1:14: expected a type, got `-`
     let d Digest<-1> = x
                  ^
 ```
@@ -4233,6 +4356,12 @@ test.met:1:17: expected type, got <identifier>
                     ^
 ```
 
+```error:self-host
+test.met:1:19: expected a type, got an identifier
+    fun f<size Int>(x size) void {}
+                      ^^^^
+```
+
 **A struct's type parameter cannot take type parameters of its own**
 
 ```metall
@@ -4245,6 +4374,12 @@ test.met:1:13: unexpected token: expected ,, got <
                 ^
 ```
 
+```error:self-host
+test.met:1:13: expected `,` or `>`, got `<`
+    struct Foo<T<A>> {}
+                ^
+```
+
 **A fun's type parameter cannot take type parameters of its own**
 
 ```metall
@@ -4253,6 +4388,12 @@ fun foo<T<A>>() void {}
 
 ```error
 test.met:1:10: unexpected token: expected ,, got <
+    fun foo<T<A>>() void {}
+             ^
+```
+
+```error:self-host
+test.met:1:10: expected `,` or `>`, got `<`
     fun foo<T<A>>() void {}
              ^
 ```
@@ -4319,6 +4460,12 @@ Struct(name="Foo")
     type=SimpleType(name="T")
 ```
 
+```error:self-host
+test.met:1:14: expected `,` or `>`, got `=`
+    struct Foo<T = Int> { value T }
+                 ^
+```
+
 **Default type param with constraint**
 
 ```metall
@@ -4334,6 +4481,12 @@ Fun(name="foo")
     type=SimpleType(name="T")
   returnType=SimpleType(name="void")
   block=Block()
+```
+
+```error:self-host
+test.met:1:20: expected `,` or `>`, got `=`
+    fun foo<T Showable = Str>(t T) void { }
+                       ^
 ```
 
 **Constrained type param with path**
@@ -4392,6 +4545,12 @@ Struct(name="Pair")
     type=SimpleType(name="B")
 ```
 
+```error:self-host
+test.met:1:18: expected `,` or `>`, got `=`
+    struct Pair<A, B = Int> { a A b B }
+                     ^
+```
+
 **Type parameters with defaults must come last**
 
 ```metall
@@ -4402,6 +4561,12 @@ struct Foo<T = Int, U> { a T b U }
 test.met:1:21: type parameters with defaults must be last
     struct Foo<T = Int, U> { a T b U }
                         ^
+```
+
+```error:self-host
+test.met:1:14: expected `,` or `>`, got `=`
+    struct Foo<T = Int, U> { a T b U }
+                 ^
 ```
 
 **Option and Result type sugar**
@@ -4449,6 +4614,12 @@ shape Foo { name Str }
 
 ```error
 test.met:1:13: unexpected token: expected <fun>, got <identifier>
+    shape Foo { name Str }
+                ^^^^
+```
+
+```error:self-host
+test.met:1:13: expected `fun` or `}`, got an identifier
     shape Foo { name Str }
                 ^^^^
 ```
@@ -4780,6 +4951,12 @@ test.met:1:1: unexpected token: expected <enum>, got <sync>
     ^^^^
 ```
 
+```error:self-host
+test.met:1:1: `sync` cannot stand in front of `enum`
+    sync enum E U8 = a | b
+    ^^^^
+```
+
 ## Match
 
 **Match with else**
@@ -5038,6 +5215,12 @@ test.met:1:17: unexpected token: expected :, got <identifier>
                     ^^^
 ```
 
+```error:self-host
+test.met:1:17: expected `:`, got an identifier
+    when x { case 1 one: 1 else: 2 }
+                    ^^^
+```
+
 ## Imports And Paths
 
 **Use simple path**
@@ -5136,6 +5319,12 @@ use foo.bar.List<Int>
 
 ```error
 test.met:1:17: unexpected token: <
+    use foo.bar.List<Int>
+                    ^
+```
+
+```error:self-host
+test.met:1:17: expected a declaration, got `<`
     use foo.bar.List<Int>
                     ^
 ```
@@ -5242,6 +5431,12 @@ use foo.bar
 
 ```error
 test.met:1:1: unexpected token: expected start of an expression, got <use>
+    use foo.bar
+    ^^^
+```
+
+```error:self-host
+test.met:1:1: expected an expression, got `use`
     use foo.bar
     ^^^
 ```
@@ -5487,6 +5682,12 @@ test.met:1:1: defer may only be used as a statement, not inside an expression
     ^^^^^
 ```
 
+```error:self-host
+test.met:1:1: `defer` cannot be a value
+    defer { 1 }
+    ^^^^^
+```
+
 ## Extern Functions
 
 **Extern function declaration**
@@ -5607,6 +5808,12 @@ test.met:1:38: unexpected token: ,
                                          ^
 ```
 
+```error:self-host
+test.met:1:38: expected the name of a parameter or `)`, got `,`
+    extern fun fcntl(fd I32, cmd I32, ..., flags I32) I32
+                                         ^
+```
+
 ## Error Recovery
 
 **A statement cannot start with `=`**
@@ -5617,6 +5824,12 @@ test.met:1:38: unexpected token: ,
 
 ```error
 test.met:1:1: unexpected token: expected start of an expression, got =
+    =
+    ^
+```
+
+```error:self-host
+test.met:1:1: expected an expression, got `=`
     =
     ^
 ```
@@ -5633,6 +5846,12 @@ test.met:1:10: unexpected token: expected start of an expression, got }
              ^
 ```
 
+```error:self-host
+test.met:1:10: expected an expression, got `}`
+    { return }
+             ^
+```
+
 **A method declaration needs a name after the dot**
 
 ```metall
@@ -5641,6 +5860,12 @@ fun Foo.() void {}
 
 ```error
 test.met:1:9: unexpected token: expected <identifier>, got (
+    fun Foo.() void {}
+            ^
+```
+
+```error:self-host
+test.met:1:9: expected an identifier, got `(`
     fun Foo.() void {}
             ^
 ```
@@ -5687,6 +5912,12 @@ mut x = 123
 
 ```error
 test.met:1:1: unexpected token: <mut>
+    mut x = 123
+    ^^^
+```
+
+```error:self-host
+test.met:1:1: expected a declaration, got `mut`
     mut x = 123
     ^^^
 ```
@@ -5840,6 +6071,12 @@ test.met:1:22: unexpected token: expected <type identifier> or &, got <noescape>
 test.met:1:10: expected type, got <identifier>
     fun fill(dst nostore noescape &mut Box) void {}
              ^^^
+```
+
+```error:self-host
+test.met:1:22: `noescape` cannot stand behind `nostore`
+    fun fill(dst nostore noescape &mut Box) void {}
+                         ^^^^^^^^
 ```
 
 **A result may be `nostore`**
@@ -6004,6 +6241,13 @@ let x = 1
 
 ```error
 test.met:2:9: unexpected end of file
+    #if os.darwin
+    let x = 1
+            ^
+```
+
+```error:self-host
+test.met:2:9: expected `#end`, got the end of the file
     #if os.darwin
     let x = 1
             ^

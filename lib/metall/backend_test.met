@@ -1,0 +1,286 @@
+use std.test
+use std.fs
+use std.fs.Path
+use metall.backend
+use fal = metall.failure
+use metall.host
+use tgt = metall.target
+
+let harness = "lib/metall/wasm_harness.ts"
+
+fun mac_target(@a Arena) &tgt.Target {
+    @a.new(tgt.Target(tgt.OS.darwin, tgt.Arch.aarch64, "arm64-apple-macosx11.0.0", "apple-m1", ""))
+}
+
+fun native_target(@a Arena) !&tgt.Target {
+    let @local = Arena()
+    let failure = fal.Failure.new(@local)
+    backend.make_target(backend.TargetRequest(backend.Platform.native, "", "", ""), failure, @a)
+}
+
+fun wasm32_target(@a Arena) &tgt.Target {
+    @a.new(tgt.Target(tgt.OS.wasm, tgt.Arch.wasm32, "wasm32-unknown-unknown", "", ""))
+}
+
+fun wasm64_target(@a Arena) &tgt.Target {
+    @a.new(tgt.Target(tgt.OS.wasm, tgt.Arch.wasm64, "wasm64-unknown-unknown", "", ""))
+}
+
+--- A program that prints "hi" and exits with 7. ---
+let native_ir = m#"
+    @text = private constant [3 x i8] c"hi\\0A"
+    declare i64 @write(i32, ptr, i64)
+    define i32 @main() {
+        %n = call i64 @write(i32 1, ptr @text, i64 3)
+        ret i32 7
+    }
+    "#
+
+--- The same program for wasm, where a length has the size of a pointer. ---
+let wasm32_ir = m#"
+    @text = private constant [3 x i8] c"hi\\0A"
+    declare i64 @write(i32, ptr, i64)
+    define i32 @__metall_ret128_addr() {
+        ret i32 0
+    }
+    define i32 @main() {
+        %n = call i64 @write(i32 1, ptr @text, i64 3)
+        ret i32 7
+    }
+    "#
+
+let wasm64_ir = m#"
+    @text = private constant [3 x i8] c"hi\\0A"
+    declare i64 @write(i32, ptr, i64)
+    define i64 @__metall_ret128_addr() {
+        ret i64 0
+    }
+    define i32 @main() {
+        %n = call i64 @write(i32 1, ptr @text, i64 3)
+        ret i32 7
+    }
+    "#
+
+--- Compile and link the IR in a temporary directory, run it and return its output and its code. ---
+fun run_program(ir Str, target &tgt.Target, opt tgt.OptLevel, @a Arena) !Str {
+    let @local = Arena()
+    let failure = fal.Failure.new(@local)
+    let parent = host.temp_root(@local)
+    let dir = try host.make_temp_dir(parent, @local)
+    let object = f"{dir}/program.o".build(@local)
+    let program = f"{dir}/program".build(@local)
+    let passes = backend.default_passes(opt)
+    try backend.emit_object(ir, target, opt, passes, false, object, failure)
+    try backend.link(object, target, [], [], false, program, failure)
+    let command = if target.os == tgt.OS.wasm {
+        backend.wasm_command(harness, program, @local)
+    } else {
+        [program][..].copy(@local)
+    }
+    let result = try host.run_output(command, @local)
+    try host.remove(object)
+    try host.remove(program)
+    try host.remove(dir)
+    f"{result.text}exit {result.code}".build(@a)
+}
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("backend", @local)
+    suite.test("The data layout of a triple", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let layout = try backend.data_layout("arm64-apple-macosx11.0.0", failure, @local)
+        try test.ok(layout.starts_with("e-m:o-"))
+    })
+    suite.test("An unknown triple has no data layout", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let result = backend.data_layout("nonsense", failure, @local)
+        try test.err(result, fal.FailureErr.failed)
+        try test.contains_str(failure.message, "nonsense")
+    })
+    suite.test("A CPU is valid for the triples that have it", fun() {
+        try test.ok(backend.is_cpu_valid("arm64-apple-macosx11.0.0", "apple-m1"))
+        try test.not_ok(backend.is_cpu_valid("arm64-apple-macosx11.0.0", "x86-64-v3"))
+        try test.ok(backend.is_cpu_valid("x86_64-unknown-linux-gnu", "x86-64-v3"))
+        try test.not_ok(backend.is_cpu_valid("nonsense", "apple-m1"))
+    })
+    suite.test("The native target is the one of this machine", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let t = try backend.make_target(backend.TargetRequest(backend.Platform.native, "", "", ""), failure, @local)
+        try test.ok(t.os != tgt.OS.wasm)
+        try test.not_ok(t.cpu.is_empty())
+        try test.not_ok(t.data_layout.is_empty())
+    })
+    suite.test("A wasm target has the default CPU of LLVM", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let t = try backend.make_target(backend.TargetRequest(backend.Platform.wasm32, "", "", ""), failure, @local)
+        try test.eq("wasm32-unknown-unknown", t.triple)
+        try test.eq("", t.cpu)
+        let t64 = try backend.make_target(backend.TargetRequest(backend.Platform.wasm64, "", "", ""), failure, @local)
+        try test.eq("wasm64-unknown-unknown", t64.triple)
+    })
+    suite.test("A native target can have another architecture", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let t = try backend.make_target(
+            backend.TargetRequest(backend.Platform.native, "x86_64", "", ""), failure, @local,
+        )
+        try test.ok(t.triple.starts_with("x86_64-"))
+        try test.eq("x86-64-v3", t.cpu)
+    })
+    suite.test("A target that makes no sense is a failure", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        try test.err(backend.make_target(backend.TargetRequest(backend.Platform.wasm32, "x86_64", "", ""), failure, @local), fal.FailureErr.failed)
+        try test.eq("-arch is only for the native target", failure.message)
+        try test.err(backend.make_target(backend.TargetRequest(backend.Platform.wasm32, "", "native", ""), failure, @local), fal.FailureErr.failed)
+        try test.eq("-cpu native cannot be used for a wasm target", failure.message)
+        try test.err(backend.make_target(backend.TargetRequest(backend.Platform.wasm32, "", "", "14.0"), failure, @local), fal.FailureErr.failed)
+        try test.eq("-macos-version is only for a program for macOS", failure.message)
+        try test.err(backend.make_target(backend.TargetRequest(backend.Platform.native, "mips", "", ""), failure, @local), fal.FailureErr.failed)
+        try test.eq("unknown -arch mips: use x86_64 or aarch64", failure.message)
+        try test.err(backend.make_target(backend.TargetRequest(backend.Platform.wasm32, "", "apple-m1", ""), failure, @local), fal.FailureErr.failed)
+        try test.eq("unknown -cpu apple-m1 for wasm32-unknown-unknown", failure.message)
+    })
+    suite.test("Broken IR is a failure with the message of LLVM", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let result = backend.emit_object("define nonsense", mac_target(@local), tgt.OptLevel.none, "", false, "/nonexistent/x.o", failure)
+        try test.err(result, fal.FailureErr.failed)
+        try test.ok(failure.message.starts_with("LLVM failed: "))
+        try test.contains_str(failure.message, "expected type")
+        try test.not_ok(failure.message.contains("/nonexistent"))
+    })
+    suite.test("A wrong instruction is a failure with its whole line, also with the comment behind it", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let ir = m#"
+            define void @f() {
+                call void asm sideeffect "nop// in m.f\\0Afoo// in m.f", ""()
+                ret void
+            }
+            "#
+        let parent = host.temp_root(@local)
+        let dir = try host.make_temp_dir(parent, @local)
+        let object = f"{dir}/program.o".build(@local)
+        let result = backend.emit_object(ir, mac_target(@local), tgt.OptLevel.none, "", false, object, failure)
+        try test.err(result, fal.FailureErr.failed)
+        try test.contains_str(failure.message, "<inline asm>:2:")
+        try test.contains_str(failure.message, "\nfoo// in m.f\n")
+        try host.remove(dir)
+    })
+    suite.test("An unknown pass is a failure", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let result = backend.emit_object(native_ir, mac_target(@local), tgt.OptLevel.none, "nonsense", false, "/nonexistent/x.o", failure)
+        try test.err(result, fal.FailureErr.failed)
+        try test.eq("LLVM failed: unknown pass name 'nonsense'", failure.message)
+    })
+    suite.test("An object file that cannot be written is a failure", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let result = backend.emit_object(native_ir, mac_target(@local), tgt.OptLevel.none, "verify", false, "/nonexistent/x.o", failure)
+        try test.err(result, fal.FailureErr.failed)
+        try test.eq("cannot write /nonexistent/x.o: No such file or directory", failure.message)
+    })
+    suite.test("A program that cannot be written is a failure before the linker runs", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let missing = backend.link("x.o", wasm32_target(@local), [], [], false, "/nonexistent/x", failure)
+        try test.err(missing, fal.FailureErr.failed)
+        try test.eq("cannot write /nonexistent/x: not found", failure.message)
+        let directory = backend.link("x.o", wasm32_target(@local), [], [], false, "lib", failure)
+        try test.err(directory, fal.FailureErr.failed)
+        try test.eq("cannot write lib: is a directory", failure.message)
+    })
+    suite.test("An object file for Linux is made on every host", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let target = tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "x86_64-unknown-linux-gnu", "x86-64-v3", "")
+        let parent = host.temp_root(@local)
+        let dir = try host.make_temp_dir(parent, @local)
+        let object = f"{dir}/program.o".build(@local)
+        try backend.emit_object(native_ir, &target, tgt.OptLevel.none, "verify", false, object, failure)
+        let bytes = try fs.read_file(Path.from_str(object), @local)
+        try test.ok(bytes.starts_with(b"\x7fELF"))
+        try host.remove(object)
+        try host.remove(dir)
+    })
+    #if os.darwin
+    suite.test("A program for Linux is not linked on macOS", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let target = tgt.Target(tgt.OS.linux, tgt.Arch.aarch64, "aarch64-unknown-linux-gnu", "neoverse-n1", "")
+        let result = backend.link("x.o", &target, [], [], false, "x", failure)
+        try test.err(result, fal.FailureErr.not_supported)
+        try test.eq("not supported yet: linking a program for linux on darwin", failure.message)
+    })
+    suite.test("The macOS version of a triple has two parts", fun() {
+        try test.eq("11.0", backend.macos_version("arm64-apple-macosx11.0.0"))
+        try test.eq("26.5", backend.macos_version("arm64-apple-macosx26.5"))
+        try test.eq("26", backend.macos_version("arm64-apple-macosx26"))
+    })
+    #end
+    #if os.linux
+    suite.test("A Linux program for the other CPU architecture is not linked", fun() {
+        let @local = Arena()
+        let failure = fal.Failure.new(@local)
+        let arch = if host.current_arch() == tgt.Arch.aarch64 { "x86_64" } else { "aarch64" }
+        let target = try backend.make_target(backend.TargetRequest(backend.Platform.native, arch, "", ""), failure, @local)
+        let result = backend.link("x.o", target, [], [], false, "x", failure)
+        try test.err(result, fal.FailureErr.not_supported)
+        try test.eq("not supported yet: linking a Linux program for another CPU architecture than the one of this machine", failure.message)
+    })
+    #end
+    suite.test("A native program runs at none", fun() {
+        let @local = Arena()
+        let got = try run_program(native_ir, try native_target(@local), tgt.OptLevel.none, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A native program runs at safe", fun() {
+        let @local = Arena()
+        let got = try run_program(native_ir, try native_target(@local), tgt.OptLevel.safe, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A native program runs at fast", fun() {
+        let @local = Arena()
+        let got = try run_program(native_ir, try native_target(@local), tgt.OptLevel.fast, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A wasm32 program runs at none", fun() {
+        let @local = Arena()
+        let got = try run_program(wasm32_ir, wasm32_target(@local), tgt.OptLevel.none, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A wasm32 program runs at safe", fun() {
+        let @local = Arena()
+        let got = try run_program(wasm32_ir, wasm32_target(@local), tgt.OptLevel.safe, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A wasm32 program runs at fast", fun() {
+        let @local = Arena()
+        let got = try run_program(wasm32_ir, wasm32_target(@local), tgt.OptLevel.fast, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A wasm64 program runs at none", fun() {
+        let @local = Arena()
+        let got = try run_program(wasm64_ir, wasm64_target(@local), tgt.OptLevel.none, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A wasm64 program runs at safe", fun() {
+        let @local = Arena()
+        let got = try run_program(wasm64_ir, wasm64_target(@local), tgt.OptLevel.safe, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    suite.test("A wasm64 program runs at fast", fun() {
+        let @local = Arena()
+        let got = try run_program(wasm64_ir, wasm64_target(@local), tgt.OptLevel.fast, @local)
+        try test.eq("hi\nexit 7", got)
+    })
+    _ = suite.run()
+}

@@ -1,0 +1,35 @@
+--- The error of a compile that is not about the source. ---
+
+pub enum FailureErr Err =
+    --- LLVM, the linker, a file or the toolchain of this machine failed. ---
+    | failed
+    --- The compiler cannot do this yet. ---
+    | not_supported
+
+--- Holds the message of a failure that has no place in the source. ---
+pub struct Failure {
+    pub message Str
+    @a Arena
+}
+
+pub fun Failure.new(@a Arena) &mut Failure {
+    @a.new(Failure("", @a))
+}
+
+--- Record what went wrong, and return the error. ---
+pub fun Failure.fail<M HasFmt>(f &mut Failure, message M) Err {
+    f.record(message)
+    FailureErr.failed
+}
+
+--- Record that the compiler cannot do something yet, and return the error. ---
+pub fun Failure.not_supported<M HasFmt>(f &mut Failure, feature M) Err {
+    f.record(f"not supported yet: {feature}")
+    FailureErr.not_supported
+}
+
+fun Failure.record<M HasFmt>(f &mut Failure, message M) void {
+    let sw = StrWriter.new(64, f.@a)
+    sw.write(message)
+    f.message = sw.as_str()
+}

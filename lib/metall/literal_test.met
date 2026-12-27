@@ -1,0 +1,93 @@
+use std.test
+use dia = metall.diag
+use metall.literal
+use src = metall.source
+
+--- Return the span of a whole text. ---
+fun span_of(text Str, @a Arena) src.Span {
+    src.Span(src.Source.new("test.met", text, @a), 0, text.bytes_len())
+}
+
+--- Return the decoded text of a string.
+
+    `written` starts with the modifiers of the string. `text` is what stands between
+    the quotes. ---
+fun string(written Str, text Str, @a Arena) !Str {
+    let decoded = try literal.decode_string([text.as_bytes()][..], span_of(written, @a), dia.Report.new(@a), @a)
+    try test.eq(1, decoded.pieces.len)
+    Str.from_utf8_checked(decoded.pieces[0], @a)
+}
+
+--- Return the message for a rune that is wrong. ---
+fun rune_error(text Str, @a Arena) !Str {
+    let report = dia.Report.new(@a)
+    try test.err(literal.decode_rune(text, span_of(text, @a), report), dia.CompileErr.rejected)
+    let d = try report.diagnostic else { panic("the decoder failed without a diagnostic") }
+    d.message
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("literal", @local)
+
+    suite.test("An integer can have the base 10, 16, 8 or 2", fun() {
+        try test.eq(Option(U128(0)), literal.decode_int("0"))
+        try test.eq(Option(U128(123)), literal.decode_int("123"))
+        try test.eq(Option(U128(255)), literal.decode_int("0xFf"))
+        try test.eq(Option(U128(493)), literal.decode_int("0o755"))
+        try test.eq(Option(U128(5)), literal.decode_int("0b101"))
+    })
+    suite.test("A `_` in an integer has no meaning", fun() {
+        try test.eq(Option(U128(1000000)), literal.decode_int("1_000_000"))
+        try test.eq(Option(U128(3735928559)), literal.decode_int("0xDEAD_BEEF"))
+    })
+    suite.test("An integer above the largest type has no value", fun() {
+        try test.eq(Option(U128.max_value), literal.decode_int("340282366920938463463374607431768211455"))
+        try test.eq(Option(U128.max_value), literal.decode_int("0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF"))
+        try test.eq(Option<U128>(None()), literal.decode_int("340282366920938463463374607431768211456"))
+        try test.eq(Option<U128>(None()), literal.decode_int("0x1_0000_0000_0000_0000_0000_0000_0000_0000"))
+    })
+
+    suite.test("A rune is a character or an escape", fun() {
+        let @a = Arena()
+        let report = dia.Report.new(@a)
+        try test.eq('a', try literal.decode_rune("a", span_of("a", @a), report))
+        try test.eq('é', try literal.decode_rune("é", span_of("é", @a), report))
+        try test.eq('\n', try literal.decode_rune("\\n", span_of("\\n", @a), report))
+        try test.eq('\'', try literal.decode_rune("\\'", span_of("\\'", @a), report))
+        try test.eq('A', try literal.decode_rune("\\x41", span_of("\\x41", @a), report))
+        try test.eq('😀', try literal.decode_rune("\\u{1F600}", span_of("\\u{1F600}", @a), report))
+    })
+    suite.test("A rune with a wrong escape is an error", fun() {
+        let @a = Arena()
+        try test.eq("unknown escape sequence '\\\"'", try rune_error("\\\"", @a))
+        try test.eq("invalid byte escape sequence", try rune_error("\\x4", @a))
+        try test.eq("invalid unicode escape sequence", try rune_error("\\u{1234567}", @a))
+        try test.eq("invalid unicode escape sequence", try rune_error("\\u{D800}", @a))
+        try test.eq("invalid unicode escape sequence", try rune_error("\\u41", @a))
+    })
+
+    suite.test("A string without an escape stays as it is", fun() {
+        let @a = Arena()
+        try test.eq("", try string(#""""#, "", @a))
+        try test.eq("a é", try string(#""a é""#, "a é", @a))
+    })
+    suite.test("An escape in a string is the character that it names", fun() {
+        let @a = Arena()
+        try test.eq("a\nb", try string("\"\"", "a\\nb", @a))
+        try test.eq("\"", try string("\"\"", "\\\"", @a))
+        try test.eq("ÿ", try string("\"\"", "\\xff", @a))
+    })
+    suite.test("A backslash at the end of a line joins it with the next one", fun() {
+        let @a = Arena()
+        try test.eq("ab", try string("\"\"", "a\\\n   b", @a))
+        try test.eq("ab", try string("\"\"", "a\\  \n   b", @a))
+    })
+    suite.test("A multi-line string has neither its frame nor its indentation", fun() {
+        let @a = Arena()
+        try test.eq("", try string("m\"\"", "\n    ", @a))
+        try test.eq("a\n  b", try string("m\"\"", "\n    a\n      b\n    ", @a))
+        try test.eq("a\n\nb", try string("m\"\"", "\n    a\n\n    b\n    ", @a))
+    })
+    _ = suite.run()
+}

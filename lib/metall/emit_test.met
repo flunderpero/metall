@@ -1,0 +1,138 @@
+use std.test
+use metall.emit
+use metall.mir
+use src = metall.source
+use tgt = metall.target
+use typ = metall.types
+
+let native = tgt.Target(tgt.OS.darwin, tgt.Arch.aarch64, "arm64-apple-macosx11.0.0", "apple-m1", "e-m:o-i64:64-i128:128-n32:64-S128")
+let wasm32 = tgt.Target(tgt.OS.wasm, tgt.Arch.wasm32, "wasm32-unknown-unknown", "", "e-m:e-p:32:32-i64:64-n32:64-S128")
+let wasm64 = tgt.Target(tgt.OS.wasm, tgt.Arch.wasm64, "wasm64-unknown-unknown", "", "e-m:e-p:64:64-i64:64-n32:64-S128")
+
+--- This names a function that no program here has. ---
+let no_arena_funs = mir.ArenaFuns(typ.FunId(1), typ.FunId(1), typ.FunId(1), typ.FunId(1), typ.FunId(1))
+
+--- Return a program with one empty function. ---
+fun one_function(@a Arena) &mir.Program {
+    let types = typ.Types.new(@a)
+    let void_ = types.void()
+    let origin = src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+    let return_ &mir.Stmt = @a.new(mir.Stmt(
+        mir.StmtId(0), origin, void_, None(), mir.Return(mir.Const(void_, mir.VoidConst())),
+    ))
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [], [return_][..].copy(@a)))
+    let marks = typ.FunMarks([], false)
+    let f &mir.Fun = @a.new(mir.Fun(
+        typ.FunId(0), origin, typ.DeclName.new("test", None(), "f"), [], 0, void_, marks, false, mir.Code(block), None(),
+    ))
+    @a.new(mir.Program(types, [], [f][..].copy(@a), None(), no_arena_funs))
+}
+
+--- Return the program of `struct Box { refs [40]&Int }` and `fun f(box Box) void { _ = box }`. ---
+fun copy_of_box(@a Arena) &mir.Program {
+    let types = typ.Types.new(@a)
+    let void_ = types.void()
+    let origin = src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+    let box = types.new_struct(origin, typ.DeclName.new("test", None(), "Box"), [])
+    let ref = types.ref(types.int(64, true), false)
+    types.set_fields(box, [typ.Field("refs", types.array(ref, 40))][..].copy(@a))
+    let place = mir.Place(typ.LocalId(0), origin, [])
+    let copy &mir.Stmt = @a.new(mir.Stmt(mir.StmtId(0), origin, box, None(), mir.Copy(place)))
+    let return_ &mir.Stmt = @a.new(mir.Stmt(
+        mir.StmtId(1), origin, void_, None(), mir.Return(mir.Const(void_, mir.VoidConst())),
+    ))
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [typ.LocalId(0)][..].copy(@a), [copy, return_][..].copy(@a)))
+    let locals = [mir.Local(typ.LocalId(0), origin, "box", box, false)][..].copy(@a)
+    let marks = typ.FunMarks([typ.ParamMarks(false, false)][..].copy(@a), false)
+    let f &mir.Fun = @a.new(mir.Fun(
+        typ.FunId(0), origin, typ.DeclName.new("test", None(), "f"), locals, 1, void_, marks, false, mir.Code(block), None(),
+    ))
+    @a.new(mir.Program(types, [], [f][..].copy(@a), None(), no_arena_funs))
+}
+
+--- Return the program of `fun alloc() Ptr<Int> { null }`, whose function allocates in an arena. ---
+fun one_alloc(@a Arena) &mir.Program {
+    let types = typ.Types.new(@a)
+    let ptr = types.ptr(types.int(64, true), false)
+    let origin = src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+    let return_ &mir.Stmt = @a.new(mir.Stmt(
+        mir.StmtId(0), origin, types.void(), None(), mir.Return(mir.Const(ptr, mir.NullPtr())),
+    ))
+    let block = @a.new(mir.Block(mir.BlockId(0), true, [], [return_][..].copy(@a)))
+    let marks = typ.FunMarks([], false)
+    let alloc &mir.Fun = @a.new(mir.Fun(typ.FunId(0), origin, typ.DeclName.new("test", None(), "alloc"), [], 0, ptr, marks, false, mir.Code(block), None()))
+    let arena_funs = mir.ArenaFuns(typ.FunId(1), typ.FunId(1), typ.FunId(0), typ.FunId(1), typ.FunId(1))
+    @a.new(mir.Program(types, [], [alloc][..].copy(@a), None(), arena_funs))
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("emit", @local)
+    suite.test("A copy of a struct with 40 references is 320 bytes on arm64 and 160 bytes on wasm32", fun() {
+        let @a = Arena()
+        let program = copy_of_box(@a)
+        try test.eq(m#"
+            target triple = "arm64-apple-macosx11.0.0"
+            target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+
+            %test.Box = type { [40 x ptr] }
+
+            define internal void @test.f(ptr byval(%test.Box) %l0) {
+                %s0 = alloca %test.Box
+                call void @llvm.memmove.p0.p0.i64(ptr %s0, ptr %l0, i64 320, i1 false)
+                ret void
+            }
+
+
+
+            "#, emit.emit(program, [typ.FunId(0)][..], &native, [], @a))
+        try test.eq(m#"
+            target triple = "wasm32-unknown-unknown"
+            target datalayout = "e-m:e-p:32:32-i64:64-n32:64-S128"
+
+            %test.Box = type { [40 x ptr] }
+
+            define internal void @test.f(ptr byval(%test.Box) %l0) {
+                %s0 = alloca %test.Box
+                call void @llvm.memmove.p0.p0.i64(ptr %s0, ptr %l0, i64 160, i1 false)
+                ret void
+            }
+
+
+
+            "#, emit.emit(program, [typ.FunId(0)][..], &wasm32, [], @a))
+    })
+    suite.test("The function that allocates in an arena is `noalias` and `noinline`", fun() {
+        let @a = Arena()
+        let ir = emit.emit(one_alloc(@a), [typ.FunId(0)][..], &native, [], @a)
+        try test.eq(m#"
+            target triple = "arm64-apple-macosx11.0.0"
+            target datalayout = "e-m:o-i64:64-i128:128-n32:64-S128"
+
+
+            define internal noalias ptr @test.alloc() noinline {
+                ret ptr null
+            }
+
+
+
+            "#, ir)
+    })
+    suite.test("The builtin IR follows the program in the given order", fun() {
+        let @a = Arena()
+        let program = one_function(@a)
+        let without = emit.emit(program, [typ.FunId(0)][..], &native, [], @a)
+        let with = emit.emit(program, [typ.FunId(0)][..], &native, ["; first\n", "; second\n"][..], @a)
+        try test.eq(f"{without}; first\n; second\n".build(@a), with)
+    })
+    suite.test("Every target has its builtin IR files", fun() {
+        let @a = Arena()
+        let on_native = ["builtins.ll", "builtins_posix.ll"][..]
+        let on_wasm32 = ["builtins.ll", "builtins_wasm.ll", "builtins_wasm32.ll"][..]
+        let on_wasm64 = ["builtins.ll", "builtins_wasm.ll", "builtins_wasm64.ll"][..]
+        try test.eq(on_native, emit.builtin_files(&native, @a))
+        try test.eq(on_wasm32, emit.builtin_files(&wasm32, @a))
+        try test.eq(on_wasm64, emit.builtin_files(&wasm64, @a))
+    })
+    _ = suite.run()
+}

@@ -1,0 +1,2736 @@
+use std.test
+use cor = metall.core
+use metall.core_verify
+use src = metall.source
+use typ = metall.types
+
+--- This names the first function of a program five times. The verifier only checks that it exists. ---
+let arena_funs = cor.ArenaFuns(typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0), typ.FunId(0))
+
+fun origin(@a Arena) src.Origin {
+    src.Origin(src.Span(src.Source.new("test.met", "", @a), 0, 0), None())
+}
+
+fun expr(id Int, type_ &typ.Type, kind cor.ExprKind, @a Arena) &cor.Expr {
+    @a.new(cor.Expr(id, origin(@a), type_, kind, None()))
+}
+
+fun int(id Int, types typ.Types, @a Arena) &cor.Expr {
+    expr(id, types.int(64, true), cor.IntConst(false, 1), @a)
+}
+
+fun bool(id Int, types typ.Types, @a Arena) &cor.Expr {
+    expr(id, types.bool(), cor.BoolConst(true), @a)
+}
+
+--- Return a program with these two functions.
+
+        runtime fun test.take(n Int) Int
+        fun test.main(p Int) void { ... }
+
+    `main` has the locals `a Int` and `b Int` with the ids 1 and 2. Its body has the id 100. ---
+fun program_of(types typ.Types, exprs []&cor.Expr, @a Arena) &cor.Program {
+    let body = expr(100, types.void(), cor.Block(exprs), @a)
+    program_with_body(types, body, @a)
+}
+
+fun program_with_body(types typ.Types, body &cor.Expr, @a Arena) &cor.Program {
+    let int = types.int(64, true)
+    let take_locals = [cor.Local(typ.LocalId(0), origin(@a), "n", int, false)][..].copy(@a)
+    let take &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "take"), take_locals, 1, int, typ.FunMarks.none(1, @a), false, cor.Runtime(), None(), [], []))
+    let p = cor.Local(typ.LocalId(0), origin(@a), "p", int, false)
+    let a = cor.Local(typ.LocalId(1), origin(@a), "a", int, true)
+    let b = cor.Local(typ.LocalId(2), origin(@a), "b", int, false)
+    let locals = [p, a, b][..].copy(@a)
+    let main_fun &cor.Fun = @a.new(cor.Fun(typ.FunId(1), origin(@a), typ.DeclName.new("test", None(), "main"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Code(body), "main", [], []))
+    @a.new(cor.Program(types, [], [take, main_fun][..].copy(@a), typ.FunId(1), typ.FunId(0), arena_funs))
+}
+
+--- Return a function of the module `test` without parameters, locals and result. ---
+fun fun_of(id Int, name Str, body &cor.Expr, export_ ?Str, @a Arena) &cor.Fun {
+    let void_ = body.type_
+    let decl_name = typ.DeclName.new("test", None(), name)
+    @a.new(cor.Fun(typ.FunId(id), origin(@a), decl_name, [], 0, void_, typ.FunMarks.none(0, @a), false, cor.Code(body), export_, [], []))
+}
+
+--- Return a program with these two functions.
+
+        fun test.id<T>(x T) T { x }
+        fun test.main() void { ... }
+
+    The body of `main` has the id 3. ---
+fun program_with_id(types typ.Types, t &typ.TypeParam, exprs []&cor.Expr, @a Arena) &cor.Program {
+    let param = types.param(t)
+    let x = cor.Local(typ.LocalId(0), origin(@a), "x", param, false)
+    let read = expr(0, param, cor.LocalRef(typ.LocalId(0)), @a)
+    let body = expr(1, param, cor.Block([read][..].copy(@a)), @a)
+    let name = typ.DeclName.new("test", None(), "id")
+    let id &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), name, [x][..].copy(@a), 1, param, typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [t][..].copy(@a), []))
+    let main_fun = fun_of(1, "main", expr(3, types.void(), cor.Block(exprs), @a), "main", @a)
+    @a.new(cor.Program(types, [], [id, main_fun][..].copy(@a), typ.FunId(1), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with the function `fun test.f<T Show>(x T) void { ... }`.
+
+    The shape has the function `fun Show.show(s Show) Int`. The body of `f` has the id 3. ---
+fun program_with_shape(types typ.Types, t &typ.TypeParam, exprs []&cor.Expr, @a Arena) &cor.Program {
+    let param = types.param(t)
+    let x = cor.Local(typ.LocalId(0), origin(@a), "x", param, false)
+    let show = cor.RequiredFun(t, "show", [param][..].copy(@a), types.int(64, true), typ.FunMarks.none(1, @a))
+    let body = expr(3, types.void(), cor.Block(exprs), @a)
+    let f &cor.Fun = @a.new(cor.Fun(
+        typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [x][..].copy(@a), 1, types.void(),
+        typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [t][..].copy(@a), [show][..].copy(@a),
+    ))
+    @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with the function `fun test.f<..>() void { ... }`, which has one type parameter.
+
+    The body of `f` has the id 3. ---
+fun program_with_param(types typ.Types, param &typ.TypeParam, exprs []&cor.Expr, @a Arena) &cor.Program {
+    let body = expr(3, types.void(), cor.Block(exprs), @a)
+    let f &cor.Fun = @a.new(cor.Fun(
+        typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a),
+        false, cor.Code(body), None(), [param][..].copy(@a), [],
+    ))
+    @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with these two functions.
+
+        fun test.small(captures Ptr<void>, n Int) Int { n }
+        fun test.main() void { <last> }
+
+    The body of `main` has the id behind the one of `last`. ---
+fun program_with_small(types typ.Types, last &cor.Expr, @a Arena) &cor.Program {
+    let int_type = types.int(64, true)
+    let captures = cor.Local(typ.LocalId(0), origin(@a), "captures", types.ptr(types.void(), false), false)
+    let n = cor.Local(typ.LocalId(1), origin(@a), "n", int_type, false)
+    let read = expr(0, int_type, cor.LocalRef(typ.LocalId(1)), @a)
+    let body = expr(1, int_type, cor.Block([read][..].copy(@a)), @a)
+    let name = typ.DeclName.new("test", None(), "small")
+    let small &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), name, [captures, n][..].copy(@a), 2, int_type, typ.FunMarks.none(2, @a), true, cor.Code(body), None(), [], []))
+    let main_body = expr(last.id + 1, types.void(), cor.Block([last][..].copy(@a)), @a)
+    let main_fun = fun_of(1, "main", main_body, "main", @a)
+    @a.new(cor.Program(types, [], [small, main_fun][..].copy(@a), typ.FunId(1), typ.FunId(0), arena_funs))
+}
+
+--- Return the function with the id 0 as a value of this type. The captures have the id 0, and the value has the id 1. ---
+fun fun_value(types typ.Types, type_ &typ.Type, @a Arena) &cor.Expr {
+    let captures = expr(0, types.ptr(types.void(), false), cor.NullPtr(), @a)
+    expr(1, type_, cor.FunValue(typ.FunId(0), captures), @a)
+}
+
+--- Return the type `fun(Int) Int`. ---
+fun fun_type(types typ.Types, @a Arena) &typ.Type {
+    let int_type = types.int(64, true)
+    types.fun_type([int_type][..].copy(@a), int_type, false, false)
+}
+
+--- Return a program with `static test.limit Int = <value>` and a function with these expressions.
+
+    The body of the function has the id 100. ---
+fun program_with_static(types typ.Types, value &cor.Expr, exprs []&cor.Expr, @a Arena) &cor.Program {
+    let limit &cor.Static = @a.new(cor.Static(typ.StaticId(0), origin(@a), typ.DeclName.new("test", None(), "limit"), types.int(64, true), value, []))
+    let f = fun_of(0, "f", expr(100, types.void(), cor.Block(exprs), @a), None(), @a)
+    @a.new(cor.Program(types, [limit][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with `static test.limit<T> Int = 1` and a function with these expressions.
+
+    The body of the function has the id 100. ---
+fun program_with_generic_static(types typ.Types, t &typ.TypeParam, exprs []&cor.Expr, @a Arena) &cor.Program {
+    let name = typ.DeclName.new("test", None(), "limit")
+    let value = int(0, types, @a)
+    let limit &cor.Static = @a.new(cor.Static(typ.StaticId(0), origin(@a), name, value.type_, value, [t][..].copy(@a)))
+    let f = fun_of(0, "f", expr(100, types.void(), cor.Block(exprs), @a), None(), @a)
+    @a.new(cor.Program(types, [limit][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with `fun test.f(@a Arena) void { _ = <value> }`.
+
+    The ids 0 to 2 are free for `value`. ---
+fun program_with_arena(types typ.Types, value &cor.Expr, @a Arena) &cor.Program {
+    let locals = [cor.Local(typ.LocalId(0), origin(@a), "@a", types.arena(), false)][..].copy(@a)
+    let discard = expr(3, types.void(), cor.Discard(value), @a)
+    let body = expr(4, types.void(), cor.Block([discard][..].copy(@a)), @a)
+    let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [], []))
+    @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with `fun test.f() void { let @a = Arena()  <rest> }`.
+
+    The arena has the id 0, the `let` the id 1 and the body the id 100. ---
+fun program_with_new_arena(types typ.Types, rest []&cor.Expr, @a Arena) &cor.Program {
+    let let_ = expr(1, types.void(), cor.Let(typ.LocalId(0), expr(0, types.arena(), cor.NewArena(), @a)), @a)
+    let exprs = [let_][..].concat([rest][..], @a)
+    let locals = [cor.Local(typ.LocalId(0), origin(@a), "@a", types.arena(), false)][..].copy(@a)
+    let body = expr(100, types.void(), cor.Block(exprs), @a)
+    let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], []))
+    @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return the type of `struct Cell { n Int }` in the module `test`. ---
+fun cell_type(types typ.Types, @a Arena) &typ.Type {
+    let cell = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Cell"), [])
+    types.set_fields(cell, [typ.Field("n", types.int(64, true))][..].copy(@a))
+    cell
+}
+
+--- Return the type of `enum Color U8 = red | blue` in the module `test`. ---
+fun color_type(types typ.Types, @a Arena) &typ.Type {
+    let color = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "Color"))
+    let red = typ.EnumVariant("red", cor.IntConst(false, 0))
+    let blue = typ.EnumVariant("blue", cor.IntConst(false, 1))
+    types.set_variants(color, types.int(8, false), [red, blue][..].copy(@a))
+    color
+}
+
+--- Return the pattern for a variant of the first enum. ---
+fun pattern(variant Int) cor.Pattern {
+    cor.EnumPattern(typ.EnumId(0), variant)
+}
+
+--- Return the id of `struct Box<T> { v T }` in the module `test`. ---
+fun box_id(types typ.Types, @a Arena) typ.StructId {
+    let t = types.new_param(origin(@a), "T")
+    let box = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Box"), [t][..].copy(@a))
+    types.set_fields(box, [typ.Field("v", types.param(t))][..].copy(@a))
+    let s = try box.kind is typ.StructType else { panic("not a struct") }
+    s.struct_
+}
+
+--- Return the type of `union Number = Int | Bool` in the module `test`. ---
+fun number_type(types typ.Types, @a Arena) &typ.Type {
+    let number = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Number"), [])
+    types.set_union_variants(number, [types.int(64, true), types.bool()][..].copy(@a))
+    number
+}
+
+fun nothing(id Int, types typ.Types, @a Arena) &cor.Expr {
+    expr(id, types.void(), cor.Block([]), @a)
+}
+
+--- Return a program whose `main` has only a `match` on `Color.red`.
+
+    The subject has the id 0. The `match` has the id 9 and the type `void`. ---
+fun program_with_match(types typ.Types, cases []cor.Case, @a Arena) &cor.Program {
+    let subject = expr(0, color_type(types, @a), cor.EnumConst(0), @a)
+    let match_ = expr(9, types.void(), cor.Match(subject, cases), @a)
+    program_of(types, [match_][..].copy(@a), @a)
+}
+
+--- Return a program with these enums and a function that has only a `match` on `e`.
+
+        enum AppErr U32
+        enum IOErr AppErr = broken
+        enum NetErr AppErr = timeout
+        fun f(e AppErr) void { ... }
+
+    The enums have the ids 0, 1 and 2. The function has a local `io IOErr` with the id 1. The subject has
+    the id 0, the `match` the id 3 and the body the id 4. ---
+fun program_with_open_match(types typ.Types, cases []cor.Case, @a Arena) &cor.Program {
+    let u32 = types.int(32, false)
+    let app_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "AppErr"))
+    types.set_variants(app_err, u32, [])
+    let io_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "IOErr"), app_err)
+    types.set_variants(io_err, u32, [typ.EnumVariant("broken", cor.IntConst(false, 0))][..].copy(@a))
+    let net_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "NetErr"), app_err)
+    types.set_variants(net_err, u32, [typ.EnumVariant("timeout", cor.IntConst(false, 1))][..].copy(@a))
+    let e = cor.Local(typ.LocalId(0), origin(@a), "e", app_err, false)
+    let io = cor.Local(typ.LocalId(1), origin(@a), "io", io_err, false)
+    let match_ = expr(3, types.void(), cor.Match(expr(0, app_err, cor.LocalRef(typ.LocalId(0)), @a), cases), @a)
+    let body = expr(4, types.void(), cor.Block([match_][..].copy(@a)), @a)
+    let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [e, io][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [], []))
+    @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+--- Return a program with these types and a function that has only a `match` on `answer`.
+
+        enum AppErr U32
+        enum IOErr AppErr = broken
+        enum NetErr AppErr = timeout
+        union Answer = Int | AppErr
+        fun f(answer Answer) void { ... }
+
+    A case takes `AppErr` and binds the local `io IOErr`, which has the id 1. Its guard is a `match` on `io`
+    that is true for the variant `tested`. Without `tested` the guard is only `true`. The enums have the ids
+    0, 1 and 2, and the `match` on `answer` has the id 7. ---
+fun program_with_subset_guard(types typ.Types, tested ?cor.EnumPattern, @a Arena) &cor.Program {
+    let u32 = types.int(32, false)
+    let app_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "AppErr"))
+    types.set_variants(app_err, u32, [])
+    let io_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "IOErr"), app_err)
+    types.set_variants(io_err, u32, [typ.EnumVariant("broken", cor.IntConst(false, 0))][..].copy(@a))
+    let net_err = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "NetErr"), app_err)
+    types.set_variants(net_err, u32, [typ.EnumVariant("timeout", cor.IntConst(false, 1))][..].copy(@a))
+    let answer_type = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Answer"), [])
+    types.set_union_variants(answer_type, [types.int(64, true), app_err][..].copy(@a))
+    let answer = cor.Local(typ.LocalId(0), origin(@a), "answer", answer_type, false)
+    let io = cor.Local(typ.LocalId(1), origin(@a), "io", io_err, false)
+    let guard = match tested {
+        case cor.EnumPattern x:
+            let yes = cor.Case([cor.Pattern(x)][..].copy(@a), None(), None(), bool(1, types, @a))
+            let no = cor.Case([], None(), None(), expr(2, types.bool(), cor.BoolConst(false), @a))
+            let read_io = expr(3, io_err, cor.LocalRef(typ.LocalId(1)), @a)
+            expr(4, types.bool(), cor.Match(read_io, [yes, no][..].copy(@a)), @a)
+        case None: bool(1, types, @a)
+    }
+    let io_case = cor.Case([cor.Pattern(cor.UnionPattern(1))][..].copy(@a), cor.Binding(typ.LocalId(1), 1, true), guard, nothing(5, types, @a))
+    let rest = cor.Case([], None(), None(), nothing(6, types, @a))
+    let subject = expr(0, answer_type, cor.LocalRef(typ.LocalId(0)), @a)
+    let match_ = expr(7, types.void(), cor.Match(subject, [io_case, rest][..].copy(@a)), @a)
+    let body = expr(8, types.void(), cor.Block([match_][..].copy(@a)), @a)
+    let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [answer, io][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [], []))
+    @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("core_verify", @local)
+    suite.test("A correct program passes after every stage", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let int_type = types.int(64, true)
+        let p = expr(0, int_type, cor.LocalRef(typ.LocalId(0)), @a)
+        let call = expr(1, int_type, cor.Call(typ.FunId(0), [p][..].copy(@a)), @a)
+        let let_a = expr(2, types.void(), cor.Let(typ.LocalId(1), call), @a)
+        let a = expr(3, int_type, cor.LocalRef(typ.LocalId(1)), @a)
+        let let_b = expr(4, types.void(), cor.Let(typ.LocalId(2), a), @a)
+        let inner = expr(5, types.void(), cor.Block([let_b][..].copy(@a)), @a)
+        let place = expr(6, int_type, cor.LocalRef(typ.LocalId(1)), @a)
+        let assign = expr(7, types.void(), cor.Assign(place, int(8, types, @a)), @a)
+        let discard = expr(9, types.void(), cor.Discard(int(10, types, @a)), @a)
+        let empty = expr(11, types.void(), cor.Block([]), @a)
+        let body = expr(12, types.void(), cor.Block([let_a, inner, assign, discard, empty][..].copy(@a)), @a)
+        let program = program_with_body(types, body, @a)
+        core_verify.verify(program, core_verify.CoreStage.check)
+        core_verify.verify(program, core_verify.CoreStage.mono)
+        core_verify.verify(program, core_verify.CoreStage.defers)
+    })
+    suite.test("A correct program with control flow passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let break_ = expr(0, types.never(), cor.Break(cor.LoopId(0)), @a)
+        let then = expr(1, types.never(), cor.Block([break_][..].copy(@a)), @a)
+        let else_ = expr(2, types.void(), cor.Block([]), @a)
+        let not_ = expr(3, types.bool(), cor.Binary(cor.BinaryOp.equal, bool(4, types, @a), bool(5, types, @a)), @a)
+        let if_ = expr(6, types.void(), cor.If(not_, then, else_), @a)
+        let continue_ = expr(7, types.never(), cor.Continue(cor.LoopId(0)), @a)
+        let loop_body = expr(8, types.never(), cor.Block([if_, continue_][..].copy(@a)), @a)
+        let loop = expr(9, types.void(), cor.Loop(cor.LoopId(0), loop_body), @a)
+        let return_ = expr(10, types.never(), cor.Return(expr(11, types.void(), cor.VoidConst(), @a)), @a)
+        let body = expr(12, types.never(), cor.Block([loop, return_][..].copy(@a)), @a)
+        let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], []))
+        core_verify.verify(
+            @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+            core_verify.CoreStage.check,
+        )
+    })
+    suite.test("A `&mut` where a `&` is wanted passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let int_type = types.int(64, true)
+        let borrow = expr(1, types.ref(int_type, true), cor.Borrow(int(0, types, @a)), @a)
+        let body = expr(2, types.ref(int_type, true), cor.Block([borrow][..].copy(@a)), @a)
+        let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.ref(int_type, false), typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], []))
+        core_verify.verify(
+            @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+            core_verify.CoreStage.check,
+        )
+    })
+    suite.test("The message names the stage and the function", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let one = int(0, types, @a)
+            core_verify.verify(program_of(types, [one, one][..].copy(@a), @a), core_verify.CoreStage.mono)
+        }, "core is broken after `mono`, in `test.main`: expression 0 occurs twice")
+    })
+    suite.test("A function that is not at the index of its id panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let program = program_of(types, [], @a)
+            core_verify.verify(@a.new(cor.Program(types, [], [program.funs[1]][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "in `test.main`: the function has the id 1 and the index 0")
+    })
+    suite.test("A function with a parameter and without its marks panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let n = cor.Local(typ.LocalId(0), origin(@a), "n", types.int(64, true), false)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [n][..].copy(@a), 1, types.void(), typ.FunMarks.none(0, @a), false, cor.Runtime(), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: the function has marks for 0 parameters, but it has 1")
+    })
+    suite.test("A function that takes captures as an `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let n = cor.Local(typ.LocalId(0), origin(@a), "n", types.int(64, true), false)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [n][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), true, cor.Runtime(), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: the function takes captures, but its first parameter cannot have them")
+    })
+    suite.test("A local that is not at the index of its id panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let body = expr(0, types.void(), cor.Block([]), @a)
+            let locals = [cor.Local(typ.LocalId(1), origin(@a), "a", types.bool(), false)][..].copy(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: local 0 has the id 1")
+    })
+    suite.test("A body with another type than the result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let one = int(0, types, @a)
+            let body = expr(1, types.int(64, true), cor.Block([one][..].copy(@a)), @a)
+            core_verify.verify(program_with_body(types, body, @a), core_verify.CoreStage.check)
+        }, "in `test.main`: the body has the type `Int`, but the result is `void`")
+    })
+    suite.test("A body that is no block panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = expr(0, types.void(), cor.Call(typ.FunId(0), []), @a)
+            let f = fun_of(0, "f", call, None(), @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: the body is not a block")
+    })
+    suite.test("Two functions with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            let g = fun_of(1, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f, g][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: two functions or statics have the name `test.f`")
+    })
+    suite.test("A static that is not at the index of its id panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let name = typ.DeclName.new("test", None(), "limit")
+            let limit &cor.Static = @a.new(
+                cor.Static(typ.StaticId(1), origin(@a), name, types.int(64, true), int(0, types, @a), []),
+            )
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            core_verify.verify(@a.new(cor.Program(types, [limit][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "in `test.limit`: the static has the id 1 and the index 0")
+    })
+    suite.test("Two statics with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let name = typ.DeclName.new("test", None(), "limit")
+            let first &cor.Static = @a.new(
+                cor.Static(typ.StaticId(0), origin(@a), name, types.int(64, true), int(0, types, @a), []),
+            )
+            let second &cor.Static = @a.new(
+                cor.Static(typ.StaticId(1), origin(@a), name, types.int(64, true), int(0, types, @a), []),
+            )
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            core_verify.verify(@a.new(cor.Program(types, [first, second][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "core is broken after `check`: two statics have the name `test.limit`")
+    })
+    suite.test("A static whose value runs something panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let sum = cor.Binary(cor.BinaryOp.add, int(0, types, @a), int(1, types, @a))
+            core_verify.verify(
+                program_with_static(types, expr(2, types.int(64, true), sum, @a), [], @a),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.limit`: expression 2 is no data")
+    })
+    suite.test("A static that refers to itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let limit = expr(0, types.int(64, true), cor.StaticRef(typ.StaticId(0)), @a)
+            let borrow = expr(1, types.ref(types.int(64, true), false), cor.Borrow(limit), @a)
+            core_verify.verify(program_with_static(types, borrow, [], @a), core_verify.CoreStage.check)
+        }, "in `test.limit`: expression 1 refers to static 0, which does not stand in front")
+    })
+    suite.test("A static that refers to a value that is no static panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let borrow = expr(1, types.ref(types.int(64, true), false), cor.Borrow(int(0, types, @a)), @a)
+            core_verify.verify(program_with_static(types, borrow, [], @a), core_verify.CoreStage.check)
+        }, "in `test.limit`: expression 1 refers to something that is no static")
+    })
+    suite.test("A static with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            core_verify.verify(program_with_static(types, bool(0, types, @a), [], @a), core_verify.CoreStage.check)
+        }, "in `test.limit`: the value has the type `Bool`, but the static is `Int`")
+    })
+    suite.test("A use of a static that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let discard = expr(
+                1, types.void(), cor.Discard(expr(0, types.int(64, true), cor.StaticRef(typ.StaticId(1)), @a)), @a,
+            )
+            core_verify.verify(
+                program_with_static(types, int(0, types, @a), [discard][..].copy(@a), @a),
+                core_verify.CoreStage.check,
+            )
+        }, "expression 0 uses static 1, which does not exist")
+    })
+    suite.test("A use of a static with another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let discard = expr(
+                1, types.void(), cor.Discard(expr(0, types.bool(), cor.StaticRef(typ.StaticId(0)), @a)), @a,
+            )
+            core_verify.verify(
+                program_with_static(types, int(0, types, @a), [discard][..].copy(@a), @a),
+                core_verify.CoreStage.check,
+            )
+        }, "expression 0 has the type `Bool`, but `test.limit` is `Int`")
+    })
+    suite.test("An assignment to a static panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let limit = expr(0, types.int(64, true), cor.StaticRef(typ.StaticId(0)), @a)
+            let assign = expr(2, types.void(), cor.Assign(limit, int(1, types, @a)), @a)
+            core_verify.verify(
+                program_with_static(types, int(0, types, @a), [assign][..].copy(@a), @a),
+                core_verify.CoreStage.check,
+            )
+        }, "expression 2 writes to `test.limit`, which is a static")
+    })
+    suite.test("Two functions with the same C symbol panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), "same", @a)
+            let g = fun_of(1, "g", expr(0, types.void(), cor.Block([]), @a), "same", @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f, g][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: two functions are exported as `same`")
+    })
+    suite.test("Two structs with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [], None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: two structs have the name `test.Point`")
+    })
+    suite.test("A struct and a union with the same name panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            _ = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [], None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: two structs or unions have the name `test.Point`")
+    })
+    suite.test("An entry that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), typ.FunId(1), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: the entry is function 1, which does not exist")
+    })
+    suite.test("An entry without code panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Runtime(), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), typ.FunId(0), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: the entry `test.f` has no code")
+    })
+    suite.test("A `panic` that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(1), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: `panic` is function 1, which does not exist")
+    })
+    suite.test("A struct without its fields panics if a function uses it", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let point = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            let locals = [cor.Local(typ.LocalId(0), origin(@a), "p", point, false)][..].copy(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Runtime(), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: the fields of the struct `test.Point` are not set")
+    })
+    suite.test("A struct without its fields panics if it is part of a type that a function uses", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let point = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Point"), [])
+            let shape_ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Shape"), [])
+            types.set_fields(shape_, [typ.Field("points", types.slice(point, false))][..].copy(@a))
+            let locals = [cor.Local(typ.LocalId(0), origin(@a), "s", shape_, false)][..].copy(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Runtime(), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: the fields of the struct `test.Point` are not set")
+    })
+    suite.test("A struct that contains itself behind a slice passes, and so does an unused one without fields", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let node = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Node"), [])
+        types.set_fields(node, [typ.Field("children", types.slice(node, false))][..].copy(@a))
+        _ = types.new_struct(origin(@a), typ.DeclName.new("test", None(), "Unused"), [])
+        let locals = [cor.Local(typ.LocalId(0), origin(@a), "n", node, false)][..].copy(@a)
+        let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals, 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Runtime(), None(), [], []))
+        core_verify.verify(
+            @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+            core_verify.CoreStage.check,
+        )
+    })
+    suite.test("An expression that is part of two functions panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let body = expr(0, types.void(), cor.Block([]), @a)
+            let f = fun_of(0, "f", body, None(), @a)
+            let g = fun_of(1, "g", body, None(), @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f, g][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.g`: expression 0 is part of another function too")
+    })
+    suite.test("An id that is left out panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", expr(77, types.void(), cor.Block([]), @a), None(), @a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: no expression has the id 0, but there are 1")
+    })
+    suite.test("A local without a `let` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let body = expr(0, types.void(), cor.Block([]), @a)
+            core_verify.verify(program_with_body(types, body, @a), core_verify.CoreStage.check)
+        }, "in `test.main`: local 1 has no `let`")
+    })
+    suite.test("An exported function without code panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Runtime(), "f", [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: a function without code is exported")
+    })
+    suite.test("An integer of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let one = expr(0, types.bool(), cor.IntConst(false, 1), @a)
+            core_verify.verify(program_of(types, [one][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is an integer of type `Bool`")
+    })
+    suite.test("An integer that does not fit its type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let large = expr(0, types.int(8, false), cor.IntConst(false, 256), @a)
+            core_verify.verify(program_of(types, [large][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is 256, which does not fit a `U8`")
+    })
+    suite.test("An integer that is a negative zero panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let zero = expr(0, types.int(64, true), cor.IntConst(true, 0), @a)
+            core_verify.verify(program_of(types, [zero][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a negative zero")
+    })
+    suite.test("A float of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let half = expr(0, types.int(64, true), cor.FloatConst(0.5), @a)
+            core_verify.verify(program_of(types, [half][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a float of type `Int`")
+    })
+    suite.test("A number that no `F32` can be panics as an `F32`", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let tenth = expr(0, types.float(32), cor.FloatConst(0.1), @a)
+            core_verify.verify(program_of(types, [tenth][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is 0.1, which is no `F32`")
+    })
+    suite.test("A `Bool` of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let yes = expr(0, types.int(64, true), cor.BoolConst(true), @a)
+            core_verify.verify(program_of(types, [yes][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a `Bool` of type `Int`")
+    })
+    suite.test("A string of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let text = expr(0, cell_type(types, @a), cor.StrConst("a".as_bytes()), @a)
+            core_verify.verify(program_of(types, [text][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a string of type `test.Cell`")
+    })
+    suite.test("An empty block with a type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let empty = expr(0, types.bool(), cor.Block([]), @a)
+            core_verify.verify(program_of(types, [empty][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is empty, but it has the type `Bool`")
+    })
+    suite.test("A block with another type than its last expression panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let one = int(0, types, @a)
+            core_verify.verify(program_of(types, [one][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 100 has the type `void`, but its last expression is `Int`")
+    })
+    suite.test("A result in front of the last expression of a block panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let empty = expr(1, types.void(), cor.Block([]), @a)
+            core_verify.verify(
+                program_of(types, [int(0, types, @a), empty][..].copy(@a), @a),
+                core_verify.CoreStage.check,
+            )
+        }, "expression 0 has the type `Int`, but other expressions follow it")
+    })
+    suite.test("A `let` of a local that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let let_ = expr(1, types.void(), cor.Let(typ.LocalId(3), int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 uses local 3, which does not exist")
+    })
+    suite.test("A `let` of a parameter panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let let_ = expr(1, types.void(), cor.Let(typ.LocalId(0), int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 declares the parameter `p`")
+    })
+    suite.test("A second `let` of a local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = expr(1, types.void(), cor.Let(typ.LocalId(1), int(0, types, @a)), @a)
+            let second = expr(3, types.void(), cor.Let(typ.LocalId(1), int(2, types, @a)), @a)
+            core_verify.verify(program_of(types, [first, second][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 declares local 1 again")
+    })
+    suite.test("A `let` with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let let_ = expr(1, types.void(), cor.Let(typ.LocalId(1), bool(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Bool` to local 1 of type `Int`")
+    })
+    suite.test("A `let` that has a type itself panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let let_ = expr(1, types.int(64, true), cor.Let(typ.LocalId(1), int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has no result, but the type `Int`")
+    })
+    suite.test("An assignment to something that is no place panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let assign = expr(2, types.void(), cor.Assign(int(0, types, @a), int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [assign][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 assigns to something that is no place")
+    })
+    suite.test("An assignment of a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let p = expr(0, types.int(64, true), cor.LocalRef(typ.LocalId(0)), @a)
+            let assign = expr(2, types.void(), cor.Assign(p, bool(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [assign][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 assigns a `Bool` to a place of type `Int`")
+    })
+    suite.test("An assignment to a local that is not `mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let p = expr(0, types.int(64, true), cor.LocalRef(typ.LocalId(0)), @a)
+            let assign = expr(2, types.void(), cor.Assign(p, int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [assign][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 writes to local 0, which is not `mut`")
+    })
+    suite.test("A use of a local that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ref_ = expr(0, types.int(64, true), cor.LocalRef(typ.LocalId(3)), @a)
+            core_verify.verify(program_of(types, [ref_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 uses local 3, which does not exist")
+    })
+    suite.test("A use of a local in front of its `let` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let a = expr(0, types.int(64, true), cor.LocalRef(typ.LocalId(1)), @a)
+            let let_ = expr(2, types.void(), cor.Let(typ.LocalId(1), int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [a, let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 uses local 1, which is not declared there")
+    })
+    suite.test("A use of a local in the value of its own `let` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let a = expr(0, types.int(64, true), cor.LocalRef(typ.LocalId(1)), @a)
+            let let_ = expr(1, types.void(), cor.Let(typ.LocalId(1), a), @a)
+            core_verify.verify(program_of(types, [let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 uses local 1, which is not declared there")
+    })
+    suite.test("A use of a local behind the block that declares it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let let_ = expr(1, types.void(), cor.Let(typ.LocalId(1), int(0, types, @a)), @a)
+            let inner = expr(2, types.void(), cor.Block([let_][..].copy(@a)), @a)
+            let a = expr(3, types.int(64, true), cor.LocalRef(typ.LocalId(1)), @a)
+            core_verify.verify(program_of(types, [inner, a][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 uses local 1, which is not declared there")
+    })
+    suite.test("A use of a local behind the steps that declare it passes", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let let_a = expr(1, types.void(), cor.Let(typ.LocalId(1), int(0, types, @a)), @a)
+        let let_b = expr(3, types.void(), cor.Let(typ.LocalId(2), int(2, types, @a)), @a)
+        let steps = expr(4, types.void(), cor.Steps([let_a, let_b][..].copy(@a)), @a)
+        let a = expr(5, types.int(64, true), cor.LocalRef(typ.LocalId(1)), @a)
+        let discard = expr(6, types.void(), cor.Discard(a), @a)
+        let body = expr(7, types.void(), cor.Block([steps, discard][..].copy(@a)), @a)
+        core_verify.verify(program_with_body(types, body, @a), core_verify.CoreStage.check)
+    })
+    suite.test("A use of a local with another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let p = expr(0, types.bool(), cor.LocalRef(typ.LocalId(0)), @a)
+            core_verify.verify(program_of(types, [p][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 has the type `Bool`, but local 0 is `Int`")
+    })
+    suite.test("Code behind an expression that never arrives panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = expr(1, types.never(), cor.Return(expr(0, types.void(), cor.VoidConst(), @a)), @a)
+            let empty = expr(2, types.void(), cor.Block([]), @a)
+            core_verify.verify(program_of(types, [return_, empty][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `never`, but other expressions follow it")
+    })
+    suite.test("A comparison of two types panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let equal = expr(2, types.bool(), cor.Binary(cor.BinaryOp.equal, int(0, types, @a), bool(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [equal][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has a `Int` on the left and a `Bool` on the right")
+    })
+    suite.test("A comparison of two blocks without a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let lhs = expr(0, types.void(), cor.Block([]), @a)
+            let rhs = expr(1, types.void(), cor.Block([]), @a)
+            let equal = expr(2, types.bool(), cor.Binary(cor.BinaryOp.equal, lhs, rhs), @a)
+            core_verify.verify(program_of(types, [equal][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is `equal` with a `void`")
+    })
+    suite.test("A comparison that is no `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let equal = expr(
+                2, types.int(64, true), cor.Binary(cor.BinaryOp.equal, int(0, types, @a), int(1, types, @a)), @a,
+            )
+            core_verify.verify(program_of(types, [equal][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is `equal` of type `Int`")
+    })
+    suite.test("Arithmetic on a `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let op = expr(2, types.bool(), cor.Binary(cor.BinaryOp.add, bool(0, types, @a), bool(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [op][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is `add` with a `Bool`")
+    })
+    suite.test("A negation of an integer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let negate = expr(1, types.int(64, true), cor.Negate(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [negate][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 negates a `Int`")
+    })
+    suite.test("A negation with another type than its value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let negate = expr(1, types.float(32), cor.Negate(expr(0, types.float(64), cor.FloatConst(1.5), @a)), @a)
+            core_verify.verify(program_of(types, [negate][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `F32`, but it negates a `Float`")
+    })
+    suite.test("A `%` of floats panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let lhs = expr(0, types.float(64), cor.FloatConst(1.5), @a)
+            let rhs = expr(1, types.float(64), cor.FloatConst(0.5), @a)
+            let op = expr(2, types.float(64), cor.Binary(cor.BinaryOp.mod, lhs, rhs), @a)
+            core_verify.verify(program_of(types, [op][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is `mod` with a `Float`")
+    })
+    suite.test("Arithmetic with another type than its sides panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let op = expr(2, types.bool(), cor.Binary(cor.BinaryOp.add, int(0, types, @a), int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [op][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is `add` of type `Bool`")
+    })
+    suite.test("An `if` with a condition that is no `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let then = expr(1, types.void(), cor.Block([]), @a)
+            let else_ = expr(2, types.void(), cor.Block([]), @a)
+            let if_ = expr(3, types.void(), cor.If(int(0, types, @a), then, else_), @a)
+            core_verify.verify(program_of(types, [if_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 has a condition of type `Int`")
+    })
+    suite.test("An `if` with a side of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let then = expr(2, types.int(64, true), cor.Block([int(1, types, @a)][..].copy(@a)), @a)
+            let else_ = expr(3, types.void(), cor.Block([]), @a)
+            let if_ = expr(4, types.int(64, true), cor.If(bool(0, types, @a), then, else_), @a)
+            core_verify.verify(program_of(types, [if_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 4 is an `if` of type `Int`, but one side is `void`")
+    })
+    suite.test("An `if` with a type panics if both sides never arrive", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = expr(2, types.never(), cor.Return(expr(1, types.void(), cor.VoidConst(), @a)), @a)
+            let then = expr(3, types.never(), cor.Block([first][..].copy(@a)), @a)
+            let second = expr(5, types.never(), cor.Return(expr(4, types.void(), cor.VoidConst(), @a)), @a)
+            let else_ = expr(6, types.never(), cor.Block([second][..].copy(@a)), @a)
+            let if_ = expr(7, types.void(), cor.If(bool(0, types, @a), then, else_), @a)
+            core_verify.verify(program_of(types, [if_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 7 never arrives, but it has the type `void`")
+    })
+    suite.test("Two loops with the same id panic", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = expr(1, types.never(), cor.Loop(cor.LoopId(0), expr(0, types.void(), cor.Block([]), @a)), @a)
+            let second = expr(3, types.never(), cor.Loop(cor.LoopId(0), expr(2, types.void(), cor.Block([]), @a)), @a)
+            core_verify.verify(program_of(types, [first, second][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "loop 0 occurs twice")
+    })
+    suite.test("A loop id that is left out panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = expr(0, types.never(), cor.Break(cor.LoopId(1)), @a)
+            let body = expr(1, types.never(), cor.Block([break_][..].copy(@a)), @a)
+            let loop = expr(2, types.void(), cor.Loop(cor.LoopId(1), body), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "no loop has the id 0, but there are 1")
+    })
+    suite.test("A loop with a body that is no block panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = expr(1, types.void(), cor.Loop(cor.LoopId(0), int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "loop 0 has a body that is no block")
+    })
+    suite.test("A loop with a body that has a result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let body = expr(1, types.int(64, true), cor.Block([int(0, types, @a)][..].copy(@a)), @a)
+            let loop = expr(2, types.void(), cor.Loop(cor.LoopId(0), body), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "loop 0 has a body of type `Int`")
+    })
+    suite.test("A loop that has a result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = expr(1, types.bool(), cor.Loop(cor.LoopId(0), expr(0, types.void(), cor.Block([]), @a)), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has no result, but the type `Bool`")
+    })
+    suite.test("A loop of the type `never` with a `break` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = expr(0, types.never(), cor.Break(cor.LoopId(0)), @a)
+            let body = expr(1, types.never(), cor.Block([break_][..].copy(@a)), @a)
+            let loop = expr(2, types.never(), cor.Loop(cor.LoopId(0), body), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "loop 0 has the type `never`, but a `break` leaves it")
+    })
+    suite.test("A loop of the type `void` without a `break` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = expr(1, types.void(), cor.Loop(cor.LoopId(0), expr(0, types.void(), cor.Block([]), @a)), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "loop 0 has the type `void`, but no `break` leaves it")
+    })
+    suite.test("A `break` of a loop that is not around it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let loop = expr(1, types.never(), cor.Loop(cor.LoopId(0), expr(0, types.void(), cor.Block([]), @a)), @a)
+            let break_ = expr(2, types.never(), cor.Break(cor.LoopId(0)), @a)
+            core_verify.verify(program_of(types, [loop, break_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 names loop 0, which is not around it")
+    })
+    suite.test("A `break` with another type than `never` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = expr(0, types.void(), cor.Break(cor.LoopId(0)), @a)
+            let body = expr(1, types.void(), cor.Block([break_][..].copy(@a)), @a)
+            let loop = expr(2, types.void(), cor.Loop(cor.LoopId(0), body), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 never arrives, but it has the type `void`")
+    })
+    suite.test("A `return` of another type than the result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = expr(1, types.never(), cor.Return(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [return_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 returns a `Int`, but the result is `void`")
+    })
+    suite.test("A `return` with another type than `never` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = expr(1, types.void(), cor.Return(expr(0, types.void(), cor.VoidConst(), @a)), @a)
+            core_verify.verify(program_of(types, [return_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 never arrives, but it has the type `void`")
+    })
+    suite.test("A call of a function that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = expr(0, types.void(), cor.Call(typ.FunId(2), []), @a)
+            core_verify.verify(program_of(types, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 names function 2, which does not exist")
+    })
+    suite.test("A call with a missing argument panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = expr(0, types.int(64, true), cor.Call(typ.FunId(0), []), @a)
+            core_verify.verify(program_of(types, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 calls `test.take` with 0 arguments, but it has 1 parameters")
+    })
+    suite.test("A call with an argument of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let yes = bool(0, types, @a)
+            let call = expr(1, types.int(64, true), cor.Call(typ.FunId(0), [yes][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Bool` to the parameter `n` of type `Int`")
+    })
+    suite.test("A call with another type than the result of the function panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let one = int(0, types, @a)
+            let call = expr(1, types.void(), cor.Call(typ.FunId(0), [one][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `void`, but the result of `test.take` is `Int`")
+    })
+    suite.test("A dereference of a value that is no reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let deref = expr(1, types.int(64, true), cor.Deref(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [deref][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 dereferences a `Int`")
+    })
+    suite.test("A dereference with another type than the element of its reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let p = expr(0, int_type, cor.LocalRef(typ.LocalId(0)), @a)
+            let borrow = expr(1, types.ref(int_type, false), cor.Borrow(p), @a)
+            let deref = expr(2, types.bool(), cor.Deref(borrow), @a)
+            core_verify.verify(program_of(types, [deref][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has the type `Bool`, but it reads a `Int`")
+    })
+    suite.test("A `&mut` that is read through a `&` panics if it stays a `&mut`", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let mut_ref = types.ref(int_type, true)
+            let inner = expr(1, mut_ref, cor.Borrow(int(0, types, @a)), @a)
+            let outer = expr(2, types.ref(mut_ref, false), cor.Borrow(inner), @a)
+            let deref = expr(3, mut_ref, cor.Deref(outer), @a)
+            core_verify.verify(program_of(types, [deref][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 has the type `&mut Int`, but it reads a `&mut Int` through a `&` or a `[]`")
+    })
+    suite.test("An assignment through a `&` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let borrow = expr(1, types.ref(int_type, false), cor.Borrow(int(0, types, @a)), @a)
+            let deref = expr(2, int_type, cor.Deref(borrow), @a)
+            let assign = expr(4, types.void(), cor.Assign(deref, int(3, types, @a)), @a)
+            core_verify.verify(program_of(types, [assign][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 4 assigns through a `&` or a `[]`")
+    })
+    suite.test("A `&mut` to something behind a `&` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let borrow = expr(1, types.ref(int_type, false), cor.Borrow(int(0, types, @a)), @a)
+            let deref = expr(2, int_type, cor.Deref(borrow), @a)
+            let again = expr(3, types.ref(int_type, true), cor.Borrow(deref), @a)
+            core_verify.verify(program_of(types, [again][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 is a `&mut` to something behind a `&` or a `[]`")
+    })
+    suite.test("A borrow whose type is no reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let p = expr(0, int_type, cor.LocalRef(typ.LocalId(0)), @a)
+            let borrow = expr(1, int_type, cor.Borrow(p), @a)
+            core_verify.verify(program_of(types, [borrow][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a borrow of type `Int`")
+    })
+    suite.test("A borrow with a reference to another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let p = expr(0, types.int(64, true), cor.LocalRef(typ.LocalId(0)), @a)
+            let borrow = expr(1, types.ref(types.bool(), false), cor.Borrow(p), @a)
+            core_verify.verify(program_of(types, [borrow][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `&Bool`, but it borrows a `Int`")
+    })
+    suite.test("A field of a value that is no struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let field = expr(1, int_type, cor.FieldRef(int(0, types, @a), 0), @a)
+            core_verify.verify(program_of(types, [field][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 reads a field of a `Int`")
+    })
+    suite.test("A field that the struct does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let cell = cell_type(types, @a)
+            let value = expr(1, cell, cor.Struct([int(0, types, @a)][..].copy(@a)), @a)
+            let field = expr(2, int_type, cor.FieldRef(value, 1), @a)
+            core_verify.verify(program_of(types, [field][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 reads field 1 of a `test.Cell`, which has 1")
+    })
+    suite.test("A field with another type than the struct says panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cell = cell_type(types, @a)
+            let value = expr(1, cell, cor.Struct([int(0, types, @a)][..].copy(@a)), @a)
+            let field = expr(2, types.bool(), cor.FieldRef(value, 0), @a)
+            core_verify.verify(program_of(types, [field][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has the type `Bool`, but it reads a `Int`")
+    })
+    suite.test("An assignment to a field of a value that is no place panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cell = cell_type(types, @a)
+            let value = expr(1, cell, cor.Struct([int(0, types, @a)][..].copy(@a)), @a)
+            let field = expr(2, types.int(64, true), cor.FieldRef(value, 0), @a)
+            let assign = expr(4, types.void(), cor.Assign(field, int(3, types, @a)), @a)
+            core_verify.verify(program_of(types, [assign][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 4 assigns to something that is no place")
+    })
+    suite.test("A new struct whose type is no struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(1, types.bool(), cor.Struct([int(0, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a new struct of type `Bool`")
+    })
+    suite.test("A new struct with a missing value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(0, cell_type(types, @a), cor.Struct([]), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a `test.Cell` with 0 values, but it has 1 fields")
+    })
+    suite.test("A new struct with a value of another type than its field panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(1, cell_type(types, @a), cor.Struct([bool(0, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Bool` to the field `n` of type `Int`")
+    })
+    suite.test("An enum without its variants panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let empty = types.new_enum(origin(@a), typ.DeclName.new("test", None(), "Empty"))
+            let value = expr(0, empty, cor.EnumConst(0), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "the variants of the enum `test.Empty` are not set")
+    })
+    suite.test("A variant whose type is no enum panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(0, types.bool(), cor.EnumConst(0), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a variant of type `Bool`")
+    })
+    suite.test("A variant that the enum does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(0, color_type(types, @a), cor.EnumConst(2), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is variant 2 of a `test.Color`, which has 2")
+    })
+    suite.test("An order of two variants panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let color = color_type(types, @a)
+            let red = expr(0, color, cor.EnumConst(0), @a)
+            let blue = expr(1, color, cor.EnumConst(1), @a)
+            let less = expr(2, types.bool(), cor.Binary(cor.BinaryOp.less, red, blue), @a)
+            core_verify.verify(program_of(types, [less][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is `less` with a `test.Color`")
+    })
+    suite.test("A new union whose type is no union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(1, types.bool(), cor.Wrap(0, int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a new union of type `Bool`")
+    })
+    suite.test("A new union with a variant that the union does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(1, number_type(types, @a), cor.Wrap(2, int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is variant 2 of a `test.Number`, which has 2")
+    })
+    suite.test("A new union with a value of another type than its variant panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(1, number_type(types, @a), cor.Wrap(1, int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Int` to the variant `Bool`")
+    })
+    suite.test("A union without its variants panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let empty = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Empty"), [])
+            let value = expr(1, empty, cor.Wrap(0, int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [value][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "the variants of the union `test.Empty` are not set")
+    })
+    suite.test("A `match` on something that is no enum and no union panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let rest = cor.Case([], None(), None(), nothing(1, types, @a))
+            let match_ = expr(2, types.void(), cor.Match(int(0, types, @a), [rest][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [match_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is a `match` on a `Int`")
+    })
+    suite.test("A case behind the one that takes everything panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let rest = cor.Case([], None(), None(), nothing(1, types, @a))
+            let red = cor.Case([pattern(0)][..].copy(@a), None(), None(), nothing(2, types, @a))
+            core_verify.verify(program_with_match(types, [rest, red][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a case behind the one that takes everything")
+    })
+    suite.test("A guard on the case that takes everything panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let rest = cor.Case([], None(), bool(1, types, @a), nothing(2, types, @a))
+            core_verify.verify(program_with_match(types, [rest][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a guard on the case that takes everything")
+    })
+    suite.test("A pattern with a variant that the enum does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let third = cor.Case([pattern(2)][..].copy(@a), None(), None(), nothing(1, types, @a))
+            core_verify.verify(program_with_match(types, [third][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a pattern that is no variant of `test.Color`")
+    })
+    suite.test("A second case for a variant panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = cor.Case([pattern(0)][..].copy(@a), None(), None(), nothing(1, types, @a))
+            let second = cor.Case([pattern(0)][..].copy(@a), None(), bool(2, types, @a), nothing(3, types, @a))
+            core_verify.verify(program_with_match(types, [first, second][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a second case for `red`")
+    })
+    suite.test("A case with a guard that names a variant twice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let red = cor.Case([pattern(0), pattern(0)][..].copy(@a), None(), bool(1, types, @a), nothing(2, types, @a))
+            let rest = cor.Case([], None(), None(), nothing(3, types, @a))
+            core_verify.verify(program_with_match(types, [red, rest][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a case that names `red` twice")
+    })
+    suite.test("A case for everything that is left panics if nothing is left", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let both = cor.Case([pattern(0), pattern(1)][..].copy(@a), None(), None(), nothing(1, types, @a))
+            let rest = cor.Case([], None(), None(), nothing(2, types, @a))
+            core_verify.verify(program_with_match(types, [both, rest][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a case for everything that is left, but nothing is")
+    })
+    suite.test("A variant without a case panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let red = cor.Case([pattern(0)][..].copy(@a), None(), None(), nothing(1, types, @a))
+            let blue = cor.Case([pattern(1)][..].copy(@a), None(), bool(2, types, @a), nothing(3, types, @a))
+            core_verify.verify(program_with_match(types, [red, blue][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has no case for `blue`")
+    })
+    suite.test("A case that binds a local of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let rest = cor.Case([], cor.Binding(typ.LocalId(1), None(), false), None(), nothing(1, types, @a))
+            core_verify.verify(program_with_match(types, [rest][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 binds a `test.Color` to local 1 of type `Int`")
+    })
+    suite.test("A case that takes only variants of a subset can bind a local of the subset", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let binding = cor.Binding(typ.LocalId(1), None(), true)
+        let io = cor.Case(
+            [cor.Pattern(cor.EnumPattern(typ.EnumId(1), 0))][..].copy(@a), binding, None(), nothing(1, types, @a),
+        )
+        let rest = cor.Case([], None(), None(), nothing(2, types, @a))
+        core_verify.verify(program_with_open_match(types, [io, rest][..].copy(@a), @a), core_verify.CoreStage.check)
+    })
+    suite.test("A case that takes a variant of another subset than its local panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let binding = cor.Binding(typ.LocalId(1), None(), true)
+            let net = cor.Case(
+                [cor.Pattern(cor.EnumPattern(typ.EnumId(2), 0))][..].copy(@a), binding, None(), nothing(1, types, @a),
+            )
+            let rest = cor.Case([], None(), None(), nothing(2, types, @a))
+            core_verify.verify(
+                program_with_open_match(types, [net, rest][..].copy(@a), @a),
+                core_verify.CoreStage.check,
+            )
+        }, "expression 3 binds a `test.IOErr` to local 1, but the case takes other values too")
+    })
+    suite.test("A subset of an enum in a union passes with a guard that tests for the subset", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        core_verify.verify(
+            program_with_subset_guard(types, cor.EnumPattern(typ.EnumId(1), 0), @a),
+            core_verify.CoreStage.check,
+        )
+    })
+    suite.test("A subset of an enum in a union panics with a guard that is only `true`", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            core_verify.verify(program_with_subset_guard(types, None(), @a), core_verify.CoreStage.check)
+        }, "expression 7 binds a `test.IOErr` to local 1, but the case takes other values too")
+    })
+    suite.test("A subset of an enum in a union panics with a guard that tests for another subset", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            core_verify.verify(
+                program_with_subset_guard(types, cor.EnumPattern(typ.EnumId(2), 0), @a),
+                core_verify.CoreStage.check,
+            )
+        }, "but the case takes other values too")
+    })
+    suite.test("A binding for a variant that the case does not take panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let subject = expr(0, number_type(types, @a), cor.Wrap(0, int(1, types, @a)), @a)
+            let binding = cor.Binding(typ.LocalId(1), 0, false)
+            let bool_ = cor.Case(
+                [cor.Pattern(cor.UnionPattern(1))][..].copy(@a), binding, None(), nothing(2, types, @a),
+            )
+            let rest = cor.Case([], None(), None(), nothing(3, types, @a))
+            let match_ = expr(4, types.void(), cor.Match(subject, [bool_, rest][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [match_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 4 binds the value of variant 0, but the case does not take that variant alone")
+    })
+    suite.test("A `match` on an open enum with a case for every variant panics without a case for the rest", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let io = cor.Case(
+                [cor.Pattern(cor.EnumPattern(typ.EnumId(1), 0))][..].copy(@a), None(), None(), nothing(1, types, @a),
+            )
+            let net = cor.Case(
+                [cor.Pattern(cor.EnumPattern(typ.EnumId(2), 0))][..].copy(@a), None(), None(), nothing(2, types, @a),
+            )
+            core_verify.verify(program_with_open_match(types, [io, net][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 has no case for what else a `test.AppErr` can be")
+    })
+    suite.test("A case for a variant that binds a local of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let subject = expr(0, number_type(types, @a), cor.Wrap(0, int(1, types, @a)), @a)
+            let binding = cor.Binding(typ.LocalId(1), 1, false)
+            let bool_ = cor.Case(
+                [cor.Pattern(cor.UnionPattern(1))][..].copy(@a), binding, None(), nothing(2, types, @a),
+            )
+            let rest = cor.Case([], None(), None(), nothing(3, types, @a))
+            let match_ = expr(4, types.void(), cor.Match(subject, [bool_, rest][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [match_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 4 binds a `Bool` to local 1 of type `Int`")
+    })
+    suite.test("A case that binds a `&mut` to a subject that is no reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let number = number_type(types, @a)
+            let subject = expr(0, number, cor.Wrap(0, int(1, types, @a)), @a)
+            let rest = cor.Case([], cor.Binding(typ.LocalId(0), None(), false), None(), nothing(2, types, @a))
+            let match_ = expr(3, types.void(), cor.Match(subject, [rest][..].copy(@a)), @a)
+            let body = expr(4, types.void(), cor.Block([match_][..].copy(@a)), @a)
+            let locals = [cor.Local(typ.LocalId(0), origin(@a), "r", types.ref(number, true), false)][..].copy(@a)
+            let name = typ.DeclName.new("test", None(), "f")
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), name, locals, 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], []))
+            let program = @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs))
+            core_verify.verify(program, core_verify.CoreStage.check)
+        }, "expression 3 binds a `test.Number` to local 0 of type `&mut test.Number`")
+    })
+    suite.test("A pattern with a variant that the union does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let subject = expr(0, number_type(types, @a), cor.Wrap(0, int(1, types, @a)), @a)
+            let third = cor.Case([cor.Pattern(cor.UnionPattern(2))][..].copy(@a), None(), None(), nothing(2, types, @a))
+            let match_ = expr(3, types.void(), cor.Match(subject, [third][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [match_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 has a pattern that is no variant of `test.Number`")
+    })
+    suite.test("A guard that is no `Bool` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let red = cor.Case([pattern(0)][..].copy(@a), None(), int(1, types, @a), nothing(2, types, @a))
+            core_verify.verify(program_with_match(types, [red][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 has a guard of type `Int`")
+    })
+    suite.test("A case with a value of another type than the `match` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let rest = cor.Case([], None(), None(), int(1, types, @a))
+            core_verify.verify(program_with_match(types, [rest][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 is a `match` of type `void`, but one case is `Int`")
+    })
+    suite.test("A `match` with a type panics if no case arrives", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = expr(2, types.never(), cor.Return(expr(1, types.void(), cor.VoidConst(), @a)), @a)
+            let rest = cor.Case([], None(), None(), return_)
+            core_verify.verify(program_with_match(types, [rest][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 9 never arrives, but it has the type `void`")
+    })
+    suite.test("A new array with another type than an array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = expr(1, types.bool(), cor.Array([int(0, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [array][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a new array of type `Bool`")
+    })
+    suite.test("A new array with fewer values than its length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.array(types.int(64, true), 2)
+            let array = expr(1, ints, cor.Array([int(0, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [array][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a `[2]Int` with 1 values")
+    })
+    suite.test("A new array with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.array(types.int(64, true), 1)
+            let array = expr(1, ints, cor.Array([bool(0, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [array][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Bool` to an element of type `Int`")
+    })
+    suite.test("A filled array with another type than an array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = expr(1, types.bool(), cor.ArrayFill(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [array][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a filled array of type `Bool`")
+    })
+    suite.test("A filled array with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = expr(1, types.array(types.int(64, true), 3), cor.ArrayFill(bool(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [array][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Bool` to elements of type `Int`")
+    })
+    suite.test("An array without values panics with another type than an array", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = expr(0, types.bool(), cor.ArrayUninit(), @a)
+            core_verify.verify(program_of(types, [array][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is an array without values of type `Bool`")
+    })
+    suite.test("An element of a value that is no array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let index = expr(2, types.int(64, true), cor.Index(int(0, types, @a), int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [index][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 reads an element of a `Int`")
+    })
+    suite.test("An index that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let array = expr(1, types.array(int_type, 2), cor.ArrayFill(int(0, types, @a)), @a)
+            let index = expr(3, int_type, cor.Index(array, bool(2, types, @a)), @a)
+            core_verify.verify(program_of(types, [index][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 has an index of type `Bool`")
+    })
+    suite.test("A constant index that is not below the length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let array = expr(1, types.array(int_type, 1), cor.ArrayFill(int(0, types, @a)), @a)
+            let index = expr(3, int_type, cor.Index(array, int(2, types, @a)), @a)
+            core_verify.verify(program_of(types, [index][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 reads element 1 of a `[1]Int`")
+    })
+    suite.test("An element with another type than the array says panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = expr(1, types.array(types.int(64, true), 2), cor.ArrayFill(int(0, types, @a)), @a)
+            let index = expr(3, types.bool(), cor.Index(array, int(2, types, @a)), @a)
+            core_verify.verify(program_of(types, [index][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 has the type `Bool`, but it reads a `Int`")
+    })
+    suite.test("The length of a value that is no array panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let len = expr(1, types.int(64, true), cor.Len(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [len][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is the length of a `Int`")
+    })
+    suite.test("A length that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let array = expr(1, types.array(types.int(64, true), 2), cor.ArrayFill(int(0, types, @a)), @a)
+            let len = expr(2, types.bool(), cor.Len(array), @a)
+            core_verify.verify(program_of(types, [len][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is a length of type `Bool`")
+    })
+    suite.test("An empty slice with another type than a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice = expr(0, types.bool(), cor.EmptySlice(), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is an empty slice of type `Bool`")
+    })
+    suite.test("A sub-slice with a bound that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let slice = expr(2, ints, cor.SubSlice(expr(0, ints, cor.EmptySlice(), @a), bool(1, types, @a), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has a bound of type `Bool`")
+    })
+    suite.test("A sub-slice with another type than a slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let slice = expr(1, types.bool(), cor.SubSlice(expr(0, ints, cor.EmptySlice(), @a), None(), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a slice of type `Bool`")
+    })
+    suite.test("A sub-slice of a value that is no array and no slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let slice = expr(1, ints, cor.SubSlice(int(0, types, @a), None(), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a slice of a `Int`")
+    })
+    suite.test("A sub-slice with other elements than its subject panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let bools = types.slice(types.bool(), false)
+            let slice = expr(1, bools, cor.SubSlice(expr(0, ints, cor.EmptySlice(), @a), None(), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `[]Bool`, but it is a slice of a `[]Int`")
+    })
+    suite.test("A sub-slice of an array with a constant bound above the length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let array = expr(0, types.array(int_type, 0), cor.Array([]), @a)
+            let slice = expr(2, types.slice(int_type, false), cor.SubSlice(array, int(1, types, @a), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has bounds that are outside of a `[0]Int`")
+    })
+    suite.test("A `[]mut` of a `[]` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let ints = expr(0, types.slice(int_type, false), cor.EmptySlice(), @a)
+            let slice = expr(1, types.slice(int_type, true), cor.SubSlice(ints, None(), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a `[]mut` of a `[]Int`")
+    })
+    suite.test("A `[]mut` of an array behind a `&` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let nothing_ = types.array(int_type, 0)
+            let borrow = expr(1, types.ref(nothing_, false), cor.Borrow(expr(0, nothing_, cor.Array([]), @a)), @a)
+            let array = expr(2, nothing_, cor.Deref(borrow), @a)
+            let slice = expr(3, types.slice(int_type, true), cor.SubSlice(array, None(), None()), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 is a `[]mut` of something behind a `&` or a `[]`")
+    })
+    suite.test("A `[]mut` of an array in a static panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let nothing_ = types.array(int_type, 0)
+            let value = expr(0, nothing_, cor.Array([]), @a)
+            let first &cor.Static = @a.new(cor.Static(typ.StaticId(0), origin(@a), typ.DeclName.new("test", None(), "first"), nothing_, value, []))
+            let array = expr(0, nothing_, cor.StaticRef(typ.StaticId(0)), @a)
+            let slice = expr(1, types.slice(int_type, true), cor.SubSlice(array, None(), None()), @a)
+            let f = fun_of(0, "f", expr(100, types.void(), cor.Block([slice][..].copy(@a)), @a), None(), @a)
+            core_verify.verify(@a.new(cor.Program(types, [first][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "expression 1 writes to `test.first`, which is a static")
+    })
+    suite.test("A slice in a static without a bound panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let nothing_ = types.array(types.int(64, true), 0)
+            let value = expr(0, nothing_, cor.Array([]), @a)
+            let first &cor.Static = @a.new(cor.Static(typ.StaticId(0), origin(@a), typ.DeclName.new("test", None(), "first"), nothing_, value, []))
+            let slice = expr(
+                1, ints, cor.SubSlice(expr(0, nothing_, cor.StaticRef(typ.StaticId(0)), @a), None(), None()), @a,
+            )
+            let part &cor.Static = @a.new(cor.Static(typ.StaticId(1), origin(@a), typ.DeclName.new("test", None(), "part"), ints, slice, []))
+            let f = fun_of(0, "f", nothing(0, types, @a), None(), @a)
+            core_verify.verify(@a.new(cor.Program(types, [first, part][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "in `test.part`: expression 1 is a slice without a bound")
+    })
+    suite.test("A slice of a slice in a static panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ints = types.slice(types.int(64, true), false)
+            let two = types.array(types.int(64, true), 2)
+            let value = expr(2, two, cor.Array([int(0, types, @a), int(1, types, @a)][..].copy(@a)), @a)
+            let first &cor.Static = @a.new(cor.Static(typ.StaticId(0), origin(@a), typ.DeclName.new("test", None(), "first"), two, value, []))
+            let array = expr(0, two, cor.StaticRef(typ.StaticId(0)), @a)
+            let whole = expr(3, ints, cor.SubSlice(array, int(1, types, @a), int(2, types, @a)), @a)
+            let second &cor.Static = @a.new(cor.Static(typ.StaticId(1), origin(@a), typ.DeclName.new("test", None(), "second"), ints, whole, []))
+            let slice = expr(0, ints, cor.StaticRef(typ.StaticId(1)), @a)
+            let part = expr(3, ints, cor.SubSlice(slice, int(1, types, @a), int(2, types, @a)), @a)
+            let third &cor.Static = @a.new(cor.Static(typ.StaticId(2), origin(@a), typ.DeclName.new("test", None(), "third"), ints, part, []))
+            let f = fun_of(0, "f", nothing(0, types, @a), None(), @a)
+            core_verify.verify(@a.new(cor.Program(types, [first, second, third][..].copy(@a), [f][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "in `test.third`: expression 3 is a slice of a `[]Int`, which does not have its elements in the static")
+    })
+    suite.test("A cast of a value that is no pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let cast = expr(1, types.ptr(types.bool(), false), cor.Cast(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [cast][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 casts a `Int` to a `Ptr<Bool>`")
+    })
+    suite.test("A cast of a `Ptr` to a `PtrMut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.bool(), false), cor.NullPtr(), @a)
+            let cast = expr(1, types.ptr(types.bool(), true), cor.Cast(null), @a)
+            core_verify.verify(program_of(types, [cast][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 casts a `Ptr<Bool>`, which is immutable, to a `PtrMut<Bool>`")
+    })
+    suite.test("A cast of a reference to another reference panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let borrow = expr(1, types.ref(types.int(64, true), false), cor.Borrow(int(0, types, @a)), @a)
+            let cast = expr(2, types.ref(types.bool(), false), cor.Cast(borrow), @a)
+            core_verify.verify(program_of(types, [cast][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 casts a `&Int` to a `&Bool`")
+    })
+    suite.test("The pointer of a value that is no slice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ptr = expr(1, types.ptr(types.int(64, true), false), cor.SlicePtr(int(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [ptr][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is the pointer of a `Int`")
+    })
+    suite.test("The pointer of a slice panics with another type than a raw pointer", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice = expr(0, types.slice(types.int(64, true), false), cor.EmptySlice(), @a)
+            let ptr = expr(1, types.bool(), cor.SlicePtr(slice), @a)
+            core_verify.verify(program_of(types, [ptr][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is the pointer of a slice, but it has the type `Bool`")
+    })
+    suite.test("A `PtrMut` of a `[]` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice = expr(0, types.slice(types.int(64, true), false), cor.EmptySlice(), @a)
+            let ptr = expr(1, types.ptr(types.int(64, true), true), cor.SlicePtr(slice), @a)
+            core_verify.verify(program_of(types, [ptr][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a `PtrMut<Int>` from a `[]Int`")
+    })
+    suite.test("A slice at a value that is no raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let slice = expr(2, types.slice(types.int(64, true), false), cor.PtrSlice(int(0, types, @a), int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is a slice at a `Int`")
+    })
+    suite.test("A slice at a raw pointer panics with another type than a slice", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.int(64, true), false), cor.NullPtr(), @a)
+            let slice = expr(2, types.bool(), cor.PtrSlice(null, int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is a slice of type `Bool`")
+    })
+    suite.test("A `[]mut` at a `Ptr` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.int(64, true), false), cor.NullPtr(), @a)
+            let slice = expr(2, types.slice(types.int(64, true), true), cor.PtrSlice(null, int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is a `[]mut Int` from a `Ptr<Int>`")
+    })
+    suite.test("A slice at a raw pointer with a length that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.int(64, true), false), cor.NullPtr(), @a)
+            let slice = expr(2, types.slice(types.int(64, true), false), cor.PtrSlice(null, bool(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [slice][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has a length of type `Bool`")
+    })
+    suite.test("An offset of a value that is no raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let offset = expr(2, types.int(64, true), cor.PtrOffset(int(0, types, @a), int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [offset][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 moves a `Int`")
+    })
+    suite.test("An offset with another type than its raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.int(64, true), false), cor.NullPtr(), @a)
+            let offset = expr(2, types.ptr(types.bool(), false), cor.PtrOffset(null, int(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [offset][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has the type `Ptr<Bool>`, but it moves a `Ptr<Int>`")
+    })
+    suite.test("An offset with a count that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let ptr = types.ptr(types.int(64, true), false)
+            let offset = expr(2, ptr, cor.PtrOffset(expr(0, ptr, cor.NullPtr(), @a), bool(1, types, @a)), @a)
+            core_verify.verify(program_of(types, [offset][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 has a count of type `Bool`")
+    })
+    suite.test("The address of a value that is no raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let address = expr(1, types.int(64, false), cor.PtrToInt(int(0, types, @a), false), @a)
+            core_verify.verify(program_of(types, [address][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is the address of a `Int`")
+    })
+    suite.test("An address that is no `U64` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.int(64, true), false), cor.NullPtr(), @a)
+            let address = expr(1, types.int(64, true), cor.PtrToInt(null, false), @a)
+            core_verify.verify(program_of(types, [address][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is an address of type `Int`")
+    })
+    suite.test("A null pointer with another type than a raw pointer panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.bool(), cor.NullPtr(), @a)
+            core_verify.verify(program_of(types, [null][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a null pointer of type `Bool`")
+    })
+    suite.test("A size that is no `Int` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let size = expr(0, types.bool(), cor.SizeOf(types.int(64, true)), @a)
+            core_verify.verify(program_of(types, [size][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a size of type `Bool`")
+    })
+    suite.test("An assignment through a `Ptr` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let null = expr(0, types.ptr(types.int(64, true), false), cor.NullPtr(), @a)
+            let target = expr(1, types.int(64, true), cor.Deref(null), @a)
+            let assign = expr(3, types.void(), cor.Assign(target, int(2, types, @a)), @a)
+            core_verify.verify(program_of(types, [assign][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 writes through a `Ptr<Int>`")
+    })
+    suite.test("An `extern` function that is exported panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Extern("f", None()), "f", [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: a function without code is exported")
+    })
+    suite.test("An `extern` function with `...` behind its last parameter and one more panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Extern("f", 1), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "in `test.f`: the `...` stands in front of parameter 1, but there are 0")
+    })
+    suite.test("A `defer` after the stage `defers` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let defer_ = expr(1, types.void(), cor.Defer(nothing(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [defer_][..].copy(@a), @a), core_verify.CoreStage.defers)
+        }, "expression 1 is a `defer`")
+    })
+    suite.test("A `defer` that does not stand in a block panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let defer_ = expr(1, types.void(), cor.Defer(nothing(0, types, @a)), @a)
+            let steps = expr(2, types.void(), cor.Steps([defer_][..].copy(@a)), @a)
+            core_verify.verify(program_of(types, [steps][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a `defer`, but it does not stand in a block")
+    })
+    suite.test("A `defer` with another type than `void` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let defer_ = expr(1, types.never(), cor.Defer(nothing(0, types, @a)), @a)
+            core_verify.verify(program_of(types, [defer_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has no result, but the type `never`")
+    })
+    suite.test("A `defer` with a body that is no block panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let defer_ = expr(1, types.void(), cor.Defer(expr(0, types.void(), cor.VoidConst(), @a)), @a)
+            core_verify.verify(program_of(types, [defer_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is a `defer` with a body that is no block")
+    })
+    suite.test("A `defer` with a body that has a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let body = expr(1, types.int(64, true), cor.Block([int(0, types, @a)][..].copy(@a)), @a)
+            let defer_ = expr(2, types.void(), cor.Defer(body), @a)
+            core_verify.verify(program_of(types, [defer_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 2 is a `defer` with a body of type `Int`")
+    })
+    suite.test("A `defer` with a `return` in its body panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let return_ = expr(1, types.never(), cor.Return(expr(0, types.void(), cor.VoidConst(), @a)), @a)
+            let body = expr(2, types.never(), cor.Block([return_][..].copy(@a)), @a)
+            let defer_ = expr(3, types.void(), cor.Defer(body), @a)
+            core_verify.verify(program_of(types, [defer_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 3 is a `defer` with a `return` in its body")
+    })
+    suite.test("A `defer` with a `break` of a loop outside panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let break_ = expr(0, types.never(), cor.Break(cor.LoopId(0)), @a)
+            let body = expr(1, types.never(), cor.Block([break_][..].copy(@a)), @a)
+            let defer_ = expr(2, types.void(), cor.Defer(body), @a)
+            let loop = expr(4, types.void(), cor.Loop(cor.LoopId(0), expr(3, types.void(), cor.Block([defer_][..].copy(@a)), @a)), @a)
+            core_verify.verify(program_of(types, [loop][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 names loop 0, which is not around it")
+    })
+    suite.test("A block with a value that ends with a `never` passes only after the stage `defers`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let loop = expr(1, types.never(), cor.Loop(cor.LoopId(0), nothing(0, types, @a)), @a)
+        let deferred = expr(2, types.never(), cor.Block([loop][..].copy(@a)), @a)
+        let block = expr(3, types.int(64, true), cor.Block([deferred][..].copy(@a)), @a)
+        let discard = expr(4, types.void(), cor.Discard(block), @a)
+        let body = expr(5, types.void(), cor.Block([discard][..].copy(@a)), @a)
+        let program = @a.new(cor.Program(types, [], [fun_of(0, "f", body, None(), @a)][..].copy(@a), None(), typ.FunId(0), arena_funs))
+        core_verify.verify(program, core_verify.CoreStage.defers)
+        try test.panics(fun[program]() {
+            core_verify.verify(program, core_verify.CoreStage.mono)
+        }, "expression 3 has the type `Int`, but its last expression is `never`")
+    })
+    suite.test("A loop of the type `void` without a `break` passes after the stage `defers`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let loop = expr(1, types.void(), cor.Loop(cor.LoopId(0), nothing(0, types, @a)), @a)
+        let body = expr(2, types.void(), cor.Block([loop][..].copy(@a)), @a)
+        core_verify.verify(@a.new(cor.Program(types, [], [fun_of(0, "f", body, None(), @a)][..].copy(@a), None(), typ.FunId(0), arena_funs)), core_verify.CoreStage.defers)
+    })
+    suite.test("A function for the arenas that does not exist panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_of(0, "f", expr(0, types.void(), cor.Block([]), @a), None(), @a)
+            let funs = cor.ArenaFuns(typ.FunId(0), typ.FunId(0), typ.FunId(1), typ.FunId(0), typ.FunId(0))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "core is broken after `check`: a function of the arenas is function 1, which does not exist")
+    })
+    suite.test("A new arena that is not the value of a `let` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let discard = expr(1, types.void(), cor.Discard(expr(0, types.arena(), cor.NewArena(), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a new arena, but no `let` of a block has it as its value")
+    })
+    suite.test("A new arena in a local of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let let_ = expr(1, types.void(), cor.Let(typ.LocalId(1), expr(0, types.arena(), cor.NewArena(), @a)), @a)
+            core_verify.verify(program_of(types, [let_][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a new arena of type `Arena` to local 1 of type `Int`")
+    })
+    suite.test("A new value in something that is no arena panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let value = expr(2, types.ref(types.int(64, true), true), cor.ArenaNew(int(0, types, @a), int(1, types, @a)), @a)
+            core_verify.verify(program_with_arena(types, value, @a), core_verify.CoreStage.check)
+        }, "expression 2 uses a `Int` as an arena")
+    })
+    suite.test("A new value in an arena that has no reference type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = expr(0, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let value = expr(2, types.int(64, true), cor.ArenaNew(arena, int(1, types, @a)), @a)
+            core_verify.verify(program_with_arena(types, value, @a), core_verify.CoreStage.check)
+        }, "expression 2 is a new value in an arena, but it has the type `Int`")
+    })
+    suite.test("A new value in an arena with a reference that is not `&mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = expr(0, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let value = expr(2, types.ref(types.int(64, true), false), cor.ArenaNew(arena, int(1, types, @a)), @a)
+            core_verify.verify(program_with_arena(types, value, @a), core_verify.CoreStage.check)
+        }, "expression 2 is a `&Int` to a new `Int`")
+    })
+    suite.test("A sub-arena of something that is no arena panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let sub = expr(1, types.arena(), cor.SubArena(int(0, types, @a)), @a)
+            core_verify.verify(program_with_arena(types, sub, @a), core_verify.CoreStage.check)
+        }, "expression 1 uses a `Int` as an arena")
+    })
+    suite.test("A new slice that is not `[]mut` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = expr(0, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let slice_type = types.slice(types.int(64, true), false)
+            let slice = expr(2, slice_type, cor.ArenaSlice(arena, int(1, types, @a), None()), @a)
+            core_verify.verify(program_with_arena(types, slice, @a), core_verify.CoreStage.check)
+        }, "expression 2 is a new slice of type `[]Int`")
+    })
+    suite.test("A new slice with a length of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = expr(0, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let slice_type = types.slice(types.int(64, true), true)
+            let slice = expr(2, slice_type, cor.ArenaSlice(arena, bool(1, types, @a), None()), @a)
+            core_verify.verify(program_with_arena(types, slice, @a), core_verify.CoreStage.check)
+        }, "expression 2 has a length of type `Bool`")
+    })
+    suite.test("A new slice that is filled with a value of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = expr(0, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let slice_type = types.slice(types.bool(), true)
+            let slice = expr(5, slice_type, cor.ArenaSlice(arena, int(1, types, @a), int(2, types, @a)), @a)
+            core_verify.verify(program_with_arena(types, slice, @a), core_verify.CoreStage.check)
+        }, "expression 5 gives a `Int` to elements of type `Bool`")
+    })
+    suite.test("A slice that grows into another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let arena = expr(0, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let old = expr(1, types.slice(types.bool(), true), cor.EmptySlice(), @a)
+            let slice_type = types.slice(types.int(64, true), true)
+            let slice = expr(5, slice_type, cor.ArenaGrow(arena, old, int(2, types, @a), None()), @a)
+            core_verify.verify(program_with_arena(types, slice, @a), core_verify.CoreStage.check)
+        }, "expression 5 has the type `[]mut Int`, but it grows a `[]mut Bool`")
+    })
+    suite.test("The end of an arena in front of the stage `defers` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let destroy = expr(0, types.void(), cor.DestroyArena(typ.LocalId(0)), @a)
+            core_verify.verify(program_of(types, [destroy][..].copy(@a), @a), core_verify.CoreStage.mono)
+        }, "expression 0 destroys an arena")
+    })
+    suite.test("The end of an arena that the function did not make panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let destroy = expr(0, types.void(), cor.DestroyArena(typ.LocalId(0)), @a)
+            core_verify.verify(program_of(types, [destroy][..].copy(@a), @a), core_verify.CoreStage.defers)
+        }, "expression 0 destroys local 0, which is no new arena")
+    })
+    suite.test("An arena that never ends panics after the stage `defers`", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            core_verify.verify(program_with_new_arena(types, [], @a), core_verify.CoreStage.defers)
+        }, "expression 100 leaves a block, but the open arenas are not the ones around it")
+    })
+    suite.test("An arena that ends twice panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let first = expr(2, types.void(), cor.DestroyArena(typ.LocalId(0)), @a)
+            let second = expr(3, types.void(), cor.DestroyArena(typ.LocalId(0)), @a)
+            core_verify.verify(
+                program_with_new_arena(types, [first, second][..].copy(@a), @a),
+                core_verify.CoreStage.defers,
+            )
+        }, "expression 3 destroys local 0, which is not the last open arena")
+    })
+    suite.test("An arena that is used after its end panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let destroy = expr(2, types.void(), cor.DestroyArena(typ.LocalId(0)), @a)
+            let use_ = expr(4, types.void(), cor.Discard(expr(3, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)), @a)
+            core_verify.verify(
+                program_with_new_arena(types, [destroy, use_][..].copy(@a), @a),
+                core_verify.CoreStage.defers,
+            )
+        }, "expression 3 uses local 0, which is an arena that has ended")
+    })
+    suite.test("A sub-arena that is used after the end of its parent panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let locals = [
+                cor.Local(typ.LocalId(0), origin(@a), "@a", types.arena(), false),
+                cor.Local(typ.LocalId(1), origin(@a), "@b", types.arena(), false),
+            ]
+            let parent = expr(2, types.arena(), cor.LocalRef(typ.LocalId(0)), @a)
+            let exprs = [
+                expr(1, types.void(), cor.Let(typ.LocalId(0), expr(0, types.arena(), cor.NewArena(), @a)), @a),
+                expr(4, types.void(), cor.Let(typ.LocalId(1), expr(3, types.arena(), cor.SubArena(parent), @a)), @a),
+                expr(5, types.void(), cor.DestroyArena(typ.LocalId(0)), @a),
+                expr(7, types.void(), cor.Discard(expr(6, types.arena(), cor.LocalRef(typ.LocalId(1)), @a)), @a),
+            ]
+            let body = expr(8, types.void(), cor.Block(exprs[..].copy(@a)), @a)
+            let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), locals[..].copy(@a), 0, types.void(), typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], []))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.defers,
+            )
+        }, "expression 6 uses local 1, which is an arena that has ended")
+    })
+    suite.test("Assembly with values that are no array of `U64` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let node = expr(1, types.int(64, true), cor.Asm([], int(0, types, @a), []), @a)
+            core_verify.verify(program_of(types, [node][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is assembly with a `Int`")
+    })
+    suite.test("Assembly of another type than its values panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let values = expr(0, types.array(types.int(64, false), 0), cor.Array([]), @a)
+            let node = expr(1, types.int(64, false), cor.Asm([], values, []), @a)
+            core_verify.verify(program_of(types, [node][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `U64`, but its values are a `[0]U64`")
+    })
+    suite.test("Assembly that uses a value it does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let none = types.array(types.int(64, false), 0)
+            let code = [cor.AsmPart(cor.AsmValue(0))][..].copy(@a)
+            let node = expr(1, none, cor.Asm(code, expr(0, none, cor.Array([]), @a), []), @a)
+            core_verify.verify(program_of(types, [node][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is assembly that uses value 0 of 0")
+    })
+    suite.test("A name of a function that is no `Str` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let discard = expr(1, types.void(), cor.Discard(expr(0, types.bool(), cor.FunName(), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 is a name of type `Bool`")
+    })
+    suite.test("A call of a generic function takes arguments and gives a result of the type argument", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let int_type = types.int(64, true)
+        let t = types.new_param(origin(@a), "T")
+        let use_ = cor.FunUse(typ.FunId(0), [int_type][..].copy(@a), [])
+        let call = expr(1, int_type, cor.Call(use_, [int(0, types, @a)][..].copy(@a)), @a)
+        let discard = expr(2, types.void(), cor.Discard(call), @a)
+        core_verify.verify(program_with_id(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+    })
+    suite.test("A call of a generic function with an argument of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let t = types.new_param(origin(@a), "T")
+            let use_ = cor.FunUse(typ.FunId(0), [int_type][..].copy(@a), [])
+            let call = expr(1, int_type, cor.Call(use_, [bool(0, types, @a)][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_id(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Bool` to the parameter `x` of type `T`")
+    })
+    suite.test("A call of a generic function with a result of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let use_ = cor.FunUse(typ.FunId(0), [types.int(64, true)][..].copy(@a), [])
+            let call = expr(1, types.bool(), cor.Call(use_, [int(0, types, @a)][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_id(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `Bool`, but the result of `test.id` is `T`")
+    })
+    suite.test("A call of a generic function without type arguments panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let t = types.new_param(origin(@a), "T")
+            let call = expr(1, int_type, cor.Call(typ.FunId(0), [int(0, types, @a)][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_id(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 names `test.id` without type arguments")
+    })
+    suite.test("A call with more type arguments than type parameters panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let t = types.new_param(origin(@a), "T")
+            let use_ = cor.FunUse(typ.FunId(0), [int_type, int_type][..].copy(@a), [])
+            let call = expr(1, int_type, cor.Call(use_, [int(0, types, @a)][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_id(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 names `test.id` with 2 type arguments, but it has 1 type parameters")
+    })
+    suite.test("A function can call what its constraint asks for", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let t = types.new_param(origin(@a), "T")
+        let x = expr(0, types.param(t), cor.LocalRef(typ.LocalId(0)), @a)
+        let call = expr(1, types.int(64, true), cor.Call(cor.Requirement(t, "show"), [x][..].copy(@a)), @a)
+        let discard = expr(2, types.void(), cor.Discard(call), @a)
+        core_verify.verify(program_with_shape(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+    })
+    suite.test("A call of something that no constraint asks for panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let x = expr(0, types.param(t), cor.LocalRef(typ.LocalId(0)), @a)
+            let call = expr(1, types.int(64, true), cor.Call(cor.Requirement(t, "hide"), [x][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_shape(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 needs `T.hide`, which is no requirement of the function")
+    })
+    suite.test("A call of a requirement with too few arguments panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let call = expr(0, types.int(64, true), cor.Call(cor.Requirement(t, "show"), []), @a)
+            let discard = expr(1, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_shape(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 calls `T.show` with 0 arguments, but it has 1 parameters")
+    })
+    suite.test("A call of a requirement with an argument of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let args = [int(0, types, @a)][..].copy(@a)
+            let call = expr(1, types.int(64, true), cor.Call(cor.Requirement(t, "show"), args), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_shape(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 gives a `Int` to a parameter of `T.show` of type `T`")
+    })
+    suite.test("A call of a requirement with a result of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let x = expr(0, types.param(t), cor.LocalRef(typ.LocalId(0)), @a)
+            let call = expr(1, types.bool(), cor.Call(cor.Requirement(t, "show"), [x][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_with_shape(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `Bool`, but the result of `T.show` is `Int`")
+    })
+    suite.test("A call that lacks the function for a requirement panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let x = expr(0, types.param(t), cor.LocalRef(typ.LocalId(0)), @a)
+            let use_ = cor.FunUse(typ.FunId(0), [types.param(t)][..].copy(@a), [])
+            let call = expr(1, types.void(), cor.Call(use_, [x][..].copy(@a)), @a)
+            core_verify.verify(program_with_shape(types, t, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 names `test.f` with 0 functions, but it has 1 requirements")
+    })
+    suite.test("A call that passes on something that no constraint asks for panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let x = expr(0, types.param(t), cor.LocalRef(typ.LocalId(0)), @a)
+            let funs = @a.slice(1, cor.Callee(cor.Requirement(t, "hide")))
+            let use_ = cor.FunUse(typ.FunId(0), [types.param(t)][..].copy(@a), funs)
+            let call = expr(1, types.void(), cor.Call(use_, [x][..].copy(@a)), @a)
+            core_verify.verify(program_with_shape(types, t, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 needs `T.hide`, which is no requirement of the function")
+    })
+    suite.test("A function with a requirement after the stage `mono` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let show = cor.RequiredFun(t, "show", [], types.int(64, true), typ.FunMarks.none(0, @a))
+            let body = expr(0, types.void(), cor.Block([]), @a)
+            let f &cor.Fun = @a.new(cor.Fun(
+                typ.FunId(0), origin(@a), typ.DeclName.new("test", None(), "f"), [], 0, types.void(),
+                typ.FunMarks.none(0, @a), false, cor.Code(body), None(), [], [show][..].copy(@a),
+            ))
+            core_verify.verify(
+                @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.mono,
+            )
+        }, "in `test.f`: the function has requirements")
+    })
+    suite.test("An argument that is another instance of the struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let box = box_id(types, @a)
+            let of_t = types.struct_type(box, [types.param(t)][..])
+            let of_bool = types.struct_type(box, [types.bool()][..])
+            types.fill(of_t)
+            types.fill(of_bool)
+            let b = cor.Local(typ.LocalId(0), origin(@a), "b", of_t, false)
+            let name = typ.DeclName.new("test", None(), "open")
+            let open_body = expr(0, types.void(), cor.Block([]), @a)
+            let open &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), name, [b][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Code(open_body), None(), [t][..].copy(@a), []))
+            let value = expr(1, of_bool, cor.Struct([bool(0, types, @a)][..].copy(@a)), @a)
+            let use_ = cor.FunUse(typ.FunId(0), [types.int(64, true)][..].copy(@a), [])
+            let call = expr(2, types.void(), cor.Call(use_, [value][..].copy(@a)), @a)
+            let main_fun = fun_of(1, "main", expr(3, types.void(), cor.Block([call][..].copy(@a)), @a), "main", @a)
+            core_verify.verify(@a.new(cor.Program(types, [], [open, main_fun][..].copy(@a), typ.FunId(1), typ.FunId(0), arena_funs)), core_verify.CoreStage.check)
+        }, "expression 2 gives a `test.Box<Bool>` to the parameter `b` of type `test.Box<T>`")
+    })
+    suite.test("An instance of a struct with too many type arguments panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let wrong = types.struct_type(box_id(types, @a), [types.bool(), types.bool()][..])
+            let discard = expr(1, types.void(), cor.Discard(expr(0, wrong, cor.Struct([]), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "the struct `test.Box` has 1 type parameters and 2 arguments")
+    })
+    suite.test("An instance of a union with too many type arguments panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let number = try number_type(types, @a).kind is typ.UnionType else { panic("not a union") }
+            let wrong = types.union_type(number.union_, [types.bool()][..])
+            let discard = expr(1, types.void(), cor.Discard(expr(0, wrong, cor.Wrap(0, int(0, types, @a)), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "the union `test.Number` has 0 type parameters and 1 arguments")
+    })
+    suite.test("A union that has a variant twice after the stage `mono` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let twice = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Twice"), [])
+            types.set_union_variants(twice, [types.bool(), types.bool()][..].copy(@a))
+            let discard = expr(2, types.void(), cor.Discard(expr(1, twice, cor.Wrap(0, bool(0, types, @a)), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.mono)
+        }, "the union `test.Twice` has the variant `Bool` twice")
+    })
+    suite.test("A type parameter of another function panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let null = expr(0, types.ptr(types.param(t), false), cor.NullPtr(), @a)
+            let discard = expr(1, types.void(), cor.Discard(null), @a)
+            core_verify.verify(program_with_id(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "in `test.main`: `T` is no type parameter of the function")
+    })
+    suite.test("A value parameter in a function that does not have it panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let n = types.new_param(origin(@a), "n", None(), int_type)
+            let discard = expr(1, types.void(), cor.Discard(expr(0, int_type, cor.ParamValue(n), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "in `test.main`: expression 0 reads `n`, which is no type parameter of the function")
+    })
+    suite.test("A value parameter that is read with another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let n = types.new_param(origin(@a), "n", None(), types.int(64, true))
+            let discard = expr(1, types.void(), cor.Discard(expr(0, types.bool(), cor.ParamValue(n), @a)), @a)
+            core_verify.verify(program_with_param(types, n, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 has the type `Bool`, but `n` is a `Int`")
+    })
+    suite.test("A type parameter that is read like a value parameter panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let discard = expr(1, types.void(), cor.Discard(expr(0, types.param(t), cor.ParamValue(t), @a)), @a)
+            core_verify.verify(program_with_param(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 reads `T`, which stands for a type")
+    })
+    suite.test("A number as the type argument of a struct panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let wrong = types.struct_type(box_id(types, @a), [types.count(4)][..])
+            let discard = expr(1, types.void(), cor.Discard(expr(0, wrong, cor.Struct([]), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "`4` cannot stand for the type parameter `T`")
+    })
+    suite.test("A type as the number of a call panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let n = types.new_param(origin(@a), "n", None(), types.int(64, true))
+            let use_ = cor.FunUse(typ.FunId(0), [types.bool()][..].copy(@a), [])
+            let call = expr(0, types.void(), cor.Call(use_, []), @a)
+            core_verify.verify(program_with_param(types, n, [call][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "`Bool` cannot stand for the type parameter `n`")
+    })
+    suite.test("An array with a type as its length panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let wrong = types.array_of(types.bool(), types.void())
+            let discard = expr(1, types.void(), cor.Discard(expr(0, wrong, cor.ArrayUninit(), @a)), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "the length of a `[void]Bool` is no number")
+    })
+    suite.test("An expression with a number as its type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let wrong = expr(0, types.count(4), cor.IntConst(false, 4), @a)
+            let discard = expr(1, types.void(), cor.Discard(wrong), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 0 has the number `4` as its type")
+    })
+    suite.test("A generic function after the stage `mono` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            core_verify.verify(program_with_id(types, t, [], @a), core_verify.CoreStage.mono)
+        }, "in `test.id`: the function has type parameters")
+    })
+    suite.test("A static with a type parameter after the stage `mono` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            core_verify.verify(program_with_generic_static(types, t, [], @a), core_verify.CoreStage.mono)
+        }, "in `test.limit`: the static has type parameters")
+    })
+    suite.test("A static with a type parameter that the function does not have panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let read = expr(0, types.int(64, true), cor.StaticRef(typ.StaticId(0)), @a)
+            let discard = expr(1, types.void(), cor.Discard(read), @a)
+            core_verify.verify(program_with_generic_static(types, t, [discard][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "in `test.f`: expression 0 uses `test.limit`, but `T` is no type parameter here")
+    })
+    suite.test("A call with type arguments after the stage `mono` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let int_type = types.int(64, true)
+            let use_ = cor.FunUse(typ.FunId(0), [int_type][..].copy(@a), [])
+            let call = expr(1, int_type, cor.Call(use_, [int(0, types, @a)][..].copy(@a)), @a)
+            let discard = expr(2, types.void(), cor.Discard(call), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.mono)
+        }, "expression 1 names `test.take` with type arguments")
+    })
+    suite.test("A type parameter after the stage `mono` panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let null = expr(0, types.ptr(types.param(t), false), cor.NullPtr(), @a)
+            let discard = expr(1, types.void(), cor.Discard(null), @a)
+            core_verify.verify(program_of(types, [discard][..].copy(@a), @a), core_verify.CoreStage.mono)
+        }, "in `test.main`: `T` is no type parameter of the function")
+    })
+    suite.test("A `&mut` that is read through a `&` can stay a `&mut` after the stage `mono`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let mut_ref = types.ref(types.int(64, true), true)
+        let x = cor.Local(typ.LocalId(0), origin(@a), "x", types.ref(mut_ref, false), false)
+        let read = expr(1, mut_ref, cor.Deref(expr(0, x.type_, cor.LocalRef(typ.LocalId(0)), @a)), @a)
+        let body = expr(2, mut_ref, cor.Block([read][..].copy(@a)), @a)
+        let name = typ.DeclName.new("test", None(), "get")
+        let get &cor.Fun = @a.new(
+            cor.Fun(typ.FunId(0), origin(@a), name, [x][..].copy(@a), 1, mut_ref, typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [], []),
+        )
+        core_verify.verify(
+            @a.new(cor.Program(types, [], [get][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+            core_verify.CoreStage.mono,
+        )
+    })
+    suite.test("A case of a `match` on a `&` can bind a `& &mut` after the stage `mono`", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let mut_ref = types.ref(types.int(64, true), true)
+        let union_ = types.new_union(origin(@a), typ.DeclName.new("test", None(), "Found"), [])
+        types.set_union_variants(union_, [mut_ref, types.void()][..].copy(@a))
+        let u = cor.Local(typ.LocalId(0), origin(@a), "u", types.ref(union_, false), false)
+        let r = cor.Local(typ.LocalId(1), origin(@a), "r", types.ref(mut_ref, false), false)
+        let found = cor.Case([cor.Pattern(cor.UnionPattern(0))][..].copy(@a), cor.Binding(typ.LocalId(1), 0, false), None(), nothing(0, types, @a))
+        let rest = cor.Case([], None(), None(), nothing(1, types, @a))
+        let subject = expr(2, u.type_, cor.LocalRef(typ.LocalId(0)), @a)
+        let match_ = expr(3, types.void(), cor.Match(subject, [found, rest][..].copy(@a)), @a)
+        let body = expr(4, types.void(), cor.Block([match_][..].copy(@a)), @a)
+        let name = typ.DeclName.new("test", None(), "f")
+        let f &cor.Fun = @a.new(cor.Fun(typ.FunId(0), origin(@a), name, [u, r][..].copy(@a), 1, types.void(), typ.FunMarks.none(1, @a), false, cor.Code(body), None(), [], []))
+        core_verify.verify(
+            @a.new(cor.Program(types, [], [f][..].copy(@a), None(), typ.FunId(0), arena_funs)),
+            core_verify.CoreStage.mono,
+        )
+    })
+    suite.test("A function can be a value, and a call can go through the value", fun() {
+        let @a = Arena()
+        let types = typ.Types.new(@a)
+        let f = fun_value(types, fun_type(types, @a), @a)
+        let call = expr(3, types.int(64, true), cor.CallValue(f, [int(2, types, @a)][..].copy(@a)), @a)
+        let discard = expr(4, types.void(), cor.Discard(call), @a)
+        core_verify.verify(program_with_small(types, discard, @a), core_verify.CoreStage.check)
+    })
+    suite.test("A function as a value of a type that is no function type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, types.int(64, true), @a)
+            core_verify.verify(program_with_small(types, f, @a), core_verify.CoreStage.check)
+        }, "expression 1 is a function of type `Int`")
+    })
+    suite.test("A function without code as a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, fun_type(types, @a), @a)
+            core_verify.verify(program_of(types, [f][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is the function `test.take`, which has no code")
+    })
+    suite.test("A function that a constraint asks for as a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let t = types.new_param(origin(@a), "T")
+            let captures = expr(0, types.ptr(types.void(), false), cor.NullPtr(), @a)
+            let f = expr(1, fun_type(types, @a), cor.FunValue(cor.Requirement(t, "show"), captures), @a)
+            core_verify.verify(program_with_shape(types, t, [f][..].copy(@a), @a), core_verify.CoreStage.check)
+        }, "expression 1 is the function `T.show`, which has no code")
+    })
+    suite.test("A function as a value of a type with another number of parameters panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, types.fun_type([], types.int(64, true), false, false), @a)
+            core_verify.verify(program_with_small(types, f, @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `fun() Int`, but `test.small` has 2 parameters")
+    })
+    suite.test("A function that takes no captures as a value panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let program = program_with_small(types, fun_value(types, fun_type(types, @a), @a), @a)
+            let f = program.funs[0]
+            let small &cor.Fun = @a.new(cor.Fun(f.id, f.origin, f.name, f.locals, 2, f.result, f.marks, false, f.body, None(), [], []))
+            let funs = [small, program.funs[1]][..].copy(@a)
+            core_verify.verify(
+                @a.new(cor.Program(types, [], funs, typ.FunId(1), typ.FunId(0), arena_funs)),
+                core_verify.CoreStage.check,
+            )
+        }, "expression 1 is the function `test.small`, which takes no captures")
+    })
+    suite.test("A function as a value with captures of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = expr(1, fun_type(types, @a), cor.FunValue(typ.FunId(0), int(0, types, @a)), @a)
+            core_verify.verify(program_with_small(types, f, @a), core_verify.CoreStage.check)
+        }, "expression 1 captures a `Int`, but the parameter `captures` has the type `Ptr<void>`")
+    })
+    suite.test("A function as a value of a type with another parameter panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let type_ = types.fun_type([types.bool()][..].copy(@a), types.int(64, true), false, false)
+            let f = fun_value(types, type_, @a)
+            core_verify.verify(program_with_small(types, f, @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `fun(Bool) Int`, but the parameter `n` has the type `Int`")
+    })
+    suite.test("A function as a value of a type with another result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let type_ = types.fun_type([types.int(64, true)][..].copy(@a), types.bool(), false, false)
+            let f = fun_value(types, type_, @a)
+            core_verify.verify(program_with_small(types, f, @a), core_verify.CoreStage.check)
+        }, "expression 1 has the type `fun(Int) Bool`, but the result of `test.small` is `Int`")
+    })
+    suite.test("A function in a static that captures something panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = expr(1, fun_type(types, @a), cor.FunValue(typ.FunId(0), int(0, types, @a)), @a)
+            core_verify.verify(program_with_static(types, f, [], @a), core_verify.CoreStage.check)
+        }, "expression 1 is a function in a static that captures something")
+    })
+    suite.test("A call through a value that is no function panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let call = expr(1, types.void(), cor.CallValue(int(0, types, @a), []), @a)
+            core_verify.verify(program_with_small(types, call, @a), core_verify.CoreStage.check)
+        }, "expression 1 calls a `Int`")
+    })
+    suite.test("A call through a value with a missing argument panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, fun_type(types, @a), @a)
+            let call = expr(2, types.int(64, true), cor.CallValue(f, []), @a)
+            core_verify.verify(program_with_small(types, call, @a), core_verify.CoreStage.check)
+        }, "expression 2 calls a `fun(Int) Int` with 0 arguments")
+    })
+    suite.test("A call through a value with an argument of another type panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, fun_type(types, @a), @a)
+            let call = expr(3, types.int(64, true), cor.CallValue(f, [bool(2, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_with_small(types, call, @a), core_verify.CoreStage.check)
+        }, "expression 3 gives a `Bool` to a parameter of type `Int`")
+    })
+    suite.test("A call through a value with another type than the result panics", fun() {
+        try test.panics(fun() {
+            let @a = Arena()
+            let types = typ.Types.new(@a)
+            let f = fun_value(types, fun_type(types, @a), @a)
+            let call = expr(3, types.void(), cor.CallValue(f, [int(2, types, @a)][..].copy(@a)), @a)
+            core_verify.verify(program_with_small(types, call, @a), core_verify.CoreStage.check)
+        }, "expression 3 has the type `void`, but the result is `Int`")
+    })
+    _ = suite.run()
+}

@@ -4763,27 +4763,27 @@ test.met:8:16: the code and the scratch registers of `asm` must be literals or m
     }
 ```
 
-**A `;` outside of a comment is refused**
+**A `;` in the code goes to the assembler as it is**
 
 On aarch64, `;` separates instructions on Linux but starts a comment on macOS.
-The same code would do different things.
 
 ```metall module
 use std.asm
 
-fun commented(a U64) void {
-    _ = unsafe asm.asm("nop // One; two", [a], [])
-}
-
 fun separated(a U64) void {
-    _ = unsafe asm.asm("nop; nop // One", [a], [])
+    _ = unsafe asm.asm("nop; nop", [a], [])
 }
 ```
 
-```error
-test.met:8:16: assembly code cannot contain `;` outside of a comment, write one instruction per line
-    fun separated(a U64) void {
-        _ = unsafe asm.asm("nop; nop // One", [a], [])
-                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    }
+```mir
+Fun(name="test.separated",return=void)
+  params[0]=Local(name="a",type=U64)
+  locals[0]=Local(name="a",type=U64)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Asm(code="nop; nop"): [1]U64
+        values=ArrayMake(): [1]U64
+          elems[0]=Load(): U64
+            place=LocalPlace(): U64
+              local=Local(name="a",type=U64)
 ```

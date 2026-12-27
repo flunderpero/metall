@@ -1403,7 +1403,7 @@ func (f *funGen) genArenaGrow(e *mir.ArenaGrow) string {
 	f.genSliceLenCheck(newLen, elemSize, e.Span())
 	data := oldPtr
 	// Elements without a size need no memory, however many there are.
-	// arena_realloc panics if the size in bytes does not grow.
+	// arena_realloc panics if the size in bytes shrinks.
 	if elemSize > 0 {
 		oldSize := f.allocReg()
 		f.writeLinef("%s = mul i64 %d, %s", oldSize, elemSize, oldLen)

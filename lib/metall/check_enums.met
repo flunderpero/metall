@@ -1,0 +1,409 @@
+--- The enums: the integer behind each one, the numbers of its variants, and their data.
+
+    The data of a variant is a struct in a static. The later stages see a static like every other. ---
+use std.list.List
+use metall.check_infer
+use metall.check_names
+use metall.check_panic
+use chk = metall.check_state
+use metall.check_types
+use cor = metall.core
+use dia = metall.diag
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Give every new enum its variants, and the struct for the data of a variant.
+
+    An enum that others extend comes before its subsets, because `declare_types` puts the enums in this
+    order. ---
+pub fun set_variants(s &mut chk.State) !void {
+    let from = s.enum_data.len
+    for i in from..s.enums.len {
+        let d = s.enums.get(i)
+        let decl = try d.kind is &syn.EnumDecl else { panic("the declaration of an enum is an `enum`") }
+        let kind = s.types.enum_def(typ.EnumId(i)).kind
+        if kind.root.index == i {
+            try set_own_variants(s, d, decl)
+        } else {
+            try set_subset_variants(s, d, decl)
+        }
+    }
+    -- A message has the count of all subsets, so all of them have their variants by now.
+    for i in from..s.enums.len {
+        let root = s.types.enum_def(s.types.enum_def(typ.EnumId(i)).kind.root)
+        let int = try root.backing.kind is typ.IntType else { panic("an integer is behind every enum") }
+        if not root.is_open() {
+            continue
+        }
+        let count = variant_count(s, root)
+        if count > 0 and not int.holds(typ.IntConst(false, (count - 1).to_u128_wrapping())) {
+            let backing = s.shown(root.backing)
+            return s.report.reject(root.origin.span, f"open enum {root.name.name} has {count} variants across all subsets, exceeding backing type {backing}")
+        }
+    }
+}
+
+--- Return how many variants the subsets of an enum have so far. ---
+fun variant_count(s &chk.State, root &typ.EnumDef) Int {
+    let @local = Arena()
+    mut count = 0
+    for def in s.types.listing(root.kind.enum_, @local) {
+        count += def.variants.len
+    }
+    count
+}
+
+--- Give an enum with an integer type behind it its variants. One that others extend has none. ---
+fun set_own_variants(s &mut chk.State, d &check_names.DeclaredType, decl &syn.EnumDecl) !void {
+    let name = decl.name.text
+    let written = decl.variants.or_default([])
+    let backing = try check_types.read(s, d.scope, decl.backing)
+    let int = try backing.kind is typ.IntType else {
+        return s.report.reject(decl.backing.span, f"enum {name} must be backed by an integer type or an open enum, got {s.shown(backing)}")
+    }
+    let @local = Arena()
+    let fields = List<typ.Field>.new(8, @local)
+    fields.push(typ.Field("debug_name", s.declared_type(s.known.str_)))
+    fields.push(typ.Field("tag", backing))
+    for p in decl.params {
+        let field = p.name.text
+        let span = p.name.span.to(p.type_.span)
+        if field == "debug_name" or field == "tag" or field == "eq" or field == "variants" or field == "from_tag" {
+            return s.report.reject(span, f"{field} is a reserved associated-data field name")
+        }
+        for other in fields.iter() {
+            if other.name == field {
+                return s.report.reject(span, f"duplicate associated-data field: {field}")
+            }
+        }
+        match p.default {
+            case &syn.Expr e:
+                return s.report.reject(e.span, "associated-data field defaults are not supported; use ?T for an optional field")
+            case None: {}
+        }
+        if p.marks.is_noescape or p.marks.is_nostore {
+            let mark = if p.marks.is_noescape { "noescape" } else { "nostore" }
+            return s.report.reject(span, f"{mark} applies to function parameters, not to an enum's associated data")
+        }
+        let type_ = try check_types.read(s, d.scope, p.type_)
+        -- The data lies in the binary once, for all instances of the function around.
+        if type_.has_param([]) {
+            return s.report.not_supported(p.type_.span, "enum data with a type parameter")
+        }
+        fields.push(typ.Field(field, type_))
+    }
+    let all_fields = fields.to_slice(s.@a)
+    let variants = List<typ.EnumVariant>.new(16, @local)
+    let data = List<[]?&syn.Expr>.new(16, @local)
+    mut tag_count = 0
+    for v, n in written {
+        try check_variant_name(v, written[0..n], &mut s.report)
+        let number = match v.value {
+            case &syn.Expr e:
+                let literal = try e.kind is &syn.IntLit else { panic("the parser reads only a number there") }
+                let magnitude = try literal.magnitude else {
+                    return s.report.reject(e.span, f"tag {e.span.text()} does not fit backing type {s.shown(backing)}")
+                }
+                let tag = typ.IntConst(literal.is_negative and magnitude != 0, magnitude)
+                if not int.holds(tag) or (int.is_rune and not tag.is_rune()) {
+                    return s.report.reject(e.span, f"tag {tag} does not fit backing type {s.shown(backing)}")
+                }
+                for other in variants.iter() {
+                    if other.number.eq(tag) {
+                        return s.report.reject(e.span, f"duplicate enum tag: {tag}")
+                    }
+                }
+                tag_count += 1
+                tag
+            case None: typ.IntConst(false, n.to_u128_wrapping())
+        }
+        let values = try order_data(s, v, all_fields)
+        data.push(values)
+        variants.push(typ.EnumVariant(v.name.text, number))
+    }
+    if tag_count > 0 and tag_count < written.len {
+        return s.report.reject(d.decl.span, f"enum {name}: tags must be all-or-none")
+    }
+    let is_numbered = written.len > 0 and tag_count == 0
+    if is_numbered and not int.holds(typ.IntConst(false, (written.len - 1).to_u128_wrapping())) {
+        return s.report.reject(d.decl.span, f"enum {name} has {written.len} variants, exceeding backing type {s.shown(backing)}")
+    }
+    s.types.set_variants(s.declared_type(d), backing, variants.to_slice(s.@a))
+    let origin = src.Origin(d.decl.span, src.Made("the data of a variant", "every enum has some"))
+    let struct_name = s.names.full_name(d.scope, name, "EnumData")
+    let struct_ = s.types.new_struct(origin, struct_name, [])
+    s.types.set_fields(struct_, all_fields)
+    add_data(s, struct_, all_fields, data.to_slice(s.@a))
+}
+
+--- Give a subset its variants. Their numbers go on where the subset in front of it ends. ---
+fun set_subset_variants(s &mut chk.State, d &check_names.DeclaredType, decl &syn.EnumDecl) !void {
+    let written = try decl.variants else { panic("`declare_types` checks that a subset has variants") }
+    let root_type = try check_types.read(s, d.scope, decl.backing)
+    let root_data = s.data_of(root_type)
+    for field in root_data.fields {
+        let member = try s.names.members.get(check_names.MemberKey(d.index, field.name)) else { continue }
+        match member {
+            case &check_names.DeclaredFun method:
+                let owner = try method.fun_.owner else { panic("a method has its type in front of the name") }
+                let span = owner.span.to(method.fun_.name.span)
+                return s.report.reject(span, f"method name conflicts with field: {typ.ShownName(d.name)}.{field.name}")
+            case &check_names.DeclaredConst constant:
+                let owner = try constant.let_.owner else { panic("this constant has its type in front of the name") }
+                let span = owner.span.to(constant.let_.name.span)
+                let message = f"constant name conflicts with field: {typ.ShownName(d.name)}.{field.name}"
+                return s.report.reject(span, message)
+            case &check_names.DeclaredStub: panic("only a raw pointer has stubs")
+        }
+    }
+    let root_enum = try root_type.kind is typ.EnumType else { panic("only an enum has subsets") }
+    let root_def = s.types.enum_def(root_enum.enum_)
+    let first = variant_count(s, root_def)
+    let @local = Arena()
+    let variants = List<typ.EnumVariant>.new(16, @local)
+    let data = List<[]?&syn.Expr>.new(16, @local)
+    for v, n in written {
+        try check_variant_name(v, written[0..n], &mut s.report)
+        match v.value {
+            case &syn.Expr e:
+                return s.report.reject(e.span, f"subset enum variant {v.name.text} cannot have an explicit tag")
+            case None: {}
+        }
+        let values = try order_data(s, v, root_data.fields)
+        data.push(values)
+        variants.push(typ.EnumVariant(v.name.text, typ.IntConst(false, (first + n).to_u128_wrapping())))
+    }
+    s.types.set_variants(s.declared_type(d), root_def.backing, variants.to_slice(s.@a))
+    add_data(s, root_data.struct_, root_data.fields, data.to_slice(s.@a))
+}
+
+--- Check the name of a variant, which stands behind the variants `others`. ---
+fun check_variant_name(v syn.Variant, others []syn.Variant, report &mut dia.Report) !void {
+    let name = v.name.text
+    if name == "eq" or name == "variants" or name == "from_tag" {
+        return report.reject(v.span, f"{name} is a reserved enum member name")
+    }
+    for other in others {
+        if other.name.text == name {
+            return report.reject(v.span, f"duplicate enum variant: {name}")
+        }
+    }
+}
+
+--- Add the data of the next enum. Nothing has worked out or read the values of its variants yet. ---
+fun add_data(s &mut chk.State, struct_ &typ.Type, fields []typ.Field, written [][]?&syn.Expr) void {
+    s.enum_data.push(chk.EnumData(typ.EnumId(s.enum_data.len), struct_, fields, written))
+    s.enum_values.push(s.@a.slice(written.len, Option<&cor.Expr>(None())))
+    s.enum_statics.push(s.@a.slice(written.len, Option<typ.StaticId>(None())))
+    s.enum_finders.push(None())
+    s.enum_funs.push(s.@a.slice(s.known.enum_.funs.len, Option<typ.FunId>(None())))
+}
+
+--- Return the values that a variant is written with, in the order of the fields that the enum declares.
+
+    `fields` are all fields of the data. The first two, `debug_name` and `tag`, are not written. ---
+fun order_data(s &mut chk.State, v syn.Variant, fields []typ.Field) ![]?&syn.Expr {
+    let name = v.name.text
+    let declared = fields[2..]
+    if v.args.len > 0 and declared.len == 0 {
+        return s.report.reject(v.span, f"enum variant {name} has associated data but the enum declares no params")
+    }
+    let given = s.@a.slice(declared.len, Option<&syn.Expr>(None()))
+    for arg, i in v.args {
+        let span = arg.value.span
+        let index = match arg.name {
+            case None:
+                -- The parser refuses a value without a name behind one with a name.
+                if i >= declared.len {
+                    return s.report.reject(span, f"enum variant {name}: expected at most {declared.len} associated values")
+                }
+                i
+            case syn.Name field:
+                mut found ?Int = None()
+                for f, n in declared {
+                    if f.name == field.text {
+                        found = n
+                    }
+                }
+                try found else { return s.report.reject(span, f"unknown associated field: {field.text}") }
+        }
+        if given[index].is_some() {
+            return s.report.reject(span, f"associated field {declared[index].name} given twice")
+        }
+        given[index] = arg.value
+    }
+    for value, i in given {
+        if value.is_none() and not declared[i].type_.is_made_like(s.declared_type(s.known.option)) {
+            return s.report.reject(v.span, f"enum variant {name}: missing associated value for {declared[i].name}")
+        }
+    }
+    given
+}
+
+--- Make the place with the data of a variant.
+
+    Like a constant, the data can be read only behind the place where it is written. ---
+pub fun known_data(s &mut chk.State, b &mut chk.Body, enum_ &typ.Type, variant Int, span src.Span) !&cor.Expr {
+    let data = s.data_of(enum_)
+    let statics = s.enum_statics.get(data.enum_.index)
+    let id = match statics[variant] {
+        case typ.StaticId id: id
+        case None:
+            let d = s.enums.get(data.enum_.index)
+            let owner = f"{d.name.name}.{s.types.variant(enum_, variant).name}".build(s.@a)
+            let value = try s.enum_values.get(data.enum_.index)[variant] else {
+                if d.scope.inside.is_some() and span.start < d.decl.span.start {
+                    let problem = f"the data of `{owner}` cannot be read above the declaration of `{d.name.name}`"
+                    return s.report.reject(span, problem)
+                }
+                return s.report.reject(span, f"unknown identifier: {span.text()}")
+            }
+            let name = s.names.full_name(d.scope, owner, "enum_data")
+            let id = typ.StaticId(s.statics.len)
+            s.statics.push(s.@a.new(cor.Static(id, value.origin, name, data.struct_, value, [])))
+            statics[variant] = id
+            id
+    }
+    b.new_expr(src.Origin(span, src.Made("the data of the variant", "every enum has some")), data.struct_, cor.StaticRef(id), s.@a)
+}
+
+--- Make a call that returns a reference to the data of an enum. `write_finders` writes the function. ---
+pub fun find_data(s &mut chk.State, b &mut chk.Body, enum_ &cor.Expr) &cor.Expr {
+    let data = s.data_of(enum_.type_)
+    let id = match s.enum_finders.get(data.enum_.index) {
+        case typ.FunId known: known
+        case None: s.names.new_fun_id()
+    }
+    s.enum_finders.set(data.enum_.index, id)
+    let made = src.Made("a reference to the data", "a function finds the data of a value")
+    let origin = src.Origin(enum_.origin.span, made)
+    b.new_expr(origin, s.types.ref(data.struct_, false), cor.Call(id, [enum_][..].copy(s.@a)), s.@a)
+}
+
+--- Write the functions that `find_data` calls. Each one is a `match` with a case for every variant. ---
+pub fun write_finders(s &mut chk.State) !void {
+    for data, i in s.enum_data.iter() {
+        let id = try s.enum_finders.get(i) else { continue }
+        let @local = Arena()
+        let d = s.enums.get(i)
+        let enum_ = s.declared_type(d)
+        let span = d.decl.span
+        let origin = src.Origin(span, src.Made("a function that finds the data of a value", "the program reads it"))
+        let name = s.names.full_name(d.scope, d.name.name, "enum_data")
+        let result = s.types.ref(data.struct_, false)
+        let b = chk.Body.new(d.scope, name, chk.FunCode(result), [], @local)
+        let param = cor.Local(typ.LocalId(0), origin, "value", enum_, false)
+        let cases = List<cor.Case>.new(16, @local)
+        for def in s.types.listing(data.enum_, @local) {
+            let listing = s.declared_type(s.enums.get(def.kind.enum_.index))
+            for n in 0..def.variants.len {
+                let place = try known_data(s, b, listing, n, span)
+                let ref = b.new_expr(origin, result, cor.Borrow(place), s.@a)
+                let pattern = cor.Pattern(cor.EnumPattern(def.kind.enum_, n))
+                cases.push(cor.Case([pattern][..].copy(s.@a), None(), None(), ref))
+            }
+        }
+        -- Without a subset the enum has no value, so nothing ever calls the function.
+        let type_ = if cases.len > 0 { result } else { s.types.never() }
+        if s.types.enum_def(data.enum_).is_open() {
+            let stop = check_panic.call(s, b, "the value is no variant of its enum", origin)
+            cases.push(cor.Case([], None(), None(), stop))
+        }
+        let subject = b.new_expr(origin, enum_, cor.LocalRef(param.id), s.@a)
+        let found = b.new_expr(origin, type_, cor.Match(subject, cases.to_slice(s.@a)), s.@a)
+        let body = b.new_expr(origin, found.type_, cor.Block([found][..].copy(s.@a)), s.@a)
+        let locals = [param][..].copy(s.@a)
+        let marks = typ.FunMarks.none(1, s.@a)
+        s.funs.push(s.@a.new(cor.Fun(id, origin, name, locals, 1, result, marks, false, cor.Code(body), None(), [], [])))
+    }
+}
+
+--- Write the functions of the shape `Enum` that `chk.State.enum_fun` has given an id. ---
+pub fun write_funs(s &mut chk.State) void {
+    for ids, i in s.enum_funs.iter() {
+        for id, n in ids {
+            let written = write_fun(s, s.enums.get(i), s.known.enum_.funs[n], try id else { continue })
+            s.funs.push(written)
+        }
+    }
+}
+
+--- Write what an enum has for the function `f` of the shape `Enum`.
+
+    For an `enum Color U8 = red | green` these are the three functions, and the array is a static:
+
+        fun variants() []Color { [Color.red, Color.green][..] }
+        fun from_tag(tag U8) ?Color {
+            if tag == 0 { return Color.red }
+            if tag == 1 { return Color.green }
+            None()
+        }
+        fun eq(e Color, other Color) Bool { e == other } ---
+fun write_fun(s &mut chk.State, d &check_names.DeclaredType, f &check_names.ShapeFun, id typ.FunId) &cor.Fun {
+    let @local = Arena()
+    let enum_ = s.declared_type(d)
+    let data = s.data_of(enum_)
+    let fun_name = f.fun_.name.text
+    let signature = check_infer.required_fun(s, enum_, f).signature
+    let result = signature.result
+    let what = f"the function `{fun_name}` of an enum".build(s.@a)
+    let origin = src.Origin(d.decl.span, src.Made(what, "the shape `Enum` asks for it"))
+    let name = s.names.full_name(d.scope, d.name.name, f"enum_{fun_name}".build(s.@a))
+    let b = chk.Body.new(d.scope, name, chk.FunCode(result), [], @local)
+    for p, i in f.fun_.params {
+        b.locals.push(cor.Local(typ.LocalId(i), origin, p.name.text, signature.params[i], false))
+    }
+    let exprs = List<&cor.Expr>.new(16, @local)
+    when fun_name {
+        case "variants":
+            -- The nodes of the array belong to the static.
+            mut aside = b.*
+            let elems = List<&cor.Expr>.new(16, @local)
+            for def in s.types.listing(data.enum_, @local) {
+                let listing = s.declared_type(s.enums.get(def.kind.enum_.index))
+                for n in 0..def.variants.len {
+                    elems.push(aside.new_expr(origin, listing, cor.EnumConst(n), s.@a))
+                }
+            }
+            if elems.len == 0 {
+                exprs.push(b.new_expr(origin, result, cor.EmptySlice(), s.@a))
+            } else {
+                let array = s.types.array(enum_, elems.len)
+                let value = aside.new_expr(origin, array, cor.Array(elems.to_slice(s.@a)), s.@a)
+                let static_ = typ.StaticId(s.statics.len)
+                let static_name = s.names.full_name(d.scope, d.name.name, "enum_variants")
+                s.statics.push(s.@a.new(cor.Static(static_, origin, static_name, array, value, [])))
+                let place = b.new_expr(origin, array, cor.StaticRef(static_), s.@a)
+                exprs.push(b.new_expr(origin, result, cor.SubSlice(place, None(), None()), s.@a))
+            }
+        case "from_tag":
+            -- A program can need the function without a `?Color` of its own.
+            s.types.fill(result)
+            let tag = signature.params[0]
+            for def in s.types.listing(data.enum_, @local) {
+                let listing = s.declared_type(s.enums.get(def.kind.enum_.index))
+                for v, n in def.variants {
+                    let left = b.new_expr(origin, tag, cor.LocalRef(typ.LocalId(0)), s.@a)
+                    let right = b.new_expr(origin, tag, v.number, s.@a)
+                    let is_it = b.new_expr(origin, s.types.bool(), cor.Binary(cor.BinaryOp.equal, left, right), s.@a)
+                    let variant = b.new_expr(origin, listing, cor.EnumConst(n), s.@a)
+                    let some = b.new_expr(origin, result, cor.Wrap(0, variant), s.@a)
+                    let return_ = b.new_expr(origin, s.types.never(), cor.Return(some), s.@a)
+                    let nothing = b.new_expr(origin, s.types.void(), cor.VoidConst(), s.@a)
+                    exprs.push(b.new_expr(origin, s.types.void(), cor.If(is_it, return_, nothing), s.@a))
+                }
+            }
+            let none = b.new_expr(origin, s.declared_type(s.known.none), cor.Struct([]), s.@a)
+            exprs.push(b.new_expr(origin, result, cor.Wrap(1, none), s.@a))
+        case "eq":
+            let left = b.new_expr(origin, enum_, cor.LocalRef(typ.LocalId(0)), s.@a)
+            let right = b.new_expr(origin, enum_, cor.LocalRef(typ.LocalId(1)), s.@a)
+            exprs.push(b.new_expr(origin, result, cor.Binary(cor.BinaryOp.equal, left, right), s.@a))
+        else: panic("the shape `Enum` has only these functions")
+    }
+    let body = b.new_expr(origin, result, cor.Block(exprs.to_slice(s.@a)), s.@a)
+    let locals = b.locals.to_slice(s.@a)
+    let marks = typ.FunMarks.none(locals.len, s.@a)
+    s.@a.new(cor.Fun(id, origin, name, locals, locals.len, result, marks, false, cor.Code(body), None(), [], []))
+}

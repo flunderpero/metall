@@ -1228,10 +1228,10 @@ pub fun main() void {
     info_suite.test("every kind of text", fun() {
         let @local = Arena()
         let packed = try compress(b"gr\xFCn", @local)
-        let packed_utf8 = try compress("grün 日".data, @local)
+        let packed_utf8 = try compress("grün 日".as_bytes(), @local)
         let plain = chunk(b"tEXt", b"Farbe\0gr\xFCn", @local)
         let compressed = chunk(b"zTXt", b"Farbe\0\0".concat([packed][..], @local), @local)
-        let utf8 = chunk(b"iTXt", b"Color\0\0\0de\0Farbe\0".concat(["grün 日".data][..], @local), @local)
+        let utf8 = chunk(b"iTXt", b"Color\0\0\0de\0Farbe\0".concat(["grün 日".as_bytes()][..], @local), @local)
         let compressed_utf8 = chunk(b"iTXt", b"Color\0\x01\0\0\0".concat([packed_utf8][..], @local), @local)
         let pixels = try idat(b"\0\0", @local)
         -- The last one stands behind the pixels.

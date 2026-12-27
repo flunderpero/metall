@@ -1,0 +1,446 @@
+--- Run the test suites that end at a stage of the compiler.
+
+    Every case is compiled in a child process. A panic of the compiler ends the child, and the
+    cases behind it still run.
+
+    A case sees one directory `lib` with the include paths and the modules of the suite. It is compiled for
+    Linux on x86_64 at the opt level `none`, so its text is the same on every machine. A case with the tag
+    `aarch64` or `wasm32` is compiled for that CPU. Only a case with the tag `traced` has error traces. A case of
+    the suite `core` with the tag `mono` or `defers` ends at that stage, and so does a case of the suite `mir` with
+    the tag `arenas`. The verifiers always run.
+
+    A case is skipped if it expects an `ast` block and no error. The block is the tree of the Go parser, and
+    the suite `syntax` has the trees of this one. ---
+use std.enums
+use std.io
+use std.list.List
+use std.os
+use std.os.Exited
+use std.os.Signaled
+use metall.arenas
+use dia = metall.diag
+use metall.driver
+use metall.emit
+use fal = metall.failure
+use metall.lex
+use metall.lifetime_facts
+use metall.load
+use metall.mdtest
+use metall.mir
+use metall.parse
+use src = metall.source
+use syn = metall.syntax
+use tgt = metall.target
+use typ = metall.types
+
+pub struct StageSuite {
+    pub name Str
+    pub path Str
+    --- The stages that the suite is about. The last one is where a compile ends. ---
+    pub stages mdtest.StageRange
+    --- The block with the program after the last stage. Without it only errors are compared.
+
+        `types` is the program after `check`, and a case with this block ends there. ---
+    pub block ?Str
+    --- The name of the module in a case that is a whole file. One statement is in `test`. ---
+    pub module Str
+    --- Whether a case without the tag `module` is one statement and not a whole file. ---
+    pub has_statements Bool
+}
+
+pub let suites = [
+    StageSuite(
+        "lex", "lib/metall/lex_test.md", mdtest.StageRange(driver.Stage.lex, driver.Stage.lex),
+        "tokens", "test", false,
+    ),
+    StageSuite(
+        "syntax", "lib/metall/syntax_test.md", mdtest.StageRange(driver.Stage.parse, driver.Stage.parse),
+        "syntax", "test", false,
+    ),
+    -- An imported file is read during `load`, so `lex` and `parse` belong to it too.
+    StageSuite(
+        "load", "lib/metall/load_test.md", mdtest.StageRange(driver.Stage.lex, driver.Stage.load),
+        "syntax", "test", false,
+    ),
+    StageSuite(
+        "core", "lib/metall/core_test.md", mdtest.StageRange(driver.Stage.check, driver.Stage.check),
+        "core", "test", false,
+    ),
+    StageSuite(
+        "mir", "lib/metall/mir_test.md", mdtest.StageRange(driver.Stage.mono, driver.Stage.flatten),
+        "mir", "test", false,
+    ),
+    StageSuite(
+        "ir", "lib/metall/ir_test.md", mdtest.StageRange(driver.Stage.arenas, driver.Stage.emit),
+        "ir", "test", false,
+    ),
+    StageSuite(
+        "moves", "lib/metall/moves_test.md", mdtest.StageRange(driver.Stage.moves, driver.Stage.moves),
+        None(), "test", false,
+    ),
+    StageSuite(
+        "facts", "lib/metall/lifetime_test.md", mdtest.StageRange(driver.Stage.lifetime, driver.Stage.lifetime),
+        "facts", "test", false,
+    ),
+    StageSuite("parser", "metallc/internal/parsetree/parser_test.md", mdtest.StageRange(driver.Stage.lex, driver.Stage.parse), None(), "test", true),
+    StageSuite("check", "metallc/internal/check/check_test.md", mdtest.StageRange(driver.Stage.load, driver.Stage.moves), "types", "test", true),
+    StageSuite("lifetime", "metallc/internal/lifetime/lifetime_test.md", mdtest.StageRange(driver.Stage.moves, driver.Stage.lifetime), None(), "main", true),
+][..]
+
+pub fun StageSuite.load(s &StageSuite, @a Arena) !mdtest.Suite {
+    mdtest.Suite.load(s.name, s.path, s.stages, @a)
+}
+
+--- Run the cases of `suite`, which `load` returned.
+
+    `includes` are the directories with the prelude and `std`. The first match counts. ---
+pub fun StageSuite.run(
+    s &StageSuite, suite &mdtest.Suite, includes []Str, options mdtest.Options, @a Arena,
+) mdtest.SuiteResult {
+    let @local = Arena()
+    let setup = List<mdtest.Case>.new(4, @local)
+    for c in suite.cases {
+        if c.is_setup() {
+            setup.push(c)
+        }
+    }
+    let shared = mdtest.modules(setup.to_slice(@local), @local)
+    let runner = fun[s, shared, includes](c &mdtest.Case, @a Arena) mdtest.Outcome {
+        run_case(c, s, shared, includes, @a)
+    }
+    suite.run(runner, options, @a)
+}
+
+fun run_case(c &mdtest.Case, s &StageSuite, shared []mdtest.Block, includes []Str, @a Arena) mdtest.Outcome {
+    if c.block("ast").is_some() and c.wanted_error().is_none() {
+        return mdtest.Skipped("only the Go parser makes this tree")
+    }
+    let work = fun[c, s, shared, includes](sw &mut StrWriter) void { compile_case(c, s, shared, includes, sw) }
+    run_in_child(work, s.block, @a)
+}
+
+--- Run `work` in a child process and return the outcome that it writes.
+
+    The first line that `work` writes is `accepted`, `not supported`, `failed`, or the name of the
+    stage that refused the program. The text of the outcome follows. ---
+fun run_in_child(work fun(&mut StrWriter) void, block ?Str, @a Arena) mdtest.Outcome {
+    let result = try os.fork_output(fun[work]() {
+        let @local = Arena()
+        let sw = StrWriter.new(65536, @local)
+        work(sw)
+        io.print(sw.as_str())
+    }, @a) else e {
+        panic(f"cannot run a child process: {e.debug_name}".build(@a))
+    }
+    let output = Str.from_utf8_lossy(result.output, @a)
+    match result.status {
+        case Signaled x: return mdtest.Crashed(f"killed by signal {x.signal}\n{output}".build(@a))
+        case Exited x if x.code != 0: return mdtest.Crashed(f"exit status {x.code}\n{output}".build(@a))
+        case Exited: {}
+    }
+    let line = try output.lfind("\n") else { panic("the child wrote no outcome") }
+    let kind = unsafe output.as_bytes()[..line.start].as_str()
+    let text = output.substr(line.end)
+    when kind {
+        case "accepted":
+            let name = try block else { return mdtest.Accepted([]) }
+            mdtest.Accepted([mdtest.Block(name, text, 0, false)][..].copy(@a))
+        case "not supported": mdtest.NotSupported(text)
+        case "failed": mdtest.Failed("the compile failed", text)
+        else: mdtest.Refused(find_stage(kind), text)
+    }
+}
+
+fun find_stage(name Str) driver.Stage {
+    for stage in enums.variants.<driver.Stage>() {
+        if stage.debug_name == name {
+            return stage
+        }
+    }
+    panic("the child wrote an unknown outcome")
+}
+
+--- Compile a case and write the outcome as `run_in_child` reads it.
+
+    A program refers to every text that it is made from. So the texts of the case are copied, and
+    all of them live as long as the program. ---
+fun compile_case(c &mdtest.Case, s &StageSuite, shared []mdtest.Block, includes []Str, sw &mut StrWriter) void {
+    let @local = Arena()
+    let target = when {
+        case c.has_tag("wasm32"): tgt.Target(tgt.OS.wasm, tgt.Arch.wasm32, "", "", "")
+        case c.has_tag("aarch64"): tgt.Target(tgt.OS.linux, tgt.Arch.aarch64, "", "", "")
+        else: tgt.Target(tgt.OS.linux, tgt.Arch.x86_64, "", "", "")
+    }
+    let tags = List<Str>.new(4, @local)
+    for tag in c.tags {
+        if tag.starts_with("tag:") {
+            tags.push(tag.substr(4).copy(@local))
+        }
+    }
+    let prelude = if c.has_tag("fullprelude") { load.Prelude.full } else { load.Prelude.minimal }
+    let opt = if c.has_tag("fast") { tgt.OptLevel.fast } else { tgt.OptLevel.none }
+    let last = when {
+        case c.block("types").is_some(): driver.Stage.check
+        case c.has_tag("mono"): driver.Stage.mono
+        case c.has_tag("defers"): driver.Stage.defers
+        case c.has_tag("arenas"): driver.Stage.arenas
+        else: s.stages.last
+    }
+    let options = driver.Options(
+        &target, opt, tags.to_slice(@local), c.has_tag("traced"), prelude, ["lib"][..], "/", false,
+        arenas.ArenaOptions.default(), true, last,
+    )
+    let compile = driver.Compile.new(@local)
+    let files = case_files(c, shared, includes, compile.failure, @local)
+    let module = s.module.copy(@local)
+    let result = if s.has_statements and not c.has_tag("module") {
+        let source = src.Source.new("test.met", c.input.copy(@local), @local)
+        run_statement(compile, source, "test", &options, files)
+    } else {
+        compile.run("test.met", module, &options, files)
+    }
+    match result {
+        case dia.CompileErr e:
+            let d = try compile.report.diagnostic else { panic("a stage stopped without a diagnostic") }
+            let kind = match e {
+                case dia.CompileErr.rejected: compile.clock.stage.debug_name
+                case dia.CompileErr.not_supported: "not supported"
+            }
+            sw.write(f"{kind}\n{d}")
+        case Err: sw.write(f"failed\n{compile.failure.message}")
+        case void:
+            sw.write("accepted\n")
+            match s.block {
+                case Str name if c.block(name).is_some(): write_program(compile, c, &target, sw)
+                else: {}
+            }
+    }
+}
+
+struct MemoryFile {
+    path Str
+    text Str
+}
+
+--- Return the files that a case sees.
+
+    A module of the case itself hides a file on the disk. One of the suite does not, because the runtime needs the
+    whole `std.ffi` and not the part that the suite `check` has. ---
+fun case_files(c &mdtest.Case, shared []mdtest.Block, includes []Str, failure &mut fal.Failure, @a Arena) driver.Files {
+    let @local = Arena()
+    let own_list = List<MemoryFile>.new(16, @local)
+    own_list.push(MemoryFile("test.met", c.input.copy(@a)))
+    for b in c.blocks {
+        if b.name.starts_with("module.") {
+            let path = module_path(b.name.substr(7), @a)
+            own_list.push(MemoryFile(path, b.text.copy(@a)))
+        }
+    }
+    let own = own_list.to_slice(@a)
+    let suite_list = List<MemoryFile>.new(16, @local)
+    for m in shared {
+        let path = module_path(m.name, @a)
+        suite_list.push(MemoryFile(path, m.text.copy(@a)))
+    }
+    let of_suite = suite_list.to_slice(@a)
+    let dirs = List<Str>.new(4, @a)
+    for include in includes {
+        dirs.push(include.copy(@a))
+    }
+    let disk = driver.Files.on_disk(failure, @a)
+    driver.Files(@a.closure(fun[own, of_suite, disk, dirs, @a](path Str, name Str) !?[]U8 {
+        for f in own {
+            if f.path == path {
+                return Option<[]U8>(f.text.as_bytes())
+            }
+        }
+        -- The builtin IR is the same for every program, so the IR of a case is shown without it.
+        if path.starts_with("lib/metall/builtins") {
+            return Option<[]U8>(b"")
+        }
+        if path.starts_with("lib/") {
+            for dir in dirs.iter() {
+                let on_disk = f"{dir}/{path.substr(4)}".build(@a)
+                let found = try disk.read(on_disk, name)
+                if found.is_some() {
+                    return found
+                }
+            }
+        }
+        for f in of_suite {
+            if f.path == path {
+                return Option<[]U8>(f.text.as_bytes())
+            }
+        }
+        Option<[]U8>(None())
+    }))
+}
+
+--- Return where the compiler looks for a module like `std.list` or `local.shapes`. ---
+fun module_path(name Str, @a Arena) Str {
+    let is_local = name.starts_with("local.")
+    let below = if is_local { name.substr(6) } else { name }
+    let sw = StrWriter.new(64, @a)
+    if not is_local {
+        sw.write("lib/")
+    }
+    for part, i in below.lsplit(".") {
+        if i > 0 {
+            sw.write("/")
+        }
+        sw.write(part)
+    }
+    sw.write(".met")
+    sw.as_str()
+}
+
+--- Compile a program that is one statement. ---
+fun run_statement(
+    compile &mut driver.Compile, source &src.Source, module Str, options &driver.Options, files driver.Files,
+) !void {
+    let tokens = try lex.lex(source, compile.report, compile.@a)
+    compile.clock.enter(driver.Stage.parse)
+    let env = tgt.Env.new(options.target, options.tags, options.is_traced, compile.@a)
+    let statement = try parse.parse_statement(tokens, &env, compile.ids, compile.report, compile.@a)
+    let file = wrap_statement(statement, source, compile.ids, compile.@a)
+    compile.run_parsed(file, module, &env, options, files)
+}
+
+--- Return a file with the function `fun __stmt() void { let __value = <statement> }`.
+
+    The `let` takes a value of every type. A statement without a value stands in the body as
+    it is. ---
+fun wrap_statement(statement &syn.Stmt, source &src.Source, ids &mut syn.Ids, @a Arena) &syn.File {
+    let span = statement.span
+    let in_body = match statement.kind {
+        case &syn.Expr value:
+            let let_ = @a.new(syn.Let(syn.Name("__value", span), None(), value, false))
+            @a.new(syn.Stmt(span, let_))
+        else: statement
+    }
+    let body = @a.new(syn.Expr(ids.take(), span, syn.Block([in_body][..].copy(@a))))
+    let result = @a.new(syn.TypeExpr(ids.take(), span, syn.NamedType(syn.Name("void", span), [])))
+    let marks = syn.Marks(false, false)
+    let fun_ = @a.new(syn.FunDecl(
+        None(), syn.Name("__stmt", span), [], [], result, marks, false, syn.SyncMode.inferred, body, None(),
+    ))
+    let decl &syn.Decl = @a.new(syn.Decl(ids.take(), span, false, fun_))
+    @a.new(syn.File(source, [decl][..].copy(@a)))
+}
+
+--- Write the program after its last stage, without the library. ---
+fun write_program(compile &driver.Compile, c &mdtest.Case, target &tgt.Target, sw &mut StrWriter) void {
+    match compile.clock.stage {
+        case driver.Stage.lex or driver.Stage.parse: compile.print_form(sw)
+        case driver.Stage.load:
+            let program = try compile.program else { panic("there is no syntax tree") }
+            let without_library = syn.Program([], program.modules[..program.entry + 1], program.entry)
+            without_library.print(sw)
+        case driver.Stage.check or driver.Stage.mono or driver.Stage.defers:
+            let program = try compile.core else { panic("there is no core") }
+            mut has_statics = false
+            for s in program.statics {
+                if is_shown(c, s.name.module, false) {
+                    s.print(program, sw)
+                    has_statics = true
+                }
+            }
+            if has_statics {
+                sw.write("\n")
+            }
+            for f in program.funs {
+                if is_shown(c, f.name.module, program.entry.eq(f.id)) {
+                    f.print(program, sw)
+                    sw.write("\n")
+                }
+            }
+        case driver.Stage.flatten or driver.Stage.arenas:
+            let program = try compile.mir else { panic("there is no MIR") }
+            mut has_statics = false
+            for s in program.statics {
+                if is_shown(c, s.name.module, false) {
+                    s.print(program, sw)
+                    has_statics = true
+                }
+            }
+            if has_statics {
+                sw.write("\n")
+            }
+            for f in program.funs {
+                if is_shown(c, f.name.module, program.entry.eq(f.id)) {
+                    f.print(program, sw)
+                    sw.write("\n")
+                }
+            }
+        case driver.Stage.lifetime:
+            let program = try compile.mir else { panic("there is no MIR") }
+            for f in program.funs {
+                match f.body {
+                    case mir.Code if is_shown(c, f.name.module, program.entry.eq(f.id)):
+                        let @local = Arena()
+                        let facts = lifetime_facts.Facts.new(program, f, @local)
+                        facts.print(program, sw)
+                        sw.write("\n")
+                    case mir.Code or mir.Runtime or mir.Extern: {}
+                }
+            }
+        case driver.Stage.emit:
+            let program = try compile.mir else { panic("there is no MIR") }
+            let @local = Arena()
+            let without_library = hide_library(program, c, @local)
+            let roots = List<typ.FunId>.new(16, @local)
+            for f in without_library.funs {
+                -- Nothing calls the functions of a case without a `main`.
+                let is_root = if program.entry.is_some() { f.export_.is_some() } else { is_shown(c, f.name.module, false) }
+                if is_root {
+                    roots.push(f.id)
+                }
+            }
+            let ir = emit.emit(without_library, roots.to_slice(@local), target, [], @local)
+            -- The first two lines name the target, and an empty line follows them.
+            let head = try ir.lfind("\n\n") else { panic("the IR does not start with the target") }
+            sw.write(ir.substr(head.end))
+        case driver.Stage.moves or driver.Stage.backend:
+            panic("no suite shows the program after this stage")
+    }
+}
+
+--- Report whether a function or a static belongs to the case. The ones of the library are the same in every
+    program.
+
+    The prelude has an empty name. So has the module of the entry, which belongs to the case. A case can also
+    have its own module with a name of the library. ---
+fun is_shown(c &mdtest.Case, module Str, is_entry Bool) Bool {
+    let @local = Arena()
+    let is_library = module.is_empty() or module.starts_with("std.") or module.starts_with("runtime.")
+    is_entry or not is_library or c.block(f"module.{module}".build(@local)).is_some()
+}
+
+--- Return the program without the code of the functions that the library writes in Metall.
+
+    A function of the runtime keeps its parameters and its result, because the compiler adds calls of it. A case
+    of the suite `ir` cannot call another function of the library, because its types would be missing. ---
+fun hide_library(program &mir.Program, c &mdtest.Case, @a Arena) &mir.Program {
+    let funs = program.funs.copy(@a)
+    for f, i in program.funs {
+        match f.body {
+            case mir.Runtime: continue
+            case mir.Code or mir.Extern: {}
+        }
+        when {
+            case is_shown(c, f.name.module, program.entry.eq(f.id)): {}
+            case f.name.module.starts_with("runtime."):
+                let params = f.locals[..f.param_count]
+                funs[i] = @a.new(mir.Fun(
+                    f.id, f.origin, f.name, params, f.param_count, f.result, f.marks, f.takes_captures, mir.Runtime(),
+                    None(),
+                ))
+            else:
+                let marks = typ.FunMarks([], false)
+                funs[i] = @a.new(mir.Fun(
+                    f.id, f.origin, f.name, [], 0, program.types.void(), marks, false, mir.Runtime(), None(),
+                ))
+        }
+    }
+    @a.new(mir.Program(program.types, program.statics, funs, program.entry, program.arena_funs))
+}

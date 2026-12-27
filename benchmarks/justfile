@@ -1,3 +1,7 @@
+# The justfile of the compiler that builds the Metall programs. go.justfile
+# hands its own name on.
+main := "../" + env("METALL_JUSTFILE", "justfile")
+
 # Run all benchmarks. The second kind also runs if the first one fails.
 run:
     #!/usr/bin/env bash
@@ -7,14 +11,15 @@ run:
     just run-http-server || status=1
     exit $status
 
+# Build a Metall program of this folder. `lang_comp/run.met` calls this too.
+_build-metall source output *flags:
+    @mkdir -p .build
+    @just -f {{main}} metallc build --opt fast {{flags}} -o benchmarks/{{output}} benchmarks/{{source}}
+
 # Compare Metall with C, Rust and Go.
 #   --filter: run only the benchmarks that start with this, for example `map` or `map/grow`
 #   --loops:  run each benchmark this many times and take the fastest run
-run-lang-comp *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    mkdir -p .build
-    go run ../metallc/... build -I ../lib --opt fast -o .build/run lang_comp/run.met
+run-lang-comp *args: (_build-metall "lang_comp/run.met" ".build/run")
     ./.build/run {{args}}
 
 # Compare `http.Server` with the server of Go.
@@ -24,11 +29,7 @@ run-lang-comp *args:
 #   --query-ms:  how long a database query of the notes app takes (5)
 #   --wait-ms:   how long the `wait` handler sleeps (10)
 #   --cpu-limit: the `cpu` handler counts the prime numbers below this (20000)
-run-http-server *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    mkdir -p .build
-    go run ../metallc/... build -I ../lib --opt fast -o .build/http_server http_server/load.met
+run-http-server *args: (_build-metall "http_server/load.met" ".build/http_server")
     GOWORK=off go build -o .build/http_server_go ./http_server
     .build/http_server {{args}}
 
@@ -57,9 +58,7 @@ compile-check:
     #!/usr/bin/env bash
     set -euo pipefail
     echo ">>> Compile-check benchmarks"
-    mkdir -p .build ../.tmp
-    go build -buildvcs=false -o ../.tmp/metallc ../metallc
     for file in lang_comp/*.met http_server/load.met; do
         echo "    $file"
-        ../.tmp/metallc build -I ../lib --opt fast -o ".build/$(basename "$file" .met)" "$file"
+        just _build-metall "$file" ".build/$(basename "$file" .met)"
     done

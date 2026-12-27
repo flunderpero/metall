@@ -1,0 +1,312 @@
+--- Phase 4 of the checker: the types of the parameters and the result of each function. ---
+use std.list.List
+use metall.check_known
+use metall.check_names
+use chk = metall.check_state
+use metall.check_types
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- Find the signatures of the functions of every shape from the index `from` on. ---
+pub fun find_shapes(s &mut chk.State, from Int) !void {
+    for i in from..s.names.shapes.len {
+        let d = s.names.shapes.get(i)
+        let name = d.shape_.name
+        let shape_ = typ.ShapeId(i)
+        let header = try s.shape_headers.get(i) is chk.Header else { panic("phase 2 reads every shape") }
+        let @local = Arena()
+        let params = typ.written_params(header.params, @local)
+        let args = List<&typ.Type>.new(4, @local)
+        for p in params {
+            args.push(s.types.param(p))
+        }
+        let constraint = typ.Constraint(shape_, d.name, args.to_slice(s.@a))
+        let self_ = s.types.new_param(src.Origin(name.span, None()), name.text, constraint)
+        -- A function of a shape has no type parameters, so this passes on none.
+        let scope = check_types.param_scope(s, header.scope, [self_][..], [])
+        let signatures = List<chk.Signature>.new(8, @local)
+        for f in d.funs {
+            let fun_ = f.fun_
+            if fun_.type_params.len > 0 {
+                let span = fun_.type_params[0].name.span.to(fun_.type_params[fun_.type_params.len - 1].name.span)
+                return s.report.reject(span, "a shape's fun cannot declare type parameters")
+            }
+            signatures.push(try find_signature(s, scope, fun_, None()))
+            for p in fun_.params {
+                match p.default {
+                    case &syn.Expr e:
+                        let problem = "shape fun parameters cannot have defaults: a shape's fun is called with every argument"
+                        return s.report.reject(p.name.span.to(e.span), problem)
+                    case None: {}
+                }
+            }
+            for other in d.funs[..f.index] {
+                if other.fun_.name.text == fun_.name.text {
+                    let span = match fun_.owner {
+                        case syn.Name owner: owner.span.to(fun_.name.span)
+                        case None: fun_.name.span
+                    }
+                    return s.report.reject(span, f"symbol already defined: {name.text}.{fun_.name.text}")
+                }
+            }
+        }
+        for p in params {
+            mut is_used = false
+            for signature in signatures.iter() {
+                is_used = is_used or is_named(p, signature.params) or signature.result.mentions(p)
+            }
+            if not is_used {
+                return s.report.reject(p.origin.span, f"unused associated type: {p.name} is not used by the shape contract")
+            }
+        }
+        s.shapes.push(chk.ShapeSignatures(self_, signatures.to_slice(s.@a)))
+    }
+}
+
+--- Find the signature of every function from the index `from` on, and of the stubs that find their types with it. ---
+pub fun find_signatures(s &mut chk.State, from Int) !void {
+    for i in from..s.names.funs.len {
+        let d = s.names.funs.get(i)
+        let f = d.fun_
+        let signature = try find_signature(s, d.scope, f, d.owner)
+        let is_main = match s.known.main {
+            case &check_names.DeclaredFun main: main.index == d.index
+            case None: false
+        }
+        if is_main {
+            if f.params.len > 0 {
+                let span = f.params[0].name.span.to(f.params[f.params.len - 1].type_.span)
+                return s.report.reject(span, "main function cannot take arguments")
+            }
+            let @local = Arena()
+            let result = signature.result
+            let is_result = result.is_made_like(s.declared_type(s.known.result))
+            let success = if is_result { result.inside(@local)[0] } else { result }
+            _ = try success.kind is typ.VoidType else {
+                return s.report.reject(f.result.span, "main function must return void or !void")
+            }
+        }
+        s.signatures.push(signature)
+    }
+    -- A block declares no stubs, so only the first run finds some here.
+    for i in s.stub_signatures.len..s.names.stubs.len {
+        let d = s.names.stubs.get(i)
+        let signature ?chk.Signature = match d.known {
+            case check_known.ArenaStub or check_known.SliceStub or check_known.LocationStub or check_known.FfiStub:
+                try find_signature(s, d.scope, d.fun_, d.owner)
+            case check_known.AsmStub: None()
+        }
+        s.stub_signatures.push(signature)
+        s.stub_funs.push(None())
+    }
+}
+
+--- Find the type parameters and the types of a function that is declared in `outer`.
+
+    `owner` is the type that a method belongs to. The method has the type parameters of this type that its own
+    header names, because a call finds the type arguments with the header. If the header names neither the type
+    nor one of its type parameters, the method has all of them. Then a call has to write them.
+
+        fun Box.get(b Box) T              -- has `T`, because `Box` means `Box<T>` here
+        fun Box.twice(b Box<Int>) Int     -- has none
+        fun Box.show() void               -- has `T`, and a call is `Box<Int>.show()`
+
+    A type parameter brings the ones along that its constraint names.
+
+    The type parameters of the function around `outer` are not part of this. Everything in it has all of them. ---
+fun find_signature(
+    s &mut chk.State, outer &check_names.Scope, f &syn.FunDecl, owner ?&check_names.DeclaredType,
+) !chk.Signature {
+    let @local = Arena()
+    let owned = match owner {
+        case &check_names.DeclaredType d: s.headers.get(d.index).params
+        case None: outer.params
+    }
+    let of_type = List<&typ.TypeParam>.new(4, @local)
+    for p in owned {
+        if not p.is_one_of(outer.params) {
+            of_type.push(p)
+        }
+    }
+    let own_written = try check_types.new_params(s, outer, f.type_params, owned)
+    let own = try check_types.set_constraints(s, outer, f.type_params, own_written, of_type.to_slice(@local))
+    let visible = List<&typ.TypeParam>.new(4, @local)
+    visible.push_all(of_type.to_slice(@local))
+    visible.push_all(own)
+    let scope = if visible.len > 0 {
+        let all = List<&typ.TypeParam>.new(4, @local)
+        all.push_all(owned)
+        all.push_all(own)
+        check_types.param_scope(s, outer, visible.to_slice(@local), all.to_slice(s.@a))
+    } else {
+        outer
+    }
+    let params = List<&typ.Type>.new(8, @local)
+    let param_marks = List<typ.ParamMarks>.new(8, @local)
+    for p, i in f.params {
+        let span = p.name.span.to(p.type_.span)
+        let type_ = try check_types.read(s, scope, p.type_)
+        try check_types.check_place(s, p.name, type_, span)
+        match f.extern_ {
+            case syn.Extern x:
+                try check_scalar(s, type_, "parameter type", p.name.span)
+                if i >= x.variadic.or_default(f.params.len) {
+                    try check_widened(s, type_, p.type_.span)
+                }
+            case None: {}
+        }
+        params.push(type_)
+        let marks = try check_types.read_param_marks(s, p.marks, type_, span)
+        param_marks.push(marks)
+    }
+    let result = try check_types.read(s, scope, f.result)
+    let is_noescape = try check_types.read_result_marks(s, f.result_marks, result, f.result.span)
+    if f.extern_.is_some() {
+        try check_scalar(s, result, "return type", f.result.span)
+        for p in visible.iter() {
+            mut is_passed = is_outside_ptr(result, p)
+            for param in params.iter() {
+                is_passed = is_passed or is_outside_ptr(param, p)
+            }
+            if is_passed {
+                let span = match f.owner {
+                    -- The type parameter is one of the owner, so the function has no list to point at.
+                    case syn.Name type_ if own.len == 0: type_.span.to(f.name.span)
+                    case syn.Name or None: f.type_params[0].name.span.to(f.type_params[f.type_params.len - 1].name.span)
+                }
+                let t = p.name
+                return s.report.reject(span, f"an extern function may only use {t} as ffi.Ptr<{t}> or ffi.PtrMut<{t}>")
+            }
+        }
+    }
+    let types = params.to_slice(s.@a)
+    let type_params = List<&typ.TypeParam>.new(4, @local)
+    type_params.push_all(outer.params)
+    let in_body = scope.visible.copy(s.@a)
+    match owner {
+        case &check_names.DeclaredType d if of_type.len > 0:
+            let declared = s.declared_type(d)
+            let named = List<&typ.Type>.new(8, @local)
+            named.push_all(types)
+            named.push(result)
+            for p in own {
+                match p.constraint {
+                    case typ.Constraint c: named.push_all(c.args)
+                    case None: {}
+                }
+            }
+            mut is_owner_named = false
+            for type_ in named.iter() {
+                is_owner_named = is_owner_named or has_instance_of(type_, declared)
+            }
+            -- A constraint names only what stands in front of it, and an associated type stands behind its base.
+            for i in 1..=of_type.len {
+                let p = of_type.get(of_type.len - i)
+                if not is_named(p, named.to_slice(@local)) {
+                    continue
+                }
+                is_owner_named = true
+                match p.constraint {
+                    case typ.Constraint c: named.push_all(c.args)
+                    case None: {}
+                }
+                match p.base {
+                    case &typ.TypeParam base: named.push(s.types.param(base))
+                    case None: {}
+                }
+            }
+            for p, i in of_type.iter() {
+                if not is_owner_named or is_named(p.base.or_default(p), named.to_slice(@local)) {
+                    type_params.push(p)
+                    continue
+                }
+                let id = check_names.BindingId(s.names.bindings.len)
+                in_body[outer.visible.len + i] = check_names.Visible(p.name, id)
+                s.names.bindings.push(check_names.Binding(check_names.UnreadableParam(p, d), false, false))
+            }
+        case &check_names.DeclaredType or None: {}
+    }
+    type_params.push_all(own)
+    let all_params = type_params.to_slice(s.@a)
+    let body_scope = s.@a.new(check_names.Scope(scope.module, scope.inside, in_body, outer.visible.len, all_params))
+    let marks = typ.FunMarks(param_marks.to_slice(s.@a), is_noescape)
+    chk.Signature(all_params, body_scope, types, result, marks)
+}
+
+--- Report whether an instance of the declared type `owner`, like a `Box<Int>` of `Box`, occurs in a type. ---
+fun has_instance_of(type_ &typ.Type, owner &typ.Type) Bool {
+    if type_.is_made_like(owner) {
+        return true
+    }
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        if has_instance_of(inner, owner) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether a type parameter occurs in one of the types. ---
+fun is_named(param &typ.TypeParam, types []&typ.Type) Bool {
+    for type_ in types {
+        if type_.mentions(param) {
+            return true
+        }
+    }
+    false
+}
+
+--- Report whether the type has a type parameter in it that is not behind a raw pointer.
+
+    C has one function for all instances. A raw pointer is the same for all of them, and nothing else is. ---
+fun is_outside_ptr(type_ &typ.Type, param &typ.TypeParam) Bool {
+    match type_.kind {
+        case typ.ParamType p: return p.param.id.eq(param.id)
+        case typ.PtrType: return false
+        else: {}
+    }
+    let @local = Arena()
+    for inner in type_.inside(@local) {
+        if is_outside_ptr(inner, param) {
+            return true
+        }
+    }
+    false
+}
+
+--- Check that C has a counterpart for the type of a parameter or a result of an `extern` function.
+
+    How C passes a struct by value depends on its fields and on the platform. ---
+fun check_scalar(s &mut chk.State, type_ &typ.Type, role Str, span src.Span) !void {
+    let advice = match type_.kind {
+        case typ.SliceType: "pass a pointer (ffi.Ptr) and the length beside it"
+        case typ.StructType or typ.UnionType or typ.ArrayType: "pass it by pointer (ffi.Ptr)"
+        case typ.FunType: "pass a function pointer (ffi.fun_ptr)"
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.EnumType or
+            typ.RefType or typ.PtrType or typ.ArenaType or typ.ParamType or typ.ValueType: return void
+    }
+    let shown = s.shown(type_, true)
+    s.report.reject(span, f"extern function {role} '{shown}' cannot be passed by value across the C ABI: {advice}")
+}
+
+--- Check the type of a parameter behind `...`, which has to be as wide as C passes it.
+
+    C widens a small integer to an `int` and a `float` to a `double`, and the function reads the wide value. ---
+fun check_widened(s &mut chk.State, type_ &typ.Type, span src.Span) !void {
+    let passed = match type_.kind {
+        case typ.EnumType e: s.types.enum_def(e.enum_).backing
+        case typ.VoidType or typ.NeverType or typ.BoolType or typ.IntType or typ.FloatType or typ.StructType or
+            typ.UnionType or typ.ArrayType or typ.SliceType or typ.RefType or typ.PtrType or typ.FunType or
+            typ.ArenaType or typ.ParamType or typ.ValueType: type_
+    }
+    let widened = match passed.kind {
+        case typ.IntType i if i.bits < 32: if i.is_signed { "I32" } else { "U32" }
+        case typ.BoolType: "I32"
+        case typ.FloatType f if f.bits < 64: "Float"
+        else: return void
+    }
+    let shown = s.shown(type_, true)
+    s.report.reject(span, f"a parameter after `...` cannot be {shown}: C passes it widened, declare it as {widened}")
+}

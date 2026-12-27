@@ -1,0 +1,24 @@
+--- What runs before the `main` of a program.
+
+    The parameters of `start` are the ones that the operating system gives to the program.
+
+    This module must comply with the minimal prelude. ---
+
+#if os.linux or os.darwin
+
+use std.ffi.Ptr
+
+extern fun __os_args_init(argc I32, argv Ptr<Ptr<U8>>) void
+
+--- Keep the arguments of the program for `std.os`. ---
+fun start(argc I32, argv Ptr<Ptr<U8>>) void {
+    unsafe __os_args_init(argc, argv)
+}
+
+#end
+#if os.wasm
+
+--- Do nothing, because a program gets no arguments here. ---
+fun start() void {}
+
+#end

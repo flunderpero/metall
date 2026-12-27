@@ -1,0 +1,471 @@
+--- Tell the callers of a function what it does with their pointers, and do the same to the storages of a caller.
+
+    A function knows its own storages only. A call finds the storages of the caller by their names. ---
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.lifetime_facts
+use metall.lifetime_storage
+use metall.lifetime_targets
+use metall.mir
+use typ = metall.types
+
+--- What a function does to its callers.
+
+    The storages in it are the ones of the function. A caller can reach each of them, because no other one
+    outlives the function. ---
+pub struct Effects {
+    pub storages &lifetime_storage.Storages
+    pub result []ResultLeaf
+    --- What the function stored. What a caller had put there before is not in this list. ---
+    pub stores []Store
+    --- The structs and unions that are one piece. ---
+    pieces []lifetime_storage.StorageId
+    --- What foreign code can have a pointer to after the call. ---
+    pub handed_out []lifetime_storage.StorageId
+    --- What the function writes into memory that was there before the call, if it has a union in it. ---
+    rewrites []Rewrite
+    --- The calls of functions that only a caller knows. ---
+    pub open_calls []OpenCall
+}
+
+--- What a leaf of the result points at. ---
+pub struct ResultLeaf {
+    --- One of the ways that `lifetime_storage.Storages.leaves` returns. ---
+    pub way []Int
+    pub storage lifetime_storage.StorageId
+    pub targets lifetime_targets.Targets
+}
+
+--- A pointer to each of the targets is stored into each storage of `into`. ---
+pub struct Store {
+    pub into lifetime_targets.Targets
+    pub targets lifetime_targets.Targets
+}
+
+--- A value of the type is written into `into`, and each union in it can get another variant. ---
+pub struct Rewrite {
+    pub into lifetime_storage.StorageId
+    pub type_ &typ.Type
+}
+
+--- A function of the type is called that the caller had put into `from`. ---
+pub struct OpenCall {
+    pub from lifetime_storage.StorageId
+    pub slot lifetime_storage.Slot
+    pub type_ &typ.Type
+}
+
+--- Return the effects of a function. They are complete when its storages are. ---
+pub fun Effects.new(s &mut lifetime_storage.Storages, @a Arena) Effects {
+    let @local = Arena()
+    let result = List<ResultLeaf>.new(8, @local)
+    for way in s.leaves(s.facts.fun_.result, @a) {
+        let leaf = s.part(s.result, s.facts.fun_.result, way)
+        result.push(ResultLeaf(way, leaf, s.all.get(leaf.index).targets))
+    }
+    let is_told = told(s, result.to_slice(@local), @local)
+    -- Storages with the same targets come into one row. These are the rows by the number of the targets.
+    let row_of = Map<Int, Int>.new(8, @local)
+    let rows = List<Row>.new(8, @local)
+    let pieces = List<lifetime_storage.StorageId>.new(8, @local)
+    let handed_out = List<lifetime_storage.StorageId>.new(8, @local)
+    let rewrites = List<Rewrite>.new(8, @local)
+    let open_calls = List<OpenCall>.new(8, @local)
+    for i in 0..s.all.len {
+        let id = lifetime_storage.StorageId(i)
+        let storage = s.all.get(i)
+        if not is_told[s.outermost(id).index] {
+            continue
+        }
+        if storage.targets.number != lifetime_targets.none().number {
+            if row_of.add(storage.targets.number, rows.len) {
+                rows.push(Row(lifetime_targets.Collector.new(s.pool, @a), storage.targets))
+            }
+            let row = try row_of.get(storage.targets.number) else { panic("each set of targets has a row") }
+            rows.get_ref_mut(row).into.add(id)
+        }
+        if storage.is_one_piece {
+            pieces.push(id)
+        }
+        if storage.is_handed_out {
+            handed_out.push(id)
+        }
+        -- Nothing of the caller can read memory that the function itself makes.
+        if s.is_given(id) {
+            for type_ in storage.retags {
+                rewrites.push(Rewrite(id, type_))
+            }
+        }
+        for type_ in storage.calls {
+            open_calls.push(OpenCall(id, s.slot(id, @a), type_))
+        }
+    }
+    let stores = List<Store>.new(8, @local)
+    for i in 0..rows.len {
+        mut row = rows.get(i)
+        stores.push(Store(row.into.targets(), row.targets))
+    }
+    Effects(
+        s, result.to_slice(@a), stores.to_slice(@a), pieces.to_slice(@a), handed_out.to_slice(@a),
+        rewrites.to_slice(@a), open_calls.to_slice(@a),
+    )
+}
+
+--- A `Store` that is not complete yet. ---
+struct Row {
+    into lifetime_targets.Collector
+    targets lifetime_targets.Targets
+}
+
+--- Report for each outermost storage whether a caller has to know what the function put there.
+
+    New memory in an arena counts only if something leads to it after the call. That is the result, something that the
+    caller had before, or a pointer that foreign code has. ---
+fun told(s &mut lifetime_storage.Storages, result []ResultLeaf, @a Arena) []mut Bool {
+    let @local = Arena()
+    let is_told = @a.slice.<Bool>(s.all.len, false)
+    let reached = List<lifetime_storage.StorageId>.new(64, @local)
+    for i in 0..s.all.len {
+        let id = lifetime_storage.StorageId(i)
+        -- Foreign code can also have a pointer to a local, and that one is gone after the call.
+        if s.is_given(id) or s.all.get_ref(i).is_handed_out and s.dies(id).is_none() {
+            reached.push(id)
+        }
+    }
+    for leaf in result {
+        for target in leaf.targets.iter() {
+            reached.push(target)
+        }
+    }
+    mut i = 0
+    for i < reached.len {
+        let id = s.outermost(reached.get(i))
+        i += 1
+        if is_told[id.index] {
+            continue
+        }
+        is_told[id.index] = true
+        mut stored = lifetime_targets.Collector.new(s.pool, @local)
+        s.add_stored(id, &mut stored)
+        for target in stored.targets().iter() {
+            reached.push(target)
+        }
+    }
+    is_told
+}
+
+--- Return how many effects there are. An effect never goes away, so more of them means new ones.
+
+    Each pointer counts, and not each row. Two rows can become one when a set grows. ---
+pub fun Effects.len(e &Effects) Int {
+    mut len = e.pieces.len + e.handed_out.len + e.rewrites.len + e.open_calls.len
+    for leaf in e.result {
+        len += leaf.targets.len()
+    }
+    for store in e.stores {
+        len += store.into.len() * store.targets.len()
+    }
+    len
+}
+
+--- Return the name of a storage that is in the effects, or that leads to one. ---
+pub fun Effects.name(e &Effects, id lifetime_storage.StorageId) lifetime_storage.Name {
+    try e.storages.all.get(id.index).name else { panic("a caller cannot find this storage") }
+}
+
+--- One analysis of a function. This is an index into `lifetime_solve.Frames.all`. ---
+pub struct FrameId {
+    pub index Int
+}
+
+--- A function that a caller hands in. ---
+pub struct Handed {
+    pub slot lifetime_storage.Slot
+    --- It is `None` for foreign code. ---
+    pub fun_ ?typ.FunId
+    --- The first call that hands it in. An error shows it, and nothing else depends on it. ---
+    pub call &mir.Stmt
+}
+
+--- Report whether a list has the same function in the same slot, no matter which call hands it in. ---
+pub fun Handed.is_in(h Handed, list []Handed) Bool {
+    for other in list {
+        if other.fun_.eq(h.fun_) and other.slot.eq(h.slot) {
+            return true
+        }
+    }
+    false
+}
+
+--- A call of one function, and what its names stand for. ---
+pub struct Call {
+    --- The analysis of the function that is called. ---
+    pub frame FrameId
+    fact &lifetime_facts.Fact
+    pub call lifetime_facts.CallFact
+    --- What this call hands in. The frame can have more, see `lifetime_solve.Frames.frame`. ---
+    pub handed []Handed
+    pub effects &Effects
+    --- The storages of the caller that a storage of the function stands for, by the index of that one. ---
+    known []mut ?lifetime_targets.Targets
+    --- What all storages of a set hold together, by the number of the set.
+
+        An answer can miss what the call itself has changed since. This loses nothing, because the solver applies
+        the call again after each change. ---
+    held &mut Map<Int, lifetime_targets.Targets>
+    @a Arena
+}
+
+pub fun Call.new(
+    frame FrameId, fact &lifetime_facts.Fact, call lifetime_facts.CallFact, handed []Handed, effects &Effects,
+    @a Arena,
+) Call {
+    let known = @a.slice.<?lifetime_targets.Targets>(effects.storages.all.len, None())
+    Call(frame, fact, call, handed, effects, known, Map<Int, lifetime_targets.Targets>.new(8, @a), @a)
+}
+
+--- Return what the call stores, in storages of the caller. Some of it can be a mistake. ---
+pub fun Call.stores(c &mut Call, s &mut lifetime_storage.Storages) []Store {
+    let @local = Arena()
+    let stores = List<Store>.new(c.effects.stores.len, @local)
+    for store in c.effects.stores {
+        let into = c.all_stand_for(s, store.into)
+        stores.push(Store(into, c.all_stand_for(s, store.targets)))
+    }
+    stores.to_slice(c.@a)
+}
+
+--- Make those storages one piece that a raw pointer in the function can get through. ---
+pub fun Call.make_pieces(c &mut Call, s &mut lifetime_storage.Storages) void {
+    for piece in c.effects.pieces {
+        for place in c.stands_for(s, piece).iter() {
+            s.make_one_piece(place)
+        }
+    }
+}
+
+--- Return the values with a union in them that the call writes into storages of the caller. ---
+pub fun Call.rewrites(c &mut Call, s &mut lifetime_storage.Storages) []Rewrite {
+    let @local = Arena()
+    let rewrites = List<Rewrite>.new(8, @local)
+    for rewrite in c.effects.rewrites {
+        for place in c.stands_for(s, rewrite.into).iter() {
+            rewrites.push(Rewrite(place, rewrite.type_))
+        }
+    }
+    rewrites.to_slice(c.@a)
+}
+
+--- Let the value of the call point at what the function returns. ---
+pub fun Call.add_result(c &mut Call, s &mut lifetime_storage.Storages) void {
+    let value = s.new_value(c.fact.stmt)
+    -- After the stores of the call, the names can lead to more.
+    c.known = c.@a.slice.<?lifetime_targets.Targets>(c.known.len, None())
+    c.held = Map<Int, lifetime_targets.Targets>.new(8, c.@a)
+    for leaf in c.effects.result {
+        let to = s.part(value, c.fact.stmt.type_, leaf.way)
+        s.add(to, c.all_stand_for(s, leaf.targets))
+    }
+}
+
+--- Return the storages of the caller that the storages of the function stand for. ---
+fun Call.all_stand_for(
+    c &mut Call, s &mut lifetime_storage.Storages, ids lifetime_targets.Targets,
+) lifetime_targets.Targets {
+    let @local = Arena()
+    mut all = lifetime_targets.Collector.new(s.pool, @local)
+    for id in ids.iter() {
+        all.add_all(c.stands_for(s, id))
+    }
+    all.targets()
+}
+
+--- Return the storages of the caller that a storage of the function stands for. ---
+pub fun Call.stands_for(
+    c &mut Call, s &mut lifetime_storage.Storages, id lifetime_storage.StorageId,
+) lifetime_targets.Targets {
+    match c.known[id.index] {
+        case lifetime_targets.Targets known: return known
+        case None: {}
+    }
+    let @local = Arena()
+    mut found = lifetime_targets.Collector.new(s.pool, @local)
+    let name = c.effects.name(id)
+    match name {
+        case lifetime_storage.Program x: found.add(s.shared(x.part))
+        case lifetime_storage.Argument x:
+            match c.argument_value(s, x.param) {
+                case lifetime_storage.StorageId value: found.add(value)
+                case None: {}
+            }
+        case lifetime_storage.CapturesOf x:
+            for route in c.routes_to_captures(s, x, @local) {
+                found.add(route.end)
+            }
+        case lifetime_storage.Behind x:
+            let held = c.all_held(s, c.stands_for(s, x.from))
+            found.add_all(c.led_to(s, id, held))
+        case lifetime_storage.FieldOf or lifetime_storage.AllocatedIn:
+            let from = try name.from() else { panic("this name goes on from another one") }
+            for storage in c.stands_for(s, from).iter() {
+                c.add_step(s, id, storage, &mut found)
+            }
+    }
+    mut all = found.targets()
+    if c.stands_for_all_behind(id) {
+        for {
+            found.add_all(c.all_held(s, all))
+            let more = found.targets()
+            if more.number == all.number {
+                break
+            }
+            all = more
+        }
+    }
+    c.known[id.index] = all
+    all
+}
+
+--- Return what all storages of a set hold together. The storages are the ones of the caller. ---
+fun Call.all_held(
+    c &mut Call, s &mut lifetime_storage.Storages, ids lifetime_targets.Targets,
+) lifetime_targets.Targets {
+    match c.held.get(ids.number) {
+        case lifetime_targets.Targets known: return known
+        case None: {}
+    }
+    let @local = Arena()
+    mut all = lifetime_targets.Collector.new(s.pool, @local)
+    for id in ids.iter() {
+        s.add_held(id, &mut all)
+    }
+    let held = all.targets()
+    c.held.set(ids.number, held)
+    held
+}
+
+--- Report whether a storage of the function also stands for all that can be reached from there. ---
+pub fun Call.stands_for_all_behind(c &Call, id lifetime_storage.StorageId) Bool {
+    _ = try c.effects.name(id) is lifetime_storage.Behind else { return false }
+    c.effects.storages.all.get_ref(id.index).links.or_default(0) == lifetime_storage.max_links
+}
+
+--- Return those of the targets that the function can see in its storage `id`. The targets are of the caller.
+
+    A value can point at the captures of several closures, but each function reads only its own ones. The type of the
+    captures tells them apart. ---
+pub fun Call.led_to(
+    c &Call, s &mut lifetime_storage.Storages, id lifetime_storage.StorageId, targets lifetime_targets.Targets,
+) lifetime_targets.Targets {
+    let type_ = try c.captures_type(id) else { return targets }
+    let @local = Arena()
+    mut own = lifetime_targets.Collector.new(s.pool, @local)
+    for target in targets.iter() {
+        own.add(try s.captures_at(target, type_) else { continue })
+    }
+    own.targets()
+}
+
+--- Return the type of the captures in a storage of the function. It is `None` if the storage is something else. ---
+pub fun Call.captures_type(c &Call, id lifetime_storage.StorageId) ?&typ.Type {
+    let s = c.effects.storages
+    let type_ = try s.all.get(id.index).type_ else { return None() }
+    if s.types.is_captures(type_) { type_ } else { None() }
+}
+
+--- Return the storage of the value of an argument. It is `None` if the argument points at nothing. ---
+fun Call.argument_value(c &Call, s &lifetime_storage.Storages, param Int) ?lifetime_storage.StorageId {
+    let arg = try c.argument(param) else { return None() }
+    s.value(arg)
+}
+
+--- A way to a storage. ---
+pub struct Route {
+    pub end lifetime_storage.StorageId
+    --- The pointers on the way, the last one first. ---
+    pub through []lifetime_storage.Pointer
+}
+
+--- Return a way that goes on through a pointer in `holder`. ---
+pub fun then(
+    through []lifetime_storage.Pointer, holder lifetime_storage.StorageId, target lifetime_storage.StorageId, @a Arena,
+) []lifetime_storage.Pointer {
+    [lifetime_storage.Pointer(holder, target)][..].concat([through][..], @a)
+}
+
+--- Return a way from the argument to each storage of the caller that captures of the called function stand for.
+
+    These are all captures of the type that the argument leads to, also through captures of other closures. ---
+pub fun Call.routes_to_captures(
+    c &Call, s &mut lifetime_storage.Storages, captures lifetime_storage.CapturesOf, @a Arena,
+) []Route {
+    let @local = Arena()
+    let value = try c.argument_value(s, captures.param) else { return [] }
+    let known = Set<Int>.new(16, @local)
+    let reached = List<Route>.new(16, @local)
+    reached.push(Route(value, []))
+    let routes = List<Route>.new(4, @local)
+    mut i = 0
+    for i < reached.len {
+        let holder = reached.get(i)
+        i += 1
+        for target in s.held(holder.end).iter() {
+            if not known.add(target.index) {
+                continue
+            }
+            let through = then(holder.through, holder.end, target, @a)
+            reached.push(Route(target, through))
+            let own = try s.captures_at(target, captures.type_) else { continue }
+            if own.index == target.index or known.add(own.index) {
+                reached.push(Route(own, through))
+                routes.push(Route(own, through))
+            }
+        }
+    }
+    routes.to_slice(@a)
+}
+
+--- Add where the last step of the name of `id` leads to. In front of the step it stands for `from`. ---
+pub fun Call.add_step(
+    c &Call, s &mut lifetime_storage.Storages, id lifetime_storage.StorageId, from lifetime_storage.StorageId,
+    to &mut lifetime_targets.Collector,
+) void {
+    match c.effects.name(id) {
+        case lifetime_storage.Behind:
+            let held = s.held(from)
+            to.add_all(c.led_to(s, id, held))
+        case lifetime_storage.FieldOf x:
+            let type_ = c.effects.storages.type_of(x.parent)
+            to.add(s.part(from, type_, [x.part][..]))
+        case lifetime_storage.AllocatedIn x:
+            -- Functions that call each other pass an arena around. If the memory kept its call, each of them would do
+            -- its work again for every call in the recursion. So what one statement allocates in such calls is one
+            -- storage here. This refuses some right programs. It is a decision for now, because a large recursion
+            -- takes too long without it.
+            --
+            -- An arena that dies in this function still needs a name for each call, because one call may store a
+            -- pointer there that another call does not store.
+            let is_shared = c.effects.storages.group == s.group and s.dies(from).is_none()
+            let site = if is_shared { x.maker } else { lifetime_storage.Position(s.facts.fun_.id, c.fact.stmt.id) }
+            let type_ = c.effects.storages.type_of(id)
+            to.add(try s.allocate(from, x.maker, site, type_) else { return void })
+        case lifetime_storage.Program or lifetime_storage.Argument or lifetime_storage.CapturesOf:
+            panic("this name has no step")
+    }
+}
+
+--- Return the argument for a parameter. It is `None` if the argument points at nothing.
+
+    A call through a value has the value in front of the other arguments. A function with a name has no parameter for
+    it. So the last argument belongs to the last parameter. ---
+fun Call.argument(c &Call, param Int) ?mir.StmtId {
+    let param_count = c.effects.storages.facts.fun_.param_count
+    c.call.args[c.call.args.len - param_count + param]
+}
+
+--- Return the argument that leads to a storage of the function. It is `None` for a part of the program. ---
+pub fun Call.argument_before(c &Call, id lifetime_storage.StorageId) ?mir.StmtId {
+    let param = try c.effects.storages.param_before(id) else { return None() }
+    c.argument(param)
+}

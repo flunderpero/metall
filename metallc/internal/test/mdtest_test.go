@@ -154,6 +154,34 @@ the error
 	assert.Equal("the error", cases[0].Want["error"])
 }
 
+func TestParseIgnoresSelfHostBlocks(t *testing.T) {
+	assert := base.NewAssert(t)
+
+	content := `# Tests
+
+` + "```metall" + `
+some code
+` + "```" + `
+
+` + "```error" + `
+the error
+` + "```" + `
+
+` + "```error:self-host" + `
+another error
+` + "```" + `
+
+` + "```types" + `
+the types
+` + "```" + `
+`
+
+	cases := Parse(content)
+	assert.Equal(1, len(cases))
+	assert.Equal(map[string]string{"error": "the error", "types": "the types"}, cases[0].Want)
+	assert.Equal(map[string]int{"error": 7, "types": 15}, cases[0].wantLines)
+}
+
 func TestRunFile(t *testing.T) {
 	// Test that RunFile correctly runs tests and compares expectations.
 	assert := base.NewAssert(t)

@@ -1,0 +1,488 @@
+--- Find out what the type parameters stand for in a call or in a new struct or union.
+
+    These are the sources of a type argument of a call. An earlier one comes before a later one:
+
+    1. What the program writes, like `pick.<Int>(1, 2)`, or the type in front of a method, like
+       `Box<Int>.new()`. The type of a receiver counts like that, so in `b.set(5)` for a `Box<U8>` the `T` of
+       `Box` is a `U8`.
+    2. The arguments that know their type, from left to right. So in `pick(1, x)` the `x` gives the type, and the
+       `1` takes it.
+    3. The constraints of the type parameters that are known. With `<A, S Source<A>>` the `S` gives the `A`.
+    4. The arguments that do not know their type, like `5`, `[]` and `if c { 5 } else { 6 }`, from left to right.
+       The place that the result goes to tells them which type they have. So in `let x U8 = id(200)` the 200 is a
+       `U8`. If the place is a union, the variant of the same kind counts. `let x ?Int = id(5)` means
+       `id.<Int>(5)`, and `let x ?[2]Int = id([1, 2])` means `id.<[2]Int>([1, 2])`. Without a place a number is an
+       `Int`. After each of them, the ones that do not know their type can learn it from the others.
+    5. The functions that leave out some of their types, like `fun(a) { a + 1 }` and the name of a generic
+       function, from left to right. The parameter types have to be known before, from the sources above or from
+       the place. The result comes from the place, or else from the body. So in `map(4, fun(a) { "x" })` with a
+       `fun map<A, B>(x A, f fun(A) B) B` the 4 gives the `A`, and the body gives the `B`. A function whose body
+       does not know its type either speaks last.
+    6. The place that the result goes to. If it is a union, the variant counts that is made like the result. So
+       `let x ?Box<Int> = Box.new()` means `Box<Int>.new()`.
+
+    A constraint counts as soon as its type parameter is known, so every source can bring source 3 back. An
+    associated type like `S.Item` has no other source.
+
+    The place that a new struct or union goes to comes before its values. If it wants an instance of the same
+    declaration, `check_construct` takes that one, and nothing is open. So `let x ?Int = Option(5)` means
+    `Option<Int>(5)`. A place can know only some of the type arguments, like the one for a `Pair<A, U8>`. Then
+    `check_construct` takes these, and the others have the sources 2 to 5.
+
+    If all of them leave something open, a `Box(..)` in a method of `Box` is a `Box<T>`, and a `Box.new()` is
+    a `Box<T>.new()`, as the bare name is everywhere in the method. This holds only if the type arguments that
+    are known are the ones of `Box<T>`. What is open after that is an error.
+
+    Nothing here says that an argument is wrong. As soon as the type of a parameter is known, `check_fits.met`
+    decides if the argument goes there, and `check_shape.met` decides if a type satisfies its constraint. ---
+use std.cmp
+use std.list.List
+use metall.check_fits
+use metall.check_names
+use chk = metall.check_state
+use metall.check_types
+use cor = metall.core
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- The type arguments of a call or of a new value, as far as they are known. ---
+pub struct Inference {
+    --- The name of the function or of the type. ---
+    name Str
+    --- The type arguments that the program writes. No argument changes them. ---
+    given []typ.TypeArg
+    --- The type parameters of the method around, if it belongs to the type that the program names. ---
+    around []typ.TypeArg
+    --- What the place that the result goes to gives. It is empty if there is no place. ---
+    place []typ.TypeArg
+    --- The declared type of the call or of the new value, like the `T` of `fun id<T>(x T) T`. ---
+    result ?&typ.Type
+    --- One for each type parameter. ---
+    pub args []mut typ.TypeArg
+}
+
+--- Start with the type arguments that the program writes. ---
+pub fun Inference.new(
+    name Str, params []&typ.TypeParam, given []typ.TypeArg, around []typ.TypeArg, place []typ.TypeArg, @a Arena,
+    result ?&typ.Type = None(),
+) Inference {
+    if params.len == 0 {
+        return Inference.none()
+    }
+    let args = @a.slice(params.len, typ.TypeArg(params[0], None()))
+    for param, i in params {
+        args[i] = typ.find_arg(given, param).or_default(typ.TypeArg(param, None()))
+    }
+    Inference(name, given, around, place, result, args)
+}
+
+--- Return what is known about something without type parameters. ---
+pub fun Inference.none() Inference {
+    Inference.of([])
+}
+
+--- Go on with type arguments that have no source but the constraints. ---
+pub fun Inference.of(args []mut typ.TypeArg) Inference {
+    Inference("", [], [], [], None(), args)
+}
+
+--- Return the same with a copy of the type arguments, so that a trial does not change the ones here. ---
+fun Inference.copy(known Inference, @a Arena) Inference {
+    Inference(known.name, known.given, known.around, known.place, known.result, known.args.copy(@a))
+}
+
+--- Return the type arguments that the place of a result gives.
+
+    `result` is the type of the result in the declaration, and `want` is the type of the place. ---
+pub fun place_args(s &chk.State, params []&typ.TypeParam, result &typ.Type, want ?&typ.Type, @a Arena) []typ.TypeArg {
+    -- A bare `T` is the place itself.
+    let place = try check_fits.find_want(s, want, fun[result](t &typ.Type) Bool {
+        result.is_param() or t.is_made_like(result)
+    }) else { return [] }
+    let known = Inference.new("", params, [], [], [], @a)
+    learn(s, known, result, place)
+    known.args
+}
+
+--- Learn from an argument of the type `got` that goes to a parameter of the type `want`.
+
+    `got` can be the type of a place too. A part of it that is still open says nothing. ---
+pub fun learn(s &chk.State, known Inference, want &typ.Type, got &typ.Type) void {
+    if got.id == s.open.id {
+        return void
+    }
+    match want.kind {
+        case typ.ParamType p:
+            if typ.find_arg(known.given, p.param).is_some() or p.param.base.is_some() {
+                return void
+            }
+            for arg, i in known.args {
+                if not arg.param.id.eq(p.param.id) {
+                    continue
+                }
+                let type_ = match arg.type_ {
+                    -- Without a common type the one so far stays, and then an argument does not fit it.
+                    case &typ.Type other: check_fits.together(s, [other, got][..]).or_default(other)
+                    case None: got
+                }
+                known.args[i] = typ.TypeArg(arg.param, type_)
+            }
+            return void
+        else: {}
+    }
+    if not want.is_made_like(got) {
+        return void
+    }
+    let @local = Arena()
+    let others = got.inside(@local)
+    for inner, i in want.inside(@local) {
+        learn(s, known, inner, others[i])
+    }
+}
+
+--- Learn what is still open from a type that must not change what is known. ---
+fun learn_open(s &chk.State, known Inference, want &typ.Type, got &typ.Type) void {
+    let @local = Arena()
+    let given = typ.known_args(known.args, @local)
+    learn(s, Inference(known.name, given, known.around, known.place, known.result, known.args), want, got)
+}
+
+--- Learn from the constraints of the type parameters that are known.
+
+    A constraint gives only what is still open. If a type does not satisfy its shape, it gives nothing. ---
+pub fun learn_constraints(s &mut chk.State, known Inference) void {
+    mut open = known.count_open()
+    for open > 0 {
+        for arg in known.args {
+            let constraint = try arg.param.constraint else { continue }
+            let type_ = try arg.type_ else { continue }
+            let found = shape_args(s, type_, constraint.shape_)
+            for want, i in constraint.args {
+                let got = try found[i].type_ else { continue }
+                match want.kind {
+                    case typ.ParamType p if p.param.base.is_some(): known.set_associated(p.param, got)
+                    else: learn_open(s, known, want, got)
+                }
+            }
+        }
+        let left = known.count_open()
+        if left == open {
+            return void
+        }
+        open = left
+    }
+}
+
+fun Inference.count_open(known Inference) Int {
+    mut count = 0
+    for arg in known.args {
+        if arg.type_.is_none() {
+            count += 1
+        }
+    }
+    count
+}
+
+--- Set an associated type if it is still open. ---
+fun Inference.set_associated(known Inference, param &typ.TypeParam, type_ &typ.Type) void {
+    for arg, i in known.args {
+        if arg.param.id.eq(param.id) and arg.type_.is_none() {
+            known.args[i] = typ.TypeArg(param, type_)
+        }
+    }
+}
+
+--- Return what the type parameters of a shape stand for if a type satisfies the shape.
+
+    The functions of the type say it. With `fun Source.next(s &mut Source) ?Item` and a `Counter.next` that
+    returns a `?Int`, the `Item` is an `Int`. One that no function gives stays open. ---
+pub fun shape_args(s &mut chk.State, type_ &typ.Type, shape_ typ.ShapeId) []typ.TypeArg {
+    let key = chk.ShapeArgsKey(type_, shape_)
+    match s.shape_args.get(key) {
+        case []typ.TypeArg known: return known
+        case None: {}
+    }
+    let asked = Inference.new("", s.shape_params(shape_), [], [], [], s.@a)
+    -- To satisfy the shape, a function can have a constraint that asks for the same type and shape again.
+    s.shape_args.set(key, asked.args)
+    let @local = Arena()
+    for f in s.names.shapes.get(shape_.index).funs {
+        let found = try find_candidate(s, type_, shape_, f) else { continue }
+        let want = s.shape_signature(shape_, f, type_, asked.args, @local)
+        _ = match_signatures(s, type_, found, want, asked, @local)
+    }
+    asked.args
+}
+
+--- Return what the type parameters of a shape stand for in a constraint like `Source<Int>`. ---
+pub fun constraint_args(s &mut chk.State, constraint typ.Constraint, @a Arena) []typ.TypeArg {
+    let @local = Arena()
+    let params = s.shape_params(constraint.shape_)
+    let written = List<typ.TypeArg>.new(4, @local)
+    for type_, i in constraint.args {
+        written.push(typ.TypeArg(params[i], type_))
+    }
+    let known = Inference.new("", params, written.to_slice(@local), [], [], @a)
+    learn_constraints(s, known)
+    known.args
+}
+
+--- A function that can satisfy a function of a shape. ---
+pub struct Candidate {
+    pub decl &syn.Decl
+    pub fun_ &syn.FunDecl
+    pub signature chk.Signature
+    pub called CandidateFun
+}
+
+--- What a call of a candidate reaches. A stub has no code, so it needs a function that calls it. ---
+pub union CandidateFun = cor.Callee | &check_names.DeclaredStub
+
+--- A function that a type has by a shape. ---
+pub struct Required {
+    pub signature chk.Signature
+    pub callee cor.Callee
+}
+
+--- Return the function of a type that can satisfy the function `f` of a shape, or `None` if it has none.
+
+    The signatures of all functions must be known. ---
+pub fun find_candidate(
+    s &mut chk.State, type_ &typ.Type, shape_ typ.ShapeId, f &check_names.ShapeFun,
+) ?Candidate {
+    -- Only an enum satisfies `Enum`. A method of its own that has the same name does not count.
+    if s.is_enum_shape(shape_) {
+        if not s.is_enum(type_) {
+            return None()
+        }
+        let required = required_fun(s, type_, f)
+        return Candidate(f.decl, f.fun_, required.signature, required.callee)
+    }
+    match try find_fun(s, type_, f.fun_.name.text) else { return None() } {
+        case &check_names.DeclaredFun d: Candidate(d.decl, d.fun_, s.signature(d), cor.Callee(d.id))
+        case &check_names.DeclaredStub d:
+            let signature = try s.stub_signatures.get(d.index) else { panic("only `asm` has no signature") }
+            Candidate(d.decl, d.fun_, signature, d)
+        case &check_names.ShapeFun other:
+            let required = required_fun(s, type_.behind_ref(), other)
+            Candidate(other.decl, other.fun_, required.signature, required.callee)
+        case &check_names.DeclaredConst: None()
+    }
+}
+
+--- Return a function that a type parameter has by its constraint, or that an enum has by the shape `Enum`. ---
+pub fun required_fun(s &mut chk.State, type_ &typ.Type, f &check_names.ShapeFun) Required {
+    let @local = Arena()
+    match type_.kind {
+        case typ.ParamType p:
+            let own = try p.param.constraint else { panic("a type parameter without a constraint has no functions") }
+            let args = constraint_args(s, own, @local)
+            let signature = s.shape_signature(own.shape_, f, type_, args, s.@a)
+            Required(signature, cor.Requirement(p.param, f.fun_.name.text))
+        case typ.EnumType e:
+            let shape_ = typ.ShapeId(s.known.enum_.index)
+            let item = typ.TypeArg(s.shape_params(shape_)[0], s.types.enum_def(e.enum_).backing)
+            let signature = s.shape_signature(shape_, f, type_, [item][..], s.@a)
+            Required(signature, s.enum_fun(type_, f))
+        else: panic("only a type parameter and an enum have a function of a shape")
+    }
+}
+
+--- Return what the constraints of the type parameters ask for. ---
+pub fun requirements(s &mut chk.State, params []&typ.TypeParam, @a Arena) []cor.RequiredFun {
+    let @local = Arena()
+    let list = List<cor.RequiredFun>.new(8, @local)
+    for p in params {
+        let constraint = try p.constraint else { continue }
+        for f in s.names.shapes.get(constraint.shape_.index).funs {
+            let signature = required_fun(s, s.types.param(p), f).signature
+            list.push(cor.RequiredFun(p, f.fun_.name.text, signature.params, signature.result, signature.marks))
+        }
+    }
+    list.to_slice(@a)
+}
+
+--- Return what the type parameters of `found` stand for, as far as the shape says it.
+
+    `want` is the signature that the shape asks for, and `asked` has the type parameters of the shape. The two
+    signatures also give the ones of `asked` that are open. ---
+pub fun match_signatures(
+    s &mut chk.State, type_ &typ.Type, found Candidate, want chk.Signature, asked Inference, @a Arena,
+) []typ.TypeArg {
+    let @local = Arena()
+    let got = found.signature
+    let given = s.type_args(type_.behind_ref(), @local)
+    let known = Inference.new(found.fun_.name.text, got.type_params, given, [], [], @a)
+    let count = cmp.min(got.params.len, want.params.len)
+    for param, i in want.params[..count] {
+        match s.types.replace(param, asked.args) {
+            case &typ.Type type_: learn(s, known, got.params[i], type_)
+            case None: {}
+        }
+    }
+    match s.types.replace(want.result, asked.args) {
+        case &typ.Type type_: learn(s, known, got.result, type_)
+        case None: {}
+    }
+    let around []&typ.TypeParam = match s.owner(type_.behind_ref()) {
+        case &check_names.DeclaredType d: d.scope.params
+        case None: []
+    }
+    for arg, i in known.args {
+        -- The method of an enum can have the `T` of the function around the enum. The shape can want an `Int` there,
+        -- but this `T` stands for itself.
+        if arg.type_.is_some() and arg.param.is_one_of(around) {
+            known.args[i] = typ.TypeArg(arg.param, s.types.param(arg.param))
+        }
+    }
+    learn_constraints(s, known)
+    for param, i in got.params[..count] {
+        match s.types.replace(param, known.args) {
+            case &typ.Type type_: learn_open(s, asked, want.params[i], type_)
+            case None: {}
+        }
+    }
+    match s.types.replace(got.result, known.args) {
+        case &typ.Type type_: learn_open(s, asked, want.result, type_)
+        case None: {}
+    }
+    learn_constraints(s, asked)
+    known.args
+}
+
+--- Return what a type has under the name of a function of a shape.
+
+    A reference has the functions of its target, but only one reference is looked through. The type parameter in a
+    `&T` can be a reference itself. ---
+pub fun find_fun(s &chk.State, type_ &typ.Type, name Str) ?chk.Member {
+    let target = type_.behind_ref()
+    if type_.is_ref() and (target.is_ref() or target.is_param()) {
+        return None()
+    }
+    s.find_member(target, name)
+}
+
+--- Return the type arguments as an argument of the sources 4 and 5 sees them, with the open ones from the place.
+
+    `want` is the type of the parameter that the argument goes to, and `guess` is the type that the argument has if
+    nobody tells it one. For a `[]T` and a `[]Int` the place of the `T` gives an integer. If it gives none, the `T`
+    is the `Int` of the guess. ---
+pub fun from_place(s &chk.State, known Inference, want &typ.Type, guess ?&typ.Type, @a Arena) Inference {
+    let @local = Arena()
+    let guessed = known.copy(@local)
+    for arg, i in known.args {
+        guessed.args[i] = typ.TypeArg(arg.param, None())
+    }
+    match guess {
+        case &typ.Type got: learn(s, guessed, want, got)
+        case None: {}
+    }
+    let seen = known.copy(@a)
+    for arg, i in known.args {
+        if arg.type_.is_none() {
+            let place = typ.find_arg(known.place, arg.param).or_default(arg)
+            let own = guessed.args[i].type_
+            let told = check_fits.kind_want(s, place.type_, own)
+            seen.args[i] = typ.TypeArg(arg.param, if told.is_some() { told } else { own })
+        }
+    }
+    seen
+}
+
+--- Report whether the type of the result depends on an argument that goes to a parameter of the type `want`. ---
+pub fun Inference.is_result_from(known Inference, want &typ.Type) Bool {
+    let result = try known.result else { return false }
+    for arg in known.args {
+        if arg.type_.is_none() and want.mentions(arg.param) and result.mentions(arg.param) {
+            return true
+        }
+    }
+    false
+}
+
+--- Learn from a value of the type `got` that goes into a new union with these variants.
+
+    If a variant without a type parameter takes the value, the value says nothing. Otherwise the first variant
+    counts that can take it. ---
+pub fun learn_variant(s &chk.State, known Inference, variants []&typ.Type, got &typ.Type) void {
+    for variant in variants {
+        if variant.takes(got) {
+            return void
+        }
+    }
+    let @local = Arena()
+    for variant in variants {
+        let trial = known.copy(@local)
+        learn(s, trial, variant, got)
+        let type_ = try s.types.replace(variant, trial.args) else { continue }
+        if type_.takes(got) {
+            for arg, i in trial.args {
+                known.args[i] = arg
+            }
+            return void
+        }
+    }
+}
+
+--- Take the type arguments that are still open from the constraints, then from the place, and then from the method
+    around.
+
+    What the place gives brings its constraint back. The method around gives something only if it agrees with the
+    known ones. ---
+pub fun fill(s &mut chk.State, known Inference) void {
+    learn_constraints(s, known)
+    for arg, i in known.args {
+        let from_place = typ.find_arg(known.place, arg.param).or_default(arg)
+        let type_ = try from_place.type_ else { continue }
+        if arg.type_.is_none() and not s.is_open(type_) {
+            known.args[i] = from_place
+        }
+    }
+    learn_constraints(s, known)
+    if known.agrees_with_around() {
+        for arg, i in known.args {
+            known.args[i] = typ.find_arg(known.around, arg.param).or_default(arg)
+        }
+    }
+}
+
+--- Report whether the method around has the same type for every type argument that is known. ---
+fun Inference.agrees_with_around(known Inference) Bool {
+    for other in known.around {
+        let type_ = try other.type_ else { panic("a type parameter of a method is a type") }
+        let arg = try typ.find_arg(known.args, other.param) else { continue }
+        let got = try arg.type_ else { continue }
+        if got.id != type_.id {
+            return false
+        }
+    }
+    true
+}
+
+--- Return the type arguments, which are all known. ---
+pub fun Inference.types(known Inference, @a Arena) []&typ.Type {
+    let @local = Arena()
+    let all = List<&typ.Type>.new(4, @local)
+    for arg in known.args {
+        all.push(try arg.type_ else { panic("`check_complete` finds an unknown type argument") })
+    }
+    all.to_slice(@a)
+}
+
+--- Check that every type argument is known and can be one.
+
+    An associated type is missing only if a type does not satisfy its shape, and `check_shape.satisfy_all` says why.
+    `span` is the call, or the name of the type of a new value. ---
+pub fun check_complete(s &mut chk.State, b &mut chk.Body, known Inference, span src.Span) !void {
+    for arg in known.args {
+        if arg.type_.is_some() {
+            try check_types.check_arg(s, arg, span)
+            continue
+        }
+        if arg.param.base.is_none() {
+            let problem = f"cannot infer type argument {arg.param.name} for {known.name}"
+            return check_fits.cannot_infer(s, b, span, problem)
+        }
+    }
+}

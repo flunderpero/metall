@@ -1494,8 +1494,8 @@ fun main() void {
     _ = parse_suite.run()
 
     let generate_suite = test.Suite.new("generate", @local)
-    -- This shows what the generated code looks like. `protobuf_generate_test.met`
-    -- runs it.
+    -- This shows what the generated code looks like.
+    -- `test/protobuf/protobuf_generate_test.met` runs it.
     generate_suite.test("happy path", fun() {
         let @local = Arena()
         mut parser = protobuf.Parser.new(m#"

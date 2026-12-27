@@ -1,0 +1,147 @@
+--- Which argument of a call goes to which parameter, and which one of a new struct to which field. ---
+use std.list.List
+use chk = metall.check_state
+use cor = metall.core
+use dia = metall.diag
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- A parameter of a function or a field of a struct. ---
+pub struct Slot {
+    pub name Str
+    --- The type that the value has to fit, or `None` if every type is fine. ---
+    pub type_ ?&typ.Type
+    pub has_default Bool
+}
+
+--- What the slots are, and how a message says that one is empty. ---
+pub enum SlotKind(noun Str, missing Str) U8 =
+    | param("parameter", "missing argument") = 1
+    | field("field", "missing argument for field") = 2
+
+--- Return the index of the slot for each value, in the order of the program.
+
+    A slot without a value has a default. The call has `first` values in front of the arguments, like the `x` in
+    `x.abs()`. They go to the first parameters. ---
+pub fun match_args(
+    slots []Slot, kind SlotKind, args []syn.Arg, first Int, span src.Span, report &mut dia.Report, @a Arena,
+) ![]Int {
+    if first > slots.len {
+        -- This is a `fmt_ext` that lacks the parameter for the `StrWriter`. The first value stands in front of it.
+        return report.reject(span, f"expected at most {slots.len - 1} arguments, got {first - 1 + args.len}")
+    }
+    let @local = Arena()
+    let is_given = @local.slice(slots.len, false)
+    let indexes = List<Int>.new(8, @local)
+    for i in 0..first {
+        is_given[i] = true
+        indexes.push(i)
+    }
+    for arg, i in args {
+        let index = match arg.name {
+            case None:
+                -- The parser refuses an argument without a name behind one with a name.
+                if first + i >= slots.len {
+                    return report.reject(span, f"expected at most {slots.len - first} arguments, got {args.len}")
+                }
+                first + i
+            case syn.Name name:
+                let found = try find_slot(slots, name.text) else {
+                    return report.reject(arg.value.span, f"unknown {kind.noun}: {name.text}")
+                }
+                if is_given[found] {
+                    return report.reject(arg.value.span, f"{kind.noun} {name.text} given twice")
+                }
+                found
+        }
+        is_given[index] = true
+        indexes.push(index)
+    }
+    for slot, i in slots {
+        if not is_given[i] and not slot.has_default {
+            return report.reject(span, f"{kind.missing}: {slot.name}")
+        }
+    }
+    indexes.to_slice(@a)
+}
+
+fun find_slot(slots []Slot, name Str) ?Int {
+    for slot, i in slots {
+        if slot.name == name {
+            return i
+        }
+    }
+    None()
+}
+
+--- Keep the order in which the program writes its arguments.
+
+    Core evaluates the values of a call or a new struct in the order of the slots. If the program has
+    another order, each value goes into a local first. The result is the `let` of each one, and `values` then
+    refers to the locals. A constant stays in `values`, because it is the same at any time.
+
+    `written` has the slot of each value in the order of the program. ---
+pub fun keep_order(
+    s &chk.State, b &mut chk.Body, slots []Slot, values []mut ?&cor.Expr, written []Int, @a Arena,
+) []&cor.Expr {
+    mut last = -1
+    mut is_in_order = true
+    for index in written {
+        let value = try values[index] else { panic("a written argument has a value") }
+        if not is_active(value) {
+            continue
+        }
+        if index < last {
+            is_in_order = false
+        }
+        last = index
+    }
+    if is_in_order {
+        return []
+    }
+    let @local = Arena()
+    let lets = List<&cor.Expr>.new(8, @local)
+    for index in written {
+        let value = try values[index] else { panic("a written argument has a value") }
+        if not is_active(value) {
+            continue
+        }
+        let name = slots[index].name
+        let made = src.Made(f"the value of `{name}`".build(s.@a), "the arguments are written in another order")
+        let origin = src.Origin(value.origin.span, made)
+        let local = cor.Local(typ.LocalId(b.locals.len), origin, name, value.type_, false)
+        b.locals.push(local)
+        let let_ = b.new_expr(origin, s.types.void(), cor.Let(local.id, value), s.@a)
+        lets.push(let_)
+        values[index] = b.new_expr(origin, value.type_, cor.LocalRef(local.id), s.@a)
+    }
+    lets.to_slice(@a)
+}
+
+--- Put the `let`s that `keep_order` returned in front of a call or a new struct. ---
+pub fun behind(b &mut chk.Body, lets []&cor.Expr, e &cor.Expr, @a Arena) &cor.Expr {
+    if lets.len == 0 {
+        return e
+    }
+    let @local = Arena()
+    let steps = List<&cor.Expr>.new(8, @local)
+    steps.push_all(lets)
+    steps.push(e)
+    b.new_expr(e.origin, e.type_, cor.Steps(steps.to_slice(@a)), @a)
+}
+
+--- Report whether it matters when a value is evaluated. ---
+fun is_active(value &cor.Expr) Bool {
+    match value.kind {
+        case cor.IntConst or cor.FloatConst or cor.BoolConst or cor.StrConst or cor.VoidConst or cor.EnumConst or
+            cor.StaticRef or cor.FunName or cor.FunValue or cor.ParamValue or cor.EmptySlice or cor.NullPtr or
+            cor.SizeOf or cor.AlignOf: false
+        case cor.LocalRef or cor.FieldRef or cor.Index or cor.Len or cor.Deref or cor.Borrow or cor.Cast or
+            cor.Struct or cor.Array or cor.ArrayFill or cor.ArrayUninit or cor.SubSlice or cor.SlicePtr or
+            cor.PtrSlice or cor.PtrOffset or cor.PtrToInt or cor.Asm or cor.Wrap or cor.Negate or cor.Binary or
+            cor.Call or cor.CallValue or cor.Block or cor.Steps or cor.Let or cor.Assign or cor.Discard or cor.If or
+            cor.Match or cor.Loop or cor.Break or cor.Continue or cor.Return or cor.Defer or cor.NewArena or
+            cor.SubArena or cor.ArenaNew or cor.ArenaSlice or cor.ArenaGrow or cor.DestroyArena: true
+    }
+}

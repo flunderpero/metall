@@ -8,6 +8,9 @@
     import each other. Call it in a test, and the test fails when the generated
     files are not up to date.
 
+    This module is also a program that calls `generate_files()`. A build can
+    run it with `metallc run lib/std/protobuf.met SOURCE_DIR TARGET_DIR [PREFIX]`.
+
     A message cannot contain itself, neither directly nor through another
     message, and also not in a `repeated` field. This is a design decision
     for now. It makes the depth of a message known from the `.proto` file, so data
@@ -50,6 +53,7 @@ pub use std.io.Writer
 #if not os.wasm
 use std.ffi.Ptr
 use std.fs
+use std.os
 use std.posix
 #end
 
@@ -522,6 +526,21 @@ pub fun Protobuf.generate_module(p Protobuf, sw &mut StrWriter, prefix Str = "",
 }
 
 #if not os.wasm
+
+fun main() !void {
+    let args = os.args()[1..]
+    if args.len < 2 or args.len > 3 {
+        io.eprintln("usage: metallc run lib/std/protobuf.met SOURCE_DIR TARGET_DIR [PREFIX]")
+        os.exit(2)
+    }
+    let prefix = if args.len == 3 { args[2] } else { "" }
+    match generate_files(args[0], args[1], prefix) {
+        -- The files are written, and that is all that a run has to do.
+        case GenerateErr.files_changed:
+        case Err e: return e
+        case void:
+    }
+}
 
 --- Generate a Metall module for every `.proto` file in `source_dir` and the folders in it.
 

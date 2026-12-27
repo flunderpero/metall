@@ -648,7 +648,7 @@ variable:
 use std.io
 
 fun with_temp(f fun(&Int) void) void {
-    let tmp = 42
+    mut tmp = 42
     f(&tmp)
 }
 
@@ -663,7 +663,7 @@ fun main() void {
 
 ```error
 test.met:5:7: reference escaping its allocation scope (via mutation of outer variable)
-        let tmp = 42
+        mut tmp = 42
         f(&tmp)
           ^^^^
     }

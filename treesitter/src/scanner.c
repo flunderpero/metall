@@ -1,13 +1,13 @@
 #include "tree_sitter/parser.h"
 #include <stdlib.h>
 
-// External scanner for Metall string literals. It handles sigils without
-// counting them: a string opened with one or more `#` is closed by `"` followed
-// by *any* number of `#` (we only highlight correct programs, so the counts
-// always match). The opener's modifiers+sigils (`fm#`) and the closing sigils
-// (`#`) are emitted as their own tokens so they can be highlighted apart from
-// the string body. f-strings are split into fragments and interpolations so each
-// `{expr}` is a real expression node.
+// External scanner for Metall string literals. It counts the sigils of the
+// opener: a string that opens with N `#` is closed by `"` followed by N `#`, and
+// an interpolation in it opens with N `#` and `{`. A shorter run of `#` is text.
+// The opener's modifiers+sigils (`fm#`) and the closing sigils (`#`) are emitted
+// as their own tokens so they can be highlighted apart from the string body.
+// f-strings are split into fragments and interpolations so each `{expr}` is a
+// real expression node.
 
 enum TokenType {
     STRING_PREFIX,   // modifiers+sigils of a non-f string (`b#`), opaque
@@ -24,15 +24,15 @@ enum TokenType {
 #define MAX_DEPTH 32
 
 typedef struct {
-    // had_sigils[i] records whether the i-th open f-string used sigils, so we
-    // know whether a bare `"`/`{`/`}` is a delimiter or literal text.
-    unsigned char had_sigils[MAX_DEPTH];
+    // sigils[i] is the number of sigils of the i-th open f-string. It decides
+    // whether a `"`/`{`/`}` is a delimiter or literal text.
+    unsigned char sigils[MAX_DEPTH];
     unsigned depth;
-    // pending_sigils: the prefix just emitted used sigils, so the upcoming body
-    // (fstring_start / string_content) is a sigil string.
+    // pending_sigils is the number of sigils in the prefix just emitted. The
+    // upcoming body (fstring_start / string_content) needs it.
     unsigned char pending_sigils;
-    // pending_suffix: the body/fstring_end just emitted was a sigil string, so a
-    // closing-sigil suffix follows.
+    // pending_suffix is the number of closing sigils that follow the
+    // body/fstring_end just emitted.
     unsigned char pending_suffix;
 } Scanner;
 
@@ -50,15 +50,21 @@ static void skip_ws(TSLexer *lexer) {
     }
 }
 
-static bool top_had_sigils(Scanner *s) {
-    return s->depth > 0 && s->depth <= MAX_DEPTH && s->had_sigils[s->depth - 1];
+// advance_sigils consumes at most `max` sigils and returns how many it consumed.
+static unsigned advance_sigils(TSLexer *lexer, unsigned max) {
+    unsigned n = 0;
+    while (n < max && lexer->lookahead == '#') {
+        advance(lexer);
+        n++;
+    }
+    return n;
 }
 
 // scan_string_content consumes the `"..."` body of a non-f string. The opening
 // quote is the current lookahead; closing sigils (if any) are left for the
 // suffix token.
 static bool scan_string_content(Scanner *s, TSLexer *lexer) {
-    bool had_sigils = s->pending_sigils;
+    unsigned char sigils = s->pending_sigils;
     advance(lexer); // opening "
     for (;;) {
         if (lexer->eof(lexer)) {
@@ -73,11 +79,11 @@ static bool scan_string_content(Scanner *s, TSLexer *lexer) {
         }
         if (lexer->lookahead == '"') {
             advance(lexer);
-            if (had_sigils && lexer->lookahead != '#') {
-                continue; // a bare `"` is literal in a sigil string
+            lexer->mark_end(lexer); // the closing sigils become the suffix token
+            if (advance_sigils(lexer, sigils) < sigils) {
+                continue; // a `"` with too few sigils is literal
             }
-            // Terminator. The closing sigils (if any) become the suffix token.
-            s->pending_suffix = had_sigils ? 1 : 0;
+            s->pending_suffix = sigils;
             lexer->result_symbol = STRING_CONTENT;
             return true;
         }
@@ -90,7 +96,6 @@ static bool scan_string_content(Scanner *s, TSLexer *lexer) {
 static bool scan_opener(Scanner *s, TSLexer *lexer, const bool *valid) {
     bool is_format = false;
     bool has_mods = false;
-    bool had_sigils = false;
     while (lexer->lookahead == 'f' || lexer->lookahead == 'b' || lexer->lookahead == 'm') {
         if (lexer->lookahead == 'f') {
             is_format = true;
@@ -98,10 +103,7 @@ static bool scan_opener(Scanner *s, TSLexer *lexer, const bool *valid) {
         has_mods = true;
         advance(lexer);
     }
-    while (lexer->lookahead == '#') {
-        had_sigils = true;
-        advance(lexer);
-    }
+    unsigned char sigils = advance_sigils(lexer, UINT8_MAX);
     if (lexer->lookahead != '"') {
         return false;
     }
@@ -109,16 +111,16 @@ static bool scan_opener(Scanner *s, TSLexer *lexer, const bool *valid) {
         if (!valid[FSTRING_PREFIX]) {
             return false;
         }
-        s->pending_sigils = had_sigils ? 1 : 0;
+        s->pending_sigils = sigils;
         lexer->mark_end(lexer); // the prefix ends before the opening quote
         lexer->result_symbol = FSTRING_PREFIX;
         return true;
     }
-    if (has_mods || had_sigils) {
+    if (has_mods || sigils > 0) {
         if (!valid[STRING_PREFIX]) {
             return false;
         }
-        s->pending_sigils = had_sigils ? 1 : 0;
+        s->pending_sigils = sigils;
         lexer->mark_end(lexer);
         lexer->result_symbol = STRING_PREFIX;
         return true;
@@ -136,7 +138,7 @@ static bool scan_fstring_start(Scanner *s, TSLexer *lexer) {
     }
     advance(lexer);
     if (s->depth < MAX_DEPTH) {
-        s->had_sigils[s->depth] = s->pending_sigils ? 1 : 0;
+        s->sigils[s->depth] = s->pending_sigils;
     }
     s->depth++;
     lexer->mark_end(lexer);
@@ -147,7 +149,7 @@ static bool scan_fstring_start(Scanner *s, TSLexer *lexer) {
 // scan_body emits the next f-string token: a content fragment, an interpolation
 // opener, or the closing quote.
 static bool scan_body(Scanner *s, TSLexer *lexer) {
-    bool had_sigils = top_had_sigils(s);
+    unsigned char sigils = s->depth > 0 && s->depth <= MAX_DEPTH ? s->sigils[s->depth - 1] : 0;
     bool has_content = false;
     for (;;) {
         if (lexer->eof(lexer)) {
@@ -158,58 +160,52 @@ static bool scan_body(Scanner *s, TSLexer *lexer) {
             if (has_content) {
                 break;
             }
-            advance(lexer); // closing "
-            if (had_sigils) {
-                if (lexer->lookahead != '#') {
-                    lexer->mark_end(lexer); // a bare `"` is literal in a sigil string
-                    has_content = true;
-                    continue;
-                }
-                lexer->mark_end(lexer); // tentatively: a fragment may end after the `"`
-                while (lexer->lookahead == '#') {
-                    advance(lexer);
-                }
-                if (lexer->lookahead == '{') {
-                    // `"#...{` is a literal `"` followed by an interpolation opener,
-                    // not the terminator. Emit the `"` as its own fragment; the
-                    // `#...{` is re-read as INTERP_START on the next scan.
-                    has_content = true;
-                    break;
-                }
-                // Terminator: the closing sigils become the suffix token.
-                if (s->depth > 0) {
-                    s->depth--;
-                }
-                s->pending_suffix = 1;
-                lexer->result_symbol = FSTRING_END;
-                return true;
+            advance(lexer);
+            lexer->mark_end(lexer); // the closing sigils become the suffix token
+            if (advance_sigils(lexer, sigils) < sigils) {
+                lexer->mark_end(lexer); // a `"` with too few sigils is literal
+                has_content = true;
+                continue;
+            }
+            if (sigils > 0 && lexer->lookahead == '{') {
+                // `"#...{` is a literal `"` followed by an interpolation opener,
+                // not the terminator. Emit the `"` as its own fragment; the
+                // `#...{` is re-read as INTERP_START on the next scan.
+                has_content = true;
+                break;
             }
             if (s->depth > 0) {
                 s->depth--;
             }
-            s->pending_suffix = 0;
-            lexer->mark_end(lexer);
+            s->pending_suffix = sigils;
             lexer->result_symbol = FSTRING_END;
             return true;
         }
-        if (had_sigils && c == '#') {
+        if (sigils > 0 && c == '#') {
             if (has_content) {
                 break;
             }
-            while (lexer->lookahead == '#') {
-                advance(lexer);
-            }
-            if (lexer->lookahead == '{') {
-                advance(lexer);
-                lexer->mark_end(lexer);
-                lexer->result_symbol = INTERP_START;
-                return true;
+            advance(lexer);
+            lexer->mark_end(lexer);
+            has_content = true;
+            if (1 + advance_sigils(lexer, sigils - 1) == sigils) {
+                if (lexer->lookahead == '{') {
+                    advance(lexer);
+                    lexer->mark_end(lexer);
+                    lexer->result_symbol = INTERP_START;
+                    return true;
+                }
+                if (lexer->lookahead == '#') {
+                    // The run is longer than the opener, and its last sigils may
+                    // open an interpolation. Emit only the first `#`. The next
+                    // scan looks at the rest of the run.
+                    break;
+                }
             }
             lexer->mark_end(lexer); // `#` not opening an interpolation is literal
-            has_content = true;
             continue;
         }
-        if (!had_sigils && c == '{') {
+        if (sigils == 0 && c == '{') {
             advance(lexer);
             if (lexer->lookahead == '{') {
                 advance(lexer);
@@ -224,7 +220,7 @@ static bool scan_body(Scanner *s, TSLexer *lexer) {
             lexer->result_symbol = INTERP_START;
             return true;
         }
-        if (!had_sigils && c == '}') {
+        if (sigils == 0 && c == '}') {
             advance(lexer);
             if (lexer->lookahead == '}') {
                 advance(lexer); // `}}` is a literal brace
@@ -271,9 +267,7 @@ static bool scan_interp_end(TSLexer *lexer) {
 }
 
 static bool scan_suffix(Scanner *s, TSLexer *lexer) {
-    while (lexer->lookahead == '#') {
-        advance(lexer);
-    }
+    advance_sigils(lexer, s->pending_suffix);
     s->pending_suffix = 0;
     lexer->result_symbol = STRING_SUFFIX;
     return true;
@@ -281,6 +275,11 @@ static bool scan_suffix(Scanner *s, TSLexer *lexer) {
 
 bool tree_sitter_metall_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
     Scanner *s = (Scanner *)payload;
+    // The suffix goes first. After a string at the end of an interpolation,
+    // INTERP_END is valid too.
+    if (valid_symbols[STRING_SUFFIX] && s->pending_suffix && lexer->lookahead == '#') {
+        return scan_suffix(s, lexer);
+    }
     if (valid_symbols[INTERP_END] && !valid_symbols[STRING_FRAGMENT]) {
         skip_ws(lexer);
         return scan_interp_end(lexer);
@@ -289,9 +288,6 @@ bool tree_sitter_metall_external_scanner_scan(void *payload, TSLexer *lexer, con
         return scan_body(s, lexer);
     }
     if (valid_symbols[STRING_SUFFIX]) {
-        if (s->pending_suffix && lexer->lookahead == '#') {
-            return scan_suffix(s, lexer);
-        }
         s->pending_suffix = 0;
         return false;
     }
@@ -322,7 +318,7 @@ unsigned tree_sitter_metall_external_scanner_serialize(void *payload, char *buff
     buffer[n++] = (char)s->pending_sigils;
     buffer[n++] = (char)s->pending_suffix;
     for (unsigned i = 0; i < depth; i++) {
-        buffer[n++] = (char)s->had_sigils[i];
+        buffer[n++] = (char)s->sigils[i];
     }
     return n;
 }
@@ -341,6 +337,6 @@ void tree_sitter_metall_external_scanner_deserialize(void *payload, const char *
     s->pending_suffix = (unsigned char)buffer[n++];
     unsigned depth = s->depth <= MAX_DEPTH ? s->depth : MAX_DEPTH;
     for (unsigned i = 0; i < depth && n < length; i++) {
-        s->had_sigils[i] = (unsigned char)buffer[n++];
+        s->sigils[i] = (unsigned char)buffer[n++];
     }
 }

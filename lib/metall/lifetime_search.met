@@ -1,0 +1,584 @@
+--- Find out how a pointer got to where it is.
+
+    The way goes back from each pointer to the fact that added it first, and from there to the pointer in front of it
+    that was added first. A fact adds something only because of what was there before. So each step on the way back is
+    older than the one behind it, and the way always ends. ---
+use std.cmp
+use std.list.List
+use std.map.Map
+use std.set.Set
+use metall.lifetime_call
+use metall.lifetime_facts
+use metall.lifetime_solve
+use metall.lifetime_storage
+use metall.lifetime_targets
+use metall.mir
+
+--- The time of a pointer that was there before the function was called.
+
+    Every other time is an index into `lifetime_storage.Storages.additions`. ---
+let before_call = -1
+
+--- The time and the run of a mistake. Every pointer is older than that. ---
+let at_end = Int.max_value
+
+--- A fact brought a pointer somewhere. ---
+pub struct Arrival {
+    pub fact &lifetime_facts.Fact
+    --- Where the fact put the pointer. ---
+    pub into lifetime_storage.StorageId
+    --- The pointers that the fact went through, the last one first.
+
+        The way goes on at the first one. The others only led the fact there. The list is empty if the way begins
+        here. ---
+    pub through []lifetime_storage.Pointer
+    --- It is `None` if the fact is no call. ---
+    pub call ?ByCall
+}
+
+--- What the function did that was called. ---
+pub struct ByCall {
+    pub frame lifetime_call.FrameId
+    --- The argument that led to the pointer. It is `None` if the pointer comes out of the function itself. ---
+    pub arg ?mir.StmtId
+    --- The pointer that the function has stored. It is `None` if the pointer came back in the result. ---
+    pub stored ?lifetime_storage.Pointer
+    --- The pointer in the result of the function. It is `None` if the function has stored the pointer, or if no
+        earlier run has added it to the result. ---
+    pub returned ?lifetime_storage.Pointer
+    --- What the call hands in. ---
+    pub handed []lifetime_call.Handed
+}
+
+--- Return the facts that brought a pointer to its holder, the oldest first.
+
+    `mistake` is the last one of them for a pointer that the solver has left out. No other fact has added that one. ---
+pub fun way(
+    frames &mut lifetime_solve.Frames, frame &mut lifetime_solve.Frame, pointer lifetime_storage.Pointer,
+    mistake ?&lifetime_facts.Fact, @a Arena,
+) []Arrival {
+    let @local = Arena()
+    let s = frame.storages
+    let way = List<Arrival>.new(16, @local)
+    mut asked = pointer
+    mut last = mistake
+    for {
+        let cause = match last {
+            case &lifetime_facts.Fact fact: Cause(fact, at_end, at_end)
+            case None:
+                let time = try s.added(asked) else { panic("no fact has added this pointer") }
+                let addition = s.additions.get(time)
+                Cause(&s.facts.facts[addition.fact], time, addition.run)
+        }
+        let arrival = arrival_by(frames, frame, asked, cause, @a)
+        way.push(arrival)
+        -- Nothing stands in front of what the holder had before the function was called.
+        if arrival.through.len == 0 or s.is_first(arrival.through[0]) {
+            break
+        }
+        asked = arrival.through[0]
+        last = None()
+    }
+    let arrivals = way.to_slice(@a)
+    for i in 0..arrivals.len / 2 {
+        arrivals.swap(i, arrivals.len - 1 - i)
+    }
+    arrivals
+}
+
+--- The fact that has added a pointer. ---
+struct Cause {
+    fact &lifetime_facts.Fact
+    --- When it was. What the fact went through is older. ---
+    time Int
+    --- The run in which it was. What another function has done for it is from an earlier run. ---
+    run Int
+}
+
+--- Looks for the way on which one fact has brought a pointer to its holder. ---
+struct Finder {
+    storages &mut lifetime_storage.Storages
+    pointer lifetime_storage.Pointer
+    cause Cause
+    --- The arrival whose last pointer is the oldest one so far. ---
+    best ?Arrival
+    --- When that last pointer was added. ---
+    best_time Int
+    --- The questions for `Finder.led` so far. The holder is a storage of the function that is called, and the target is
+        one of the caller. ---
+    asked &mut Set<lifetime_storage.Pointer>
+    --- The answers, as far as there is a way. ---
+    known &mut Map<lifetime_storage.Pointer, Led>
+    --- What `Finder.owners_of` has returned so far, by the index of the target. ---
+    owners &mut Map<Int, []Owner>
+    @a Arena
+}
+
+--- A way of a call through storages of the caller. ---
+struct Led {
+    --- When the last pointer was added. ---
+    time Int
+    --- The last one stands first. ---
+    through []lifetime_storage.Pointer
+}
+
+--- A storage with a pointer to the target that was asked for. ---
+struct Owner {
+    --- When it got the pointer. ---
+    time Int
+    holder lifetime_storage.StorageId
+}
+
+--- Return how a fact has brought a pointer to its holder. If there are several ways, the one that was there first. ---
+fun arrival_by(
+    frames &mut lifetime_solve.Frames, frame &mut lifetime_solve.Frame, pointer lifetime_storage.Pointer, cause Cause,
+    @a Arena,
+) Arrival {
+    let @local = Arena()
+    let s = frame.storages
+    let fact = cause.fact
+    let stmt = fact.stmt
+    let asked = Set<lifetime_storage.Pointer>.new(1, @local)
+    let known = Map<lifetime_storage.Pointer, Led>.new(1, @local)
+    let owners = Map<Int, []Owner>.new(1, @local)
+    mut f = Finder(s, pointer, cause, None(), at_end, asked, known, owners, @local)
+    match fact.kind {
+        case lifetime_facts.Point p:
+            let value = s.new_value(stmt)
+            for route in f.routes(p.place, @local) {
+                if s.is_same(route.end, pointer.target) {
+                    f.add(value, route.through, None())
+                }
+            }
+        case lifetime_facts.Load l:
+            let value = s.new_value(stmt)
+            for way in s.leaves(stmt.type_, @local) {
+                let to = s.part(value, stmt.type_, way)
+                for route in f.routes(l.place, @local) {
+                    f.read(to, s.part(route.end, stmt.type_, way), route.through)
+                }
+            }
+        case lifetime_facts.Join j:
+            match s.value(j.from) {
+                case lifetime_storage.StorageId from:
+                    let part = s.joined_part(s.new_value(stmt), j)
+                    let type_ = s.type_of(from)
+                    for way in s.leaves(type_, @local) {
+                        f.read(s.part(part, type_, way), s.part(from, type_, way), [])
+                    }
+                case None: {}
+            }
+        case lifetime_facts.Put p: f.put(p.place)
+        case lifetime_facts.Fill x: f.put(x.place)
+        case lifetime_facts.Within x:
+            if s.dies(pointer.target).is_some() {
+                let value = s.new_value(stmt)
+                let type_ = s.root_type(x.place)
+                for captures in s.at(x.place).iter() {
+                    for way in s.leaves(type_, @local) {
+                        f.read(value, s.part(captures, type_, way), [])
+                    }
+                }
+            }
+        case lifetime_facts.Give g:
+            match s.value(g.value) {
+                case lifetime_storage.StorageId value:
+                    let type_ = s.type_of(value)
+                    for way in s.leaves(type_, @local) {
+                        f.read(s.part(s.result, type_, way), s.part(value, type_, way), [])
+                    }
+                case None: {}
+            }
+        case lifetime_facts.Allocate a: f.allocate(a)
+        case lifetime_facts.Function x: f.make(s.new_value(stmt), s.shared(x.fun_))
+        case lifetime_facts.Confine: f.make(s.new_value(stmt), s.made_in(fact.block, stmt))
+        case lifetime_facts.CallFact c:
+            let calls = frames.calls(frame, c, @local)
+            if calls.is_foreign {
+                let value = s.new_value(stmt)
+                for way in s.leaves(stmt.type_, @local) {
+                    f.make(s.part(value, stmt.type_, way), s.foreign)
+                }
+            }
+            for fun_ in calls.known {
+                mut call = frames.call(frame, fact, c, fun_, @local)
+                f.call(&mut call)
+                -- When the pointer was added, the call can have handed in less. Then it had another frame.
+                for id in frames.of_funs.get(fun_.index).iter() {
+                    let earlier = frames.get(id)
+                    mut is_less = true
+                    for h in earlier.came_in {
+                        is_less = is_less and h.is_in(call.handed)
+                    }
+                    if is_less and f.best.is_none() {
+                        mut with_less = lifetime_call.Call.new(
+                            id, fact, c, earlier.came_in, &earlier.effects, @local,
+                        )
+                        f.call(&mut with_less)
+                    }
+                }
+            }
+            match s.view(stmt.id) {
+                case lifetime_storage.View view:
+                    let value = s.new_value(stmt)
+                    for way in s.leaves(stmt.type_, @local) {
+                        f.make(s.part(value, stmt.type_, way), view.outer)
+                    }
+                    f.make(view.outer, view.inner)
+                case None: {}
+            }
+        case lifetime_facts.HandOut or lifetime_facts.OnePiece or lifetime_facts.Hold or lifetime_facts.Retag or
+            lifetime_facts.Moved: {}
+    }
+    let best = try f.best else { panic("a fact adds a pointer only because of older ones") }
+    let call ?ByCall = match best.call {
+        case ByCall c: ByCall(c.frame, c.arg, c.stored, c.returned, c.handed.copy(@a))
+        case None: None()
+    }
+    Arrival(fact, best.into, best.through.copy(@a), call)
+}
+
+--- Offer an arrival. It counts if the holder of the pointer shows what is in `into`, and if the way is old enough. ---
+fun Finder.add(
+    f &mut Finder, into lifetime_storage.StorageId, through []lifetime_storage.Pointer, call ?ByCall,
+) void {
+    if not f.storages.reads(f.pointer.holder, into) {
+        return void
+    }
+    let time = try f.time_of(through) else { return void }
+    if time < f.best_time {
+        f.best = Arrival(f.cause.fact, into, through.copy(f.@a), call)
+        f.best_time = time
+    }
+}
+
+--- Return when the last pointer of a way was added. It is `None` if the way has a pointer that is too young. ---
+fun Finder.time_of(f &mut Finder, through []lifetime_storage.Pointer) ?Int {
+    let s = f.storages
+    mut last = before_call
+    for pointer, i in through {
+        let time = if s.is_first(pointer) { before_call } else { try s.added(pointer) else { return None() } }
+        if time >= f.cause.time {
+            return None()
+        }
+        if i == 0 {
+            last = time
+        }
+    }
+    last
+}
+
+--- The fact puts a pointer to `target` into `into`, and it makes this pointer itself. ---
+fun Finder.make(f &mut Finder, into lifetime_storage.StorageId, target lifetime_storage.StorageId) void {
+    if f.storages.is_same(target, f.pointer.target) {
+        f.add(into, [], None())
+    }
+}
+
+--- The fact puts all into `into` that the pointers in `from` point at. The pointers in `before` led it to `from`. ---
+fun Finder.read(
+    f &mut Finder, into lifetime_storage.StorageId, from lifetime_storage.StorageId, before []lifetime_storage.Pointer,
+) void {
+    let @local = Arena()
+    let s = f.storages
+    if s.has(s.held(from), f.pointer.target) {
+        f.add(into, lifetime_call.then(before, from, f.pointer.target, @local), None())
+    }
+}
+
+--- The fact puts its value into a place. ---
+fun Finder.put(f &mut Finder, to mir.Place) void {
+    let @local = Arena()
+    let s = f.storages
+    let stmt = f.cause.fact.stmt
+    let value = try s.value(stmt.id) else { return void }
+    for way in s.leaves(stmt.type_, @local) {
+        for place in s.at(to).iter() {
+            f.read(s.part(place, stmt.type_, way), s.part(value, stmt.type_, way), [])
+        }
+    }
+}
+
+fun Finder.allocate(f &mut Finder, a lifetime_facts.Allocate) void {
+    let @local = Arena()
+    let s = f.storages
+    let stmt = f.cause.fact.stmt
+    let value = s.new_value(stmt)
+    let arena = try a.arena else {
+        f.make(value, s.made_in(f.cause.fact.block, stmt))
+        return void
+    }
+    let slices []lifetime_call.Route = match a.grown {
+        case mir.Place slice: f.routes(slice, @local)
+        case None: []
+    }
+    for slice in slices {
+        f.read(value, slice.end, slice.through)
+    }
+    let type_ = try lifetime_storage.pointee(stmt.type_) else { return void }
+    let handle = try s.value(arena) else { return void }
+    let place = lifetime_storage.Position(s.facts.fun_.id, stmt.id)
+    for in_arena in s.held(handle).iter() {
+        let memory = try s.allocate(in_arena, place, place, type_) else { continue }
+        if s.is_same(memory, f.pointer.target) {
+            f.add(value, lifetime_call.then([], handle, in_arena, @local), None())
+        }
+        for way in s.leaves(type_, @local) {
+            let to = s.part(memory, type_, way)
+            for slice in slices {
+                for old in s.held(slice.end).iter() {
+                    let through = lifetime_call.then(slice.through, slice.end, old, @local)
+                    f.read(to, s.part(old, type_, way), through)
+                }
+            }
+            let first = try a.value else { continue }
+            f.read(to, s.part(try s.value(first) else { continue }, type_, way), [])
+        }
+    }
+}
+
+--- A storage of a called function, and the one of the caller that it stands for. ---
+struct Shown {
+    holder lifetime_storage.StorageId
+    into lifetime_storage.StorageId
+}
+
+fun Finder.call(f &mut Finder, c &mut lifetime_call.Call) void {
+    let @local = Arena()
+    let s = f.storages
+    let end = f.pointer.target
+    let callee = c.effects.storages
+    f.asked = Set<lifetime_storage.Pointer>.new(64, f.@a)
+    f.known = Map<lifetime_storage.Pointer, Led>.new(64, f.@a)
+    for store in c.effects.stores {
+        let shown = List<Shown>.new(4, @local)
+        for holder in store.into.iter() {
+            for into in c.stands_for(s, holder).iter() {
+                -- One is enough. All of them show the same pointers.
+                if s.reads(f.pointer.holder, into) {
+                    shown.push(Shown(holder, into))
+                    break
+                }
+            }
+        }
+        if shown.len == 0 {
+            continue
+        }
+        for target in store.targets.iter() {
+            let led = try f.led(c, target, end) else { continue }
+            if led.time >= f.best_time {
+                continue
+            }
+            for x in shown.iter() {
+                let stored = lifetime_storage.Pointer(x.holder, target)
+                let time = try callee.added(stored) else { panic("the function has stored this pointer") }
+                if callee.additions.get(time).run < f.cause.run {
+                    let by = ByCall(c.frame, c.argument_before(target), stored, None(), c.handed)
+                    f.add(x.into, led.through, by)
+                    break
+                }
+            }
+        }
+    }
+    if c.call.is_literal {
+        return void
+    }
+    let stmt = f.cause.fact.stmt
+    let value = s.new_value(stmt)
+    for leaf in c.effects.result {
+        let to = s.part(value, stmt.type_, leaf.way)
+        if not s.reads(f.pointer.holder, to) {
+            continue
+        }
+        for target in leaf.targets.iter() {
+            let led = try f.led(c, target, end) else { continue }
+            if led.time >= f.best_time {
+                continue
+            }
+            let returned = lifetime_storage.Pointer(leaf.storage, target)
+            let time = try callee.added(returned) else { panic("the function has returned this pointer") }
+            let is_older = callee.additions.get(time).run < f.cause.run
+            let inside ?lifetime_storage.Pointer = if is_older { returned } else { None() }
+            f.add(to, led.through, ByCall(c.frame, c.argument_before(target), None(), inside, c.handed))
+        }
+    }
+}
+
+--- Return the ways to all storages that a place could be before the cause. There is one for each last pointer. ---
+fun Finder.routes(f &mut Finder, place mir.Place, @a Arena) []lifetime_call.Route {
+    let s = f.storages
+    let root = try s.root(place) else { return [] }
+    let @local = Arena()
+    mut type_ = s.root_type(place)
+    mut routes []lifetime_call.Route = [lifetime_call.Route(root, [])][..].copy(@local)
+    for step in place.steps {
+        let is_pointer = match step {
+            case mir.DerefStep: true
+            case mir.IndexStep: type_.is_slice()
+            case mir.FieldStep or mir.VariantStep or mir.PtrStep or mir.SubsetStep or mir.LenStep or mir.TagStep: false
+        }
+        let next = List<lifetime_call.Route>.new(4, @local)
+        for route in routes {
+            mut ends = lifetime_targets.Collector.new(s.pool, @local)
+            s.add_step(route.end, type_, step, &mut ends)
+            for end in ends.targets().iter() {
+                let through = if is_pointer {
+                    lifetime_call.then(route.through, route.end, end, @a)
+                } else {
+                    route.through
+                }
+                mut is_new = f.time_of(through).is_some()
+                for old in next.iter() {
+                    let is_same = old.end.index == end.index
+                    is_new = is_new and not (is_same and (through.len == 0 or old.through[0].eq(through[0])))
+                }
+                if is_new {
+                    next.push(lifetime_call.Route(end, through))
+                }
+            }
+        }
+        type_ = step.target(type_, s.types)
+        routes = next.to_slice(@local)
+    }
+    routes.copy(@a)
+}
+
+--- Return a way of a call from an argument to `end`, as far as `id` stands for `end`. It is the one that was there first.
+
+    `id` is a storage of the function that is called. ---
+fun Finder.led(
+    f &mut Finder, c &mut lifetime_call.Call, id lifetime_storage.StorageId, end lifetime_storage.StorageId,
+) ?Led {
+    let question = lifetime_storage.Pointer(id, end)
+    if not f.asked.add(question) {
+        return f.known.get(question)
+    }
+    let s = f.storages
+    if not s.has(c.stands_for(s, id), end) {
+        return None()
+    }
+    let @local = Arena()
+    mut best ?Led = None()
+    let name = c.effects.name(id)
+    match name {
+        case lifetime_storage.Argument or lifetime_storage.Program: best = Led(before_call, [])
+        case lifetime_storage.CapturesOf x:
+            for route in c.routes_to_captures(s, x, f.@a) {
+                if s.is_same(route.end, end) {
+                    let time = try f.time_of(route.through) else { continue }
+                    best = first_of(best, Led(time, route.through))
+                }
+            }
+        case lifetime_storage.Behind x:
+            let holders = c.stands_for(s, x.from)
+            if c.captures_type(id).is_none() {
+                best = f.led_from(c, holders, end, x.from)
+            } else {
+                -- Captures that came in through a parameter of the caller are behind a pointer to a storage without a
+                -- type.
+                for holder in holders.iter() {
+                    for held in s.held(holder).iter() {
+                        if not s.has(c.led_to(s, id, s.pool.single(held)), end) {
+                            continue
+                        }
+                        let pointer = [lifetime_storage.Pointer(holder, held)]
+                        let time = try f.time_of(pointer[..]) else { continue }
+                        let before = try f.led(c, x.from, holder) else { continue }
+                        best = first_of(best, Led(time, pointer[..].concat([before.through][..], f.@a)))
+                    }
+                }
+            }
+        case lifetime_storage.FieldOf or lifetime_storage.AllocatedIn:
+            let from = try name.from() else { panic("this name goes on from another one") }
+            for storage in c.stands_for(s, from).iter() {
+                mut ends = lifetime_targets.Collector.new(s.pool, @local)
+                c.add_step(s, id, storage, &mut ends)
+                if s.has(ends.targets(), end) {
+                    best = first_of(best, f.led(c, from, storage))
+                }
+            }
+    }
+    if c.stands_for_all_behind(id) {
+        best = first_of(best, f.led_from(c, c.stands_for(s, id), end, None()))
+    }
+    match best {
+        case Led led: f.known.set(question, led)
+        case None: {}
+    }
+    best
+}
+
+--- Return the way through the oldest pointer to `end` in one of the holders.
+
+    `id` is the storage of the function that stands for the holders. If it is `None`, the way begins at the holder.
+
+    There can be thousands of holders, and few of them have the pointer. So this goes through those that have it. ---
+fun Finder.led_from(
+    f &mut Finder, c &mut lifetime_call.Call, holders lifetime_targets.Targets, end lifetime_storage.StorageId,
+    id ?lifetime_storage.StorageId,
+) ?Led {
+    for owner in f.owners_of(end) {
+        if not holders.has(owner.holder) {
+            continue
+        }
+        let before []lifetime_storage.Pointer = match id {
+            case lifetime_storage.StorageId from: (try f.led(c, from, owner.holder) else { continue }).through
+            case None: []
+        }
+        return Led(owner.time, lifetime_call.then(before, owner.holder, end, f.@a))
+    }
+    None()
+}
+
+--- Return all holders of a pointer to the target that is older than the cause. The oldest pointer stands first. ---
+fun Finder.owners_of(f &mut Finder, target lifetime_storage.StorageId) []Owner {
+    match f.owners.get(target.index) {
+        case []Owner known: return known
+        case None: {}
+    }
+    let @local = Arena()
+    let s = f.storages
+    let owners = List<Owner>.new(16, @local)
+    let known = Set<Int>.new(16, @local)
+    -- Only the target itself and what its name goes on from can have had the pointer before the function was called.
+    let first = List<lifetime_storage.StorageId>.new(2, @local)
+    first.push(target)
+    match s.all.get_ref(s.outermost(target).index).name {
+        case lifetime_storage.Name name:
+            match name.from() {
+                case lifetime_storage.StorageId from: first.push(from)
+                case None: {}
+            }
+        case None: {}
+    }
+    for into in first.iter() {
+        for holder in s.readers(into, @local) {
+            if s.is_first(lifetime_storage.Pointer(holder, target)) and known.add(holder.index) {
+                owners.push(Owner(before_call, holder))
+            }
+        }
+    }
+    let intos = Set<Int>.new(16, @local)
+    for i in 0..cmp.min(f.cause.time, s.additions.len) {
+        let addition = s.additions.get_ref(i)
+        -- Behind its first pointer to the target, a storage always has it.
+        if not s.has(addition.held, target) or not intos.add(addition.into.index) {
+            continue
+        }
+        for holder in s.readers(addition.into, @local) {
+            if known.add(holder.index) {
+                owners.push(Owner(i, holder))
+            }
+        }
+    }
+    let all = owners.to_slice(f.@a)
+    f.owners.set(target.index, all)
+    all
+}
+
+--- Return the way whose last pointer was added first. ---
+fun first_of(a ?Led, b ?Led) ?Led {
+    let x = try a else { return b }
+    let y = try b else { return a }
+    if y.time < x.time { b } else { a }
+}

@@ -1,0 +1,156 @@
+--- The function that writes an f-string.
+
+    An f-string is a function literal that the checker writes. For `f"{name} is {age:width = 2}"` this is:
+
+        struct Captures0 { value0 Str  value1 Int }
+        fun __fun_lit_0(captures &mut Captures0, sw noescape &mut StrWriter) void {
+            StrWriter.write(sw, captures.value0)
+            StrWriter.write(sw, " is ")
+            Int.fmt_ext(captures.value1, sw, width = 2)
+        }
+        mut captures = Captures0(name, age)
+        FStr((__fun_lit_0, &mut captures))
+
+    What the program writes in the `{..}` belongs to the function around the f-string. So it is evaluated once, where
+    the f-string stands, and a `try` in it leaves that function. Only a value that is known stands in the new
+    function, like the 2 above. ---
+use std.list.List
+use metall.check_closure
+use metall.check_infer
+use metall.check_places
+use chk = metall.check_state
+use cor = metall.core
+use metall.evaluate
+use src = metall.source
+use syn = metall.syntax
+use typ = metall.types
+
+--- The function of an f-string that is made right now. ---
+pub struct Writing {
+    --- The type of the f-string, which is `FStr` or `FBStr`. ---
+    type_ &typ.Type
+    span src.Span
+    --- The number in the name of the function and in the one of its captures. ---
+    number Int
+    --- What the function is made of. ---
+    pub body &mut chk.Body
+    calls &mut List<&cor.Expr>
+    --- The fields of the struct with the captures. ---
+    fields &mut List<typ.Field>
+    --- The value of each field, which the function around the f-string evaluates. ---
+    values &mut List<&cor.Expr>
+}
+
+--- Start the function of an f-string that stands in `b`. ---
+pub fun Writing.new(s &mut chk.State, b &chk.Body, type_ &typ.Type, span src.Span, @a Arena) &mut Writing {
+    let scope = b.scope(@a)
+    let number = check_closure.new_number(s, scope, "__fun_lit")
+    let name = s.names.full_name(scope, None(), f"__fun_lit_{number}".build(s.@a))
+    let body = chk.Body.new(scope, name, chk.FunCode(s.types.void()), b.type_params, @a)
+    body.never_runs = b.never_runs
+    body.locals.push(check_closure.captures_param(s, None(), span))
+    let origin = src.Origin(span, src.Made("the writer of the f-string", "every part goes there"))
+    let f = fun_type(s, type_)
+    body.locals.push(cor.Local(typ.LocalId(1), origin, "sw", f.params[0], false))
+    @a.new(Writing(
+        type_, span, number, body, List<&cor.Expr>.new(8, @a), List<typ.Field>.new(4, @a), List<&cor.Expr>.new(4, @a),
+    ))
+}
+
+--- Return the type of the function in an `FStr` or an `FBStr`. ---
+fun fun_type(s &chk.State, type_ &typ.Type) typ.FunType {
+    try s.types.fields(type_)[0].type_.kind is typ.FunType else { panic("an f-string holds a function") }
+}
+
+--- Make the node that reads the `StrWriter`. ---
+pub fun Writing.writer(w &mut Writing, s &chk.State) &cor.Expr {
+    let sw = w.body.locals.get(1)
+    w.body.new_expr(sw.origin, sw.type_, cor.LocalRef(sw.id), s.@a)
+}
+
+--- A value in the function around an f-string. ---
+pub struct Outer {
+    --- What the program writes. ---
+    pub e &syn.Expr
+    --- The checked expression. ---
+    pub value &cor.Expr
+}
+
+--- Take values from the function `b` around the f-string, and return the nodes that stand for them in the new function.
+
+    If all of them are known, they stand in the new function itself. Otherwise all of them are captured. `mark` is the
+    state of `b` from before the values, and nothing else was made in `b` since then. ---
+pub fun Writing.take(
+    w &mut Writing, s &mut chk.State, b &mut chk.Body, mark chk.Mark, outer []Outer, @a Arena,
+) ![]&cor.Expr {
+    let taken = List<&cor.Expr>.new(4, @a)
+    mut aside = b.*
+    for o in outer {
+        let known = try try evaluate.known_value(s, &mut aside, o.e, o.value) else { break }
+        taken.push(known)
+    }
+    if taken.len == outer.len {
+        b.free_since(mark)
+        for i in 0..taken.len {
+            let value = try evaluate.evaluate(s, w.body, taken.get(i))
+            taken.set(i, value)
+        }
+        return taken.to_slice(@a)
+    }
+    taken.len = 0
+    for o in outer {
+        let read = w.capture(s, b, o)
+        taken.push(read)
+    }
+    taken.to_slice(@a)
+}
+
+fun Writing.capture(w &mut Writing, s &mut chk.State, b &chk.Body, o Outer) &cor.Expr {
+    let index = w.fields.len
+    if index == 0 {
+        let scope = b.scope(s.@a)
+        let name = s.names.full_name(scope, None(), f"Captures{w.number}".build(s.@a))
+        let kind = typ.CapturesKind.fstr
+        let struct_ = s.types.new_struct(captures_origin(w.span), name, b.type_params, captures = kind)
+        w.body.locals.set(0, check_closure.captures_param(s, struct_, w.span))
+    }
+    w.fields.push(typ.Field(f"value{index}".build(s.@a), o.value.type_))
+    w.values.push(o.value)
+    let param = w.body.locals.get(0)
+    let captures = w.body.new_expr(param.origin, param.type_, cor.LocalRef(param.id), s.@a)
+    check_places.field(s, w.body, captures, index, o.value.type_, o.e.span)
+}
+
+--- Add the call that writes the next part. ---
+pub fun Writing.push(w &mut Writing, call &cor.Expr) void {
+    w.calls.push(call)
+}
+
+--- Finish the function, and return the f-string. It stands in `b`. ---
+pub fun Writing.finish(w &mut Writing, s &mut chk.State, b &mut chk.Body) &cor.Expr {
+    let origin = src.Origin(w.span, None())
+    let id = s.names.new_fun_id()
+    let void_ = s.types.void()
+    let code = cor.Code(w.body.new_expr(origin, void_, cor.Block(w.calls.to_slice(s.@a)), s.@a))
+    let locals = w.body.locals.to_slice(s.@a)
+    let asked = check_infer.requirements(s, b.type_params, s.@a)
+    let name = w.body.name
+    let marks = typ.FunMarks.none(locals.len, s.@a)
+    s.funs.push(s.@a.new(cor.Fun(
+        id, origin, name, locals, locals.len, void_, marks, true, code, None(), b.type_params, asked,
+    )))
+    let type_ = s.types.fields(w.type_)[0].type_
+    let value = if w.fields.len == 0 {
+        check_closure.new_value(s, b, id, b.type_params, type_, w.span)
+    } else {
+        let struct_ = locals[0].type_.behind_ref()
+        s.types.set_fields(struct_, w.fields.to_slice(s.@a))
+        let new = b.new_expr(captures_origin(w.span), struct_, cor.Struct(w.values.to_slice(s.@a)), s.@a)
+        check_closure.new_closure(s, b, id, type_, new, w.span)
+    }
+    b.new_expr(origin, w.type_, cor.Struct([value][..].copy(s.@a)), s.@a)
+}
+
+fun captures_origin(span src.Span) src.Origin {
+    src.Origin(span, src.Made("the captures of an f-string", "it writes its text later"))
+}

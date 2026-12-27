@@ -131,7 +131,10 @@ pub fun PoolIterHandle.to_handle(ph PoolIterHandle) PoolHandle<T> {
     such as a field or a slice element: the place never stops holding a
     value, so the old one has no second owner. ---
 pub fun replace<T>(place &mut T, value T) T {
-    panic("implemented by the compiler")
+    let p = ffi.ref_ptr_mut(place)
+    let old = unsafe p.read()
+    unsafe p.write(value)
+    old
 }
 
 --- Fill the whole memory the slice occupies with zeros.

@@ -1,26 +1,35 @@
-metallc := "go run ../../metallc"
+# go.justfile names itself here, and then the Go compiler builds the program:
+#   METALL_JUSTFILE=go.justfile just build
+main := env("METALL_JUSTFILE", "justfile")
+bin := env("METALL_BIN", if os() == "macos" { ".tmp" } else { ".tmp/" + os() + "-" + arch() })
+metallc := if main == "go.justfile" { "go run ../../metallc" } else { "../../" + bin + "/metallc" }
 
-flags := "-I ../../lib"
+# The Go compiler cannot read the files in `override`, so they are not in `lib`.
+includes := if main == "go.justfile" { "-I ../../lib" } else { "-I ../../lib/metall/override -I ../../lib" }
 
 default: test
+
+# Build the compiler if it is missing.
+_compiler:
+    @just -f ../../{{main}} _build-if-missing
 
 # Compile every test without running it.
 #   opt:    none, safe, fast - see `CompilerOpts`
 #   target: native, wasm32, wasm64
-build opt="none" target="native":
+build opt="none" target="native": _compiler
     #!/usr/bin/env bash
     set -euo pipefail
     out="$(mktemp -d)"
     trap 'rm -rf "$out"' EXIT
     for file in lib/*_test.met; do
         echo ">>> $file"
-        {{metallc}} build {{flags}} --opt {{opt}} --target {{target}} -o "$out/$(basename "$file" .met)" "$file"
+        {{metallc}} build {{includes}} --opt {{opt}} --target {{target}} -o "$out/$(basename "$file" .met)" "$file"
     done
 
 # Run every test.
 #   opt:    none, safe, fast - see `CompilerOpts`
 #   target: native, wasm32, wasm64
-test opt="none" target="native":
+test opt="none" target="native": _compiler
     #!/usr/bin/env bash
     set -uo pipefail
     failed=0
@@ -29,7 +38,7 @@ test opt="none" target="native":
     for file in lib/*_test.met; do
         echo ">>> $file"
         # Capture to a file, see `test-lib` in the root justfile.
-        {{metallc}} run {{flags}} --opt {{opt}} --target {{target}} "$file" 2>&1 | tee "$out"
+        {{metallc}} run {{includes}} --opt {{opt}} --target {{target}} "$file" 2>&1 | tee "$out"
         if [ "${PIPESTATUS[0]}" -ne 0 ] || grep -q "FAILED" "$out"; then
             failed=1
         fi

@@ -1,3 +1,8 @@
+# go.justfile names itself here, and then its recipes run in the container.
+# Without it `just` gets no `-f`, so that `args` can name another justfile.
+main := env("METALL_JUSTFILE", "")
+just := if main == "" { "just" } else { "just -f " + main }
+
 _host_arch := `uname -m`
 _detected_arch := if _host_arch == "x86_64" { "amd64" } else if _host_arch == "aarch64" { "arm64" } else { _host_arch }
 host_arch := env_var_or_default('METALL_ARCH', _detected_arch)
@@ -65,6 +70,14 @@ _build_image:
         mkdir /tmp/git; tar -C /tmp/git -xJf /tmp/git.txz --strip-components=1; \
         make -C /tmp/git -j"$(nproc)" prefix=/usr/local NO_RUST=1 NO_CURL=1 NO_EXPAT=1 NO_OPENSSL=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 install; \
         rm -rf /tmp/git /tmp/git.txz
+    # node runs the programs that the tests build for WebAssembly.
+    ARG NODE_VERSION=25.9.0
+    RUN set -eux; \
+        node_arch="$(dpkg --print-architecture | sed s/amd64/x64/)"; \
+        curl -fsSLo /tmp/node.txz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
+        mkdir /usr/local/node; tar -C /usr/local/node -xJf /tmp/node.txz --strip-components=1; \
+        rm -f /tmp/node.txz
+    ENV PATH=/usr/local/node/bin:$PATH
     DOCKERFILE
 
 # Run `just <args>` inside the linux podman container. metallc links LLVM in
@@ -85,8 +98,9 @@ run *args: _build_image
         -w "{{_workdir}}" \
         -e "GOMODCACHE={{_workdir}}/{{build_dir}}/go-mod" \
         -e "GOCACHE={{_workdir}}/{{build_dir}}/go-build" \
+        -e METALL_TEST_JOBS \
         "{{image}}" \
-        just {{args}}
+        {{just}} {{args}}
 
 enter: _build_image
     #!/usr/bin/env bash
@@ -104,6 +118,7 @@ enter: _build_image
         -w "{{_workdir}}" \
         -e "GOMODCACHE={{_workdir}}/{{build_dir}}/go-mod" \
         -e "GOCACHE={{_workdir}}/{{build_dir}}/go-build" \
+        -e METALL_TEST_JOBS \
         "${bash_mounts[@]}" \
         "{{image}}" \
         bash

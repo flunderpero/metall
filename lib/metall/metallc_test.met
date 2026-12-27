@@ -1,0 +1,339 @@
+use std.fs
+use std.fs.Path
+use std.io
+use std.os
+use std.test
+use std.time
+use std.time.Duration
+use metall.arenas
+use metall.backend
+use dia = metall.diag
+use metall.driver
+use fal = metall.failure
+use metall.host
+use metall.load
+use metall.metallc
+use tgt = metall.target
+
+fun main() void {
+    let @local = Arena()
+    -- One test runs this program again with arguments, and then it only prints them.
+    let args = os.args()
+    if args.len > 1 {
+        for arg in args[1..] {
+            io.println(arg)
+        }
+        return void
+    }
+
+    let flags = test.Suite.new("flags", @local)
+    flags.test("Without flags a build has the defaults", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["a.met"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.eq("", f.output)
+        try test.ok(f.opt == tgt.OptLevel.none)
+        try test.ok(f.platform == backend.Platform.native)
+        try test.ok(f.prelude == load.Prelude.full)
+        try test.ok(f.is_traced)
+        try test.not_ok(f.is_object_only)
+        try test.ok(f.passes.is_none())
+        try test.eq("lib", f.include_paths.get(0))
+        try test.eq(Option<Str>("a.met"), args.next())
+    })
+    flags.test("Without flags a dump has the minimal prelude and stops after `parse`", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["a.met"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.dump, @local)
+        try test.ok(f.prelude == load.Prelude.minimal)
+        try test.ok(f.stage == driver.Stage.parse)
+    })
+    flags.test("A value stands in the next argument", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-o", "x", "-opt", "fast", "a.met"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.eq("x", f.output)
+        try test.ok(f.opt == tgt.OptLevel.fast)
+        try test.eq(Option<Str>("a.met"), args.next())
+    })
+    flags.test("A value stands behind the first `=`", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-o=x=y", "a.met"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.eq("x=y", f.output)
+        try test.eq(Option<Str>("a.met"), args.next())
+    })
+    flags.test("A flag with two dashes is the same as with one", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["--c", "--target=wasm32", "a.met"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.ok(f.is_object_only)
+        try test.ok(f.platform == backend.Platform.wasm32)
+    })
+    flags.test("The flags end behind `--`", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-c", "--", "-o"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.ok(f.is_object_only)
+        try test.eq("", f.output)
+        try test.eq(Option<Str>("-o"), args.next())
+    })
+    flags.test("The flags end at the file", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["a.met", "-c"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.not_ok(f.is_object_only)
+        try test.eq(Option<Str>("a.met"), args.next())
+        try test.eq(Option<Str>("-c"), args.next())
+        try test.ok(args.next().is_none())
+    })
+    flags.test("A flag that is on or off takes its value only behind a `=`", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-c=false", "-no-errtrace", "false"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.not_ok(f.is_object_only)
+        try test.not_ok(f.is_traced)
+        try test.eq(Option<Str>("false"), args.next())
+    })
+    flags.test("Any `-I` replaces the default include path", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-I", "a", "-I", "b"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.eq("a", f.include_paths.get(0))
+        try test.eq("b", f.include_paths.get(1))
+        -- The last one is the `lib` beside the compiler.
+        try test.eq(3, f.include_paths.len)
+    })
+    flags.test("The value of `-link` is split at spaces", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-link", " -la  -lb", "-link", "-lc"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.eq(3, f.link_flags.len)
+        try test.eq("-la", f.link_flags.get(0))
+        try test.eq("-lb", f.link_flags.get(1))
+        try test.eq("-lc", f.link_flags.get(2))
+    })
+    flags.test("A dump can stop after a stage that only judges or writes files", fun() {
+        let @local = Arena()
+        let moves = metallc.Args.new(["-stage", "moves"][..], @local)
+        let moves_flags = try metallc.read_flags(moves, metallc.Command.dump, @local)
+        try test.ok(moves_flags.stage == driver.Stage.moves)
+        let lifetime = metallc.Args.new(["-stage", "lifetime"][..], @local)
+        let lifetime_flags = try metallc.read_flags(lifetime, metallc.Command.dump, @local)
+        try test.ok(lifetime_flags.stage == driver.Stage.lifetime)
+        let backend_args = metallc.Args.new(["-stage", "backend"][..], @local)
+        let backend_flags = try metallc.read_flags(backend_args, metallc.Command.dump, @local)
+        try test.ok(backend_flags.stage == driver.Stage.backend)
+    })
+    flags.test("A flag for the help is an error of its own", fun() {
+        let @local = Arena()
+        let build = metallc.Args.new(["-h"][..], @local)
+        try test.err(metallc.read_flags(build, metallc.Command.build, @local), metallc.FlagErr.help)
+        let dump = metallc.Args.new(["--help"][..], @local)
+        try test.err(metallc.read_flags(dump, metallc.Command.dump, @local), metallc.FlagErr.help)
+    })
+    flags.test("An unknown flag is wrong", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-nonsense", "a.met"][..], @local)
+        try test.err(metallc.read_flags(args, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown flag: -nonsense", args.message)
+    })
+    flags.test("A flag of another command is wrong", fun() {
+        let @local = Arena()
+        let build = metallc.Args.new(["-stage", "lex"][..], @local)
+        try test.err(metallc.read_flags(build, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown flag for this command: -stage", build.message)
+        let dump = metallc.Args.new(["-o", "x"][..], @local)
+        try test.err(metallc.read_flags(dump, metallc.Command.dump, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown flag for this command: -o", dump.message)
+    })
+    flags.test("Only a build can keep the IR", fun() {
+        let @local = Arena()
+        let build = metallc.Args.new(["-keep-ir", "-o", "x", "a.met"][..], @local)
+        let build_flags = try metallc.read_flags(build, metallc.Command.build, @local)
+        try test.ok(build_flags.is_ir_kept)
+        try test.eq("x", build_flags.output)
+        let run = metallc.Args.new(["-keep-ir", "a.met"][..], @local)
+        try test.err(metallc.read_flags(run, metallc.Command.run, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown flag for this command: -keep-ir", run.message)
+        let run_with_output = metallc.Args.new(["-keep-ir", "-o", "x", "a.met"][..], @local)
+        try test.err(metallc.read_flags(run_with_output, metallc.Command.run, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown flag for this command: -keep-ir", run_with_output.message)
+    })
+    flags.test("A flag without its value is wrong", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-o"][..], @local)
+        try test.err(metallc.read_flags(args, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("flag needs an argument: -o", args.message)
+    })
+    flags.test("A value that the flag does not know is wrong", fun() {
+        let @local = Arena()
+        let opt = metallc.Args.new(["-opt", "O3"][..], @local)
+        try test.err(metallc.read_flags(opt, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown -opt O3: use none, safe or fast", opt.message)
+        let object_only = metallc.Args.new(["-c=maybe"][..], @local)
+        try test.err(metallc.read_flags(object_only, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("invalid value maybe for flag -c: use true or false", object_only.message)
+        let arena = metallc.Args.new(["-arena-stack", "x"][..], @local)
+        try test.err(metallc.read_flags(arena, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("invalid value x for flag -arena-stack: use a number", arena.message)
+        let negative = metallc.Args.new(["-arena-stack", "-1"][..], @local)
+        try test.err(metallc.read_flags(negative, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("invalid value -1 for flag -arena-stack: a size cannot be negative", negative.message)
+        let stage = metallc.Args.new(["-stage", "x"][..], @local)
+        try test.err(metallc.read_flags(stage, metallc.Command.dump, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown -stage x", stage.message)
+    })
+    flags.test("The size 0 of a page of an arena is the default size", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-arena-stack", "32", "-arena-min", "512", "-arena-max", "0", "-arena-debug"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.eq(32, f.arenas.stack)
+        try test.eq(512, f.arenas.min)
+        try test.eq(65536, f.arenas.max)
+        try test.ok(f.arenas.is_debug)
+    })
+    flags.test("A sanitizer is off without its flag", fun() {
+        let @local = Arena()
+        let without = metallc.Args.new(["a.met"][..], @local)
+        let without_flags = try metallc.read_flags(without, metallc.Command.build, @local)
+        try test.not_ok(without_flags.checks_alignment)
+        try test.not_ok(without_flags.checks_addresses)
+        let with = metallc.Args.new(["-sanitize", "alignment"][..], @local)
+        let with_flags = try metallc.read_flags(with, metallc.Command.build, @local)
+        try test.ok(with_flags.checks_alignment)
+    })
+    flags.test("A C header is only for the native target", fun() {
+        let @local = Arena()
+        let native = metallc.Args.new(["-emit-header-file", "a.met"][..], @local)
+        let native_flags = try metallc.read_flags(native, metallc.Command.build, @local)
+        try test.ok(native_flags.is_header_written)
+        let wasm = metallc.Args.new(["-emit-header-file", "-target", "wasm32"][..], @local)
+        try test.err(metallc.read_flags(wasm, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("-emit-header-file cannot be used for wasm targets", wasm.message)
+    })
+    flags.test("A TypeScript file is only for a wasm target", fun() {
+        let @local = Arena()
+        let wasm = metallc.Args.new(["-emit-typescript", "-target", "wasm32"][..], @local)
+        let wasm_flags = try metallc.read_flags(wasm, metallc.Command.build, @local)
+        try test.ok(wasm_flags.is_typescript_written)
+        let native = metallc.Args.new(["-emit-typescript", "a.met"][..], @local)
+        try test.err(metallc.read_flags(native, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("-emit-typescript cannot be used for the native target", native.message)
+    })
+    flags.test("Each sanitizer has a name, and `all` stands for both", fun() {
+        let @local = Arena()
+        let address = metallc.Args.new(["-sanitize", "address"][..], @local)
+        let address_flags = try metallc.read_flags(address, metallc.Command.build, @local)
+        try test.ok(address_flags.checks_addresses)
+        try test.not_ok(address_flags.checks_alignment)
+        let all = metallc.Args.new(["-sanitize", "all"][..], @local)
+        let all_flags = try metallc.read_flags(all, metallc.Command.build, @local)
+        try test.ok(all_flags.checks_addresses)
+        try test.ok(all_flags.checks_alignment)
+        let unknown = metallc.Args.new(["-sanitize", "thread"][..], @local)
+        try test.err(metallc.read_flags(unknown, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("unknown -sanitize thread: use all, address or alignment", unknown.message)
+    })
+    flags.test("The address sanitizer is only for the native target", fun() {
+        let @local = Arena()
+        let address = metallc.Args.new(["-sanitize", "address", "-target", "wasm32"][..], @local)
+        try test.err(metallc.read_flags(address, metallc.Command.build, @local), metallc.FlagErr.wrong)
+        try test.eq("the address sanitizer is not supported for wasm targets", address.message)
+        let alignment = metallc.Args.new(["-sanitize", "alignment", "-target", "wasm32"][..], @local)
+        let alignment_flags = try metallc.read_flags(alignment, metallc.Command.build, @local)
+        try test.ok(alignment_flags.checks_alignment)
+    })
+    _ = flags.run()
+
+    let paths = test.Suite.new("beside", @local)
+    paths.test("A file beside the output has another last ending", fun() {
+        let @local = Arena()
+        try test.eq("out/add.h", metallc.beside("out/add.o", ".h", @local))
+        try test.eq("a.x.h", metallc.beside("a.x.y", ".h", @local))
+    })
+    paths.test("An output without an ending gets one", fun() {
+        let @local = Arena()
+        try test.eq("add.h", metallc.beside("add", ".h", @local))
+        try test.eq("a.b/add.h", metallc.beside("a.b/add", ".h", @local))
+    })
+    _ = paths.run()
+
+    let runs = test.Suite.new("build and run", @local)
+    runs.test("The arguments behind the file reach the program", fun() {
+        let @local = Arena()
+        let target = tgt.Target(host.current_os(), host.current_arch(), "", "", "")
+        let options = driver.Options(
+            &target, tgt.OptLevel.none, [], true, load.Prelude.full, [], "/", false,
+            arenas.ArenaOptions.default(), false, driver.Stage.backend,
+        )
+        let files = driver.Files.on_disk(fal.Failure.new(@local), @local)
+        let program = try host.executable(@local)
+        let result = try os.fork_output(fun[program, &options, files]() !void {
+            let @local = Arena()
+            let code = try metallc.run(program, options, files, ["--demo", "5"][..], @local)
+            io.println(code)
+        }, @local)
+        try test.eq("--demo\n5\n0\n", Str.from_utf8_lossy(result.output, @local))
+    })
+    runs.test("An output that is the source file is found, also under another path", fun() {
+        let @local = Arena()
+        let dir = try host.make_temp_dir(host.temp_root(@local), @local)
+        let source = f"{dir}/prog".build(@local)
+        try fs.write_file(Path.from_str(source), b"fun main() void {}")
+        let is_same = metallc.is_same_file(source, source)
+        let is_same_by_other_path = metallc.is_same_file(source, f"{dir}/./prog".build(@local))
+        let is_new_file_same = metallc.is_same_file(source, f"{dir}/program".build(@local))
+        try host.remove_dir(dir)
+        try test.ok(is_same)
+        try test.ok(is_same_by_other_path)
+        try test.not_ok(is_new_file_same)
+    })
+    runs.test("`-timing` prints the time of every stage", fun() {
+        let @local = Arena()
+        let args = metallc.Args.new(["-timing", "a.met"][..], @local)
+        let f = try metallc.read_flags(args, metallc.Command.build, @local)
+        try test.ok(f.is_timed)
+        let c = driver.Compile.new(@local)
+        c.clock.times[0] = Duration.new(1500, time.microsecond)
+        c.clock.times[11] = Duration.new(20, time.millisecond)
+        let result = try os.fork_output(fun[c]() !void { metallc.print_times(c) }, @local)
+        let want = m"
+            compilation time : 21.50 ms
+              lex            : 1.50 ms
+              parse          : 0.00 ms
+              load           : 0.00 ms
+              check          : 0.00 ms
+              mono           : 0.00 ms
+              defers         : 0.00 ms
+              flatten        : 0.00 ms
+              moves          : 0.00 ms
+              lifetime       : 0.00 ms
+              arenas         : 0.00 ms
+              emit           : 0.00 ms
+              backend        : 20.00 ms
+
+            "
+        try test.eq(want, Str.from_utf8_lossy(result.output, @local))
+    })
+    _ = runs.run()
+
+    let exits = test.Suite.new("exit codes", @local)
+    exits.test("The help exits with 0", fun() {
+        try test.eq(U8(0), metallc.exit_code(metallc.FlagErr.help).tag)
+    })
+    exits.test("A wrong program exits with 1", fun() {
+        try test.eq(U8(1), metallc.exit_code(dia.CompileErr.rejected).tag)
+    })
+    exits.test("A wrong command line exits with 2", fun() {
+        try test.eq(U8(2), metallc.exit_code(metallc.FlagErr.wrong).tag)
+    })
+    exits.test("What is not supported yet exits with 3 in every part of the compiler", fun() {
+        try test.eq(U8(3), metallc.exit_code(dia.CompileErr.not_supported).tag)
+        try test.eq(U8(3), metallc.exit_code(fal.FailureErr.not_supported).tag)
+    })
+    exits.test("A failure of LLVM, the linker or a file exits with 4", fun() {
+        try test.eq(U8(4), metallc.exit_code(fal.FailureErr.failed).tag)
+    })
+    _ = exits.run()
+}

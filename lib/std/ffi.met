@@ -262,12 +262,15 @@ pub unsync struct FunPtr {
     instead. Until the pair reaches foreign code the compiler follows it and
     rejects one that outlives its captures. ---
 pub fun fun_ptr(f fun() void) FunPtr {
-    panic("this is implemented by the runtime")
+    let p = unsafe ref_ptr(&f).cast_ptr.<FunPtr>()
+    unsafe p.read()
 }
 
 --- Call the given function with the associated data as the first argument. ---
 pub unsafe fun FunPtr.call(f FunPtr) void {
-    panic("this is implemented by the runtime")
+    let p = unsafe ref_ptr(&f).cast_ptr.<fun() void>()
+    let g = unsafe p.read()
+    g()
 }
 
 --- Take the given byte array and convert it to a C-style 0-terminated string. ---

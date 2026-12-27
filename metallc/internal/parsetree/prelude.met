@@ -48,7 +48,7 @@ pub fun Range.fmt(r Range, sw &mut StrWriter) void {
 }
 
 --- Left oriented pattern for slices and Str. ---
-shape LPattern<T> {
+pub shape LPattern<T> {
     --- Return the range of the first match in `haystack`.
 
         If `anchored` is set, the match must begin at the start of `haystack`. ---
@@ -56,7 +56,7 @@ shape LPattern<T> {
 }
 
 --- Right oriented pattern for slices and Str. ---
-shape RPattern<T> {
+pub shape RPattern<T> {
     --- Return the range of the last match in `haystack`.
 
         If `anchored` is set, the match must stop at the end of `haystack`. ---
