@@ -311,6 +311,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/flunderpero/metall/metallc/internal/base"
 	"github.com/flunderpero/metall/metallc/internal/mir"
@@ -2790,9 +2791,6 @@ func pointerLeaves(t *types.Type) []*types.Type {
 	if t == nil {
 		return nil
 	}
-	if leaves, done := leavesMemo[t]; done {
-		return leaves
-	}
 	var out []*types.Type
 	switch k := t.Kind.(type) {
 	case types.RefType, types.AllocatorType, types.PtrType, types.SliceType, types.FunType, types.TypeParamType:
@@ -2808,13 +2806,8 @@ func pointerLeaves(t *types.Type) []*types.Type {
 	case types.ArrayType:
 		out = pointerLeaves(k.Elem)
 	}
-	leavesMemo[t] = out
 	return out
 }
-
-// A struct only contains itself through a reference or a slice, which are
-// leaves, so the fold terminates and memoizing it is only for speed.
-var leavesMemo = map[*types.Type][]*types.Type{} //nolint:gochecknoglobals
 
 // One field of one struct type.
 type fieldStep struct {
@@ -2836,8 +2829,8 @@ type part struct {
 //	struct Wrap { p Pair, s Str }      -- [p.a, p.n, s]
 //	&Pair, ?Pair, [2]Pair, Int         -- [itself]
 func parts(t *types.Type) []part {
-	if made, done := partsMemo[t]; done {
-		return made
+	if made, done := partsMemo.Load(t); done {
+		return made.([]part) //nolint:forcetypeassert // parts stores nothing else
 	}
 	out := []part{{path: nil, t: t}}
 	if t != nil {
@@ -2851,13 +2844,14 @@ func parts(t *types.Type) []part {
 			}
 		}
 	}
-	partsMemo[t] = out
+	partsMemo.Store(t, out)
 	return out
 }
 
 // A struct cannot hold itself by value, so the fold terminates and memoizing
-// it is only for speed.
-var partsMemo = map[*types.Type][]part{} //nolint:gochecknoglobals
+// it is only for speed. Programs can be compiled at the same time, and they
+// share this map.
+var partsMemo sync.Map //nolint:gochecknoglobals
 
 // The parts the storage behind a value of the type is told apart by: those of
 // the struct a reference points at. Storage behind anything else is one part.

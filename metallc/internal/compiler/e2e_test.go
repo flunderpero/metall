@@ -143,6 +143,7 @@ func (r *e2eRunner) Run(t *testing.T, assert base.Assert, tc mdtest.TestCase) ma
 		return results
 	}
 
+	t.Parallel()
 	opts := NewCompileOptsWithDefaults()
 	// A case tagged `fullprelude` compiles against the stdlib prelude, for the
 	// assurances that only exist once the prelude declares real types.

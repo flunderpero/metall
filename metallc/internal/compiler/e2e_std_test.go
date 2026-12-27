@@ -63,6 +63,7 @@ func (r *stdRunner) Run(t *testing.T, assert base.Assert, tc mdtest.TestCase) ma
 		return results
 	}
 
+	t.Parallel()
 	opts := NewCompileOptsWithDefaults()
 	opts.MinimalPrelude = false
 	opts.Target, opts.OptLevel = e2eMatrix(t, tc.Tags)
