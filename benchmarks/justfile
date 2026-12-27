@@ -13,8 +13,9 @@ compile-check:
     #!/usr/bin/env bash
     set -euo pipefail
     echo ">>> Compile-check benchmarks"
-    mkdir -p .build
+    mkdir -p .build ../.tmp
+    go build -buildvcs=false -o ../.tmp/metallc ../metallc
     for file in *.met; do
         echo "    $file"
-        go run ../metallc/... build -I ../lib --opt fast -o ".build/${file%.met}" "$file"
+        ../.tmp/metallc build -I ../lib --opt fast -o ".build/${file%.met}" "$file"
     done

@@ -47,9 +47,15 @@ test opt="none" target="native" asan="on": (test-go opt target asan) (test-lib o
 test-go opt="none" target="native" asan="on":
     {{ if opt != "" { "METALL_E2E_TEST_OPTLEVEL=" + opt } else { "" } }} {{ if target != "" { "METALL_E2E_TEST_TARGET=" + target } else { "" } }} METALL_E2E_TEST_ASAN={{asan}} go test ./metallc/... -count 1
 
+# Build the compiler for the recipes that call it in a loop. `go run` checks
+# every source file again on each call, which takes 0.1 s.
+_build-metallc:
+    mkdir -p .tmp
+    go build -buildvcs=false -o .tmp/metallc ./metallc
+
 # Run lib tests.
 #   opt: none, safe, fast - see `CompilerOpts`
-test-lib opt="none" target="native":
+test-lib opt="none" target="native": _build-metallc
     #!/usr/bin/env bash
     set -uo pipefail
 
@@ -70,7 +76,7 @@ test-lib opt="none" target="native":
         # pipeline status hid the match and a printed FAILED could still report
         # "All tests passed".
         METALL_WASM_RUN_TEST_PANICS=1 \
-            go run ./metallc/... run --opt {{opt}} --target {{target}} "$file" 2>&1 | tee "$out"
+            .tmp/metallc run --opt {{opt}} --target {{target}} "$file" 2>&1 | tee "$out"
         if [ "${PIPESTATUS[0]}" -ne 0 ] || grep -q "FAILED" "$out"; then
             failed=1
         fi
@@ -171,7 +177,7 @@ benchmarks *args:
 # Run all examples/*.met (except *_macro.met).
 #   opt:    none, safe, fast - see `CompilerOpts`
 #   target: native, wasm32, wasm64 - run the examples for this target
-examples opt="none" target="native":
+examples opt="none" target="native": _build-metallc
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -191,7 +197,7 @@ examples opt="none" target="native":
             header="$base.h"
             bin="$(mktemp -t "$(basename "$base").XXXXXX")"
             trap 'rm -f "$bin"' EXIT
-            go run ./metallc/... build --opt {{opt}} -c -emit-header-file -o "$obj" "$file"
+            .tmp/metallc build --opt {{opt}} -c -emit-header-file -o "$obj" "$file"
             # `export` is the user-side workflow: link the emitted .o with the
             # system C compiler, exactly as a user of the library would.
             cc_args=(-I "$(dirname "$header")" -o "$bin" "$c_file" "$obj")
@@ -206,7 +212,7 @@ examples opt="none" target="native":
         elif [ "{{target}}" != "native" ] && [ -f "$mts_file" ]; then
             echo ">>> $file + $mts_file ({{target}})"
             wasm="$base.wasm"
-            go run ./metallc/... build --opt {{opt}} --target {{target}} --emit-typescript -o "$wasm" "$file"
+            .tmp/metallc build --opt {{opt}} --target {{target}} --emit-typescript -o "$wasm" "$file"
             (cd "$(dirname "$mts_file")" && node "$(basename "$mts_file")")
             has_runner=true
         fi
@@ -218,7 +224,7 @@ examples opt="none" target="native":
             continue
         fi
         echo ">>> $file ({{target}})"
-        go run ./metallc/... run --opt {{opt}} --target {{target}} "$file"
+        .tmp/metallc run --opt {{opt}} --target {{target}} "$file"
     done
 
 # Run the compiler.
