@@ -22,8 +22,20 @@ fun main() void {
         try test.eq("", "a ".repeat(0, @local))
     })
     suite.test("hash", fun() !void {
-        try test.eq(U64(686710930086579414), "hello".hash())
-        try test.eq(U64(0), "".hash())
+        -- Each range of lengths is read in its own way. The expected values come
+        -- from a second implementation in Python.
+        try test.eq(U64(3806384473051541158), "".hash())
+        try test.eq(U64(8274830887041840266), "a".hash())
+        try test.eq(U64(3464459752065012409), "abc".hash())
+        try test.eq(U64(5029085710194189545), "hello".hash())
+        try test.eq(U64(141884739329472411), "hello there".hash())
+        try test.eq(U64(13075116353998909785), "0123456789abcdef".hash())
+        try test.eq(U64(5823706503810403318), "0123456789abcdefg".hash())
+        try test.eq(U64(136741034720632821), "0123456789abcdefghijklmnopqrstuvwxyz".hash())
+    })
+    suite.test("hash tells strings of zero bytes apart by their length", fun() !void {
+        try test.neq("\0".hash(), "\0\0".hash())
+        try test.neq("\0\0\0\0\0\0\0\0".hash(), "\0\0\0\0\0\0\0\0\0".hash())
     })
     suite.test("substr", fun() !void {
         try test.eq("bc", "abc".substr(1))

@@ -645,13 +645,44 @@ pub fun Str.as_bytes(s Str) []U8 {
     s.data
 }
 
+--- This works like Wyhash, which Go and Zig use too.
+
+    Up to 16 bytes are read as two numbers that overlap if there are fewer
+    bytes than both can hold:
+
+        11 bytes   abcdefghijk
+        a          abcdefgh
+        b             defghijk ---
 pub fun Str.hash(s Str) U64 {
-    mut state = U64(0)
-    for b in s.data {
-        state ^= b.to_u64()
-        state *%= 0x0517C_C1B7_2722_0A95
+    let k0 = U64(0xA076_1D64_78BD_642F)
+    let k1 = U64(0xE703_7ED1_A0B4_28DB)
+    let n = s.data.len
+    mut state = k0
+    mut rest = s.data
+    for rest.len > 16 {
+        state = (rest.le_u64(0) ^ k1).hash_mix(rest.le_u64(8) ^ state)
+        rest = rest[16..]
     }
-    state
+    mut a = U64(0)
+    mut b = U64(0)
+    when {
+        case n > 16:
+            -- The last 16 bytes overlap with what is already in `state`.
+            a = s.data.le_u64(n - 16)
+            b = s.data.le_u64(n - 8)
+        case n >= 8:
+            a = rest.le_u64(0)
+            b = rest.le_u64(n - 8)
+        case n >= 4:
+            a = rest.le_u32(0)
+            b = rest.le_u32(n - 4)
+        case n > 0:
+            -- The first, the middle and the last byte are all there are.
+            a = rest[0].to_u64() | rest[n / 2].to_u64() << 8 | rest[n - 1].to_u64() << 16
+        else:
+    }
+    -- The length tells "\0" and "\0\0" apart.
+    (n.to_u64_wrapping() ^ k0).hash_mix((a ^ k1).hash_mix(b ^ state))
 }
 
 pub struct StrLMatchesIter<P LPattern<[]U8>> {
@@ -1114,6 +1145,17 @@ pub fun Slice.eq<U HasEq>(s []U, other []U) Bool {
         }
     }
     return true
+}
+
+fun Slice.le_u64(s []U8, at Int) U64 {
+    let b = s[at..at + 8]
+    b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24 |
+        b[4].to_u64() << 32 | b[5].to_u64() << 40 | b[6].to_u64() << 48 | b[7].to_u64() << 56
+}
+
+fun Slice.le_u32(s []U8, at Int) U64 {
+    let b = s[at..at + 4]
+    b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24
 }
 
 pub fun Slice.min<U HasCmp>(s []U) ?U {
@@ -2098,6 +2140,12 @@ pub fun U128.cmp(u U128, other U128) Ordering {
 }
 pub fun I128.cmp(i I128, other I128) Ordering {
     when { case i == other: Ordering.equal case i > other: Ordering.greater else: Ordering.less }
+}
+
+--- Multiply both numbers and fold the 128 bits of the result into 64. ---
+fun U64.hash_mix(a U64, b U64) U64 {
+    let product = a.to_u128() *% b.to_u128()
+    product.to_u64_wrapping() ^ (product >> U128(64)).to_u64_wrapping()
 }
 
 pub fun U128.hash(u U128) U64 {
