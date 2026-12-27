@@ -304,7 +304,10 @@ fun main() void {
     let file_suite = test.Suite.new("File", @local)
     file_suite.test("happy path", fun() !void {
         let @local = Arena()
-        let path = fs.Path.from_str("/tmp/io_test.met.file")
+        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
+        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        let path = fs.Path.from_str(temp_file)
         let content = "this is a test"
 
         -- write file
@@ -335,7 +338,10 @@ fun main() void {
     file_suite.test("read_file and write_file", fun() !void {
         let @local = Arena()
         let content = "hello".as_bytes()
-        let path = fs.Path.from_str("/tmp/io_test.met.file")
+        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
+        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        let path = fs.Path.from_str(temp_file)
 
         try fs.write_file(path, content)
         let read = try fs.read_file(path, @local)
@@ -347,7 +353,10 @@ fun main() void {
         for i in 0..content.len {
             content[i] = (i % 255).to_u8_wrapping()
         }
-        let path = fs.Path.from_str("/tmp/io_test.met.file")
+        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
+        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        let path = fs.Path.from_str(temp_file)
 
         try fs.write_file(path, content)
         let read = try fs.read_file(path, @local)
