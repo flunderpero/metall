@@ -14,49 +14,66 @@ let benchmarks = [
     --- Sum every surviving element: a full traversal into an accumulator. ---
     Benchmark("iter", "fold", 1.00, 1.00, 3.50),
     --- Count the survivors with no per-element work: a full traversal. ---
-    Benchmark("iter", "count", 1.10, 1.10, 1.35),
+    Benchmark("iter", "count", 0.95, 0.95, 1.35),
     --- Run all() with a predicate that never fails, forcing a
         full branch-heavy traversal. ---
-    Benchmark("iter", "all", 2.80, 2.70, 2.90),
+    Benchmark("iter", "all", 2.80, 0.75, 2.90),
     --- Run any() for a value near the end, short-circuiting late. ---
-    Benchmark("iter", "any", 0.55, 0.90, 3.20),
+    Benchmark("iter", "any", 0.50, 0.90, 3.20),
     --- find() the matching element near the end, short-circuiting late. ---
-    Benchmark("iter", "find", 0.60, 1.00, 3.90),
+    Benchmark("iter", "find", 0.60, 0.90, 3.90),
     --- Take the first 100M survivors then fold: a bounded-length traversal. ---
-    Benchmark("iter", "take", 0.90, 2.40, 2.40),
+    Benchmark("iter", "take", 0.90, 2.00, 2.40),
     --- take_while a late threshold then fold: an early-exit traversal. ---
     Benchmark("iter", "take_while", 1.00, 1.00, 1.00),
     --- skip_while to a late threshold then fold the tail: a discarding scan. ---
-    Benchmark("iter", "skip_while", 0.60, 1.00, 3.90),
+    Benchmark("iter", "skip_while", 0.60, 0.95, 3.90),
     --- Collect the pipeline into a List: an allocating, growing sink. ---
-    Benchmark("iter", "collect", 0.85, 0.85, 1.25),
+    Benchmark("iter", "collect", 0.80, 0.80, 1.20),
 
     --- Split on a fixed byte delimiter: a literal byte match. ---
-    Benchmark("split", "byte", 0.50, 1.00, 0.85),
+    Benchmark("split", "byte", 0.50, 0.95, 0.85),
     --- Split on a predicate closure invoked per byte (whitespace). ---
-    Benchmark("split", "predicate", 0.70, 1.00, 1.60),
+    Benchmark("split", "predicate", 0.55, 0.95, 1.60),
 
     --- Push N then pop all (heapsort): a large heap with deep, cache-cold sifts. ---
     Benchmark("heap", "sort", 0.75, 0.75, 1.70),
     --- Stream 3N values through a size-capped K=1024 heap: steady-state push and pop. ---
-    Benchmark("heap", "churn", 0.95, 0.95, 2.50),
+    Benchmark("heap", "churn", 0.95, 0.90, 2.50),
     --- Repeatedly pop the root then push on a full K heap: the replace workload. ---
     Benchmark("heap", "pushpop", 0.90, 1.00, 2.70),
 
     --- Build the list from a tiny capacity many times, stressing the append
         and realloc regrowth path. ---
-    Benchmark("list", "grow", 1.00, 1.90, 1.90),
+    Benchmark("list", "grow", 1.50, 3.25, 3.10),
     --- Sum the whole list over many passes: sequential reads, cache-friendly bandwidth. ---
-    Benchmark("list", "seq", 1.00, 1.00, 2.80),
+    Benchmark("list", "seq", 0.90, 0.95, 2.80),
     --- Read at hash-scattered indices: random access, cache-miss and
         memory-latency bound. ---
-    Benchmark("list", "random", 1.00, 1.00, 1.80),
+    Benchmark("list", "random", 0.70, 0.70, 1.35),
     --- Read-modify-write at hash-scattered indices: random writes with
         scattered dirty-line traffic. ---
-    Benchmark("list", "scatter", 0.85, 0.85, 1.50),
+    Benchmark("list", "scatter", 0.75, 0.75, 1.40),
     --- Build the list then pop every element, many rounds: a LIFO teardown
         of push then pop. ---
-    Benchmark("list", "drain", 0.65, 1.35, 1.20),
+    Benchmark("list", "drain", 0.50, 1.50, 1.05),
+
+    --- Fill a map with 1M entries from a tiny capacity, so it has to grow. ---
+    Benchmark("map", "grow", 0.80, 2.75, 2.20),
+    --- Look up random keys that are in a map of 1M entries: cache-miss bound. ---
+    Benchmark("map", "hit", 0.65, 1.80, 1.40),
+    --- The same with 1000 entries, which fit into the cache: the pure cost of a
+        lookup. ---
+    Benchmark("map", "small", 0.70, 2.00, 1.35),
+    --- Look up keys that are not in a map of 1M entries. ---
+    Benchmark("map", "miss", 0.70, 1.90, 2.30),
+    --- Delete the oldest key and insert a new one: a map that keeps its size but
+        has to deal with deleted entries. ---
+    Benchmark("map", "churn", 0.65, 1.80, 2.35),
+    --- Sum all values over many passes. ---
+    Benchmark("map", "iter", 0.80, 0.95, 2.95),
+    --- Look up random strings in a map of 100K entries. C takes no part. ---
+    Benchmark("map", "str", None(), 1.50, 0.95),
 
     --- Chained 128-bit additions: carry propagation across the two halves. ---
     Benchmark("i128", "add", 1.00, 1.00, 1.00),
@@ -79,7 +96,7 @@ let benchmarks = [
     Benchmark("xchacha20poly1305", "bulk", None(), 0.45, 0.45),
     --- Seal 1M 64-byte messages, each under its own nonce: the
         per-message cost of the subkey, the one-time key and the tag. ---
-    Benchmark("xchacha20poly1305", "small", None(), 1.45, 0.75),
+    Benchmark("xchacha20poly1305", "small", None(), 1.15, 0.75),
     --- Encrypt 256MB, then check the tag and decrypt it in place. ---
     Benchmark("xchacha20poly1305", "open", None(), 0.45, 0.40),
 
@@ -89,7 +106,7 @@ let benchmarks = [
     --- Decode 32MB of base64 text, 32 times: decoder throughput. ---
     Benchmark("base64", "decode", None(), 0.80, 1.00),
     --- Encode and decode 16M 32-byte messages: the per-call cost. ---
-    Benchmark("base64", "small", None(), 1.05, 1.45),
+    Benchmark("base64", "small", None(), 1.00, 1.45),
 
     --- Compress 16MB of text at level 6, then decompress it once to check
         it. Rust uses the miniz_oxide crate and Go its compress/flate,

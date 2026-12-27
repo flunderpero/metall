@@ -31,6 +31,10 @@ name = "list"
 path = "list.rs"
 
 [[bin]]
+name = "map"
+path = "map.rs"
+
+[[bin]]
 name = "sha256"
 path = "sha256.rs"
 

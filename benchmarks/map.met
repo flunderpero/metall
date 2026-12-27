@@ -1,0 +1,128 @@
+use std.map.Map
+use std.io
+use std.os
+
+pub fun hash(x U64) U64 {
+    mut h = x ^ (x >> U64(30))
+    h *%= U64(0xbf58476d1ce4e5b9)
+    h ^= (h >> U64(27))
+    h *%= U64(0x94d049bb133111eb)
+    h ^= (h >> U64(31))
+    h
+}
+
+--- The key with the number `i`. It is never 0, and no two keys are the same. ---
+fun key(i Int) U64 {
+    hash(i.to_u64_wrapping() +% U64(1))
+}
+
+--- A number below `n` that looks random. ---
+fun pick(i Int, n Int) Int {
+    (hash(i.to_u64_wrapping()) % n.to_u64_wrapping()).to_int_wrapping()
+}
+
+--- The element count, read opaquely so the optimizer cannot prove it constant and
+    precompute the whole run. We never actually pass it on the command line. ---
+fun count(default Int) Int {
+    let args = os.args()
+    if args.len > 10 {
+        try Int.from_ascii_str(args[9].as_bytes()) else e { panic("unexpected") }
+    } else {
+        default
+    }
+}
+
+--- Build a map of `n` entries where the key with the number `i` has the value `i`.
+    The map starts small and has to grow. ---
+fun build(n Int, @a Arena) &mut Map<U64, U64> {
+    let m = Map<U64, U64>.new(16, @a)
+    for i in 0..n {
+        m.set(key(i), i.to_u64_wrapping())
+    }
+    m
+}
+
+--- Look up `ops` random keys that are in the map and sum up their values. ---
+fun hits(n Int, ops Int, @a Arena) U64 {
+    let m = build(n, @a)
+    mut acc = U64(0)
+    for i in 0..ops {
+        acc +%= try m.get(key(pick(i, n))) else { panic("missing key") }
+    }
+    acc
+}
+
+fun main() void {
+    let @local = Arena()
+    let args = os.args()
+    let mode = if args.len > 1 { args[1] } else { "grow" }
+    let n = count(1000000)
+
+    io.print(mode)
+    io.print(": ")
+    when {
+    case mode.eq("grow"):
+        -- A fresh arena per round frees the previous map.
+        let rounds = 20
+        mut acc = U64(0)
+        for r in 0..rounds {
+            let @a = Arena()
+            let m = build(n, @a)
+            acc +%= try m.get(key(r)) else { panic("missing key") }
+        }
+        io.println(acc)
+    case mode.eq("hit"):
+        io.println(hits(n, n * 50, @local))
+    case mode.eq("small"):
+        io.println(hits(n / 1000, n * 200, @local))
+    case mode.eq("miss"):
+        let ops = n * 50
+        let m = build(n, @local)
+        mut acc = 0
+        for i in 0..ops {
+            if m.has(key(n + pick(i, n))) {
+                acc += 1
+            }
+        }
+        io.println(acc)
+    case mode.eq("churn"):
+        -- Delete the oldest key and insert a new one, so the size stays the same.
+        let ops = n * 10
+        let m = build(n, @local)
+        mut acc = 0
+        for i in 0..ops {
+            if m.del(key(i)) {
+                acc += 1
+            }
+            m.set(key(i + n), i.to_u64_wrapping())
+        }
+        io.println(acc + m.len)
+    case mode.eq("iter"):
+        let passes = 500
+        let m = build(n, @local)
+        mut acc = U64(0)
+        for _ in 0..passes {
+            for e in m.iter() {
+                acc +%= e.value
+            }
+        }
+        io.println(acc)
+    case mode.eq("str"):
+        -- Random hits with short strings as keys.
+        let len = n / 10
+        let ops = n * 20
+        let keys = @local.slice.<Str>(len, "")
+        let m = Map<Str, U64>.new(16, @local)
+        for i in 0..len {
+            keys[i] = f"key-{i}".build(@local)
+            m.set(keys[i], i.to_u64_wrapping())
+        }
+        mut acc = U64(0)
+        for i in 0..ops {
+            acc +%= try m.get(keys[pick(i, len)]) else { panic("missing key") }
+        }
+        io.println(acc)
+    else:
+        panic("unknown mode")
+    }
+}
