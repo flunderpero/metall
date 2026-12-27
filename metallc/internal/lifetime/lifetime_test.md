@@ -24848,7 +24848,7 @@ holds a copy of the `Id`.
 
 ```metall module
 struct Id { v Int }
-pub fun Id.fmt(id Id, sw &mut StrWriter) void {}
+pub fun Id.fmt(id &Id, sw &mut StrWriter) void {}
 
 nocopy struct Conn { id Id }
 
@@ -25143,7 +25143,7 @@ and `r` points at the `id` inside `conn`.
 
 ```metall module
 struct Id { v Int }
-pub fun Id.fmt(id Id, sw &mut StrWriter) void {}
+pub fun Id.fmt(id &Id, sw &mut StrWriter) void {}
 
 nocopy struct Conn { id Id }
 

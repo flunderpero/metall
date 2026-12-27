@@ -295,10 +295,13 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		}
 	}
 	maps.Copy(associated, inferred)
-	// The full expected signature: self bound to lookup, params bound to the
+	// The full expected signature: self bound to arg, params bound to the
 	// instance arguments (or to what the members so far inferred for an
 	// unbound one). Types are interned, so a match is pointer equality.
-	m := c.buildShapeSubst(baseType, args, lookup)
+	//
+	// The generic body handles values of type arg, so a `&Foo` argument needs
+	// methods that take and return a `&Foo` where the contract names itself.
+	m := c.buildShapeSubst(baseType, args, arg)
 	for _, p := range params {
 		if _, mapped := m[p]; !mapped {
 			if bound, isBound := associated[p]; isBound {
@@ -307,6 +310,18 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		}
 	}
 	expected := c.reg.Substitute(declared, m)
+	if arg != lookup {
+		// A `&Self` parameter takes the reference as it stands, so it is a
+		// `&Foo` and not a `&&Foo`.
+		sig := base.Cast[types.FunType](expected.Kind)
+		sig.Params = slices.Clone(sig.Params)
+		for i, p := range base.Cast[types.FunType](declared.Kind).Params {
+			if ref, isRef := p.Kind.(types.RefType); isRef && ref.Elem == baseType {
+				sig.Params[i] = c.reg.Ref(lookup, ref.Mut, p.Origin)
+			}
+		}
+		expected = c.reg.Fun(sig, expected.Origin)
+	}
 	if holdsError(expected) {
 		// The instance's own type argument could not be read, and it is what
 		// the contract puts into this signature. A fun of the contract that

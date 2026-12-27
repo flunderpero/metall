@@ -10015,29 +10015,30 @@ test.met:9:23: `conn` cannot be moved: an earlier part of the same expression ma
 
 **An f-string cannot move a name that one of its earlier interpolations points at**
 
-`conn` in `take(conn)` is reported. The f-string keeps `&conn.fd` to print it
+`conn` in `take(conn)` is reported. The f-string keeps `&conn` to print it
 later, and by then `take` owns the `Conn`.
 
 ```metall module fullprelude
 nocopy struct Conn { fd Int }
+pub fun Conn.fmt(c &Conn, sw &mut StrWriter) void {}
 
 fun take(c Conn) Int { c.fd }
 
 fun main() void {
     let conn = Conn(2)
-    let message = f"{&conn.fd} {take(conn)}"
+    let message = f"{&conn} {take(conn)}"
 }
 ```
 
 ```error
-test.met:7:38: `conn` cannot be moved: an earlier part of the same expression may point at it
+test.met:8:35: `conn` cannot be moved: an earlier part of the same expression may point at it
         let conn = Conn(2)
-        let message = f"{&conn.fd} {take(conn)}"
-                                         ^^^^
+        let message = f"{&conn} {take(conn)}"
+                                      ^^^^
     }
-    test.met:7:22: held here
-            let message = f"{&conn.fd} {take(conn)}"
-                             ^^^^^^^^
+    test.met:8:22: held here
+            let message = f"{&conn} {take(conn)}"
+                             ^^^^^
 ```
 
 **A value cannot be moved in the target of an assignment**
@@ -22003,6 +22004,80 @@ test.met:10:5: type mismatch: expected Seq<Int>, got Seq<Str>
         mut f = Foo()
         first.<Int, Foo>(&mut f)
         ^^^^^^^^^^^^^^^^
+    }
+```
+
+**A `&Foo` does not satisfy a shape whose funs `Foo` has by value**
+
+`t.show()` would hand a `&Foo` to a method that takes a `Foo`. Calling
+`show` on a reference directly is refused as well.
+
+```metall
+{
+    shape S { fun S.show(s S) Int }
+    struct Foo { x Int }
+    fun Foo.show(f Foo) Int { f.x }
+    fun check<T S>(t T) Int { t.show() }
+
+    let f = Foo(1)
+    _ = check(&f)
+}
+```
+
+```error
+test.met:8:9: type &Foo does not satisfy shape S: method show has signature fun(Foo) Int, expected fun(&Foo) Int
+        let f = Foo(1)
+        _ = check(&f)
+            ^^^^^^^^^
+    }
+```
+
+**A `&Foo` does not satisfy a shape whose fun returns the type if `Foo` returns a value**
+
+`check` promises to return its own `T`, which is `&Foo` here, and `Foo.dup`
+returns a `Foo`.
+
+```metall
+{
+    shape S { fun S.dup(s S) S }
+    struct Foo { x Int }
+    fun Foo.dup(f &Foo) Foo { Foo(f.x) }
+    fun check<T S>(t T) T { t.dup() }
+
+    let f = Foo(1)
+    _ = check(&f)
+}
+```
+
+```error
+test.met:8:9: type &Foo does not satisfy shape S: method dup has signature fun(&Foo) Foo, expected fun(&Foo) &Foo
+        let f = Foo(1)
+        _ = check(&f)
+            ^^^^^^^^^
+    }
+```
+
+**A `&Foo` does not satisfy a shape by value if `Foo` has the fun by `&mut`**
+
+`f` cannot be changed through `&f`, and `bump` would change it.
+
+```metall
+{
+    shape S { fun S.bump(s S) void }
+    struct Foo { x Int }
+    fun Foo.bump(f &mut Foo) void { f.x += 1 }
+    fun check<T S>(t T) void { t.bump() }
+
+    let f = Foo(1)
+    check(&f)
+}
+```
+
+```error
+test.met:8:5: type &Foo does not satisfy shape S: method bump has signature fun(&mut Foo) void, expected fun(&Foo) void
+        let f = Foo(1)
+        check(&f)
+        ^^^^^^^^^
     }
 ```
 
