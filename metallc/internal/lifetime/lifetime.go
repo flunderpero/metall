@@ -1277,6 +1277,12 @@ func (g *graph) reach(e mir.Expr) *Regions { //nolint:gocyclo,funlen // one case
 		g.reach(e.Value)
 		return g.none()
 	case *mir.PtrToInt:
+		// Nobody can walk to another field with a pointer that only becomes a
+		// number, so the storage of the slice stays in its parts.
+		if ptr, isSlicePtr := e.Value.(*mir.SlicePtr); isSlicePtr {
+			g.reach(ptr.Slice)
+			return g.none()
+		}
 		g.reach(e.Value)
 		return g.none()
 	case *mir.EnumFromTag:

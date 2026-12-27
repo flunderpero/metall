@@ -22184,6 +22184,32 @@ test.met:10:24: reference escaping its allocation scope (via block result)
             ^^^
 ```
 
+**keeping what one field holds is fine after the address of a slice into that field was read**
+
+A raw pointer into `p.a` could be moved to `p.b`, and then `keep` might hold
+`&short`. `as_u64()` turns the pointer into a number right away, and a number
+cannot become a pointer again. So `keep` only holds `&long`.
+
+```metall module
+use std.ffi
+
+struct Pair {
+    a [1]&Int
+    b &Int
+}
+
+fun main() void {
+    let long = 1
+    mut keep = &long
+    {
+        let short = 2
+        let p = Pair([&long], &short)
+        _ = ffi.slice_ptr(p.a[..]).as_u64()
+        keep = p.a[0]
+    }
+}
+```
+
 **a function handed a reference to one field can move a raw pointer to the field beside it**
 
 The call hands over `p.a` only, but `beside` makes a raw pointer of it, and
