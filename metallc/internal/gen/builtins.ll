@@ -220,8 +220,7 @@ exit:
 ;
 ; %a and %b point at the two {ptr, i64} headers, which is also what a pointer
 ; to a Str is, and %elem_size is the size of one element in bytes. The bytes
-; themselves are compared by @__bytes_eq, which each target provides in
-; builtins_{posix,wasm}.ll.
+; themselves are compared by @__bytes_eq.
 ;
 ; This is only right for elements that are equal exactly when their bytes
 ; are. A float is not: NaN differs from itself, and 0.0 equals -0.0.
@@ -243,6 +242,106 @@ compare:
     ret i1 %eq
 differ:
     ret i1 false
+}
+
+; Report whether the %n bytes at %a and at %b are the same.
+;
+; Up to 16 bytes are compared with two loads that overlap if there are fewer
+; bytes than both can hold:
+;
+;     11 bytes   abcdefghijk
+;     first 8    abcdefgh
+;     last 8        defghijk
+;
+; Longer ones are compared 16 bytes at a time. The last 16 overlap with the
+; ones before if %n is not a multiple of 16.
+;
+; There is no call to memcmp for them either, although it is faster from about
+; 50 bytes on. A call in a loop makes LLVM move the values of that loop to the
+; stack, even if it is almost never reached. This made the lookup of short
+; strings in a map take twice as long.
+define internal i1 @__bytes_eq(ptr %a, ptr %b, i64 %n) alwaysinline {
+entry:
+    %is_long = icmp ugt i64 %n, 16
+    br i1 %is_long, label %long, label %short
+long:
+    %last_16 = sub i64 %n, 16
+    br label %loop
+loop:
+    %i = phi i64 [ 0, %long ], [ %next, %step ]
+    %more = icmp ult i64 %i, %last_16
+    %at = select i1 %more, i64 %i, i64 %last_16
+    %a_16_ptr = getelementptr i8, ptr %a, i64 %at
+    %a_16 = load i128, ptr %a_16_ptr, align 1
+    %b_16_ptr = getelementptr i8, ptr %b, i64 %at
+    %b_16 = load i128, ptr %b_16_ptr, align 1
+    %eq_16 = icmp eq i128 %a_16, %b_16
+    br i1 %eq_16, label %step, label %differ
+step:
+    %next = add i64 %i, 16
+    br i1 %more, label %loop, label %same
+same:
+    ret i1 true
+differ:
+    ret i1 false
+short:
+    %has_8 = icmp uge i64 %n, 8
+    br i1 %has_8, label %from_8_to_16, label %below_8
+from_8_to_16:
+    %last_8 = sub i64 %n, 8
+    %a0 = load i64, ptr %a, align 1
+    %b0 = load i64, ptr %b, align 1
+    %diff0 = xor i64 %a0, %b0
+    %a1_ptr = getelementptr i8, ptr %a, i64 %last_8
+    %a1 = load i64, ptr %a1_ptr, align 1
+    %b1_ptr = getelementptr i8, ptr %b, i64 %last_8
+    %b1 = load i64, ptr %b1_ptr, align 1
+    %diff1 = xor i64 %a1, %b1
+    %diff_8 = or i64 %diff0, %diff1
+    %eq_8 = icmp eq i64 %diff_8, 0
+    ret i1 %eq_8
+below_8:
+    %has_4 = icmp uge i64 %n, 4
+    br i1 %has_4, label %from_4_to_7, label %below_4
+from_4_to_7:
+    %last_4 = sub i64 %n, 4
+    %a2 = load i32, ptr %a, align 1
+    %b2 = load i32, ptr %b, align 1
+    %diff2 = xor i32 %a2, %b2
+    %a3_ptr = getelementptr i8, ptr %a, i64 %last_4
+    %a3 = load i32, ptr %a3_ptr, align 1
+    %b3_ptr = getelementptr i8, ptr %b, i64 %last_4
+    %b3 = load i32, ptr %b3_ptr, align 1
+    %diff3 = xor i32 %a3, %b3
+    %diff_4 = or i32 %diff2, %diff3
+    %eq_4 = icmp eq i32 %diff_4, 0
+    ret i1 %eq_4
+below_4:
+    %is_empty = icmp eq i64 %n, 0
+    br i1 %is_empty, label %empty, label %from_1_to_3
+empty:
+    ret i1 true
+from_1_to_3:
+    ; The first, the middle and the last byte are all there are.
+    %middle = lshr i64 %n, 1
+    %last = sub i64 %n, 1
+    %a4 = load i8, ptr %a, align 1
+    %b4 = load i8, ptr %b, align 1
+    %diff4 = xor i8 %a4, %b4
+    %a5_ptr = getelementptr i8, ptr %a, i64 %middle
+    %a5 = load i8, ptr %a5_ptr, align 1
+    %b5_ptr = getelementptr i8, ptr %b, i64 %middle
+    %b5 = load i8, ptr %b5_ptr, align 1
+    %diff5 = xor i8 %a5, %b5
+    %a6_ptr = getelementptr i8, ptr %a, i64 %last
+    %a6 = load i8, ptr %a6_ptr, align 1
+    %b6_ptr = getelementptr i8, ptr %b, i64 %last
+    %b6 = load i8, ptr %b6_ptr, align 1
+    %diff6 = xor i8 %a6, %b6
+    %diff_first = or i8 %diff4, %diff5
+    %diff_1 = or i8 %diff_first, %diff6
+    %eq_1 = icmp eq i8 %diff_1, 0
+    ret i1 %eq_1
 }
 
 ; >>> Signed widening conversions.

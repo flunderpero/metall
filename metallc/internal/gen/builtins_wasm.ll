@@ -89,33 +89,6 @@ pos:
     ret void
 }
 
-; Report whether the %n bytes at %a and at %b are the same.
-;
-; A wasm program links no libc, so there is no memcmp to call. The bytes are
-; compared here, one at a time, stopping at the first that differs.
-define internal i1 @__bytes_eq(ptr %a, ptr %b, i64 %n) {
-entry:
-    br label %loop
-loop:
-    %i = phi i64 [ 0, %entry ], [ %next, %step ]
-    %more = icmp ult i64 %i, %n
-    br i1 %more, label %body, label %same
-body:
-    %a_byte_ptr = getelementptr i8, ptr %a, i64 %i
-    %a_byte = load i8, ptr %a_byte_ptr
-    %b_byte_ptr = getelementptr i8, ptr %b, i64 %i
-    %b_byte = load i8, ptr %b_byte_ptr
-    %eq = icmp eq i8 %a_byte, %b_byte
-    br i1 %eq, label %step, label %differ
-step:
-    %next = add i64 %i, 1
-    br label %loop
-same:
-    ret i1 true
-differ:
-    ret i1 false
-}
-
 ; compiler-rt i128 multiply (https://maskray.me/blog/2021-04-03-compiler-rt-multiplication-helpers),
 ; emitted by llvm.{s,u}mul.with.overflow.i64 on wasm. Schoolbook 32-bit
 ; decomposition of aLo*bLo plus aHi*bLo + aLo*bHi for the high half.

@@ -35,18 +35,6 @@ define internal void @__print_uint(i32 %fd, i1 %nl, i64 %n) alwaysinline {
     ret void
 }
 
-declare i32 @memcmp(ptr, ptr, i64)
-
-; Report whether the %n bytes at %a and at %b are the same.
-;
-; libc's memcmp does the work. LLVM knows that function by name, so a call
-; with a small constant %n turns into a few loads and compares.
-define internal i1 @__bytes_eq(ptr %a, ptr %b, i64 %n) alwaysinline {
-    %order = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
-    %eq = icmp eq i32 %order, 0
-    ret i1 %eq
-}
-
 ; Converts argc/argv into a []Str and stores it in @__os_args.
 define internal void @__os_args_init(i32 %argc, ptr %argv) {
 entry:

@@ -8377,6 +8377,42 @@ fun main() void {
 10
 ```
 
+**Bytes of every length compare equal, and differ if a single byte does**
+
+The bytes are compared in a different way for each range of lengths. The ones in
+front of and behind the slices always differ, so a comparison that reads too much
+fails too.
+
+```metall
+fun main() void {
+    mut x = [40 of U8(1)]
+    mut y = [40 of U8(1)]
+    x[0] = 2
+    mut wrong = 0
+    for n in 0..35 {
+        x[n + 1] = 3
+        let a = x[1..n + 1]
+        let b = y[1..n + 1]
+        if a != b {
+            wrong += 1
+        }
+        for i in 0..n {
+            b[i] = 9
+            if a == b {
+                wrong += 1
+            }
+            b[i] = 1
+        }
+        x[n + 1] = 1
+    }
+    DebugIntern.print_int(wrong)
+}
+```
+
+```output
+0
+```
+
 **== and != compare enum values within one family**
 
 ```metall
