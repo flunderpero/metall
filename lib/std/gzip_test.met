@@ -1,0 +1,234 @@
+use std.cmp
+use std.crc32
+use std.deflate
+use std.gzip
+use std.io
+use std.test
+
+--- A reader that hands out `data` at most `step` bytes at a time. ---
+struct Trickle {
+    data []U8
+    step Int
+}
+
+pub fun Trickle.read(t &mut Trickle, buf []mut U8) ![]mut U8 {
+    let n = cmp.min(t.data.len, t.step)
+    let m = buf.set(t.data[0..n])
+    t.data = t.data[m..]
+    buf[0..m]
+}
+
+--- A reader that fails instead of waiting for more data. ---
+struct Flushed {
+    data []U8
+}
+
+pub fun Flushed.read(f &mut Flushed, buf []mut U8) ![]mut U8 {
+    if f.data.len == 0 {
+        return io.IOErr.would_block
+    }
+    let n = buf.set(f.data)
+    f.data = f.data[n..]
+    buf[0..n]
+}
+
+-- The streams come from C zlib.
+let hello = [
+    U8(0x1F), 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00,
+    0x86, 0xA6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00,
+]
+let world = [
+    U8(0x1F), 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x53, 0x28, 0xCF, 0x2F, 0xCA, 0x49, 0x01, 0x00,
+    0xCB, 0x42, 0x3B, 0x4A, 0x06, 0x00, 0x00, 0x00,
+]
+let empty = [
+    U8(0x1F), 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+]
+-- "hello" with every flag set. The header holds the extra field "abc", the
+-- name "name", the comment "comment" and a checksum of its own.
+let all_fields = [
+    U8(0x1F), 0x8B, 0x08, 0x1F, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x00, 0x61, 0x62, 0x63,
+    0x6E, 0x61, 0x6D, 0x65, 0x00, 0x63, 0x6F, 0x6D, 0x6D, 0x65, 0x6E, 0x74, 0x00, 0x76, 0x88,
+    0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x86, 0xA6, 0x10, 0x36, 0x05, 0x00, 0x00, 0x00,
+]
+
+--- Decompress `data`, which arrives at most `step` bytes at a time. ---
+fun gunzip(data []U8, step Int, @a Arena) ![]U8 {
+    let @local = Arena()
+    mut src = Trickle(data, step)
+    mut z = gzip.Decompressor<Trickle>.new(&mut src, @local)
+    try io.read_all(&mut z, -1, @a)
+}
+
+--- Return `data` as one gzip member. ---
+fun gzip_member(data []U8, @a Arena) []U8 {
+    let out = @a.slice(data.len + 1000, U8(0))
+    _ = out.set(hello[0..10])
+    let body = try deflate.compress(data, out[10..out.len - 8]) else { panic("did not fit") }
+    let end = 10 + body.len
+    let sum = crc32.crc32(data)
+    let len = data.len.to_u32_wrapping()
+    for i in 0..4 {
+        let shift = (8 * i).to_u32_wrapping()
+        out[end + i] = (sum >> shift).to_u8_wrapping()
+        out[end + 4 + i] = (len >> shift).to_u8_wrapping()
+    }
+    out[0..end + 8]
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("Decompressor", @local)
+    suite.test("happy path", fun() !void {
+        let @local = Arena()
+        try test.eq(b"hello", try gunzip(hello[..], 1000, @local))
+        try test.eq(b"hello", try gunzip(hello[..], 1, @local), "one byte at a time")
+    })
+    suite.test("the fields of the header are skipped", fun() !void {
+        let @local = Arena()
+        try test.eq(b"hello", try gunzip(all_fields[..], 1000, @local))
+        try test.eq(b"hello", try gunzip(all_fields[..], 1, @local), "one byte at a time")
+    })
+    suite.test("several members give their data in a row", fun() !void {
+        let @local = Arena()
+        mut data = [71 of U8(0)]
+        _ = data[..].set(hello[..])
+        _ = data[25..].set(empty[..])
+        _ = data[45..].set(world[..])
+        try test.eq(b"hello world", try gunzip(data[..], 1000, @local))
+        try test.eq(b"hello world", try gunzip(data[..], 1, @local), "one byte at a time")
+        try test.eq(b"hello world", try gunzip(data[..], 27, @local), "a header split across reads")
+    })
+    suite.test("a flushed piece comes out before the next one arrives", fun() !void {
+        let @local = Arena()
+        let flushed = [
+            U8(0x1F), 0x8B, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF,
+            0xCA, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+        ]
+        mut src = Flushed(flushed[..])
+        mut z = gzip.Decompressor<Flushed>.new(&mut src, @local)
+        mut out = [16 of U8(0)]
+        try test.eq(b"hello", try z.read(out[..]))
+    })
+    suite.test("no data gives no data", fun() !void {
+        let @local = Arena()
+        try test.eq(b"", try gunzip(b"", 1000, @local), "no member")
+        try test.eq(b"", try gunzip(empty[..], 1000, @local), "an empty member")
+    })
+    suite.test("large members that share the input buffer", fun() !void {
+        -- The input buffer holds 16 KiB and the window 32 KiB, so both run
+        -- over many times, and the second member starts in the middle of a
+        -- read.
+        let @local = Arena()
+        let data = @local.slice(300000, U8(0))
+        mut x = U32(1)
+        for i in 0..data.len {
+            x = x *% 1103515245 +% 12345
+            data[i] = ((x >> 16) & 15).to_u8_wrapping()
+        }
+        let member = gzip_member(data, @local)
+        let two = @local.slice(2 * member.len, U8(0))
+        _ = two.set(member)
+        _ = two[member.len..].set(member)
+        let whole = try gunzip(two, Int.max_value, @local)
+        try test.eq(600000, whole.len)
+        try test.ok(whole[0..300000].eq(data))
+        try test.ok(whole[300000..].eq(data))
+        let pieces = try gunzip(two, 1009, @local)
+        try test.ok(pieces.eq(whole))
+    })
+    suite.test("a header that is not gzip is an error", fun() !void {
+        let @local = Arena()
+        mut data = hello
+        data[0] = 0x1E
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.malformed, "the first byte")
+        data = hello
+        data[1] = 0x8C
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.malformed, "the second byte")
+        data = hello
+        data[2] = 7
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.malformed, "not Deflate")
+        data = hello
+        data[3] = 0x20
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.malformed, "a reserved flag")
+    })
+    suite.test("a checksum or a length that does not match is an error", fun() !void {
+        let @local = Arena()
+        mut data = hello
+        data[17] = 0x87
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.checksum_mismatch, "checksum")
+        data = hello
+        data[21] = 6
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.checksum_mismatch, "length")
+        mut header = all_fields
+        header[28] = 0x77
+        try test.err(gunzip(header[..], 1000, @local), gzip.DecompressErr.checksum_mismatch, "checksum of the header")
+    })
+    suite.test("a stream that is cut anywhere is an error", fun() !void {
+        let @local = Arena()
+        for len in 1..10 {
+            try test.err(gunzip(hello[0..len], 1000, @local), gzip.DecompressErr.malformed, "in the header")
+        }
+        for len in 10..17 {
+            try test.err(gunzip(hello[0..len], 1000, @local), deflate.DecompressErr.malformed, "in the data")
+        }
+        for len in 17..25 {
+            try test.err(gunzip(hello[0..len], 1000, @local), gzip.DecompressErr.malformed, "in the trailer")
+        }
+        for len in 10..30 {
+            try test.err(gunzip(all_fields[0..len], 1000, @local), gzip.DecompressErr.malformed, "in a field of the header")
+        }
+    })
+    suite.test("bytes behind a member that are no member are an error", fun() !void {
+        let @local = Arena()
+        mut data = [35 of U8('x')]
+        _ = data[..].set(hello[..])
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.malformed)
+        try test.err(gunzip(data[0..26], 1000, @local), gzip.DecompressErr.malformed, "a single byte")
+        for i in 25..35 {
+            data[i] = 0
+        }
+        try test.err(gunzip(data[..], 1000, @local), gzip.DecompressErr.malformed, "zero bytes")
+    })
+    suite.test("an error is final", fun() !void {
+        -- The member behind the broken one is valid. Reading on would return
+        -- its data as if nothing had happened.
+        let @local = Arena()
+        mut data = [50 of U8(0)]
+        _ = data[..].set(hello[..])
+        _ = data[25..].set(hello[..])
+        data[17] = 0x87
+        mut src = Trickle(data[..], 1000)
+        mut z = gzip.Decompressor<Trickle>.new(&mut src, @local)
+        mut out = [16 of U8(0)]
+        try test.eq(b"hello", try z.read(out[..]))
+        try test.err(z.read(out[..]), gzip.DecompressErr.checksum_mismatch)
+        try test.err(z.read(out[..]), gzip.DecompressErr.checksum_mismatch, "again")
+    })
+    suite.test("a read into an empty slice is not the end", fun() !void {
+        let @local = Arena()
+        mut src = Trickle(hello[..], 1000)
+        mut z = gzip.Decompressor<Trickle>.new(&mut src, @local)
+        mut out = [16 of U8(0)]
+        try test.eq(b"", try z.read(out[0..0]))
+        try test.eq(b"hello", try z.read(out[..]))
+        try test.eq(b"", try z.read(out[..]))
+    })
+    suite.test("reset() starts over after the end, in the middle and after an error", fun() !void {
+        let @local = Arena()
+        mut src = Trickle(hello[..], 1000)
+        mut z = gzip.Decompressor<Trickle>.new(&mut src, @local)
+        try test.eq(b"hello", try io.read_all(&mut z, -1, @local))
+        src.data = hello[..]
+        z.reset()
+        try test.eq(b"he", try io.read_all(&mut z, 2, @local))
+        src.data = b"hello"
+        z.reset()
+        try test.err(io.read_all(&mut z, -1, @local), gzip.DecompressErr.malformed)
+        src.data = world[..]
+        z.reset()
+        try test.eq(b" world", try io.read_all(&mut z, -1, @local))
+    })
+    _ = suite.run()
+}

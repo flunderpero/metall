@@ -1,0 +1,36 @@
+use std.crc32
+use std.crc32.CRC32
+use std.test
+
+pub fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("crc32", @local)
+
+    -- The values come from C zlib.
+    suite.test("known values", fun() {
+        try test.eq(U32(0x00000000), crc32.crc32(b""))
+        try test.eq(U32(0xE8B7BE43), crc32.crc32(b"a"))
+        try test.eq(U32(0x352441C2), crc32.crc32(b"abc"))
+        try test.eq(U32(0xCBF43926), crc32.crc32(b"123456789"))
+    })
+
+    -- Every byte value once, so a wrong number in the table shows up.
+    suite.test("all byte values", fun() {
+        mut data = [256 of U8(0)]
+        for i in 0..256 {
+            data[i] = i.to_u8_wrapping()
+        }
+        try test.eq(U32(0x29058C73), crc32.crc32(data[..]))
+    })
+
+    suite.test("update() in pieces equals one call", fun() {
+        mut c = CRC32.new()
+        c.update(b"1")
+        c.update(b"")
+        c.update(b"2345678")
+        c.update(b"9")
+        try test.eq(U32(0xCBF43926), c.sum())
+    })
+
+    _ = suite.run()
+}

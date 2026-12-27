@@ -1,0 +1,173 @@
+--- # gzip
+
+    Decompress gzip streams from RFC 1952 with `Decompressor`. Such a stream
+    holds one or more members. Each member is a Deflate stream between a
+    header and the CRC-32 checksum of the uncompressed data. ---
+use std.crc32.CRC32
+use std.deflate
+use std.io
+
+pub enum DecompressErr Err =
+    | malformed
+    --- The data does not match the checksum or the length at the end of its member. ---
+    | checksum_mismatch
+
+let flag_header_crc = 0x02
+let flag_extra = 0x04
+let flag_name = 0x08
+let flag_comment = 0x10
+let reserved_flags = 0xE0
+
+fun le32(b []U8) U32 {
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24)
+}
+
+--- Decompresses a gzip stream read from an `io.Reader<U8>`. ---
+pub nocopy struct Decompressor<R io.Reader<U8>> {
+    src &mut R
+    buf []mut U8
+    -- Input that was read already, but not by `inner`.
+    rest []U8
+    inner deflate.Decompressor<R>
+    -- The checksum of the header while that is read, then the one of the data.
+    sum CRC32
+    -- The length of the data in the member so far, modulo 2^32.
+    len U32
+    in_member Bool
+    done Bool
+    failed ?Err
+}
+
+--- Return a decompressor that reads the compressed stream from `src`.
+
+    Its buffers, 113 KiB, come from `@a`. ---
+pub fun Decompressor.new(src &mut R, @a Arena) Decompressor<R> {
+    let inner = deflate.Decompressor<R>.new(src, @a)
+    Decompressor(src, @a.slice.<U8>(512, 0), b"", inner, CRC32.new(), 0, false, false, None())
+}
+
+--- Start over with a new stream from `src` and use the buffers again. ---
+pub fun Decompressor.reset(z &mut Decompressor) void {
+    z.rest = b""
+    z.in_member = false
+    z.done = false
+    z.failed = None()
+}
+
+--- Read up to `buf.len` decompressed bytes into `buf` and return the part of `buf` that holds them.
+
+    An empty result means that `src` has ended and every checksum matched.
+    A `src` without any data is an empty stream.
+
+    Return `DecompressErr.malformed` if a header is not a gzip header, if the
+    stream is cut off, or if something other than a member follows a member.
+    Return the errors of `deflate.Decompressor.read()` for the Deflate stream
+    in a member. An error is final, so every later call returns it again. ---
+pub fun Decompressor.read(z &mut Decompressor, buf []mut U8) ![]mut U8 {
+    match z.failed {
+        case None:
+        else e: return e
+    }
+    let read = try z.read_some(buf) else e {
+        z.failed = e
+        return e
+    }
+    read
+}
+
+fun Decompressor.read_some(z &mut Decompressor, buf []mut U8) ![]mut U8 {
+    for buf.len > 0 and not z.done {
+        if not z.in_member {
+            -- Accept any number of members in a row. Go, CPython, urllib3 and
+            -- tower-http agree. curl is stricter and refuses a second one.
+            if not try z.fill() {
+                z.done = true
+                break
+            }
+            try z.read_header()
+            z.inner.reset(z.rest)
+            z.sum = CRC32.new()
+            z.len = 0
+            z.in_member = true
+        }
+        let got = try z.inner.read(buf)
+        if got.len > 0 {
+            z.sum.update(got)
+            z.len = z.len +% got.len.to_u32_wrapping()
+            return got
+        }
+        z.rest = z.inner.unused_input()
+        let sum = z.sum.sum()
+        mut trailer = [8 of U8(0)]
+        for i in 0..8 {
+            trailer[i] = try z.next_byte()
+        }
+        if le32(trailer[0..4]) != sum or le32(trailer[4..]) != z.len {
+            return DecompressErr.checksum_mismatch
+        }
+        z.in_member = false
+    }
+    buf[0..0]
+}
+
+--- Read the header of a member and drop what it says about the file. ---
+fun Decompressor.read_header(z &mut Decompressor) !void {
+    z.sum = CRC32.new()
+    mut head = [10 of U8(0)]
+    for i in 0..10 {
+        head[i] = try z.next_byte()
+    }
+    -- Refuse anything but a member here, also zero bytes. Go and curl agree.
+    -- CPython is less strict and skips zero bytes behind a member, and
+    -- urllib3 ignores whatever follows the first one.
+    if head[0] != 0x1F or head[1] != 0x8B or head[2] != 8 {
+        return DecompressErr.malformed
+    }
+    let flags = head[3].to_int()
+    -- Refuse a reserved flag, as RFC 1952, 2.3.1.2 demands. It can stand for
+    -- a field that would be taken for data. zlib agrees. Go and CPython are
+    -- less strict and ignore it.
+    if flags & reserved_flags != 0 {
+        return DecompressErr.malformed
+    }
+    if flags & flag_extra != 0 {
+        let low = (try z.next_byte()).to_int()
+        let high = (try z.next_byte()).to_int()
+        for _ in 0..low + high * 256 {
+            _ = try z.next_byte()
+        }
+    }
+    if flags & flag_name != 0 {
+        for (try z.next_byte()) != 0 {}
+    }
+    if flags & flag_comment != 0 {
+        for (try z.next_byte()) != 0 {}
+    }
+    if flags & flag_header_crc != 0 {
+        let sum = z.sum.sum().to_int() & 0xFFFF
+        let low = (try z.next_byte()).to_int()
+        let high = (try z.next_byte()).to_int()
+        if low + high * 256 != sum {
+            return DecompressErr.checksum_mismatch
+        }
+    }
+}
+
+--- Read more input if `rest` is empty, and return whether there is any. ---
+fun Decompressor.fill(z &mut Decompressor) !Bool {
+    if z.rest.len == 0 {
+        z.rest = try z.src.read(z.buf)
+    }
+    z.rest.len > 0
+}
+
+--- Take the next byte of a header or a trailer. ---
+fun Decompressor.next_byte(z &mut Decompressor) !U8 {
+    if not try z.fill() {
+        return DecompressErr.malformed
+    }
+    let byte = z.rest[0]
+    z.sum.update(z.rest[0..1])
+    z.rest = z.rest[1..]
+    byte
+}
