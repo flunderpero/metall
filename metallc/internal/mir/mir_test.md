@@ -3469,6 +3469,76 @@ Fun(name="test.report<IOErr>",return=Bool)
           local=Local(name="e",type=IOErr)
 ```
 
+**A shape call instantiated at a reference passes that reference and not its address**
+
+`r` is a `&T` in `call_show`, and in `call_show.<&Foo>` that makes it a `&&Foo`.
+`Foo.show` takes a `&Foo`, so the call loads the `&Foo` that `r` points at.
+
+```metall module
+shape Show {
+    fun Show.show(s &Show) Int
+}
+
+struct Foo { x Int }
+
+fun Foo.show(f &Foo) Int { f.x }
+
+fun call_show<T Show>(r &T) Int { r.show() }
+
+fun main() void {
+    let foo = Foo(7)
+    let r = &foo
+    DebugIntern.print_int(call_show(&r))
+}
+```
+
+```mir
+Fun(name="test.Foo.show",return=Int)
+  params[0]=Local(name="f",type=&Foo)
+  locals[0]=Local(name="f",type=&Foo)
+  body=Block(scope=true): Int
+    exprs[0]=Load(): Int
+      place=FieldPlace(): Int
+        base=DerefPlace(): Foo
+          ptr=Load(): &Foo
+            place=LocalPlace(): &Foo
+              local=Local(name="f",type=&Foo)
+
+Fun(name="test.main",return=void,main=true)
+  locals[0]=Local(name="foo",type=Foo)
+  locals[1]=Local(index=1,name="r",type=&Foo)
+  body=Block(scope=true)
+    exprs[0]=Store()
+      place=LocalPlace(): Foo
+        local=Local(name="foo",type=Foo)
+      value=StructMake(): Foo
+        fields[0]=IntConst(value=7): Int
+    exprs[1]=Store()
+      place=LocalPlace(): &Foo
+        local=Local(index=1,name="r",type=&Foo)
+      value=AddrOf(): &Foo
+        place=LocalPlace(): Foo
+          local=Local(name="foo",type=Foo)
+    exprs[2]=Call(fun=DebugIntern.print_int)
+      args[0]=Call(fun=test.call_show<&Foo>): Int
+        args[0]=AddrOf(): &&Foo
+          place=LocalPlace(): &Foo
+            local=Local(index=1,name="r",type=&Foo)
+      args[1]=IntConst(value=1): Int
+      args[2]=BoolConst(value=true): Bool
+
+Fun(name="test.call_show<&Foo>",return=Int)
+  params[0]=Local(name="r",type=&&Foo)
+  locals[0]=Local(name="r",type=&&Foo)
+  body=Block(scope=true): Int
+    exprs[0]=Call(fun=test.Foo.show): Int
+      args[0]=Load(): &Foo
+        place=DerefPlace(): &Foo
+          ptr=Load(): &&Foo
+            place=LocalPlace(): &&Foo
+              local=Local(name="r",type=&&Foo)
+```
+
 ## Arenas
 
 `let @a = Arena()` is an `ArenaCreate` into a local, and its destroy is armed

@@ -21948,7 +21948,7 @@ fun main() void {
 ```
 
 ```error
-test.met:14:5: Sut.bump requires a mutable receiver, and &test.Sut is not one
+test.met:14:5: type &test.Sut does not satisfy shape Bump: method bump has signature fun(&mut test.Sut) void, expected fun(&test.Sut) void
         run(&mut a)
         run(&a)
         ^^^^^^^
@@ -22078,6 +22078,34 @@ test.met:8:5: type &Foo does not satisfy shape S: method bump has signature fun(
         let f = Foo(1)
         check(&f)
         ^^^^^^^^^
+    }
+```
+
+**A `&Foo` does not satisfy a shape if `Foo` takes another parameter by `&mut`**
+
+`copy` would write to `g` through `&g`.
+
+```metall
+{
+    shape S { fun S.copy(from &S, to &mut S) void }
+    struct Foo { x Int }
+    fun Foo.copy(from &Foo, to &mut Foo) void { to.x = from.x }
+    fun check<T S>(t T, u T) void {
+        mut v = u
+        t.copy(&mut v)
+    }
+
+    let f = Foo(1)
+    let g = Foo(2)
+    check(&f, &g)
+}
+```
+
+```error
+test.met:12:5: type &Foo does not satisfy shape S: method copy has signature fun(&Foo, &mut Foo) void, expected fun(&Foo, &Foo) void
+        let g = Foo(2)
+        check(&f, &g)
+        ^^^^^^^^^^^^^
     }
 ```
 

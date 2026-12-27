@@ -2899,8 +2899,18 @@ func (lw *mirLowerer) lowerArg(arg hir.Expr, param *types.Type) Expr {
 	if !isRef {
 		return lw.lowerExpr(arg)
 	}
-	if _, argIsRef := lw.lookupType(arg).Kind.(types.RefType); argIsRef {
-		return lw.lowerExpr(arg)
+	if argRef, argIsRef := lw.lookupType(arg).Kind.(types.RefType); argIsRef {
+		value := lw.lowerExpr(arg)
+		_, argIsNested := argRef.Elem.Kind.(types.RefType)
+		_, paramIsNested := ref.Elem.Kind.(types.RefType)
+		if argIsNested && !paramIsNested {
+			// The body of a generic function passes a `&T` where the shape asks
+			// for one. That is a `&&Foo` when T is a `&Foo`, and the methods of
+			// `Foo` take the `&Foo` inside.
+			inner := newNode(argRef.Elem, arg.Origin())
+			return &Load{inner, &DerefPlace{inner, value}}
+		}
+		return value
 	}
 	var stores []Expr
 	place := lw.lowerPlace(arg, &stores)

@@ -310,14 +310,15 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		}
 	}
 	expected := c.reg.Substitute(declared, m)
-	if arg != lookup {
-		// A `&Self` parameter takes the reference as it stands, so it is a
-		// `&Foo` and not a `&&Foo`.
+	if argRef, argIsRef := arg.Kind.(types.RefType); argIsRef {
+		// A `&Self` parameter reaches the method as a `&Foo` and not as a
+		// `&&Foo`. A `&mut Self` parameter is a `&mut Foo` only if the argument
+		// is one, because nothing may write to a `Foo` through a `&Foo`.
 		sig := base.Cast[types.FunType](expected.Kind)
 		sig.Params = slices.Clone(sig.Params)
 		for i, p := range base.Cast[types.FunType](declared.Kind).Params {
 			if ref, isRef := p.Kind.(types.RefType); isRef && ref.Elem == baseType {
-				sig.Params[i] = c.reg.Ref(lookup, ref.Mut, p.Origin)
+				sig.Params[i] = c.reg.Ref(lookup, ref.Mut && argRef.Mut, p.Origin)
 			}
 		}
 		expected = c.reg.Fun(sig, expected.Origin)
@@ -328,6 +329,9 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		// never mentions that param is unaffected and is still compared.
 		return false, true
 	}
+	// todo: An immutable value binding of a plain `T` still dispatches to a
+	// `&mut` member when the shape fun is spelled by value, so a generic
+	// function mutates a parameter it holds immutably. See .tmp/findings/f109.
 	if !c.isShapeSignatureProviding(expected, memberType) && !c.isGenericMemberProviding(memberFun, expected) {
 		// Both sides are shown as they apply to THIS type, so the only thing
 		// that differs between them is the thing that is wrong. Rendering the
@@ -339,26 +343,6 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 			c.qualify(arg), shapeName, f.Name,
 			c.qualify(c.resolveAsContractShows(memberType, expected)), c.qualify(expected))
 		return false, false
-	}
-	// A reference type argument is itself the receiver at a dispatched call:
-	// the value passes through as it stands, so what the member takes of the
-	// receiver is what the reference has to give. A `&Sut` cannot serve a
-	// `&mut Sut` receiver, exactly as it cannot where the method is called on
-	// the type itself.
-	//
-	// todo: This only guards a `&T` type argument. An immutable value binding
-	// of a plain `T` still dispatches to a `&mut` member when the shape fun
-	// is spelled by value, so a generic function mutates a parameter it
-	// holds immutably. See .tmp/findings/f109.
-	if argRef, argIsRef := arg.Kind.(types.RefType); argIsRef && !argRef.Mut {
-		want := base.Cast[types.FunType](expected.Kind)
-		if len(want.Params) > 0 {
-			if self, isRef := want.Params[0].Kind.(types.RefType); isRef && self.Mut && self.Elem == lookup {
-				c.errorf(at, "%s.%s requires a mutable receiver, and %s is not one",
-					memberFun.Owner, memberFun.Name, c.qualify(arg))
-				return false, false
-			}
-		}
 	}
 	// A member with type params of its own stands in with them bound to what
 	// the shape fun demands, so its own constraints must hold for those
