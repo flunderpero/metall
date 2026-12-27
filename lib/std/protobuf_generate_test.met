@@ -262,6 +262,7 @@ protobuf_generate_test_macro.apply(m#"
         ANSWER_NUMBER = 0;
         ANSWER_TRUE = 1;
         ANSWER_NOT = 2;
+        ANSWER_EQ = 3;
     }
 
     message Renamed {
@@ -1265,6 +1266,9 @@ fun main() void {
         try k.encode(&mut w)
         try test.eq(b"\x08\x01\x98\x02\x01", w.result())
         try check_protoc("Keywords", "and: true when: true", w.result())
+    })
+    suite.test("an enum value cannot be called eq, because every enum has an eq method", fun() {
+        try test.eq(I32(3), Answer.eq_.number())
     })
     suite.test("types with names that Metall cannot use", fun() {
         let @local = Arena()

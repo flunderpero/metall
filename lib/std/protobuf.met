@@ -80,7 +80,7 @@ let generated_marker = "--- Generated from "
 
 -- These are the functions that every generated message and enum has.
 let message_functions = ["new", "encode", "write_fields", "encoded_size", "decode", "merge"][..]
-let enum_functions = ["number", "from_number"][..]
+let enum_functions = ["number", "from_number", "eq"][..]
 
 pub enum ParseErr Err =
     --- The file does not start with `syntax = "proto3";`. ---
