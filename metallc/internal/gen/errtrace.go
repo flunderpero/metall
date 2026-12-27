@@ -2,6 +2,7 @@ package gen
 
 import (
 	"github.com/flunderpero/metall/metallc/internal/base"
+	"github.com/flunderpero/metall/metallc/internal/mir"
 	"github.com/flunderpero/metall/metallc/internal/types"
 )
 
@@ -71,13 +72,33 @@ func isErrEnum(t *types.Type) bool {
 // over record_frame (the error passes through: append). value is the address
 // of the returned union, and span the location the frame reports. A no-op
 // when tracing is off or this function's result cannot carry an error.
-func (f *funGen) recordErrTraceReturn(value string, span base.Span, origin bool) {
+//
+// Often the returned expression e builds the result on the spot, for example
+// in `return Err.not_found`. Then we already know whether it is an Err, and
+// the program does not have to check the tag.
+func (f *funGen) recordErrTraceReturn(e mir.Expr, value string, span base.Span, origin bool) {
 	if !f.g.opts.ErrorTracing || len(f.errtrace) == 0 || value == "" {
 		return
 	}
 	callee := "@std$errors.record_frame"
 	if origin {
 		callee = "@std$errors.restart_trace"
+	}
+	record := func() {
+		f.writeLinef("call void %s(ptr byval(%%Str) %s, ptr byval(%%Str) %s)",
+			callee, f.g.internStrConst(span.String()), f.g.internStrConst(f.fun.Name))
+	}
+	for block, isBlock := e.(*mir.Block); isBlock; block, isBlock = e.(*mir.Block) {
+		e = block.Exprs[len(block.Exprs)-1]
+	}
+	if made, isMade := e.(*mir.UnionMake); isMade {
+		if made.Tag != f.errtrace[0].tag {
+			return
+		}
+		if f.errtrace[0].leaf {
+			record()
+			return
+		}
 	}
 	cont := f.newLabel("errtrace_cont")
 	ptr := value
@@ -92,8 +113,7 @@ func (f *funGen) recordErrTraceReturn(value string, span base.Span, origin bool)
 			rec := f.newLabel("errtrace_rec")
 			f.writeTerminatorf("br i1 %s, label %%%s, label %%%s", match, rec, cont)
 			f.writeLabel(rec)
-			f.writeLinef("call void %s(ptr byval(%%Str) %s, ptr byval(%%Str) %s)",
-				callee, f.g.internStrConst(span.String()), f.g.internStrConst(f.fun.Name))
+			record()
 			f.writeTerminatorf("br label %%%s", cont)
 			continue
 		}

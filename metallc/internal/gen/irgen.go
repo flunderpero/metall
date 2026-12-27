@@ -800,7 +800,7 @@ func (f *funGen) genFun() {
 	if f.terminated {
 		return
 	}
-	f.recordErrTraceReturn(result, f.fun.TailReturn.Origin.Span, !f.fun.TailReturn.Propagates)
+	f.recordErrTraceReturn(f.fun.Body, result, f.fun.TailReturn.Origin.Span, !f.fun.TailReturn.Propagates)
 	f.genReturn(f.fun.Body.Type(), result)
 }
 
@@ -881,7 +881,7 @@ func (f *funGen) genExpr(e mir.Expr) string { //nolint:funlen // one case per no
 		return ""
 	case *mir.Return:
 		value := f.genExpr(e.Value)
-		f.recordErrTraceReturn(value, e.Span(), !e.Propagates)
+		f.recordErrTraceReturn(e.Value, value, e.Span(), !e.Propagates)
 		f.genReturn(e.Value.Type(), value)
 		return ""
 	case *mir.Panic:

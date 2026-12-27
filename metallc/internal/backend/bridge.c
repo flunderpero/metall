@@ -93,6 +93,9 @@ int metall_emit_object(const char *ir, size_t ir_len, const char *triple,
         LLVMContextDispose(ctx);
         return 2;
     }
+    // Nobody reads the names of the values that the passes make, and naming
+    // them takes time. The IR reader does not work without names.
+    LLVMContextSetDiscardValueNames(ctx, 1);
 
     LLVMTargetRef target = NULL;
     if (LLVMGetTargetFromTriple(triple, &target, &msg)) {
