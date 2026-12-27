@@ -351,7 +351,7 @@ fun Client.walk_handshake(c &mut Client, host []U8, random &Key<240>, now Int) !
     if name.len == 0 or name.len > 255 {
         return TLSErr.invalid_host
     }
-    let ip = net.IP.parse(unsafe host.as_str())
+    let ip = net.IP.parse(host)
     let is_ip = ip.is_ok()
     mut protocols_len = 0
     for protocol in c.protocols {

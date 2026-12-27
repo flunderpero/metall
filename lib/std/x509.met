@@ -496,7 +496,7 @@ fun Certificate.check_usable(c &Certificate, now Int) !void {
     Only the subjectAltName extension counts, never the common name of the
     subject. An IP address only matches an entry for IP addresses. ---
 fun Certificate.check_host(c &Certificate, host []U8) !void {
-    let ip = net.IP.parse(unsafe host.as_str())
+    let ip = net.IP.parse(host)
     let name = if host.ends_with(b".") { host[..host.len - 1] } else { host }
     if ip.is_err() and not is_host_name(name) {
         return X509Err.wrong_host

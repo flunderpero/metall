@@ -70,7 +70,7 @@ struct TestServer {
     thread thread.Thread<!void>
 }
 
-fun TestServer.start(replies [][]U8, @a Arena, ip Str = "127.0.0.1") !TestServer {
+fun TestServer.start(replies [][]U8, @a Arena, ip []U8 = b"127.0.0.1") !TestServer {
     let listener = @a.new(try net.Listener.listen(net.Address(try net.IP.parse(ip), 0)))
     TestServer.start_on(listener, replies, @a)
 }
@@ -2161,7 +2161,7 @@ fun main() !void {
     })
     client_suite.test("the host can be an IPv6 address", fun() !void {
         let @local = Arena()
-        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local, "::1")
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local, b"::1")
         mut sut = http.Client.new(@local)
         defer { sut.close() }
         _ = try sut.get(f"http://[::1]:{server.port}/".build(@local).as_bytes())

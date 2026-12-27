@@ -3,7 +3,7 @@
     TCP connections over IPv4 and IPv6. A `Listener` waits for connections and hands each one
     out as a `Stream`, and `Stream.connect()` opens one to a listener elsewhere.
 
-        let addr = try net.Address.parse("127.0.0.1:8080")
+        let addr = try net.Address.parse(b"127.0.0.1:8080")
         mut listener = try net.Listener.listen(addr)
         defer { _ = listener.close() }
         mut stream = try listener.accept()
@@ -179,8 +179,7 @@ pub union IP = IP4 | IP6
     The IPv4 parts are decimal numbers from 0 to 255 without leading zeros. The IPv6 address can
     be written in any form of RFC 4291, like "::1" or "::ffff:192.0.2.1", and can end in a
     numeric scope id, as in "fe80::1%2". ---
-pub fun IP.parse(s Str) !IP {
-    let b = s.as_bytes()
+pub fun IP.parse(b []U8) !IP {
     if b.lfind(b":").is_none() {
         let bytes = try parse_ip4(b) else { return NetErr.invalid_address }
         return IP(IP4(bytes))
@@ -227,8 +226,7 @@ pub struct Address {
 --- Parse an address written as "a.b.c.d:port" or "[ip]:port".
 
     The IP is written as `IP.parse()` reads it, and an IPv6 one stands in brackets. ---
-pub fun Address.parse(s Str) !Address {
-    let b = s.as_bytes()
+pub fun Address.parse(b []U8) !Address {
     let colon = try b.rfind(b":") else { return NetErr.invalid_address }
     let port = try U16.from_ascii_str(b[colon.end..]) else { return NetErr.invalid_address }
     let host = b[0..colon.start]
