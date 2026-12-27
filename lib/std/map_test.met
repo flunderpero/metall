@@ -18,7 +18,6 @@ fun main() void {
         let @local = Arena()
         let sut = Map<Int, Str>.new(4, @local)
         try test.eq(0, sut.len)
-        try test.eq(4, sut.data.len)
         try test.eq(false, sut.has(1))
 
         -- set
@@ -41,41 +40,31 @@ fun main() void {
         try test.eq(Option<Str>(None()), sut.get(1))
         try test.eq(0, sut.len)
     })
-    suite.test("linear probing", fun() !void {
+    suite.test("keys with the same hash", fun() !void {
         let @local = Arena()
         let sut = Map<ConstantHash, Str>.new(3, @local)
 
         sut.set(ConstantHash(1), "foo1")
         try test.eq(1, sut.len)
-        try test.eq(3, sut.data.len)
         try test.eq(sut.get(ConstantHash(1)), Option("foo1"))
-        -- should be stored in slot 1
-        try test.eq(Option(ConstantHash(1)), sut.data[1].key())
         try test.eq.<?Str>(sut.get(ConstantHash(123)), None())
 
         sut.set(ConstantHash(2), "foo2")
         try test.eq(2, sut.len)
-        try test.eq(3, sut.data.len)
         try test.eq(sut.get(ConstantHash(1)), Option("foo1"))
         try test.eq(sut.get(ConstantHash(2)), Option("foo2"))
-        -- should be stored in slot 2
-        try test.eq(Option(ConstantHash(2)), sut.data[2].key())
         try test.eq.<?Str>(sut.get(ConstantHash(123)), None())
 
         sut.set(ConstantHash(3), "foo3")
         try test.eq(3, sut.len)
-        try test.gt_int(sut.data.len, 3)
         try test.eq(sut.get(ConstantHash(1)), Option("foo1"))
         try test.eq(sut.get(ConstantHash(2)), Option("foo2"))
         try test.eq(sut.get(ConstantHash(3)), Option("foo3"))
-        -- should be stored in slot 3
-        try test.eq(Option(ConstantHash(3)), sut.data[3].key())
         try test.eq.<?Str>(sut.get(ConstantHash(123)), None())
 
         -- delete entry
         try test.eq(true, sut.del(ConstantHash(2)))
         try test.eq(2, sut.len)
-        try test.eq(true, sut.data[2].is_deleted())
         try test.eq(false, sut.has(ConstantHash(2)))
         try test.eq(sut.get(ConstantHash(1)), Option("foo1"))
         try test.eq(sut.get(ConstantHash(2)), Option<Str>(None()))
@@ -88,21 +77,55 @@ fun main() void {
         try test.eq(sut.get(ConstantHash(1)), Option("foo1"))
         try test.eq(sut.get(ConstantHash(2)), Option("foo2"))
         try test.eq(sut.get(ConstantHash(3)), Option("foo3"))
-        -- should reuse slot 2
-        try test.eq(Option(ConstantHash(2)), sut.data[2].key())
         try test.eq.<?Str>(sut.get(ConstantHash(123)), None())
 
         -- delete the first and try to update the third
         try test.eq(true, sut.del(ConstantHash(1)))
         try test.eq(false, sut.has(ConstantHash(1)))
-        try test.eq(true, sut.data[1].is_deleted())
+        -- This must overwrite the entry and not add a second one in the free slot.
         sut.set(ConstantHash(3), "foo3.1")
-        -- should not use the "delete tombstone" at index 1
-        try test.eq(true, sut.data[1].is_deleted())
-        -- but overwrite the existing slot for key 3
-        try test.eq(Option(ConstantHash(3)), sut.data[3].key())
         try test.eq(Option("foo3.1"), sut.get(ConstantHash(3)))
         try test.eq(true, sut.has(ConstantHash(3)))
+        try test.eq(2, sut.len)
+    })
+    -- The map splits full tables by the hash of the keys, which gets nowhere here.
+    suite.test("many keys with the same hash", fun() !void {
+        let @local = Arena()
+        let sut = Map<ConstantHash, Int>.new(4, @local)
+        for i in 0..3000 {
+            sut.set(ConstantHash(i), i)
+        }
+        try test.eq(3000, sut.len)
+        for i in 0..3000 {
+            try test.eq(Option(i), sut.get(ConstantHash(i)))
+        }
+        try test.eq(false, sut.has(ConstantHash(3000)))
+    })
+    -- `Int.hash()` leaves the low 40 bits of these at 0.
+    suite.test("keys that only differ in the high bits", fun() !void {
+        let @local = Arena()
+        let sut = Map<Int, Int>.new(4, @local)
+        for i in 0..20000 {
+            sut.set(i << 40, i)
+        }
+        try test.eq(20000, sut.len)
+        for i in 0..20000 {
+            try test.eq(Option(i), sut.get(i << 40))
+        }
+    })
+    suite.test("every small capacity", fun() !void {
+        let @local = Arena()
+        for capacity in 1..=20 {
+            let sut = Map<Int, Int>.new(capacity, @local)
+            for i in 0..40 {
+                sut.set(i, i * 10)
+                try test.eq(i + 1, sut.len)
+            }
+            for i in 0..40 {
+                try test.eq(Option(i * 10), sut.get(i))
+            }
+            try test.eq(40, iter.count(sut.iter()))
+        }
     })
     suite.test("large map", fun() !void {
         let @local = Arena()
@@ -142,6 +165,24 @@ fun main() void {
         try test.eq("b", l[1].value)
         try test.eq(3, l[2].key)
         try test.eq("c", l[2].value)
+    })
+    -- One table can show up several times in a row, but its entries must not.
+    suite.test("iter over a large map", fun() !void {
+        let @local = Arena()
+        let m = Map<Int, Int>.new(1, @local)
+        for i in 0..10000 {
+            m.set(i, i)
+            if i % 3 == 0 {
+                _ = m.del(i)
+            }
+        }
+        let seen = @local.slice.<Int>(10000, 0)
+        for entry in m.iter() {
+            seen[entry.key] += 1
+        }
+        for count, i in seen {
+            try test.eq(if i % 3 == 0 { 0 } else { 1 }, count)
+        }
     })
     suite.test("operations on a dense table terminate", fun() !void {
         let @local = Arena()

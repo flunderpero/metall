@@ -63,8 +63,10 @@ fun main() void {
         let l = build(n, @local)
         mut acc = U64(0)
         for _ in 0..passes {
-            for x in l.as_slice() {
-                acc +%= x
+            for segment in l.segments() {
+                for x in segment {
+                    acc +%= x
+                }
             }
         }
         io.println(acc)
@@ -88,8 +90,10 @@ fun main() void {
             l.set(idx, l.get(idx) +% hash(iu))
         }
         mut acc = U64(0)
-        for x in l.as_slice() {
-            acc +%= x
+        for segment in l.segments() {
+            for x in segment {
+                acc +%= x
+            }
         }
         io.println(acc)
     case mode.eq("drain"):

@@ -54,12 +54,12 @@ fun main() void {
         try sut.spawn(fun() { 1337 })
         try sut.spawn(fun() { 42 })
         try sut.spawn(fun() { 137 })
-        mut res = List<Int>.new(32, @local)
+        let res = List<Int>.new(32, @local)
         for joined in sut.join(@local).iter() {
             res.push(joined.or_default(-1))
         }
         res.sort_in_place(Int.cmp)
-        try test.eq([42, 137, 1337][..], res.as_slice())
+        try test.eq(List<Int>.from_slice([42, 137, 1337][..], @local), res)
     })
     _ = tg_suite.run()
 

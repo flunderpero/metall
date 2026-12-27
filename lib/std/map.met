@@ -1,3 +1,9 @@
+use std.cmp
+use std.ffi
+use std.ffi.PtrMut
+
+extern("llvm.cttz.i64") fun cttz(v U64, zero_is_poison Bool) U64
+
 pub shape Key {
     pub fun Key.eq(k Key, other Key) Bool
     pub fun Key.hash(k Key) U64
@@ -8,196 +14,436 @@ pub struct MapEntry<K Key, V> {
     pub value V
 }
 
-union MapSlot<K Key, V> = MapEntry<K, V> | Bool
+--- A general purpose hash-map.
 
-fun MapSlot.is_free(s MapSlot) Bool {
-    match s {
-        case Bool deleted: not deleted
-        else: false
-    }
-}
+    The entries live in many small tables. The top bits of the hash of a key
+    are the index into `tables`, which says where the entry belongs:
 
-fun MapSlot.is_deleted(s MapSlot) Bool {
-    match s {
-    case Bool deleted: deleted
-    else: false
-    }
-}
+        hash       00..      01..      10..      11..
+        tables     A         A         B         C
 
-fun MapSlot.key(s MapSlot) ?K {
-    match s {
-        case Bool: None()
-        else entry: entry.key
-    }
-}
-
---- A general purpose hash-map ---
-pub struct Map<K Key, V> {
-    data []mut MapSlot<K, V>
+    A full table is split into two by the next bit of the hash. In the example
+    this is what makes two tables out of A. Only if there is no next bit, as in
+    B, `tables` is doubled first. All other tables stay as they are, so the map
+    never has to move all of its entries at once. ---
+pub nocopy struct Map<K Key, V> {
     pub len Int
-    -- Non-free slots: live entries plus tombstones. Drives growth (see Map.set).
-    used Int
+
+    tables PtrMut<Table<K, V>>
+    --- `tables` has `1 << depth` items. ---
+    depth Int
+    --- This points to the memory of the table that was split last, or to NULL.
+
+        The next split uses that memory. This is a pointer to a pointer, because
+        the lifetime analysis mixes up what is stored in the entries with the
+        tables if some ways to an entry are shorter than others. ---
+    spare PtrMut<PtrMut<U8>>
     @a Arena
 }
 
+--- The number of slots at which a table is split and no longer doubled. ---
+let max_slots = 1024
+
 pub fun Map.new(capacity Int, @a Arena) &mut Map {
     if capacity <= 0 { panic("invalid capacity (<= 0)")}
-    let data = @a.slice.<MapSlot<K, V>>(capacity, false)
-    @a.new(Map<K, V>(data, 0, 0, @a))
+    -- A table of up to 8 slots can have any size, a larger one is a power of two.
+    mut slots = cmp.min(capacity, 8)
+    mut table_depth = 0
+    for slots << table_depth < capacity {
+        if slots < max_slots { slots *= 2 } else { table_depth += 1 }
+    }
+    -- There are at least two items in `tables`, because a shift by all 64 bits
+    -- of the hash is not possible.
+    let depth = cmp.max(table_depth, 1)
+    let tables = ffi.slice_ptr_mut.<Table<K, V>>(unsafe @a.slice_uninit.<Table<K, V>>(1 << depth))
+    let spare = ffi.slice_ptr_mut.<PtrMut<U8>>(@a.slice.<PtrMut<U8>>(1, PtrMut<U8>.null()))
+    let m = @a.new(Map<K, V>(0, tables, depth, spare, @a))
+    for i in 0..1 << table_depth {
+        let t = m.new_table(slots, table_depth)
+        let hash = i.to_u64_wrapping() << (64 - depth).to_u64_wrapping()
+        m.set_table(hash, table_depth, t)
+    }
+    m
 }
 
 pub fun Map.set(m &mut Map, key K, value V) void {
-    if (m.used + 1) * 4 > m.data.len * 3 {
-        let new_capacity = if (m.len + 1) * 4 > m.data.len * 3 { m.data.len * 2 } else { m.data.len }
-        m.grow(new_capacity)
+    let hash = spread_hash.<K>(key)
+    let t = m.table(hash)
+    let tag = tag_of(hash)
+    mut group = hash & t.last_group
+    mut step = U64(0)
+    mut free_slot = -1
+    for {
+        let tags = unsafe t.tags_of(group).read()
+        mut found = matches(tags, tag)
+        for found != U64(0) {
+            let slot = slot_of(group, found)
+            let entry = unsafe t.entry(slot).cast()
+            if entry.key.eq(key) {
+                entry.value = value
+                return void
+            }
+            found = found & (found -% U64(1))
+        }
+        let free = tags & high_bits
+        if free != U64(0) {
+            if free_slot < 0 {
+                free_slot = slot_of(group, free)
+            }
+            if empties(tags) != U64(0) {
+                break
+            }
+        }
+        step = step +% U64(1)
+        group = (group +% step) & t.last_group
     }
-    let delta = set(m.data, key, value)
-    m.len += delta.len.to_int()
-    m.used += delta.used.to_int()
+
+    let info = t.info()
+    let entry = MapEntry<K, V>(key, value)
+    let tag_ptr = t.tags.offset(free_slot)
+    if (unsafe tag_ptr.read()) == empty {
+        if info.empty_left == 0 {
+            m.insert_into_full(hash, entry)
+            return void
+        }
+        info.empty_left = info.empty_left -% 1
+    }
+    unsafe tag_ptr.write(tag)
+    unsafe t.entry(free_slot).write(entry)
+    info.len = info.len +% 1
+    m.len = m.len +% 1
 }
 
 --- Get the value associated with the key.
 
-    Return `None` if the key is not found. --- 
+    Return `None` if the key is not found. ---
 pub fun Map.get(m &Map, key K) ?V {
-    mut hash = key.hash()
-    let capacity = m.data.len
-    mut pos = (hash % capacity.to_u64_wrapping()).to_int_wrapping()
-    for {
-        match m.data[pos] {
-        case Bool deleted:
-            if not deleted {
-                return None()
-            }
-        else existing:
-            if existing.key.eq(key) {
-                return existing.value
-            }
-        }
-        pos = (pos + 1) % capacity
+    let hash = spread_hash.<K>(key)
+    let t = m.table(hash)
+    let slot = t.find(hash, key)
+    if slot < 0 {
+        return None()
     }
-    panic("unreachable")
+    (unsafe t.entry(slot).cast()).value
 }
 
 pub fun Map.has(m &Map, key K) Bool {
-    mut hash = key.hash()
-    let capacity = m.data.len
-    mut pos = (hash % capacity.to_u64_wrapping()).to_int_wrapping()
-    for {
-        match m.data[pos] {
-        case Bool deleted: 
-            if not deleted {
-                return false
-            }
-        else existing:
-            if existing.key.eq(key) {
-                return true
-            }
-        }
-        pos = (pos + 1) % capacity
-    }
-    panic("unreachable")
+    let hash = spread_hash.<K>(key)
+    m.table(hash).find(hash, key) >= 0
 }
 
 pub fun Map.del(m &mut Map, key K) Bool {
-    mut hash = key.hash()
-    let capacity = m.data.len
-    mut pos = (hash % capacity.to_u64_wrapping()).to_int_wrapping()
-    for {
-        match m.data[pos] {
-        case Bool deleted: 
-            if not deleted {
-                return false
-            }
-        else existing:
-            if existing.key.eq(key) {
-                m.data[pos] = true
-                m.len -= 1
-                return true
-            }
-        }
-        pos = (pos + 1) % capacity
+    let hash = spread_hash.<K>(key)
+    let t = m.table(hash)
+    let slot = t.find(hash, key)
+    if slot < 0 {
+        return false
     }
-    panic("unreachable")
+    let info = t.info()
+    let tags = unsafe t.tags_of(slot.to_u64_wrapping() >> U64(3)).read()
+    if empties(tags) != U64(0) {
+        -- Every search ends at this group already, so the slot can be empty again.
+        unsafe t.tags.offset(slot).write(empty)
+        info.empty_left = info.empty_left +% 1
+    } else {
+        unsafe t.tags.offset(slot).write(deleted)
+    }
+    info.len = info.len -% 1
+    m.len = m.len -% 1
+    true
 }
 
-fun Map.grow(m &mut Map, capacity Int) void {
-    let new_data = m.@a.slice.<MapSlot<K, V>>(capacity, false)
-    for slot in m.data {
-        match slot {
-        case Bool:
-        else entry:
-            _ = set(new_data, entry.key, entry.value)
-        }
-    }
-    m.data = new_data
-    -- Only live entries were copied, so every used slot is now a live entry.
-    m.used = m.len
+--- Iterate over all map entries.
+
+    Don't mutate a map while iterating over it. An entry can then be missing
+    or show up twice. ---
+pub fun Map.iter(m &Map) MapIter<K, V> {
+    let t = unsafe m.tables.read()
+    let tags = unsafe t.tags_of(U64(0)).read()
+    MapIter<K, V>(m, t, 0, U64(0), (~tags) & high_bits)
 }
 
 pub struct MapIter<K Key, V> {
-    data []MapSlot<K, V>
-    pos Int
+    m &Map<K, V>
+    t Table<K, V>
+    table_index Int
+    group U64
+    --- These slots of the current group are still to come, see `slot_of()`. ---
+    rest U64
 }
 
 pub fun MapIter.next(it &mut MapIter) ?MapEntry<K, V> {
-    for i in it.pos..it.data.len {
-        match it.data[i] {
-            case Bool: 
-            else e: 
-                it.pos = i + 1
-                return e 
+    for it.rest == U64(0) {
+        if it.group < it.t.last_group {
+            it.group = it.group +% U64(1)
+        } else {
+            -- Several items in a row can be the same table.
+            let next = it.table_index + (1 << (it.m.depth - it.t.info().depth))
+            if next >= 1 << it.m.depth {
+                return None()
+            }
+            it.table_index = next
+            it.t = unsafe it.m.tables.offset(next).read()
+            it.group = U64(0)
         }
+        let tags = unsafe it.t.tags_of(it.group).read()
+        it.rest = (~tags) & high_bits
     }
-    None()
+    let slot = slot_of(it.group, it.rest)
+    it.rest = it.rest & (it.rest -% U64(1))
+    unsafe it.t.entry(slot).read()
 }
 
---- Iterate over all map entries. 
-
-    It works by accessing the backing slice directly. All
-    changes done via `Map.set()` and `Map.del()` are reflected in 
-    the iterator.
-    Every `Map.set()` may make the iterator data stale if it needs
-    to re-allocate, so that it doesn't reflect changes via `Map.set()` 
-    and `Map.del()` anymore.
-
-    Having said all of this: Don't mutate a map while iterating
-    over it. ---
-pub fun Map.iter(m &Map) MapIter<K, V> {
-    MapIter<K, V>(m.data, 0)
+fun Map.table(m &Map, hash U64) Table<K, V> {
+    -- The mask spares the check of the shift amount.
+    let shift = (64 -% m.depth).to_u64_wrapping() & U64(63)
+    unsafe m.tables.offset((hash >> shift).to_int_wrapping()).read()
 }
 
-struct SetDelta {
-    len U8
-    used U8
+--- Make `t` the table of all hashes that share the first `depth` bits with `hash`. ---
+fun Map.set_table(m &mut Map, hash U64, depth Int, t Table<K, V>) void {
+    let shift = (64 - m.depth).to_u64_wrapping()
+    let count = 1 << (m.depth - depth)
+    let first = (hash >> shift).to_int_wrapping() & (~(count - 1))
+    for i in first..first + count {
+        unsafe m.tables.offset(i).write(t)
+    }
 }
 
-fun set<K Key, V>(data []mut MapSlot<K, V>, key K, value V) SetDelta {
-    let hash = key.hash()
-    mut first_deleted_at = -1
-    let capacity = data.len
-    mut pos = (hash % capacity.to_u64_wrapping()).to_int_wrapping()
-    for {
-        match data[pos] {
-        case Bool deleted:
-            if not deleted {
-                if first_deleted_at >= 0 {
-                    data[first_deleted_at] = MapEntry(key, value)
-                    return SetDelta(1, 0)
-                }
-                data[pos] = MapEntry(key, value)
-                return SetDelta(1, 1)
-            }
-            if first_deleted_at == -1 {
-                first_deleted_at = pos
-            }
-        else existing:
-            if existing.key.eq(key) {
-                data[pos] = MapEntry(key, value)
-                return SetDelta(0, 0)
+--- Insert an entry whose key is not in the map and whose table is full. ---
+fun Map.insert_into_full(m &mut Map, hash U64, entry MapEntry<K, V>) void {
+    -- One split is not always enough. All entries can end up in the same half.
+    for m.table(hash).info().empty_left == 0 {
+        m.make_room(hash)
+    }
+    m.table(hash).insert(hash, entry)
+    m.len += 1
+}
+
+--- Replace the table of `hash` by a cleaned up one, by a larger one or by two. ---
+fun Map.make_room(m &mut Map, hash U64) void {
+    let old = m.table(hash)
+    let info = old.info()
+    let slots = info.slots
+    let depth = info.depth
+
+    let is_mostly_deleted = info.len * 2 <= slots
+    -- A split does not help against many keys with the same hash. It would double
+    -- `tables` again and again, so let the table grow once `tables` is out of
+    -- proportion.
+    let is_split_useless = depth == m.depth and 1 << m.depth > m.len / 16 + 2
+    if is_mostly_deleted or slots < max_slots or is_split_useless {
+        let new_slots = when {
+            case is_mostly_deleted: slots
+            case slots < 8: cmp.min(slots * 2, 8)
+            else: slots * 2
+        }
+        let t = m.new_table(new_slots, depth)
+        for i in 0..slots {
+            if (unsafe old.tags.offset(i).read()) < empty {
+                let entry = unsafe old.entry(i).read()
+                t.insert(spread_hash.<K>(entry.key), entry)
             }
         }
-        pos = (pos + 1) % capacity
+        m.set_table(hash, depth, t)
+    } else {
+        if depth == m.depth {
+            let count = 1 << m.depth
+            let tables = ffi.slice_ptr_mut.<Table<K, V>>(unsafe m.@a.slice_uninit.<Table<K, V>>(count * 2))
+            for i in 0..count {
+                let t = unsafe m.tables.offset(i).read()
+                unsafe tables.offset(i * 2).write(t)
+                unsafe tables.offset(i * 2 + 1).write(t)
+            }
+            m.tables = tables
+            m.depth += 1
+        }
+        let bit = U64(1) << (63 - depth).to_u64_wrapping()
+        let t0 = m.new_table(slots, depth + 1)
+        let t1 = m.new_table(slots, depth + 1)
+        for i in 0..slots {
+            if (unsafe old.tags.offset(i).read()) < empty {
+                let entry = unsafe old.entry(i).read()
+                let entry_hash = spread_hash.<K>(entry.key)
+                let t = if entry_hash & bit == U64(0) { t0 } else { t1 }
+                t.insert(entry_hash, entry)
+            }
+        }
+        m.set_table(hash & (~bit), depth + 1, t0)
+        m.set_table(hash | bit, depth + 1, t1)
+    }
+    if slots == max_slots {
+        unsafe m.spare.write(old.tags)
+    }
+}
+
+fun Map.new_table(m &mut Map, slots Int, depth Int) Table<K, V> {
+    let groups = (slots + 7) / 8
+    let last_group = (groups - 1).to_u64_wrapping()
+    mut tags = unsafe m.spare.read()
+    if slots == max_slots and not tags.is_null() {
+        unsafe m.spare.write(PtrMut<U8>.null())
+    } else {
+        let size = info_size + entries_offset(last_group) + slots * ffi.sizeof.<MapEntry<K, V>>()
+        let memory = unsafe m.@a.slice_uninit.<U8>(size)
+        tags = ffi.slice_ptr_mut.<U8>(memory).offset(info_size)
+    }
+    let t = Table<K, V>(tags, last_group)
+    for group in 0..groups {
+        unsafe t.tags_of(group.to_u64_wrapping()).write(high_bits)
+    }
+    let info = t.info()
+    info.len = 0
+    info.empty_left = if slots < 8 { slots } else { slots / 8 * 7 }
+    info.slots = slots
+    info.depth = depth
+    t
+}
+
+--- A hash table with open addressing.
+
+    `tags` points into the middle of its memory:
+
+        TableInfo | one tag per slot | one MapEntry per slot
+
+    The tag of a used slot holds 7 bits of the hash. 8 slots are a group. Their
+    tags are read as one U64 and compared at once, so that almost only entries
+    with the right key are ever looked at.
+
+    A table with less than 8 slots still has 8 tags. The slots without an entry
+    are never used, because the first free slot is always taken first. ---
+struct Table<K Key, V> {
+    tags PtrMut<U8>
+    --- The index of the last group.
+
+        The number of groups is a power of two, so this is also the mask for them. ---
+    last_group U64
+}
+
+struct TableInfo {
+    len Int
+    --- The number of empty slots that can still be used.
+
+        At least one slot of 8 stays empty, because an empty slot is what ends
+        a search. ---
+    empty_left Int
+    slots Int
+    depth Int
+}
+
+--- The size of `TableInfo`. ---
+let info_size = 32
+
+let low_bits = U64(0x0101_0101_0101_0101)
+let high_bits = U64(0x8080_8080_8080_8080)
+
+--- The tag of a slot that has not been used. Tags of used slots are smaller. ---
+let empty = U8(0x80)
+
+--- The tag of a slot whose entry was deleted. A search has to go on behind it. ---
+let deleted = U8(0xFE)
+
+fun Table.info(t Table) &mut TableInfo {
+    let info = unsafe t.tags.offset(-info_size).cast_ptr.<TableInfo>()
+    unsafe info.cast()
+}
+
+--- Return the pointer to the tags of all slots in the group. ---
+fun Table.tags_of(t Table, group U64) PtrMut<U64> {
+    let groups = unsafe t.tags.cast_ptr.<U64>()
+    groups.offset(group.to_int_wrapping())
+}
+
+fun Table.entry(t Table, slot Int) PtrMut<MapEntry<K, V>> {
+    let bytes = t.tags.offset(entries_offset(t.last_group))
+    let entries = unsafe bytes.cast_ptr.<MapEntry<K, V>>()
+    entries.offset(slot)
+}
+
+--- Return the slot of the key, or -1. ---
+fun Table.find(t Table, hash U64, key K) Int {
+    let tag = tag_of(hash)
+    mut group = hash & t.last_group
+    mut step = U64(0)
+    for {
+        let tags = unsafe t.tags_of(group).read()
+        mut found = matches(tags, tag)
+        for found != U64(0) {
+            let slot = slot_of(group, found)
+            let entry = unsafe t.entry(slot).cast()
+            if entry.key.eq(key) {
+                return slot
+            }
+            found = found & (found -% U64(1))
+        }
+        if empties(tags) != U64(0) {
+            return -1
+        }
+        step = step +% U64(1)
+        group = (group +% step) & t.last_group
     }
     panic("unreachable")
+}
+
+--- Insert an entry whose key is not in the table. The table must have an empty
+    slot left and no deleted ones. ---
+fun Table.insert(t Table, hash U64, entry MapEntry<K, V>) void {
+    mut group = hash & t.last_group
+    mut step = U64(0)
+    for {
+        let tags = unsafe t.tags_of(group).read()
+        let free = tags & high_bits
+        if free != U64(0) {
+            let slot = slot_of(group, free)
+            unsafe t.tags.offset(slot).write(tag_of(hash))
+            unsafe t.entry(slot).write(entry)
+            let info = t.info()
+            info.len += 1
+            info.empty_left -= 1
+            return void
+        }
+        step = step +% U64(1)
+        group = (group +% step) & t.last_group
+    }
+}
+
+--- Return where the entries start behind the tags. This is always a multiple of
+    16, the largest alignment a type can have. ---
+fun entries_offset(last_group U64) Int {
+    (((last_group | U64(1)) +% U64(1)) *% U64(8)).to_int_wrapping()
+}
+
+--- Hash the key and spread the result over all bits.
+
+    `Key.hash()` can leave most of the bits 0. The table needs the top bits, the
+    group the bits from 0 on and the tag the bits from 24 on. ---
+fun spread_hash<K Key>(key K) U64 {
+    let hash = key.hash() *% U64(0x9E37_79B9_7F4A_7C15)
+    hash ^ (hash >> U64(32))
+}
+
+fun tag_of(hash U64) U8 {
+    ((hash >> U64(24)) & U64(127)).to_u8_wrapping()
+}
+
+--- Return the slots of a group whose tag is `tag`. See `slot_of()`.
+
+    A slot behind a match can be reported even if its tag differs in the lowest
+    bit, so the keys have to be compared. ---
+fun matches(tags U64, tag U8) U64 {
+    let differences = tags ^ (tag.to_u64() *% low_bits)
+    (differences -% low_bits) & (~differences) & high_bits
+}
+
+--- Return the slots of a group that have not been used. See `slot_of()`. ---
+fun empties(tags U64) U64 {
+    tags & (~(tags << U64(6))) & high_bits
+}
+
+--- Return the first of the given slots of a group.
+
+    The slots are one bit each, the highest one in the byte of their tag. ---
+fun slot_of(group U64, slots U64) Int {
+    let zeros = unsafe cttz(slots, true)
+    (group *% U64(8) +% (zeros >> U64(3))).to_int_wrapping()
 }

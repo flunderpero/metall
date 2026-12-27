@@ -50,7 +50,7 @@ fun run_examples(name Str, path Str, excluded []Int) void {
     let text = try fs.read_file(fs.Path.from_str(path), @local) else { panic("cannot read the examples") }
     let spec = try json.decode(text, @local) else { panic("the examples are not JSON") }
     let examples = try spec is &mut List<json.Value> else { panic("the examples are not an array") }
-    for example in examples.as_slice() {
+    for example in examples.iter() {
         let section = example.get("section").as_str().or_default("")
         let number = example.get("example").as_int().or_default(0)
         if excluded.contains([number][..]) {

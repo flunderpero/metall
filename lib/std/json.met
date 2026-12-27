@@ -277,7 +277,7 @@ fun Encoder.write_value(e &Encoder, v Value, depth Int) !void {
             }
             e.sw.write("[")
             mut count = 0
-            for item in l.as_slice() {
+            for item in l.iter() {
                 if e.is_excluded(item) {
                     continue
                 }

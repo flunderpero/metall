@@ -1,12 +1,335 @@
 use std.test
+use std.list.ArrayList
 use std.list.List
 
-fun main() void {
-    let @local = Arena()
-    let suite = test.Suite.new("List", @local)
+--- What `List` and `ArrayList` have in common. ---
+shape Sut {
+    pub fun Sut.new(initial_capacity Int, @a Arena) &mut Sut
+    pub fun Sut.from_slice(slice []Int, @a Arena) &mut Sut
+    pub fun Sut.push(l &mut Sut, v Int) void
+    pub fun Sut.push_all(l &mut Sut, v []Int) void
+    pub fun Sut.pop(l &mut Sut) ?Int
+    pub fun Sut.get(l &Sut, i Int) Int
+    pub fun Sut.set(l &mut Sut, i Int, v Int) void
+    pub fun Sut.swap(l &mut Sut, i1 Int, i2 Int) void
+    pub fun Sut.reset(l &mut Sut) void
+    pub fun Sut.sort_in_place(l &mut Sut, cmp fun(Int, Int) Ordering) void
+    pub fun Sut.eq(l &Sut, other &Sut) Bool
+    pub fun Sut.fmt(l &Sut, sw &mut StrWriter) void
+}
+
+fun text<L Sut>(l &L, @a Arena) Str {
+    let sw = StrWriter.new(32, @a)
+    l.fmt(sw)
+    sw.as_str()
+}
+
+--- The tests that apply to both kinds of list. ---
+fun common_tests<L Sut>(suite &mut test.Suite) void {
+    suite.test("push, get and set", fun() !void {
+        let @local = Arena()
+        let sut = L.new(2, @local)
+        sut.push(1)
+        sut.push(2)
+        sut.push(3)
+        try test.eq(1, sut.get(0))
+        try test.eq(2, sut.get(1))
+        try test.eq(3, sut.get(2))
+        sut.set(1, 42)
+        try test.eq("[1, 42, 3]", text(sut, @local))
+    })
+    suite.test("pop", fun() !void {
+        let @local = Arena()
+        let sut = L.new(32, @local)
+
+        sut.push(1)
+        sut.push(2)
+        try test.eq(Option(2), sut.pop())
+        try test.eq("[1]", text(sut, @local))
+        try test.eq(Option(1), sut.pop())
+        try test.eq("[]", text(sut, @local))
+        try test.eq(Option<Int>(None()), sut.pop())
+    })
+    suite.test("from_slice", fun() !void {
+        let @local = Arena()
+        mut slice = [1, 2, 3][..]
+        let sut = L.from_slice(slice, @local)
+        -- Make sure the slice is copied.
+        slice[0] = 137
+        try test.eq("[1, 2, 3]", text(sut, @local))
+    })
+    suite.test("push_all", fun() !void {
+        let @local = Arena()
+        let sut = L.new(2, @local)
+        sut.push_all([1, 2, 3][..])
+        try test.eq("[1, 2, 3]", text(sut, @local))
+        sut.push_all([4, 5, 6, 7, 8, 9][..])
+        try test.eq("[1, 2, 3, 4, 5, 6, 7, 8, 9]", text(sut, @local))
+    })
+    suite.test("swap", fun() !void {
+        let @local = Arena()
+        let sut = L.new(2, @local)
+        sut.push_all([1, 2, 3, 4][..])
+        sut.swap(1, 3)
+        try test.eq("[1, 4, 3, 2]", text(sut, @local))
+    })
+    suite.test("reset", fun() !void {
+        let @local = Arena()
+        let sut = L.new(2, @local)
+        sut.push_all([1, 2, 3, 4, 5][..])
+        sut.reset()
+        try test.eq("[]", text(sut, @local))
+        sut.push(6)
+        try test.eq("[6]", text(sut, @local))
+    })
+    suite.test("sort_in_place", fun() !void {
+        let @local = Arena()
+        let sut = L.new(2, @local)
+        sut.push_all([3, 2, 5, 4, 1][..])
+        sut.sort_in_place(Int.cmp)
+        try test.eq("[1, 2, 3, 4, 5]", text(sut, @local))
+    })
+    suite.test("eq", fun() !void {
+        let @local = Arena()
+        let sut1 = L.new(32, @local)
+        let sut2 = L.new(32, @local)
+
+        try test.eq(true, sut1.eq(sut2))
+
+        sut1.push(1)
+        sut2.push(1)
+        try test.eq(true, sut1.eq(sut2))
+
+        sut1.push(2)
+        try test.eq(false, sut1.eq(sut2))
+
+        sut2.push(2)
+        try test.eq(true, sut1.eq(sut2))
+
+        sut1.push(3)
+        sut2.push(4)
+        try test.eq(false, sut1.eq(sut2))
+    })
+    suite.test("fmt", fun() !void {
+        let @local = Arena()
+        let sut = L.new(32, @local)
+        try test.eq("[]", text(sut, @local))
+        sut.push_all([1, 2, 3][..])
+        try test.eq("[1, 2, 3]", text(sut, @local))
+    })
+    -- Both lists have to cut off at the same place as a slice.
+    suite.test("fmt cuts off a long list", fun() !void {
+        let @local = Arena()
+        let slice = @local.slice.<Int>(100, 7777)
+        let sut = L.from_slice(slice, @local)
+        let sw = StrWriter.new(32, @local)
+        sw.write(slice)
+        try test.eq(sw.as_str(), text(sut, @local))
+    })
+    -- The list has room for 32 items. An index is only valid below `len`, not in all of
+    -- that room.
+    suite.test("get with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.get(1)
+        }, "index out of bounds", "right behind the last item")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.get(-1)
+        }, "index out of bounds", "negative")
+    })
+    suite.test("set with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.set(1, 42)
+        }, "index out of bounds", "right behind the last item")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.set(-1, 42)
+        }, "index out of bounds", "negative")
+    })
+    suite.test("swap with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.swap(1, 0)
+        }, "index out of bounds", "the first index")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.swap(0, 1)
+        }, "index out of bounds", "the second index")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.swap(0, -1)
+        }, "index out of bounds", "negative")
+    })
+}
+
+fun list_tests(suite &mut test.Suite) void {
     suite.test("happy path", fun() !void {
         let @local = Arena()
         let sut = List<Int>.new(32, @local)
+        sut.push(1)
+        sut.push(2)
+        sut.push(3)
+        try test.eq(3, sut.len)
+        for val, i in sut.iter() {
+            try test.eq(i + 1, val)
+            try test.eq(i + 1, sut.get(i))
+        }
+        sut.set(1, 42)
+        try test.eq(42, sut.get(1))
+    })
+    suite.test("references stay valid after push", fun() !void {
+        let @local = Arena()
+        let sut = List<Int>.new(1, @local)
+        sut.push(1)
+        let ref = sut.get_mut(0)
+        for i in 0..1000 {
+            sut.push(i)
+            try test.eq(i, sut.get(i + 1))
+        }
+        ref.* = 42
+        try test.eq(42, sut.get(0))
+        sut.set(0, 43)
+        try test.eq(43, ref.*)
+    })
+    suite.test("get_mut with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = List<Int>.new(32, @local)
+            sut.push(1)
+            _ = sut.get_mut(1)
+        }, "index out of bounds", "right behind the last item")
+    })
+    suite.test("push and pop across segments", fun() !void {
+        let @local = Arena()
+        -- 9 is no power of two, so the first segment is larger than asked for.
+        for capacity in [0, 1, 2, 4, 9][..] {
+            let sut = List<Int>.new(capacity, @local)
+            -- The second round uses the segments of the first one again.
+            for _ in 0..2 {
+                for i in 0..100 {
+                    sut.push(i)
+                }
+                try test.eq(100, sut.len)
+                for i in 0..100 {
+                    try test.eq(i, sut.get(i))
+                }
+                for i in 0..100 {
+                    try test.eq(Option(99 - i), sut.pop())
+                }
+                try test.eq(Option<Int>(None()), sut.pop())
+            }
+        }
+    })
+    -- The list remembers the segment of the last push, and that is the wrong one after this.
+    suite.test("push and pop after lowering len", fun() !void {
+        let @local = Arena()
+        let sut = List<Int>.new(2, @local)
+        sut.push_all([1, 2, 3, 4, 5, 6, 7, 8, 9][..])
+        sut.len = 3
+        sut.push(42)
+        try test.eq("[1, 2, 3, 42]", text(sut, @local))
+        sut.push_all([5, 6, 7, 8, 9][..])
+        sut.len = 1
+        try test.eq(Option(1), sut.pop())
+        try test.eq(0, sut.len)
+    })
+    suite.test("segments", fun() !void {
+        let @local = Arena()
+        let sut = List<Int>.new(2, @local)
+        mut none = sut.segments()
+        try test.eq(true, none.next().is_none())
+
+        sut.push_all([1, 2, 3, 4, 5, 6, 7][..])
+        mut segments = sut.segments()
+        let first = try segments.next() else { return test.AssertErr.not_found }
+        try test.eq([1, 2][..], first)
+        let second = try segments.next() else { return test.AssertErr.not_found }
+        try test.eq([3, 4][..], second)
+        let third = try segments.next() else { return test.AssertErr.not_found }
+        try test.eq([5, 6, 7][..], third)
+        try test.eq(true, segments.next().is_none())
+
+        -- The slices are the memory of the list, not a copy.
+        second[0] = 42
+        try test.eq(42, sut.get(2))
+    })
+    suite.test("to_slice", fun() !void {
+        let @local = Arena()
+        let sut = List<Int>.new(2, @local)
+        try test.eq(0, sut.to_slice(@local).len)
+        sut.push_all([1, 2, 3, 4, 5, 6, 7][..])
+        let slice = sut.to_slice(@local)
+        try test.eq([1, 2, 3, 4, 5, 6, 7][..], slice)
+        -- The slice is a copy.
+        sut.set(0, 42)
+        try test.eq(1, slice[0])
+        _ = sut.pop()
+        try test.eq([42, 2, 3, 4, 5, 6][..], sut.to_slice(@local))
+    })
+    suite.test("iter", fun() !void {
+        let @local = Arena()
+        let l = List<Int>.new(1, @local)
+        l.push(1)
+        l.push(2)
+        l.push(3)
+        mut iter = l.iter()
+        let it = &mut iter
+        try test.eq(Option(1), it.peek())
+        try test.eq(Option(1), it.next())
+        -- `peek` looks into the next segment without going there.
+        try test.eq(Option(2), it.peek())
+        -- iterator reflects underlying data
+        l.set(1, 42)
+        try test.eq(Option(42), it.next())
+        -- also after the list has grown
+        for i in 0..256 { l.push(i) }
+        l.set(2, 123)
+        try test.eq(Option(123), it.next())
+        -- but pushed elements are never reflected
+        try test.eq(Option<Int>(None()), it.next())
+        try test.eq(Option<Int>(None()), it.peek())
+    })
+    suite.test("iter returns whole segments", fun() !void {
+        let @local = Arena()
+        let sut = List<Int>.new(2, @local)
+        for i in 1..=7 { sut.push(i) }
+
+        mut iter = sut.iter()
+        let it = &mut iter
+        -- The segments are [1, 2], [3, 4] and [5, 6, 7].
+        try test.eq(Option(1), it.next())
+        try test.eq([2][..], try it.next_slice() else { return test.AssertErr.not_found })
+        try test.eq([3, 4][..], try it.next_slice() else { return test.AssertErr.not_found })
+        try test.eq(Option(5), it.next())
+        try test.eq([6, 7][..], try it.next_slice() else { return test.AssertErr.not_found })
+        try test.eq(true, it.next_slice().is_none())
+        try test.eq(Option<Int>(None()), it.next())
+
+        mut empty = List<Int>.new(2, @local).iter()
+        try test.eq(true, (&mut empty).next_slice().is_none())
+    })
+}
+
+fun array_list_tests(suite &mut test.Suite) void {
+    suite.test("happy path", fun() !void {
+        let @local = Arena()
+        let sut = ArrayList<Int>.new(32, @local)
         sut.push(1)
         sut.push(2)
         sut.push(3)
@@ -21,43 +344,9 @@ fun main() void {
         try test.eq(42, sut.get(1))
         try test.eq(42, slice[1])
     })
-    suite.test("pop", fun() !void {
-        let @local = Arena()
-        let sut = List<Int>.new(32, @local)
-
-        sut.push(1)
-        sut.push(2)
-        try test.eq(Option(2), sut.pop())
-        try test.eq(1, sut.len)
-        try test.eq(Option(1), sut.pop())
-        try test.eq(0, sut.len)
-        try test.eq(Option<Int>(None()), sut.pop())
-    })
-    suite.test("from_slice", fun() !void {
-        let @local = Arena()
-        mut slice = [1, 2, 3][..]
-        let sut = List<Int>.from_slice(slice, @local)
-        -- Make sure the slice is copied.
-        slice[0] = 137
-        try test.eq(3, sut.len)
-        try test.eq([1, 2, 3][..], sut.as_slice())
-    })
-    suite.test("push_all", fun() !void {
-        let @local = Arena()
-        let sut = List<Int>.new(2, @local)
-        sut.push_all([1, 2, 3][..])
-        try test.eq([1, 2, 3][..], sut.as_slice())
-    })
-    suite.test("swap", fun() !void {
-        let @local = Arena()
-        let sut = List<Int>.new(2, @local)
-        sut.push_all([1, 2, 3, 4][..])
-        sut.swap(1, 3)
-        try test.eq([1, 4, 3, 2][..], sut.as_slice())
-    })
     suite.test("references get stale after push", fun() !void {
         let @local = Arena()
-        let sut = List<Int>.new(32, @local)
+        let sut = ArrayList<Int>.new(32, @local)
         sut.push(1)
         let slice = sut.as_slice()
         let ref = &slice[0]
@@ -80,7 +369,7 @@ fun main() void {
     })
     suite.test("iter", fun() !void {
         let @local = Arena()
-        let l = List<Int>.new(32, @local)
+        let l = ArrayList<Int>.new(32, @local)
         l.push(1)
         l.push(2)
         l.push(3)
@@ -98,100 +387,17 @@ fun main() void {
         -- and pushed elements are never reflected
         try test.eq(Option<Int>(None()), it.next(), "hh")
     })
-    suite.test("sort_in_place", fun() !void {
-        let @local = Arena()
-        let sut = List<Int>.new(32, @local)
-        sut.push(3)
-        sut.push(2)
-        sut.push(4)
-        sut.push(1)
-        sut.sort_in_place(Int.cmp)
-        try test.eq(1, sut.get(0))
-        try test.eq(2, sut.get(1))
-        try test.eq(3, sut.get(2))
-        try test.eq(4, sut.get(3))
-    })
-    suite.test("eq", fun() !void {
-        let @local = Arena()
-        let sut1 = List<Int>.new(32, @local)
-        let sut2 = List<Int>.new(32, @local)
+}
 
-        try test.eq(sut1, sut2)
+fun main() void {
+    let @local = Arena()
+    let list_suite = test.Suite.new("List", @local)
+    list_tests(list_suite)
+    common_tests.<List<Int>>(list_suite)
+    _ = list_suite.run()
 
-        sut1.push(1)
-        sut2.push(1)
-        try test.eq(sut1, sut2)
-
-        sut1.push(2)
-        try test.neq(sut1, sut2)
-
-        sut2.push(2)
-        try test.eq(sut1, sut2)
-
-        sut1.push(3)
-        sut2.push(4)
-        try test.neq(sut1, sut2)
-    })
-    suite.test("fmt", fun() !void {
-        let @local = Arena()
-        let sut = List<Str>.new(32, @local)
-        sut.push("hello")
-        sut.push("there")
-        sut.push("again")
-
-        let sw = StrWriter.new(32, @local)
-        sw.write(sut)
-        try test.eq("[hello, there, again]", sw.as_str())
-    })
-    -- The backing slice has room for 32 items. An index is only valid below `len`, not in all of
-    -- that room.
-    suite.test("get with an index out of bounds panics", fun() !void {
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            _ = sut.get(1)
-        }, "index out of bounds", "right behind the last item")
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            _ = sut.get(-1)
-        }, "index out of bounds", "negative")
-    })
-    suite.test("set with an index out of bounds panics", fun() !void {
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            sut.set(1, 42)
-        }, "index out of bounds", "right behind the last item")
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            sut.set(-1, 42)
-        }, "index out of bounds", "negative")
-    })
-    suite.test("swap with an index out of bounds panics", fun() !void {
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            sut.swap(1, 0)
-        }, "index out of bounds", "the first index")
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            sut.swap(0, 1)
-        }, "index out of bounds", "the second index")
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            sut.swap(0, -1)
-        }, "index out of bounds", "negative")
-    })
-    _ = suite.run()
+    let array_list_suite = test.Suite.new("ArrayList", @local)
+    array_list_tests(array_list_suite)
+    common_tests.<ArrayList<Int>>(array_list_suite)
+    _ = array_list_suite.run()
 }

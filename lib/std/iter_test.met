@@ -1,5 +1,6 @@
 use std.test
 use std.iter
+use std.list.List
 
 fun main() void {
     let @local = Arena()
@@ -15,33 +16,34 @@ fun main() void {
         -- collect()
         try test.eq(['H', 'E', 'L', 'L', 'O'][..], sut.collect(16, @local))
         -- collect_list()
-        try test.eq(['H', 'E', 'L', 'L', 'O'][..], sut.collect_list(16, @local).as_slice())
+        let list = List<Rune>.from_slice(['H', 'E', 'L', 'L', 'O'][..], @local)
+        try test.eq(list, sut.collect_list(16, @local))
         -- chain()
         try test.eq(
             ['H', 'E', 'L', 'L', 'O', '!', '1'][..],
             sut
                 .chain("!1".iter())
-                .collect_list(16, @local).as_slice())
+                .collect(16, @local))
         -- take()
         try test.eq(
             ['H', 'E'][..],
             sut
                 .take(2)
-                .collect_list(16, @local).as_slice())
+                .collect(16, @local))
         -- take_while()
         try test.eq(['H', 'E', 'L', 'L'][..],
             sut
                 .take_while(fun(a) { a != 'O' })
-                .collect_list(16, @local).as_slice())
+                .collect(16, @local))
         -- skip_while()
         try test.eq(['O'][..],
             sut
                 .skip_while(fun(a) { a != 'O' })
-                .collect_list(16, @local).as_slice())
+                .collect(16, @local))
         try test.eq(['H', 'E', 'L', 'L', 'O'][..],
             sut
                 .skip_while(fun(a) { a == 'z' })
-                .collect_list(16, @local).as_slice())
+                .collect(16, @local))
         try test.eq(0, sut.skip_while(fun(a) { a.is_upper() }).count())
         -- fold()
         try test.eq(

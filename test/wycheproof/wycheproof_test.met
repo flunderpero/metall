@@ -92,12 +92,21 @@ fun Run.check(run &mut Run, t json.Value, took Bool, same_output Bool = true, ta
 }
 
 --- Iterate the elements of the JSON array `v`, or nothing for any other value. ---
-fun items(v json.Value) SliceIter<json.Value> {
-    match v {
-        case &mut List<json.Value> l: l.iter()
-        else:
-            let none []json.Value = []
-            none.iter()
+fun items(v json.Value) Items {
+    Items(v, 0)
+}
+
+struct Items {
+    v json.Value
+    pos Int
+}
+
+fun Items.next(it &mut Items) ?json.Value {
+    let i = it.pos
+    it.pos += 1
+    match it.v {
+        case &mut List<json.Value> l if i < l.len: l.get(i)
+        else: None()
     }
 }
 

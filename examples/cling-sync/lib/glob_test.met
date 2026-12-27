@@ -1,6 +1,7 @@
 -- The comments in quotes are from the Git documentation at https://git-scm.com/docs/gitignore
 use std.test
 use std.io
+use std.iter
 use std.list.List
 use local.glob
 use local.glob.ExtendedPattern
@@ -114,9 +115,9 @@ fun clean_ignore_files(dir Str) !void {
     }
 }
 
-fun eq_sorted(expected []Str, actual []mut Str, dir Str) !void {
+fun eq_sorted(expected []Str, actual &mut List<Str>, dir Str) !void {
     let @local = Arena()
-    mut want = expected.copy(@local)
+    let want = List<Str>.from_slice(expected, @local)
     want.sort_in_place(Str.cmp)
     actual.sort_in_place(Str.cmp)
     try test.eq(want, actual, f"dir {dir}".build(@local))
@@ -147,7 +148,7 @@ fun LibSut.walk_dir_ignore(g LibSut, expected []Str) !void {
         actual.push(Str.from_utf8_lossy(path.as_bytes(), @local))
         true
     })
-    try eq_sorted(expected, actual.as_slice(), g.dir)
+    try eq_sorted(expected, actual, g.dir)
 }
 
 --- Lists the files `git ls-files` does not ignore in a fresh repository holding all test paths. ---
@@ -185,7 +186,7 @@ fun GitSut.walk_dir_ignore(g GitSut, expected []Str) !void {
         }
         actual.push(path)
     }
-    try eq_sorted(expected, actual.as_slice(), g.dir)
+    try eq_sorted(expected, actual, g.dir)
 }
 
 fun walk_dir_ignore_tests<S Sut>(suite &mut test.Suite, g S, @a Arena) void {
@@ -230,13 +231,8 @@ fun walk_dir_ignore_tests<S Sut>(suite &mut test.Suite, g S, @a Arena) void {
         -- for example, "\!important!.txt"."
         try g.ignore(".gitignore", [".gitignore", "\\!important.txt"][..])
         let @local = Arena()
-        let expected = List<Str>.new(paths.len, @local)
-        for path in paths {
-            if not path.ends_with("!important.txt") {
-                expected.push(path)
-            }
-        }
-        try g.walk_dir_ignore(expected.as_slice())
+        let expected = iter.pipe(paths[..].iter()).filter(fun(p) { not p.ends_with("!important.txt") })
+        try g.walk_dir_ignore(expected.collect(paths.len, @local))
     }))
 
     suite.test(".gitignore in sub-directories can negate rules from parents", @a.closure(fun[g]() !void {
@@ -410,7 +406,7 @@ fun main() void {
             "library/README.md",
             "library/info.go",
             "cli/extra"
-        ][..], actual.as_slice(), lib.dir)
+        ][..], actual, lib.dir)
     })
     _ = lib_suite.run()
 

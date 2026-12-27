@@ -15,6 +15,7 @@
 use std.cmp
 use std.html
 use std.pattern
+use std.list.ArrayList
 use std.list.List
 use std.map.Map
 use std.scanner.Scanner
@@ -584,7 +585,7 @@ pub fun parse(source Str, @a Arena) Document {
     let @local = Arena()
     mut p = Parser(
         source.as_bytes(), Map<Str, Reference>.new(16, @local), source.contains("]:"), List<Int>.new(16, @local), 0,
-        Line(0, 0, 0, 0), 0, false, List<U8>.new(1024, @local), List<Int>.new(1024, @local), @a)
+        Line(0, 0, 0, 0), 0, false, ArrayList<U8>.new(1024, @local), List<Int>.new(1024, @local), @a)
     let blocks = List<Block>.new(16, @local)
     -- `[a]: /url` can come after the text that uses it, so the first run only looks for these.
     if p.only_references {
@@ -654,7 +655,7 @@ struct Parser {
     is_after_blank Bool
 
     --- The text whose inlines are parsed, without what is between its lines in the source. ---
-    bytes &mut List<U8>
+    bytes &mut ArrayList<U8>
     --- This is where each of the `bytes` is in the source. ---
     positions &mut List<Int>
 
@@ -672,7 +673,7 @@ fun Parser.advance(p &mut Parser) void {
     }
     p.next_line = after_newline(p.source, end)
     p.matched = 0
-    for indent in p.containers.as_slice() {
+    for indent in p.containers.iter() {
         let goes_on = if indent == 0 { p.skip_quote_marker() } else { p.is_blank() or p.indent() >= indent }
         if not goes_on {
             break
@@ -798,7 +799,7 @@ fun Parser.parse_quote(p &mut Parser, blocks &mut List<Block>) void {
     p.matched = p.containers.len
     let content = List<Block>.new(4, @local)
     _ = p.parse_blocks(content)
-    p.containers.len -= 1
+    _ = p.containers.pop()
     -- A line with only a `>` belongs to the quote.
     p.is_after_blank = false
     let end = if content.len == 0 { start + 1 } else { content.get(content.len - 1).span().end }
@@ -842,12 +843,12 @@ fun Parser.parse_list(p &mut Parser, blocks &mut List<Block>) void {
         }
         if is_empty and p.is_blank() {
             -- An item that starts with a blank line ends at the next one.
-            p.containers.len -= 1
+            _ = p.containers.pop()
             p.skip_blank_lines()
         } else {
             let is_item_tight = p.parse_blocks(content)
             is_tight = is_tight and is_item_tight
-            p.containers.len -= 1
+            _ = p.containers.pop()
         }
         end = if content.len == 0 { item_start + len } else { content.get(content.len - 1).span().end }
         items.push(ListItem(Span(item_start, end), checked, to_slice(content, p.@a)))
@@ -862,7 +863,9 @@ fun Parser.parse_heading(p &mut Parser, blocks &mut List<Block>) void {
     let before_hashes = p.source[text.start..text.end].rtrim(b"#")
     let has_hashes = before_hashes.len == 0 or before_hashes[before_hashes.len - 1].is_blank()
     let line = if has_hashes { trim(p.source, text.start, text.start + before_hashes.len) } else { text }
-    p.set_lines([line][..])
+    p.bytes.reset()
+    p.positions.reset()
+    p.add_bytes(line.start, line.end)
     let content = p.parse_inlines(0)
     blocks.push(Heading(span, level, content))
 }
@@ -882,7 +885,8 @@ fun Parser.parse_indented_code(p &mut Parser, blocks &mut List<Block>) void {
         p.advance()
     }
     p.is_after_blank = len < lines.len
-    let text = p.raw_text(lines.as_slice()[..len])
+    lines.len = len
+    let text = p.raw_text(lines)
     blocks.push(CodeBlock(text.span, None(), text))
 }
 
@@ -896,7 +900,10 @@ fun Parser.parse_fenced_code(p &mut Parser, blocks &mut List<Block>) void {
     let info = if first.start + len == first.end {
         Option<Text>(None())
     } else {
-        p.set_lines([trim(p.source, first.start + len, first.end)][..])
+        let line = trim(p.source, first.start + len, first.end)
+        p.bytes.reset()
+        p.positions.reset()
+        p.add_bytes(line.start, line.end)
         Option(p.unescape(0, p.bytes.len))
     }
     let lines = List<Line>.new(16, @local)
@@ -913,7 +920,7 @@ fun Parser.parse_fenced_code(p &mut Parser, blocks &mut List<Block>) void {
         end = after_newline(p.source, p.line.end)
         p.advance()
     }
-    let text = if lines.len == 0 { Text(Span(content_start, content_start), "") } else { p.raw_text(lines.as_slice()) }
+    let text = if lines.len == 0 { Text(Span(content_start, content_start), "") } else { p.raw_text(lines) }
     blocks.push(CodeBlock(Span(first.start, end), info, text))
 }
 
@@ -939,7 +946,8 @@ fun Parser.parse_html(p &mut Parser, blocks &mut List<Block>) void {
         }
     }
     p.is_after_blank = len < lines.len
-    let text = p.raw_text(lines.as_slice()[..len])
+    lines.len = len
+    let text = p.raw_text(lines)
     let bytes = text.text.as_bytes()
     blocks.push(HTML(Span(text.span.start, lines.get(len - 1).end), unsafe bytes[..bytes.len - 1].as_str()))
 }
@@ -962,15 +970,16 @@ fun Parser.parse_paragraph(p &mut Parser, blocks &mut List<Block>) void {
             continue
         }
         let align = try p.table_align(line) else { continue }
-        p.add_paragraph(blocks, lines.as_slice()[..lines.len - 1])
+        _ = lines.pop()
+        p.add_paragraph(blocks, lines)
         p.parse_table(blocks, line, align)
         return void
     }
-    p.add_paragraph(blocks, lines.as_slice())
+    p.add_paragraph(blocks, lines)
 }
 
 --- Add a paragraph with what is left of the lines without the link reference definitions. ---
-fun Parser.add_paragraph(p &mut Parser, blocks &mut List<Block>, lines []Span) void {
+fun Parser.add_paragraph(p &mut Parser, blocks &mut List<Block>, lines &List<Span>) void {
     p.set_lines(lines)
     mut s = Scanner.new(p.bytes.as_slice())
     -- Each turn reads one definition with its line end. Only a whole definition moves `s`.
@@ -1085,11 +1094,11 @@ fun Parser.parse_row(p &mut Parser, row Span, count Int) []Cell {
 }
 
 --- Return the lines as they are, with a newline after each. ---
-fun Parser.raw_text(p &Parser, lines []Line) Text {
-    let span = Span(lines[0].start, after_newline(p.source, lines[lines.len - 1].end))
+fun Parser.raw_text(p &Parser, lines &List<Line>) Text {
+    let span = Span(lines.get(0).start, after_newline(p.source, lines.get(lines.len - 1).end))
     mut len = 0
     mut is_view = true
-    for line in lines {
+    for line in lines.iter() {
         is_view = is_view and line.pad == 0 and line.start == span.start + len and
             p.source[line.end..].starts_with(b"\n")
         len += line.pad + line.end - line.start + 1
@@ -1098,7 +1107,7 @@ fun Parser.raw_text(p &Parser, lines []Line) Text {
         return p.source_text(span.start, span.end)
     }
     let sw = StrWriter.new(len, p.@a)
-    for line in lines {
+    for line in lines.iter() {
         for _ in 0..line.pad {
             sw.write(" ")
         }
@@ -1116,10 +1125,14 @@ fun Parser.add_bytes(p &mut Parser, start Int, end Int) void {
 }
 
 --- Set `bytes` to the lines with a newline between them. ---
-fun Parser.set_lines(p &mut Parser, lines []Span) void {
+fun Parser.set_lines(p &mut Parser, lines &List<Span>) void {
     p.bytes.reset()
     p.positions.reset()
-    for line, i in lines {
+    -- The text is never longer than its place in the source.
+    if lines.len > 0 {
+        p.bytes.ensure_capacity(lines.get(lines.len - 1).end - lines.get(0).start)
+    }
+    for line, i in lines.iter() {
         p.add_bytes(line.start, line.end)
         if i + 1 < lines.len {
             -- The blanks before a newline decide whether it is a hard line break.

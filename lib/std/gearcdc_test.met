@@ -232,7 +232,7 @@ pub fun main() void {
             }
             result.push_all(block)
         }
-        try test.eq(input, result.as_slice())
+        try test.eq(List<U8>.from_slice(input, @local), result)
     })
     reader_suite.test("an empty read buffer panics", fun() {
         try test.panics(fun() !void {

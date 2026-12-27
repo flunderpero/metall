@@ -1,36 +1,386 @@
 use std.cmp
+use std.ffi
+use std.ffi.PtrMut
 
---- A re-allocating array list. ---
+extern("llvm.ctlz.i64") fun ctlz(v U64, zero_is_poison Bool) U64
+
+--- A list that never moves its elements.
+
+    The elements live in segments. A full list gets another segment, which is
+    as large as all the segments before it. `List.new(4, @a)` leads to these:
+
+        segment    0       1       2        3
+        elements   0..4    4..8    8..16    16..32
+
+    A reference to an element stays valid when the list grows. The elements
+    are not one slice, `ArrayList` is the list for that. ---
 pub nocopy struct List<T> {
+    --- The number of elements.
+
+        Lower it to drop elements from the end. It must not be raised. ---
+    pub len Int
+
+    --- The number of elements that fit into all segments. It never shrinks. ---
+    capacity Int
+
+    --- The base of element `i` is at offset `64 - digits`, where `digits` is the
+        number of binary digits of `i`.
+
+        A base is the address of a segment minus the index of its first element.
+        This makes `base + i` the address of element `i` in every segment. The
+        first segment has several bases, and they are all the same. ---
+    bases PtrMut<PtrMut<T>>
+
+    --- The number of bases that `bases` has room for. ---
+    bases_len Int
+
+    --- The size of the first segment. This is a power of two. ---
+    first_len Int
+    @a Arena
+}
+
+pub fun List.new(initial_capacity Int, @a Arena) &mut List {
+    new_list.<T>(initial_capacity, @a)
+}
+
+--- Copy the slice and return a list. ---
+pub fun List.from_slice(slice []T, @a Arena) &mut List {
+    let l = new_list.<T>(slice.len, @a)
+    l.push_all(slice)
+    l
+}
+
+--- Add an element to the list.
+
+    References to other elements stay valid. ---
+pub fun List.push(l &mut List, v T) void {
+    let i = l.len
+    if i == l.capacity {
+        l.grow()
+    }
+    unsafe l.address(i).write(v)
+    l.len = i +% 1
+}
+
+--- Pop the last element. ---
+pub fun List.pop(l &mut List) ?T {
+    if l.len == 0 {
+        return None()
+    }
+    l.len = l.len -% 1
+    unsafe l.address(l.len).read()
+}
+
+--- Add all elements to the list.
+
+    References to other elements stay valid. ---
+pub fun List.push_all(l &mut List, v []T) void {
+    mut rest = v
+    for rest.len > 0 {
+        if l.len == l.capacity {
+            l.grow()
+        }
+        -- A segment ends at the next power of two, but not before the end of the
+        -- first segment.
+        let zeros = unsafe ctlz((l.len | (l.first_len - 1)).to_u64_wrapping(), false)
+        let segment_end = 1 << (64 - zeros.to_int_wrapping())
+        let n = cmp.min(segment_end - l.len, rest.len)
+        let target = unsafe l.address(l.len).as_slice(n)
+        _ = target.set(rest[..n])
+        l.len += n
+        rest = rest[n..]
+    }
+}
+
+pub fun List.swap(l &mut List, i1 Int, i2 Int) void {
+    let p1 = l.element(i1)
+    let p2 = l.element(i2)
+    let v1 = unsafe p1.read()
+    let v2 = unsafe p2.read()
+    unsafe p1.write(v2)
+    unsafe p2.write(v1)
+}
+
+pub fun List.get(l &List, i Int) T {
+    unsafe l.element(i).read()
+}
+
+--- Return a reference to the element. It stays valid when the list grows. ---
+pub fun List.get_mut(l &mut List, i Int) &mut T {
+    unsafe l.element(i).cast()
+}
+
+pub fun List.set(l &mut List, i Int, v T) void {
+    unsafe l.element(i).write(v)
+}
+
+--- Reset this list, i.e. set its length to 0. ---
+pub fun List.reset(l &mut List) void {
+    l.len = 0
+}
+
+pub fun List.eq<U HasEq>(l &List<U>, other &List<U>) Bool {
+    if l.len != other.len {
+        return false
+    }
+    for v, i in l.iter() {
+        if not v.eq(other.get(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fun List.fmt<U HasFmt>(l &List<U>, sw &mut StrWriter) void {
+    -- The output is cut off like the one of a slice.
+    let cap = 240
+    sw.write("[")
+    let start = sw.len
+    for v, i in l.iter() {
+        if i > 0 {
+            sw.write(", ")
+        }
+        sw.write(v)
+        if sw.len - start > cap {
+            if i < l.len - 1 {
+                sw.write(f"... {l.len - i - 1} more")
+            }
+            break
+        }
+    }
+    sw.write("]")
+}
+
+--- Copy all elements into one slice. ---
+pub fun List.to_slice(l &List, @a Arena) []mut T {
+    let slice = unsafe @a.slice_uninit.<T>(l.len)
+    mut pos = 0
+    for s in l.segments() {
+        _ = slice[pos..].set(s)
+        pos += s.len
+    }
+    slice
+}
+
+--- Sort the list in place.
+
+    This needs temporary memory for a copy of all elements. ---
+pub fun List.sort_in_place(l &mut List, cmp fun(T, T) Ordering) void {
+    let @local = Arena()
+    let sorted = unsafe @local.slice_uninit.<T>(l.len)
+    mut pos = 0
+    for s in l.segments() {
+        _ = sorted[pos..].set(s)
+        pos += s.len
+    }
+    sorted.sort_in_place(cmp)
+    pos = 0
+    for s in l.segments() {
+        _ = s.set(sorted[pos..pos + s.len])
+        pos += s.len
+    }
+}
+
+--- An iterator over the elements of the list.
+
+    Changes done via `List.set()` are reflected in the iterator, elements that
+    are added later are not. ---
+pub fun List.iter(l &List) ListIter<T> {
+    let bases = l.last_base_of_first_segment()
+    let base = unsafe bases.read()
+    let end = cmp.min(l.first_len, l.len)
+    ListIter<T>(base, 0, end, l.len, bases)
+}
+
+pub struct ListIter<T> {
+    base PtrMut<T>
+    pos Int
+    --- The index behind the last element of the current segment. ---
+    end Int
+    len Int
+    bases PtrMut<PtrMut<T>>
+}
+
+pub fun ListIter.next(it &mut ListIter) ?T {
+    if it.pos == it.end {
+        if it.pos == it.len {
+            return None()
+        }
+        it.bases = it.bases.offset(-1)
+        it.base = unsafe it.bases.read()
+        it.end = cmp.min(it.end *% 2, it.len)
+    }
+    let v = unsafe it.base.offset(it.pos).read()
+    it.pos = it.pos +% 1
+    v
+}
+
+--- Return the rest of the current segment. A `for` loop uses this. ---
+pub fun ListIter.next_slice(it &mut ListIter) ?[]T {
+    if it.pos == it.len {
+        return None()
+    }
+    if it.pos == it.end {
+        it.bases = it.bases.offset(-1)
+        it.base = unsafe it.bases.read()
+        it.end = cmp.min(it.end *% 2, it.len)
+    }
+    let slice = unsafe it.base.offset(it.pos).as_slice(it.end -% it.pos)
+    it.pos = it.end
+    slice
+}
+
+pub fun ListIter.peek(it &mut ListIter) ?T {
+    mut ahead = it.*
+    ahead.next()
+}
+
+--- An iterator over the elements of the list as a few large slices.
+
+    This is for code that works on whole slices, for example to copy them. ---
+pub fun List.segments(l &List) ListSegments<T> {
+    ListSegments<T>(0, l.first_len, l.len, l.last_base_of_first_segment())
+}
+
+pub struct ListSegments<T> {
+    start Int
+    end Int
+    len Int
+    bases PtrMut<PtrMut<T>>
+}
+
+pub fun ListSegments.next(it &mut ListSegments) ?[]mut T {
+    if it.start >= it.len {
+        return None()
+    }
+    let base = unsafe it.bases.read()
+    let end = cmp.min(it.end, it.len)
+    let segment = unsafe base.offset(it.start).as_slice(end - it.start)
+    it.start = it.end
+    it.end *= 2
+    it.bases = it.bases.offset(-1)
+    segment
+}
+
+fun new_list<T>(initial_capacity Int, @a Arena) &mut List<T> {
+    let last = cmp.max(initial_capacity, 1) -% 1
+    let zeros = unsafe ctlz(last.to_u64_wrapping(), false)
+    let digits = 64 -% zeros.to_int_wrapping()
+    let size = 1 << digits
+    let first = ffi.slice_ptr_mut.<T>(unsafe @a.slice_uninit.<T>(size))
+    let bases_len = digits + 2
+    let bases = new_bases.<T>(bases_len, @a)
+    for i in 0..digits + 1 {
+        unsafe bases.offset(64 - i).write(first)
+    }
+    @a.new(List<T>(0, size, bases, bases_len, size, @a))
+}
+
+--- Allocate room for `len` bases. They go to offset 64, 63 and so on. ---
+fun new_bases<T>(len Int, @a Arena) PtrMut<PtrMut<T>> {
+    let bases = unsafe @a.slice_uninit.<PtrMut<T>>(len)
+    ffi.slice_ptr_mut.<PtrMut<T>>(bases).offset(len - 65)
+}
+
+fun List.element(l &List, i Int) PtrMut<T> {
+    if i.to_u64_wrapping() >= l.len.to_u64_wrapping() {
+        panic("index out of bounds")
+    }
+    l.address(i)
+}
+
+--- Return the address of element `i`, which must be below the capacity. ---
+fun List.address(l &List, i Int) PtrMut<T> {
+    -- All elements of a segment have the same number of binary digits. Elements
+    -- 4 to 7 are 100 to 111 in binary, and elements 8 to 15 are 1000 to 1111.
+    let zeros = unsafe ctlz(i.to_u64_wrapping(), false)
+    let base = unsafe l.bases.offset(zeros.to_int_wrapping()).read()
+    base.offset(i)
+}
+
+fun List.last_base_of_first_segment(l &List) PtrMut<PtrMut<T>> {
+    let zeros = unsafe ctlz((l.first_len - 1).to_u64_wrapping(), false)
+    l.bases.offset(zeros.to_int_wrapping())
+}
+
+--- Add a segment that is as large as all segments before it.
+
+    The arithmetic wraps, because LLVM does not inline this into `push()` with
+    the overflow checks in it. ---
+fun List.grow(l &mut List) void {
+    let zeros = unsafe ctlz(l.capacity.to_u64_wrapping(), false)
+    let digits = 64 -% zeros.to_int_wrapping()
+    if digits == l.bases_len {
+        let bases = new_bases.<T>(digits *% 2, l.@a)
+        for i in 0..digits {
+            let base = unsafe l.bases.offset(64 -% i).read()
+            unsafe bases.offset(64 -% i).write(base)
+        }
+        l.bases = bases
+        l.bases_len = digits *% 2
+    }
+    let data = ffi.slice_ptr_mut.<T>(unsafe l.@a.slice_uninit.<T>(l.capacity))
+    unsafe l.bases.offset(64 -% digits).write(data.offset(0 -% l.capacity))
+    l.capacity = l.capacity *% 2
+}
+
+--- WARNING: This list wastes a lot of memory. Use `List` instead.
+
+    An `ArrayList` keeps its elements in one contiguous slice. To grow, it
+    copies all of them to a new place. THE OLD PLACE IS NOT FREED until the
+    arena is gone. This is what 1 million `Int` take if they are pushed one
+    by one:
+
+        List         8 MB
+        ArrayList   24 MB, and 16 MB of them are old copies
+
+    Avoid it in almost all cases. It is only for large applications that need
+    contiguous memory while the list still grows.
+
+    If a slice is needed only at the end, fill a `List` and copy it once:
+
+        list.to_slice(@a) ---
+pub nocopy struct ArrayList<T> {
     pub len Int
     data []mut T 
     @a Arena
 }
 
-pub fun List.new(initial_capacity Int, @a Arena) &mut List {
+pub fun ArrayList.new(initial_capacity Int, @a Arena) &mut ArrayList {
     let data = unsafe @a.slice_uninit.<T>(initial_capacity)
-    @a.new(List(0, data, @a))
+    @a.new(ArrayList(0, data, @a))
 }
 
 --- Copy the slice and return a list. ---
-pub fun List.from_slice(slice []T, @a Arena) &mut List {
+pub fun ArrayList.from_slice(slice []T, @a Arena) &mut ArrayList {
     let data = unsafe @a.slice_uninit.<T>(slice.len)
     _ = data.set(slice)
-    @a.new(List(slice.len, data, @a))
+    @a.new(ArrayList(slice.len, data, @a))
 }
 
 --- Add an element to the list.
 
     This might allocate and copy the existing data. 
     All references to elements point to stale data afterwards. ---
-pub fun List.push(l &mut List, v T) void {
-    l.ensure_capacity(1)
+pub fun ArrayList.push(l &mut ArrayList, v T) void {
+    if l.len == l.data.len {
+        l.grow()
+    }
     l.data[l.len] = v
     l.len += 1
 }
 
+--- Make room for at least one more element.
+
+    The arithmetic wraps, because LLVM does not inline `push()` with the overflow
+    checks in here. ---
+fun ArrayList.grow(l &mut ArrayList) void {
+    let capacity = if l.len < 1024 { l.len *% 2 } else { l.len *% 3 / 2 }
+    l.data = unsafe l.@a.grow_uninit.<T>(l.data, cmp.max(l.len +% 1, capacity))
+}
+
 --- Pop the last element. ---
-pub fun List.pop(l &mut List) ?T {
+pub fun ArrayList.pop(l &mut ArrayList) ?T {
     if l.len == 0 {
         return None()
     }
@@ -42,13 +392,13 @@ pub fun List.pop(l &mut List) ?T {
 
     This might allocate and copy the existing data. 
     All references to elements point to stale data afterwards. ---
-pub fun List.push_all(l &mut List, v []T) void {
+pub fun ArrayList.push_all(l &mut ArrayList, v []T) void {
     l.ensure_capacity(v.len)
     _ = l.data[l.len..].set(v)
     l.len += v.len
 }
 
-pub fun List.swap(l &mut List, i1 Int, i2 Int) void {
+pub fun ArrayList.swap(l &mut ArrayList, i1 Int, i2 Int) void {
     if i1 >= l.len or i2 >= l.len {
         panic("index out of bounds")
     }
@@ -56,7 +406,7 @@ pub fun List.swap(l &mut List, i1 Int, i2 Int) void {
 }
 
 --- Make sure the list has room for `cap` elements. ---
-pub fun List.ensure_capacity(l &mut List, cap Int) void {
+pub fun ArrayList.ensure_capacity(l &mut ArrayList, cap Int) void {
     if l.len + cap > l.data.len {
         let grow = cmp.max(l.len + cap, if l.len < 1024 { l.len * 2 } else { l.len * 3 / 2 })
         l.data = unsafe l.@a.grow_uninit.<T>(l.data, grow)
@@ -67,19 +417,19 @@ pub fun List.ensure_capacity(l &mut List, cap Int) void {
 
     The returned slice will not reflect items added to the list
     and it points to stale data once the backing slice gets re-allocated
-    by modifying methods like `List.push()`. ---
-pub fun List.as_slice(l &List) noescape []mut T {
+    by modifying methods like `ArrayList.push()`. ---
+pub fun ArrayList.as_slice(l &ArrayList) noescape []mut T {
     l.data[..l.len]
 }
 
-pub fun List.get(l &List, i Int) T {
+pub fun ArrayList.get(l &ArrayList, i Int) T {
     if i >= l.len {
         panic("index out of bounds")
     }
     return l.data[i]
 }
 
-pub fun List.set(l &mut List, i Int, v T) void {
+pub fun ArrayList.set(l &mut ArrayList, i Int, v T) void {
     if i >= l.len {
         panic("index out of bounds")
     }
@@ -87,35 +437,35 @@ pub fun List.set(l &mut List, i Int, v T) void {
 }
 
 --- Reset this list, i.e. set its length to 0. ---
-pub fun List.reset(l &mut List) void {
+pub fun ArrayList.reset(l &mut ArrayList) void {
     l.len = 0
 }
 
-pub fun List.eq<U HasEq>(l &List<U>, other &List<U>) Bool {
+pub fun ArrayList.eq<U HasEq>(l &ArrayList<U>, other &ArrayList<U>) Bool {
     l.as_slice().eq(other.as_slice())
 }
 
-pub fun List.fmt<U HasFmt>(l &List<U>, sw &mut StrWriter) void {
+pub fun ArrayList.fmt<U HasFmt>(l &ArrayList<U>, sw &mut StrWriter) void {
     sw.write(l.as_slice())
 }
 
 --- Sort the list in place. 
 
     todo: Use a proper `Ordering` enum once we support enums. ---
-pub fun List.sort_in_place(l &mut List, cmp fun(T, T) Ordering) void {
+pub fun ArrayList.sort_in_place(l &mut ArrayList, cmp fun(T, T) Ordering) void {
     l.data[0..l.len].sort_in_place(cmp)
 }
 
 --- An iterartor over the elements of the list.
 
     It works by accessing the backing slice directly. All
-    changes done via `List.set()` are reflected in the iterator.
-    Every `List.push()` may make the iterator data stale if it needs
-    to re-allocate, so that it doesn't reflect changes via `List.set()` 
+    changes done via `ArrayList.set()` are reflected in the iterator.
+    Every `ArrayList.push()` may make the iterator data stale if it needs
+    to re-allocate, so that it doesn't reflect changes via `ArrayList.set()` 
     anymore. New elements are never reflected in the iterator. 
 
     Having said all of this: Don't mutate a list while iterating
     over it. ---
-pub fun List.iter(l &List) SliceIter<T> { 
+pub fun ArrayList.iter(l &ArrayList) SliceIter<T> { 
     l.data[0..l.len].iter()
 }

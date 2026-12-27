@@ -1149,7 +1149,7 @@ pub fun lookup(name []U8, @a Arena) ![]IP {
         }
     }
     defer { unsafe freeaddrinfo(first) }
-    mut ips = List<IP>.new(8, @local)
+    let ips = List<IP>.new(8, @local)
     mut p = first
     for not p.is_null() {
         let info = unsafe p.read()
@@ -1167,12 +1167,11 @@ pub fun lookup(name []U8, @a Arena) ![]IP {
         }
         p = info.next
     }
-    let found = ips.as_slice()
     -- The name may have only addresses that are neither IPv4 nor IPv6.
-    if found.len == 0 {
+    if ips.len == 0 {
         return NetErr.host_has_no_address
     }
-    found.copy(@a)
+    ips.to_slice(@a)
 }
 
 #if os.darwin

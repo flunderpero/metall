@@ -96,11 +96,10 @@ pub fun run(screen_size math.IPoint, audio_ &mut audio.Audio, assets_ &assets.As
             found.push(path)
         }
     }
-    let song_files = found.as_slice()
     -- A directory lists its files in no particular order.
-    song_files.sort_in_place(fs.Path.cmp)
-    let song_list = unsafe @local.slice_uninit.<music.Song>(song_files.len)
-    for path, i in song_files {
+    found.sort_in_place(fs.Path.cmp)
+    let song_list = unsafe @local.slice_uninit.<music.Song>(found.len)
+    for path, i in found.iter() {
         song_list[i] = try music.Song.load(path, @local)
     }
     let music_stream = try sdl.AudioDeviceStream.open(audio_.spec)
