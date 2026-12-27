@@ -4,7 +4,8 @@
     not allocate and also serves to build a server.
 
     The client sends a request and returns the response. The body is an
-    `io.Reader`, so a large one does not have to fit into memory.
+    `io.Reader`, so a large one does not have to fit into memory. The client
+    asks for gzip and decompresses the body, see `Client.request()`.
 
         mut client = http.Client.new(@local)
         defer { client.close() }
@@ -46,6 +47,7 @@
     A limit whose name starts with `default_` can be changed by a call. The
     others are fixed. ---
 use std.cmp
+use std.gzip
 use std.io
 use std.mem
 use std.net
@@ -1056,7 +1058,7 @@ pub enum ClientErr Err =
     every other one. ---
 struct ClientConn {
     stream &mut net.Stream
-    body &mut BodyReader<net.Stream, mem.ArenaGrower<U8>>
+    body &mut ResponseBody
 }
 
 --- An HTTP client that sends one request at a time.
@@ -1073,6 +1075,10 @@ pub nocopy struct Client {
     port U16
     buf &mut io.Buffer<U8, mem.ArenaGrower<U8>>
     fields []mut Header
+    --- `None` until the first response in gzip.
+
+        It has 113 KiB of buffers, so it is used again for every other one. ---
+    unzip ?&mut gzip.Decompressor<BodyReader<net.Stream, mem.ArenaGrower<U8>>>
     --- Whether the response so far allows another request on the connection. ---
     keep_alive Bool
     max_head_len Int
@@ -1102,26 +1108,51 @@ pub struct Response {
     pub headers Headers
     --- What Content-Length says.
 
-        For a response to `HEAD` this is the length that `GET` would return. ---
+        For a response to `HEAD` this is the length that `GET` would return.
+        It is `None` if the client decompresses the body, because only the
+        compressed length is known. ---
     pub content_length ?Int
     --- An `io.Reader` for the body.
 
         The next request can use the connection again only if the body was
         read to its end, where a read returns nothing. ---
-    pub body &mut BodyReader<net.Stream, mem.ArenaGrower<U8>>
+    pub body &mut ResponseBody
+}
+
+--- Reads the body of a response, and decompresses it if the client has asked
+    for gzip. ---
+pub nocopy struct ResponseBody {
+    raw &mut BodyReader<net.Stream, mem.ArenaGrower<U8>>
+    --- `None` if the body is not decompressed. ---
+    unzip ?&mut gzip.Decompressor<BodyReader<net.Stream, mem.ArenaGrower<U8>>>
+}
+
+--- Read up to `buf.len` bytes of the body into `buf` and return the part of
+    `buf` that holds them.
+
+    An empty result means that the body has ended. Return the errors of
+    `BodyReader.read()`, and for a body in gzip also those of
+    `gzip.Decompressor.read()`. An error is final, so every later call returns
+    it again. ---
+pub fun ResponseBody.read(rb &mut ResponseBody, buf []mut U8) ![]mut U8 {
+    match rb.unzip {
+        case None: rb.raw.read(buf)
+        else unzip: unzip.read(buf)
+    }
 }
 
 --- Return a client that is not connected yet.
 
     Its memory comes from `@a` and is used again for every request. It starts
     with 8 KiB and grows only if a response has a head longer than 4 KiB, up
-    to `max_head_len`. The body of a response is never kept. ---
+    to `max_head_len`. The first response in gzip adds 113 KiB. The body of a
+    response is never kept. ---
 pub fun Client.new(@a Arena, max_head_len Int = default_max_response_head_len) Client {
     let grower = @a.new(mem.ArenaGrower<U8>.new(max_head_len, 2.0, @a, None()))
     let buf = @a.new(io.Buffer.new(unsafe @a.slice_uninit.<U8>(cmp.min(4096, max_head_len)), grower))
     let fields = @a.slice(max_headers, Header(b"", b""))
     let host = unsafe @a.slice_uninit.<U8>(url.max_host_len + 2)
-    Client(@a, None(), host, 0, 0, buf, fields, false, max_head_len, time.second.times(30))
+    Client(@a, None(), host, 0, 0, buf, fields, None(), false, max_head_len, time.second.times(30))
 }
 
 --- Close the connection.
@@ -1181,6 +1212,17 @@ pub fun Client.patch(
     no User-Agent unless `headers` has one. libcurl and reqwest agree. Go,
     requests and Java send their own name by default.
 
+    The client asks for gzip with `Accept-Encoding: gzip`. If the response
+    comes in gzip, its body is decompressed while it is read, and
+    Content-Encoding and Content-Length are missing from its headers. A small
+    response can hold a huge body, so set a limit when you read it into
+    memory, like the `cap` of `io.read_all()`.
+
+    The client does not ask for gzip in a `HEAD` request, or if `headers` has
+    an Accept-Encoding or a Range. The body and the headers of the response
+    then stay as they were sent. To get no compression at all, send
+    `Accept-Encoding: identity`.
+
     A status like 404 is not an error. A redirect is returned like any other
     response and not followed. libcurl does not follow one by default either.
     Go, reqwest, requests and .NET do.
@@ -1227,15 +1269,25 @@ pub fun Client.request(
     }
     let port = u.port.or_default(80)
 
+    -- Ask for gzip unless the caller has an Accept-Encoding of its own. Go,
+    -- requests, Node.js and Zig agree. curl and .NET only ask for it if the
+    -- caller turns it on.
+    --
+    -- Do not ask for it with a Range, because a part of a gzip stream cannot
+    -- be decompressed. Go and Node.js agree. Do not ask for it with `HEAD`,
+    -- which has no body. Go agrees.
+    let given = Headers(headers)
+    let ask_gzip = method != b"HEAD" and not given.has(b"accept-encoding") and not given.has(b"range")
+
     mut grower = mem.ArenaGrower<U8>.new(Int.max_value, 2.0, @local, None())
     mut head = io.Buffer.new(unsafe @local.slice_uninit.<U8>(256), &mut grower)
-    try write_request_head(&mut head, method, u, body.len, Headers(headers))
+    try write_request_head(&mut head, method, u, body.len, given, ask_gzip)
     -- The arguments may point into the response before, and reading the new
     -- response writes over it. The method is still needed then, and so is
     -- the host if the request goes out again on a new connection.
     let method_copy = head.peek()[0..method.len]
     let host = u.host.copy(@local)
-    let wants_close = Headers(headers).has_token(b"connection", b"close")
+    let wants_close = given.has_token(b"connection", b"close")
 
     -- Send only these methods a second time. RFC 9110, 9.2.2 calls them
     -- idempotent, and urllib3 has the same list. Go is stricter and leaves
@@ -1246,7 +1298,7 @@ pub fun Client.request(
     let same_host = port == c.port and eq_ignore_case(host, c.host[0..c.host_len])
     let reuse = c.keep_alive and same_host and c.prepare_reuse()
     if reuse {
-        let result = c.exchange(method_copy, head.peek(), body, wants_close)
+        let result = c.exchange(method_copy, head.peek(), body, wants_close, ask_gzip)
         let is_stale = match result {
             case Err e:
                 e == ParseErr.closed or e == net.NetErr.connection_reset or e == net.NetErr.broken_pipe
@@ -1262,7 +1314,7 @@ pub fun Client.request(
     }
     c.close()
     try c.connect(host, port)
-    c.exchange(method_copy, head.peek(), body, wants_close)
+    c.exchange(method_copy, head.peek(), body, wants_close, ask_gzip)
 }
 
 --- Return whether the connection can carry another request, and set its
@@ -1273,7 +1325,7 @@ fun Client.prepare_reuse(c &mut Client) Bool {
     -- the rest here could hold up the next request. curl and requests agree.
     -- hyper and Go try to keep the connection. hyper makes one read that does
     -- not wait, and Go reads the rest in the background for up to 50 ms.
-    if not conn.body.is_done() {
+    if not conn.body.raw.is_done() {
         return false
     }
     -- Bytes after the body belong to no request, so the server cannot be
@@ -1321,7 +1373,8 @@ fun Client.connect(c &mut Client, host []U8, port U16) !void {
         match c.conn {
             case None:
                 let place = c.@a.new(stream)
-                c.conn = ClientConn(place, c.@a.new(BodyReader.new(place, c.buf, 0)))
+                let raw = c.@a.new(BodyReader.new(place, c.buf, 0))
+                c.conn = ClientConn(place, c.@a.new(ResponseBody(raw, None())))
             else conn: conn.stream.* = stream
         }
         c.host_len = c.host.set(host)
@@ -1334,7 +1387,7 @@ fun Client.connect(c &mut Client, host []U8, port U16) !void {
 
 --- Send a request on the open connection and read the head of the response. ---
 fun Client.exchange(
-    c &mut Client, method []U8, head []U8, body []U8, wants_close Bool) !Response {
+    c &mut Client, method []U8, head []U8, body []U8, wants_close Bool, asked_gzip Bool) !Response {
     c.keep_alive = false
     let conn = try c.conn else { panic("unreachable") }
     for part in [head, body][..] {
@@ -1348,17 +1401,18 @@ fun Client.exchange(
             -- writes and waits up to 50 ms for a response after the error.
             -- curl and hyper only return a response that they read before
             -- the write failed, so they can miss it.
-            let resp = try c.read_response(method, true) else { return e }
+            let resp = try c.read_response(method, true, asked_gzip) else { return e }
             return resp
         }
     }
-    c.read_response(method, wants_close)
+    c.read_response(method, wants_close, asked_gzip)
 }
 
 --- Read the head of the response.
 
-    With `close_after` the connection is not used again. ---
-fun Client.read_response(c &mut Client, method []U8, close_after Bool) !Response {
+    With `close_after` the connection is not used again. With `asked_gzip` a
+    body in gzip is decompressed. ---
+fun Client.read_response(c &mut Client, method []U8, close_after Bool, asked_gzip Bool) !Response {
     let conn = try c.conn else { panic("unreachable") }
     try c.buf.close()
     mut left = c.max_head_len
@@ -1379,17 +1433,47 @@ fun Client.read_response(c &mut Client, method []U8, close_after Bool) !Response
             c.buf.compact()
             continue
         }
-        conn.body.* = BodyReader.new(conn.stream, c.buf, resp.body_len)
+        conn.body.raw.* = BodyReader.new(conn.stream, c.buf, resp.body_len)
+        conn.body.unzip = None()
         c.keep_alive = resp.keep_alive and not close_after and resp.status != 101
         let length = try content_length(resp.headers)
+        -- Decompress only if the client itself has asked for gzip. Go agrees.
+        -- urllib3, tower-http and .NET are less strict and also decompress if
+        -- the caller has sent the Accept-Encoding.
+        --
+        -- Leave a body with a list of encodings like `gzip, gzip` as it is,
+        -- because the client did not ask for that. Go agrees. curl, urllib3
+        -- and Node.js are less strict and undo every encoding in the list.
+        let encoding = resp.headers.get(b"content-encoding").or_default(b"")
+        let is_gzip = eq_ignore_case(encoding, b"gzip") and resp.headers.count(b"content-encoding") == 1
+        if not asked_gzip or not is_gzip or conn.body.raw.is_done() {
+            return Response(
+                resp.version, resp.status, resp.reason, resp.headers, length, conn.body)
+        }
+        match c.unzip {
+            case None:
+                c.unzip = c.@a.new(gzip.Decompressor.new(conn.body.raw, c.@a))
+            else unzip: unzip.reset()
+        }
+        conn.body.unzip = c.unzip
+        -- Drop the headers that describe the compressed body. A caller that
+        -- passes the response on would send them with the wrong body. Go,
+        -- .NET, tower-http and undici agree. curl and urllib3 keep them.
+        mut n = 0
+        for f in resp.headers.fields {
+            if not eq_ignore_case(f.name, b"content-encoding") and not eq_ignore_case(f.name, b"content-length") {
+                c.fields[n] = f
+                n += 1
+            }
+        }
         return Response(
-            resp.version, resp.status, resp.reason, resp.headers, length, conn.body)
+            resp.version, resp.status, resp.reason, Headers(c.fields[0..n]), None(), conn.body)
     }
     panic("unreachable")
 }
 
 fun write_request_head<W io.Writer<U8>>(
-    w &mut W, method []U8, u url.URL, body_len Int, headers Headers) !void {
+    w &mut W, method []U8, u url.URL, body_len Int, headers Headers, ask_gzip Bool) !void {
     let @local = Arena()
     if method.len == 0 or method == b"CONNECT" {
         return ClientErr.invalid_method
@@ -1455,6 +1539,9 @@ fun write_request_head<W io.Writer<U8>>(
         try w.write(b": ")
         try w.write(h.value)
         try w.write(b"\r\n")
+    }
+    if ask_gzip {
+        try w.write(b"Accept-Encoding: gzip\r\n")
     }
     try w.write(b"\r\n")
 }
