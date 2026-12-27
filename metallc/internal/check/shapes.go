@@ -76,7 +76,9 @@ func (c *Checker) checkConstraints(
 		}
 		// A `sync` param promises that whatever binds it is safe to share
 		// across threads, and the declaration's body relies on the promise.
-		if tp.Sync && !c.isSync(args[i]) {
+		// The answer is read off the fields of the argument, which are not
+		// all known while declaring (see checkPendingConstraints).
+		if tp.Sync && !c.declaring && !c.isSync(args[i]) {
 			c.errorf(at, "type argument %s must be sync, got %s", tp.Name, args[i])
 			return nil, false
 		}
@@ -88,6 +90,54 @@ func (c *Checker) checkConstraints(
 		}
 	}
 	return m, true
+}
+
+// PendingConstraint is a set of type arguments written in a declaration, which
+// checkPendingConstraints holds to the constraints of their params. Instance
+// is the type they were written for, nil for the default of a type param.
+type PendingConstraint struct {
+	Instance *types.Type
+	Params   []*types.Type
+	Args     []*types.Type
+	At       hir.Node
+}
+
+// checkPendingConstraints checks the type arguments that the declarations of a
+// module or a block are written with.
+//
+// Whether a type satisfies a shape is read off the signatures of its methods,
+// and those name types themselves. So every declaration is read first, and
+// only then is any constraint checked. That way the order of the declarations
+// does not matter:
+//
+//	struct Client { w Wrap<Conn> }   -- Wrap<R Reader> asks for Conn.read
+//	fun Conn.read(c &mut Conn, ..)   -- which is declared down here
+//
+// There are two rounds, because the shapes also settle the associated types,
+// and a field may have one as its type (`peeked S.Item`). `sync` is read off
+// the fields, so it has to wait for the second round.
+func (c *Checker) checkPendingConstraints(declared []TypeDecl) {
+	isViolated := func(d PendingConstraint) bool {
+		if _, ok := c.checkConstraints(d.Params, d.Args, 0, d.At); ok {
+			return false
+		}
+		// Whatever names this instance already holds the type itself, so the
+		// type becomes the error type. Its uses then stay quiet about a
+		// mistake that is reported here.
+		if _, _, isInstance := c.reg.InstanceArgs(d.Instance); isInstance {
+			d.Instance.Kind = types.ErrorType{Name: types.Display(d.Instance)}
+		}
+		return true
+	}
+	c.pendingConstraints = slices.DeleteFunc(c.pendingConstraints, isViolated)
+	// A struct can contain itself through an associated type.
+	c.checkFiniteSizes(declared)
+	c.reg.UpdateInstances()
+	c.declaring = false
+	for _, d := range c.pendingConstraints {
+		isViolated(d)
+	}
+	c.pendingConstraints = nil
 }
 
 // checkSatisfies reports whether one type argument satisfies a shape

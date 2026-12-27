@@ -6034,6 +6034,33 @@ test.met:2:14: literal 99999999999999999999 out of range for Int
     }
 ```
 
+**A shape can name a struct of its own module by a value parameter**
+
+`HasBox` hands its own `size` on to `Box<size>`, and `Maker.box` returns a
+`Box<4>`.
+
+```metall module
+struct Box<size Int> { data [size]U8 }
+
+shape HasBox<size Int> {
+    fun HasBox.box(h &HasBox) Box<size>
+}
+
+struct Maker { seed U8 }
+
+fun Maker.box(m &Maker) Box<4> { Box<4>([4 of m.seed]) }
+
+fun first<size Int, T HasBox<size>>(t &T) U8 {
+    let b = t.box()
+    b.data[0]
+}
+
+fun main() void {
+    let m = Maker(7)
+    _ = first(&m)
+}
+```
+
 ## Module constants
 
 A module-level constant is initialized before anything runs, so its value must
@@ -22535,6 +22562,198 @@ test.met:14:5: type mismatch: expected PublicFoo, got PrivateFoo
     }
 ```
 
+**A struct field compiles when the method its type argument needs is declared further down**
+
+`Wrap<Conn>` needs `Conn.read`, which stands below `Client`. Nothing is
+reported, because the order of the declarations does not matter.
+
+```metall module
+shape Reader {
+    fun Reader.read(r &mut Reader) Int
+}
+
+struct Wrap<R Reader> { r &mut R }
+
+struct Client { w &mut Wrap<Conn> }
+
+struct Conn { n Int }
+
+fun Conn.read(c &mut Conn) Int { c.n }
+
+fun main() void {}
+```
+
+**A union variant compiles when the method its type argument needs is declared further down**
+
+```metall module
+shape Reader {
+    fun Reader.read(r &mut Reader) Int
+}
+
+struct Wrap<R Reader> { r &mut R }
+
+union Input = Int | Wrap<Conn>
+
+struct Conn { n Int }
+
+fun Conn.read(c &mut Conn) Int { c.n }
+
+fun main() void {}
+```
+
+**A signature compiles when the method its type argument needs is declared further down**
+
+`take` stands above `Conn.read`, and `Conn.read` itself takes a `Wrap<Conn>`.
+
+```metall module
+shape Reader {
+    fun Reader.read(r &mut Reader, other &Wrap<Conn>) Int
+}
+
+struct Wrap<R Reader> { r &mut R }
+
+struct Conn { n Int }
+
+fun take(w &mut Wrap<Conn>) void {}
+
+fun Conn.read(c &mut Conn, other &Wrap<Conn>) Int { c.n }
+
+fun main() void {}
+```
+
+**The default of a type parameter compiles when the method it needs is declared further down**
+
+```metall module
+shape Reader {
+    fun Reader.read(r &mut Reader) Int
+}
+
+struct Wrap<R Reader = Conn> { r &mut R }
+
+struct Conn { n Int }
+
+fun Conn.read(c &mut Conn) Int { c.n }
+
+fun main() void {}
+```
+
+**A struct in a block compiles when the method its type argument needs is declared further down**
+
+```metall
+{
+    shape Reader { fun Reader.read(r &Reader) Int }
+    struct Wrap<R Reader> { r R }
+    struct Client { w Wrap<Conn> }
+    struct Conn { n Int }
+    fun Conn.read(c &Conn) Int { c.n }
+
+    Client(Wrap<Conn>(Conn(1)))
+}
+```
+
+**A struct field is an error when no declaration provides the method its type argument needs**
+
+`Conn` has no `read`. The mistake is reported once, at the field. The call
+`c.w.go()` uses the same type and adds no second report.
+
+```metall module
+shape Reader {
+    fun Reader.read(r &mut Reader) Int
+}
+
+struct Wrap<R Reader> { r &mut R }
+
+fun Wrap.go(w &Wrap) Int { 1 }
+
+struct Client { w &mut Wrap<Conn> }
+
+struct Conn { n Int }
+
+fun use_it(c &Client) Int { c.w.go() }
+
+fun main() void {}
+```
+
+```error
+test.met:9:24: type test.Conn does not satisfy shape Reader: missing method read
+    
+    struct Client { w &mut Wrap<Conn> }
+                           ^^^^^^^^^^
+```
+
+**A field of an associated type has the type that a method further down gives it**
+
+`Count.next` returns an Int, so `h.p.peeked` is an Int. Without that the
+return type of `get` would not match. `Deep` reaches `Peek<Count>` only
+through its own type parameter.
+
+```metall module
+shape Source<Item> {
+    fun Source.next(s &Source) Item
+}
+
+struct Peek<S Source> { peeked S.Item }
+
+struct Deep<S Source> { p Peek<S> }
+
+struct Holder { p Peek<Count>  d Deep<Count> }
+
+struct Count { n Int }
+
+let first = Peek<Count>(1)
+
+fun get(h &Holder) Int { h.p.peeked + h.d.p.peeked + first.peeked }
+
+fun Count.next(c &Count) Int { c.n }
+
+fun main() void {}
+```
+
+**A field of an associated type has the backing type of an enum that is declared further down**
+
+The compiler crashed on this program, because `Color` had no backing type yet
+when the field of `Raw<Color>` was read.
+
+```metall module
+struct Raw<T Enum> { value T.Item }
+
+struct Holder { r Raw<Color> }
+
+enum Color U8 = red | green
+
+fun get(h &Holder) U8 { h.r.value }
+
+fun main() void {}
+```
+
+**A struct that contains itself through an associated type is an error**
+
+`Count.next` makes `S.Item` a `Holder`, so `Holder` holds a `Peek` that holds
+a `Holder`.
+
+```metall module
+shape Source<Item> {
+    fun Source.next(s &Source) Item
+}
+
+struct Peek<S Source> { peeked S.Item }
+
+struct Holder { p Peek<Count> }
+
+struct Count { n Int }
+
+fun Count.next(c &Count) Holder { c.next() }
+
+fun main() void {}
+```
+
+```error
+test.met:7:17: recursive type Holder has infinite size; break the cycle with a reference (`&` or `?&`)
+    
+    struct Holder { p Peek<Count> }
+                    ^^^^^^^^^^^^^
+```
+
 ## Sync
 
 `sync` marks a value safe to hand to another thread. A function never declares
@@ -23113,6 +23332,58 @@ test.met:5:17: capture `@a` keeps this function from being sync: a sync function
         is_sync(fun[@a]() void {
                     ^^
             let n = @a.new(1)
+```
+
+**A sync type parameter is an error for a struct that is declared further down and is not sync**
+
+`Inner` holds a reference, so `Shared<Inner>` is an error. The order matters
+for this case: `Outer` stands above `Inner`, so the field `r` is not known yet
+when `Shared<Inner>` is read. The call of `lock` adds no second report.
+
+```metall module
+struct Shared<sync T> { value T }
+
+fun Shared.lock(s &Shared) Int { 1 }
+
+struct Outer { s Shared<Inner> }
+
+struct Inner { r &Int }
+
+fun use_it(o &Outer) Int { o.s.lock() }
+
+fun main() void {}
+```
+
+```error
+test.met:5:18: type argument T must be sync, got Inner
+    
+    struct Outer { s Shared<Inner> }
+                     ^^^^^^^^^^^^^
+```
+
+**A sync type parameter takes a struct whose field is of an associated type that is sync**
+
+`Inner` is sync only because `Count.next` makes `S.Item` an Int. That is known
+last, after `Shared<Inner>` and `Peek<Count>` are read.
+
+```metall module
+shape Source<Item> {
+    fun Source.next(s &Source) Item
+}
+
+struct Peek<S Source> { peeked S.Item }
+
+struct Shared<sync T> { value T }
+
+struct Outer { s Shared<Inner> }
+
+struct Inner { p Peek<Count> }
+
+struct Count { n Int }
+
+fun Count.next(c &Count) Int { c.n }
+
+fun main() void {}
 ```
 
 ## Modules

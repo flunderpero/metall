@@ -400,6 +400,12 @@ type Checker struct {
 	// associated type stops instead of recursing forever.
 	satisfying map[[2]*types.Type]bool
 
+	// declaring is true from the first type of a module or a block until all
+	// its types and signatures are read. A type argument written in that time
+	// is collected in pendingConstraints, and checkPendingConstraints ends it.
+	declaring          bool
+	pendingConstraints []PendingConstraint
+
 	// selfBinding is the owner-name binding bindOwnerTypeParams installed for
 	// the method currently being declared or checked. Only through that one
 	// binding does a bare generic name mean an instance: `fun Box.get(b Box)
@@ -536,6 +542,8 @@ func New(reg *types.Registry) *Checker { //nolint:funlen // one initializer per 
 		enumsCompleted:     map[*hir.Enum]bool{},
 		shapeParams:        map[*types.Type][]*types.Type{},
 		satisfying:         map[[2]*types.Type]bool{},
+		declaring:          false,
+		pendingConstraints: nil,
 		selfBinding:        nil,
 		checkedRoots:       nil,
 	}
@@ -701,6 +709,7 @@ func (c *Checker) checkModules(mods ...*hir.Module) {
 		c.module = m.Name
 		declared[i] = c.declareTypes(m.Decls)
 	}
+	c.declaring = true
 	c.reg.BeginTypeDecls()
 	for i, m := range mods {
 		c.module = m.Name
@@ -719,6 +728,11 @@ func (c *Checker) checkModules(mods ...*hir.Module) {
 		c.module = m.Name
 		c.mainModule = m.Main
 		c.declareSignatures(m.Decls)
+	}
+	c.checkPendingConstraints(slices.Concat(declared...))
+	for _, m := range mods {
+		c.module = m.Name
+		c.declareValues(m.Decls)
 	}
 	for i, m := range mods {
 		c.module = m.Name
@@ -1476,9 +1490,20 @@ func (c *Checker) enumDeclRoot(d *hir.Enum) (*hir.Enum, *types.Type) {
 
 func (c *Checker) declareSignatures(decls []hir.Decl) {
 	for _, d := range decls {
+		if fun, isFun := d.(*hir.Fun); isFun {
+			c.declareFun(fun)
+		}
+	}
+}
+
+// declareValues reads the values that stand beside the signatures: the
+// constants, and the defaults of function parameters. A value is an ordinary
+// expression, so every type it uses has to be checked by now.
+func (c *Checker) declareValues(decls []hir.Decl) {
+	for _, d := range decls {
 		switch d := d.(type) {
 		case *hir.Fun:
-			c.declareFun(d)
+			c.checkParamDefaults(d)
 		case *hir.GlobalLet:
 			c.declareGlobalLet(d)
 		default:
@@ -1522,12 +1547,6 @@ func (c *Checker) declareFun(d *hir.Fun) { //nolint:funlen,gocognit // one linea
 		anyNostore = anyNostore || p.Nostore
 		if ok {
 			c.checkAllocatorNaming(p, p.Name.Name, p.Name.At, paramType)
-		}
-		if p.Default != nil {
-			// A default is an expression written beside the parameter, and
-			// what checkParamDefault requires of it is read off that
-			// expression, so an unknown parameter type does not excuse it.
-			c.checkParamDefault(p, paramType)
 		}
 		if d.Extern {
 			c.checkExternCABI(p.Name.Span, paramType, "parameter type")
@@ -1660,6 +1679,26 @@ func (c *Checker) declareFunName(d *hir.Fun, binding *Binding) {
 		return
 	}
 	c.declareMember(d.Owner.Name, d.Name.Name, binding)
+}
+
+// checkParamDefaults checks the default values of a function's parameters, with
+// the function's type params in scope as they are in its signature.
+//
+// What checkParamDefault requires of a default is read off the default itself,
+// so a parameter whose type could not be read does not excuse it.
+func (c *Checker) checkParamDefaults(d *hir.Fun) {
+	sig := base.Cast[types.FunType](c.info.Funs[d].Kind)
+	c.enterScope()
+	prevSelf := c.selfBinding
+	c.bindOwnerTypeParams(d)
+	c.bindTypeParams(d, d.TypeParams)
+	for i, p := range d.Params {
+		if p.Default != nil {
+			c.checkParamDefault(p, sig.Params[i])
+		}
+	}
+	c.selfBinding = prevSelf
+	c.leaveScope()
 }
 
 // checkParamDefault holds a parameter's default value to the parameter's type
@@ -2277,7 +2316,9 @@ func (c *Checker) bindTypeParams(decl hir.Node, tps []*hir.TypeParam) []*types.T
 			// A default stands in wherever the param is left out, so it is
 			// held to everything a written argument is.
 			if kind.Default != nil {
-				_, _ = c.checkConstraints(params[i:i+1], []*types.Type{kind.Default}, 0, tp.Default)
+				c.pendingConstraints = append(c.pendingConstraints, PendingConstraint{
+					Instance: nil, Params: params[i : i+1], Args: []*types.Type{kind.Default}, At: tp.Default,
+				})
 			}
 		}
 		c.scope.bind(&Binding{Name: tp.Name.Name, Type: params[i], Decl: tp, Mut: false, Module: c.module, Shape: nil})

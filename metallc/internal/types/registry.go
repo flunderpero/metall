@@ -41,12 +41,12 @@ type Registry struct {
 	assocValues map[resolvedAssocKey]*Type
 
 	// Generic machinery (subst.go): registered generic declarations, interned
-	// nominal instances, and the deferred-completion queue active while a
-	// batch of type declarations completes.
+	// nominal instances, and the instances created since the last batch of
+	// type declarations began.
 	generics   map[*Type][]*Type
 	instances  map[string]*Type
 	instanceOf map[*Type]instanceInfo
-	pending    []*Type
+	batch      []*Type
 	deferring  int
 	overflowed []*Type
 }
@@ -97,7 +97,7 @@ func NewRegistry() *Registry {
 		generics:   map[*Type][]*Type{},
 		instances:  map[string]*Type{},
 		instanceOf: map[*Type]instanceInfo{},
-		pending:    nil,
+		batch:      nil,
 		deferring:  0,
 		overflowed: nil,
 	}

@@ -68,6 +68,7 @@ func (r *Registry) InstanceArgs(t *Type) (baseType *Type, args []*Type, ok bool)
 // (block-local declarations complete while the module-level batch model is
 // long sealed).
 func (r *Registry) BeginTypeDecls() {
+	r.batch = nil
 	r.deferring++
 }
 
@@ -76,11 +77,18 @@ func (r *Registry) EndTypeDecls() {
 	if r.deferring > 0 {
 		return
 	}
-	// Completing an instance can demand further instances; those complete
-	// eagerly now (deferring is 0), so a plain drain suffices.
-	for len(r.pending) > 0 {
-		t := r.pending[0]
-		r.pending = r.pending[1:]
+	r.UpdateInstances()
+}
+
+// UpdateInstances fills in the members of every instance created since the
+// last batch of declarations began.
+//
+// The checker calls it a second time once the constraints of that batch are
+// checked. Only then is it known what `S.Item` stands for in the members of
+// `Peek<Count>`.
+func (r *Registry) UpdateInstances() {
+	// An instance that this creates is completed on the spot, see Instance.
+	for _, t := range r.batch {
 		r.completeInstance(t)
 	}
 }
@@ -128,11 +136,10 @@ func (r *Registry) Instance(baseType *Type, args []*Type, origin base.Origin) *T
 	t := r.New(origin, kind)
 	r.instances[key] = t
 	r.instanceOf[t] = instanceInfo{baseType: baseType, args: args}
-	if r.deferring > 0 {
-		r.pending = append(r.pending, t)
-		return t
+	r.batch = append(r.batch, t)
+	if r.deferring == 0 {
+		r.completeInstance(t)
 	}
-	r.completeInstance(t)
 	return t
 }
 
@@ -330,6 +337,9 @@ func (r *Registry) substituteAssoc(t *Type, k AssocType, m map[*Type]*Type) *Typ
 	case TypeParamType:
 		return r.Assoc(sub, k.Assoc, t.Origin)
 	case EnumType:
+		if subKind.Backing == nil {
+			return t // the enum's own declaration is not completed yet
+		}
 		return subKind.Backing
 	default:
 		// Nothing has fixed this associated type yet. Staying open lets a

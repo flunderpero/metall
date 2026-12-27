@@ -571,12 +571,15 @@ func (c *Checker) declareDecls(decls []hir.Decl) { //nolint:funlen,gocognit // l
 		}
 	}
 	declared := c.declareTypes(decls)
+	c.declaring = true
 	c.reg.BeginTypeDecls()
 	c.completeTypes(declared)
 	c.checkFiniteSizes(declared)
 	c.reg.EndTypeDecls()
 	c.completeEnums(declared)
 	c.declareSignatures(decls)
+	c.checkPendingConstraints(declared)
+	c.declareValues(decls)
 	c.checkDeclaredValues(declared)
 	if c.genericFun > 0 {
 		for _, d := range decls {
@@ -2665,6 +2668,12 @@ func (c *Checker) resolveInstance(
 		// through it to be seen at all. That one argument is the only thing
 		// missing, so no constraint is checked against it.
 		return c.reg.Instance(b.Type, args, b.Type.Origin), false
+	}
+	if c.declaring {
+		t := c.reg.Instance(b.Type, args, b.Type.Origin)
+		c.pendingConstraints = append(c.pendingConstraints,
+			PendingConstraint{Instance: t, Params: params, Args: args, At: at})
+		return t, true
 	}
 	if _, ok := c.checkConstraints(params, args, 0, at); !ok {
 		return c.reg.Error, false
