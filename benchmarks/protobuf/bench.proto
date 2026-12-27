@@ -1,0 +1,62 @@
+// The messages of the protobuf benchmark.
+//
+// Every language uses its fastest generator. After a change, run these commands
+// in `benchmarks/protobuf`:
+//
+// Metall:
+//     metall run generate.met
+// C, with the generators that come with protobuf 37.0:
+//     protoc --upb_out=c --upb_minitable_out=c bench.proto
+// Go, with protoc-gen-go 1.36.11 and protoc-gen-go-vtproto 0.6.0:
+//     protoc --go_out=gopb --go_opt=paths=source_relative \
+//         --go-vtproto_out=gopb --go-vtproto_opt=paths=source_relative \
+//         --go-vtproto_opt=features=marshal+unmarshal_unsafe+size+pool \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Order \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Address \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Item \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Series \
+//         bench.proto
+// Rust, with pb-rs 0.10.0:
+//     pb-rs -s -d rust bench.proto
+
+syntax = "proto3";
+
+option go_package = "github.com/flunderpero/metall/benchmarks/protobuf/gopb";
+
+enum Status {
+    STATUS_UNSPECIFIED = 0;
+    STATUS_OPEN = 1;
+    STATUS_SHIPPED = 2;
+}
+
+message Address {
+    string street = 1;
+    string city = 2;
+    int32 zip = 3;
+}
+
+message Item {
+    string sku = 1;
+    int32 quantity = 2;
+    int64 price_cents = 3;
+    double weight = 4;
+    bool gift = 5;
+}
+
+message Order {
+    int64 id = 1;
+    string customer = 2;
+    Status status = 3;
+    Address address = 4;
+    repeated Item items = 5;
+    fixed64 created_at = 6;
+    sint32 time_zone = 7;
+    bytes signature = 8;
+}
+
+message Series {
+    repeated int32 deltas = 1;
+    repeated uint64 ids = 2;
+    repeated double values = 3;
+    repeated fixed32 flags = 4;
+}

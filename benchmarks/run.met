@@ -116,6 +116,18 @@ let benchmarks = [
     Benchmark("deflate", "decompress", None(), 1.10, 1.80),
     --- Compress and decompress 20000 messages of 1KB: the per-call cost. ---
     Benchmark("deflate", "small", None(), 1.00, 1.95),
+
+    --- Encode 2.5M orders with an address and 1 to 10 items, 303 bytes
+        on average. C uses upb with its fast decoder, Rust the quick-protobuf
+        crate and Go vtprotobuf. ---
+    Benchmark("protobuf", "encode", 2.05, 0.75, 0.75),
+    --- Decode 1.3M of the same orders. The strings are views into the input
+        in all languages but Metall, which copies them. Go also reuses the
+        messages through a pool. ---
+    Benchmark("protobuf", "decode", 0.60, 0.80, 0.90),
+    --- Encode and decode 4 packed lists of 1000 numbers 20000 times: varints
+        of 1 to 5 bytes and fixed 4 and 8 byte numbers. ---
+    Benchmark("protobuf", "packed", 1.05, 0.70, 1.05),
 ]
 
 struct Benchmark {
@@ -150,7 +162,7 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
         case None:
         else:
             _ = try run(
-                ["clang", "-O3", native, "-o", c_bin, b.group.concat(".c", @a)][..], @a)
+                ["clang", "-O3", native, "-Ivendor-c", "-o", c_bin, b.group.concat(".c", @a)][..], @a)
         }
         match b.ratio_go {
         case None:

@@ -35,6 +35,10 @@ name = "map"
 path = "map.rs"
 
 [[bin]]
+name = "protobuf"
+path = "protobuf.rs"
+
+[[bin]]
 name = "sha256"
 path = "sha256.rs"
 
@@ -50,6 +54,7 @@ path = "xchacha20poly1305.rs"
 base64 = "0.22.1"
 chacha20poly1305 = { version = "0.11.0", default-features = false }
 miniz_oxide = "0.8.9"
+quick-protobuf = "0.8.1"
 
 [profile.release]
 opt-level = 3

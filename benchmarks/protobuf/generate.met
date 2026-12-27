@@ -1,0 +1,8 @@
+--- Generate `bench.met` from `bench.proto`.
+
+    This fails with `files_changed` after it has written a new version. ---
+use std.protobuf
+
+fun main() !void {
+    try protobuf.generate_files(".", ".")
+}

@@ -1,0 +1,138 @@
+use std.io
+use std.list.List
+use std.os
+use std.protobuf
+use local.protobuf.bench
+
+let order_count = 64
+let encode_passes = 40000
+let decode_passes = 20000
+let packed_len = 1000
+let packed_passes = 20000
+
+let names = [
+    "Ada", "Main Street 12", "Copenhagen", "Garden chair, oak, foldable",
+    "SKU-20394-B", "Grace Hopper", "Zürich", "Warranty extension for two years",
+]
+
+--- Return pseudo-random numbers from 0 to 32767, the same in every language. ---
+struct Random {
+    state U32
+}
+
+fun Random.next(r &mut Random) Int {
+    r.state = r.state *% 1103515245 +% 12345
+    ((r.state >> 16) & 0x7fff).to_int()
+}
+
+fun Random.name(r &mut Random) Str { names[r.next() & 7] }
+
+fun make_order(r &mut Random, @a Arena) bench.Order {
+    mut o = bench.Order.new(@a)
+    o.id = r.next() * r.next()
+    o.customer = r.name()
+    o.status = protobuf.enum_value.<bench.Status>((r.next() % 3).to_i32_wrapping())
+    let street = r.name()
+    let city = r.name()
+    let zip = r.next()
+    o.address = Option(bench.Address(street, city, zip.to_i32_wrapping()))
+    let item_count = 1 + r.next() % 10
+    for _ in 0..item_count {
+        mut item = bench.Item.new(@a)
+        item.sku = r.name()
+        item.quantity = (r.next() % 100).to_i32_wrapping()
+        item.price_cents = r.next() * r.next()
+        item.weight = r.next().to_float() / 8.0
+        item.gift = r.next() % 2 == 1
+        o.items.push(item)
+    }
+    o.created_at = (r.next() * r.next() * r.next()).to_u64_wrapping()
+    o.time_zone = (r.next() % 1440 - 720).to_i32_wrapping()
+    let signature = @a.slice.<U8>(32, 0)
+    for i in 0..32 { signature[i] = r.next().to_u8_wrapping() }
+    o.signature = signature
+    o
+}
+
+fun make_series(r &mut Random, @a Arena) bench.Series {
+    let s = bench.Series.new(@a)
+    for _ in 0..packed_len {
+        s.deltas.push(r.next().to_i32_wrapping())
+        s.ids.push((r.next() * r.next()).to_u64_wrapping())
+        s.values.push(r.next().to_float() / 8.0)
+        s.flags.push((r.next() * r.next()).to_u32_wrapping())
+    }
+    s
+}
+
+fun checksum(data []U8) U64 {
+    mut sum = U64(0)
+    for b, i in data {
+        sum = sum +% b.to_u64() *% (i % 251 + 1).to_u64_wrapping()
+    }
+    sum
+}
+
+pub fun main() !void {
+    let args = os.args()
+    let mode = if args.len > 1 { args[1] } else { "encode" }
+    let @a = Arena()
+    let buf = @a.slice.<U8>(65536, 0)
+    mut r = Random(1)
+    mut sum = 0
+
+    when {
+    case mode == "encode":
+        let orders = List<bench.Order>.new(order_count, @a)
+        for _ in 0..order_count {
+            let o = make_order(&mut r, @a)
+            orders.push(o)
+        }
+        for _ in 0..encode_passes {
+            for o in orders.iter() {
+                mut w = io.SliceWriter.new(buf)
+                try o.encode(&mut w)
+                let data = w.result()
+                sum += data.len + data[data.len - 1].to_int()
+            }
+        }
+        mut all = io.SliceWriter.new(buf)
+        for o in orders.iter() { try o.encode(&mut all) }
+        io.println(f"{sum} {checksum(all.result())}")
+    case mode == "decode":
+        let messages = @a.slice.<[]U8>(order_count, b"")
+        for i in 0..order_count {
+            let o = make_order(&mut r, @a)
+            mut w = io.SliceWriter.new(buf)
+            try o.encode(&mut w)
+            messages[i] = w.result().copy(@a)
+        }
+        for _ in 0..decode_passes {
+            for data in messages {
+                let @local = Arena()
+                let o = try bench.Order.decode(data, @local)
+                let address = try o.address else { panic("no address") }
+                let last = o.items.get(o.items.len - 1)
+                sum += o.id + o.customer.bytes_len() + address.zip.to_int()
+                sum += o.items.len + last.price_cents + o.signature[31].to_int()
+            }
+        }
+        io.println(sum)
+    case mode == "packed":
+        let s = make_series(&mut r, @a)
+        mut data []U8 = b""
+        for _ in 0..packed_passes {
+            let @local = Arena()
+            mut w = io.SliceWriter.new(buf)
+            try s.encode(&mut w)
+            data = w.result()
+            let d = try bench.Series.decode(data, @local)
+            let last = d.ids.len - 1
+            sum += data.len + d.deltas.get(last).to_int() + d.ids.get(last).to_int_wrapping()
+            sum += d.values.get(last).to_int_clamped() + d.flags.get(last).to_int()
+        }
+        io.println(f"{sum} {checksum(data)}")
+    else:
+        panic("unknown mode")
+    }
+}
