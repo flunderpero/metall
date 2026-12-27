@@ -82,6 +82,31 @@ func TestCompilerSpeedClosuresSharingOneArena(t *testing.T) {
 	checkSpeed(t, OptLevelFast, program, 25)
 }
 
+// Every request allocates objects in the arena of the client and links them to
+// the ones of all requests before it, like `http.Client` does.
+func TestCompilerSpeedRequestsOfOneClient(t *testing.T) {
+	program := func(n int) string {
+		sb := &strings.Builder{}
+		sb.WriteString("struct Node {\n    next &Node\n}\n")
+		sb.WriteString("struct Client {\n    node &Node\n    @a Arena\n}\n")
+		sb.WriteString("fun Client.get(c &mut Client) void {\n    mut node = c.node\n")
+		sb.WriteString("    for _ in 0..3 {\n        node = node.next\n    }\n")
+		for range 60 {
+			sb.WriteString("    node = c.@a.new(Node(node))\n")
+		}
+		sb.WriteString("    c.node = node\n}\n")
+		sb.WriteString("fun use_client(node &Node, @a Arena) void {\n    mut c = Client(node, @a)\n")
+		for range n {
+			sb.WriteString("    c.get()\n")
+		}
+		sb.WriteString("}\nfun main() void {\n}\n")
+		return sb.String()
+	}
+	checkSpeed(t, OptLevelNone, program, 4)
+	checkSpeed(t, OptLevelSafe, program, 4)
+	checkSpeed(t, OptLevelFast, program, 4)
+}
+
 type speed struct {
 	phases map[string]time.Duration
 	irKB   int

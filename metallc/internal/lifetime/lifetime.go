@@ -1533,12 +1533,18 @@ func (g *graph) store( //nolint:funlen // the two rules a store is held to, one 
 		}
 	}
 	reported := false
+	// What passes the check, for each block that a destination dies with.
+	passed := map[*mir.Block]*Regions{}
 	for d := range dst.each() {
 		if d == g.unknown {
 			continue
 		}
-		// Storage that no block owns outlives everything.
-		kept := val.filter(g.scoped, func(x *Region) bool { return g.outlives(x, d) })
+		kept, known := passed[d.scope]
+		if !known {
+			// Storage that no block owns outlives everything.
+			kept = val.filter(g.scoped, func(x *Region) bool { return g.outlives(x, d) })
+			passed[d.scope] = kept
+		}
 		if g.report && !reported && kept != val {
 			for x := range val.each() {
 				if kept.has(x) {
@@ -2141,9 +2147,11 @@ func (g *graph) call(site mir.Expr, f *mir.Fun, args []Reach, argExprs []mir.Exp
 		retags.add(g.bound(h, x))
 	}
 	g.markRetag(site, retags)
+	lumps := g.none()
 	for x := range eff.Lumps.each() {
-		g.lump(g.bound(h, x))
+		lumps.add(g.bound(h, x))
 	}
+	g.lump(lumps)
 	if f.NoescapeReturn && carries(site.Type()) {
 		confined := g.confine(site, out.all(), f.NostoreReturn)
 		for j := range out {
@@ -2332,7 +2340,7 @@ func (g *graph) leadsToFun(from *Regions) bool {
 		if r.fun != nil {
 			return true
 		}
-		for x := range r.reach.each() {
+		for x := range r.reach.without(seen) {
 			todo = append(todo, x)
 		}
 	}
@@ -2498,7 +2506,7 @@ func (g *graph) replayWrites(h *handover) {
 //	    let g = fun[&local]() &Int { local }
 //	    g()             -- may point at what the captures point at, the slot of local: rejected
 //	}
-func (g *graph) reachClosureMake(e *mir.ClosureMake) *Regions {
+func (g *graph) reachClosureMake(e *mir.ClosureMake) *Regions { //nolint:funlen // build, then replay
 	if len(e.Env.Fields) == 0 {
 		return g.just(g.funRegion(e.Fun), nil)
 	}
@@ -2570,9 +2578,11 @@ func (g *graph) reachClosureMake(e *mir.ClosureMake) *Regions {
 	args[0] = Reach{env}
 	h := g.handOver(e, e.Fun, args)
 	g.replayWrites(h)
+	lumps := g.none()
 	for x := range h.callee.effects.Lumps.each() {
-		g.lump(g.bound(h, x))
+		lumps.add(g.bound(h, x))
 	}
+	g.lump(lumps)
 	return env
 }
 

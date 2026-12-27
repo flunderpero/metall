@@ -89,6 +89,26 @@ func (r *Regions) each() iter.Seq[*Region] {
 	}
 }
 
+// The regions that are not in other, in the same order. The caller may add a
+// region to other as soon as it gets it.
+func (r *Regions) without(other *Regions) iter.Seq[*Region] {
+	return func(yield func(*Region) bool) {
+		if r == nil {
+			return
+		}
+		for i, word := range r.words {
+			if i < len(other.words) {
+				word &^= other.words[i]
+			}
+			for ; word != 0; word &= word - 1 {
+				if !yield(r.g.all[i*64+bits.TrailingZeros64(word)]) {
+					return
+				}
+			}
+		}
+	}
+}
+
 func (r *Regions) len() int {
 	n := 0
 	if r != nil {
@@ -220,10 +240,8 @@ func (r *Regions) deref() *Regions {
 			out.add(x.reach)
 			continue
 		}
-		for y := range x.reach.each() {
-			if !out.has(y) {
-				out.put(y, spliceHops(x.reach.hop(y), r.hop(x)))
-			}
+		for y := range x.reach.without(out) {
+			out.put(y, spliceHops(x.reach.hop(y), r.hop(x)))
 		}
 	}
 	return out
@@ -268,11 +286,9 @@ func (r *Regions) reachable() *Regions {
 	for len(todo) > 0 {
 		x := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		for y := range x.reach.each() {
-			if !out.has(y) {
-				out.put(y, spliceHops(x.reach.hop(y), out.hop(x)))
-				todo = append(todo, y)
-			}
+		for y := range x.reach.without(out) {
+			out.put(y, spliceHops(x.reach.hop(y), out.hop(x)))
+			todo = append(todo, y)
 		}
 	}
 	return out
