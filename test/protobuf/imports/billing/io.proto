@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package billing;
+
+// The module is called `io`, like the one from std.
+message Reader {
+    int32 number = 1;
+}

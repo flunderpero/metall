@@ -1,0 +1,17 @@
+syntax = "proto3";
+
+package billing;
+
+import "billing/bits.proto";
+import "billing/data.proto";
+
+message Register {
+    repeated Bit bits = 1;
+    Part part = 2;
+    repeated Part parts = 3;
+    map<int32, Unit> units = 4;
+    oneof last {
+        Part last_part = 5;
+        Unit last_unit = 6;
+    }
+}

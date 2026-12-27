@@ -1,0 +1,356 @@
+--- Run the modules that `std.protobuf` generates from the `.proto` files in this folder. ---
+use std.io
+use std.protobuf
+use local.gen.billing.bits
+use local.gen.billing.common
+use local.gen.billing.data
+use billing_io = local.gen.billing.io
+use local.gen.billing.register
+use local.gen.google.protobuf.any
+use local.gen.google.protobuf.api
+use local.gen.google.protobuf.duration
+use local.gen.google.protobuf.empty
+use local.gen.google.protobuf.field_mask
+use local.gen.google.protobuf.source_context
+use local.gen.google.protobuf.timestamp
+use local.gen.google.protobuf.type
+use local.gen.google.protobuf.wrappers
+use local.gen.lib.format
+use shop_common = local.gen.shop.common
+use local.gen.shop.v1.address
+use local.gen.shop.v1.order
+use workspace_format = local.gen.workspace.format
+use std.test
+#if not os.wasm
+use std.fs
+use std.os
+#end
+
+--- Check that protoc encodes a message of `file` to `want`.
+
+    `text` is the message in the text format of protoc. This does nothing if
+    protoc is not installed. ---
+fun check_protoc(file Str, message Str, text Str, want []U8) !void {
+    #if not os.wasm
+    let @local = Arena()
+    let is_installed = match os.shell(["protoc", "--version"][..], @local) {
+        case Err: false
+        else result: result.status == 0
+    }
+    if not is_installed {
+        io.println("protoc not installed, skipping the comparison with protoc")
+        return void
+    }
+    let mktemp = try os.shell_output(["mktemp"][..], @local)
+    let text_file = Str.from_utf8_lossy(mktemp, @local).trim()
+    defer { _ = os.shell_checked(["rm", text_file][..], @local) }
+    try fs.write_file(fs.Path.from_str(text_file), text.as_bytes())
+    let encode = f"--encode={message}".build(@local)
+    let result = try os.shell(["protoc", "-I", "test/protobuf/google", "-I", "test/protobuf/cling_sync", "-I", "test/protobuf/imports", encode, file, "<", text_file][..], @local)
+    let output = Str.from_utf8_lossy(result.output, @local)
+    try test.eq(0, result.status, output)
+    try test.eq(want, result.output, "protoc")
+    #end
+}
+
+fun main() void {
+    let @local = Arena()
+    let google_suite = test.Suite.new("google", @local)
+    #if not os.wasm
+    google_suite.test("the generated modules are up to date", fun() {
+        try protobuf.generate_files("test/protobuf/google", "test/protobuf/gen", prefix = "local.gen")
+    })
+    #end
+    google_suite.test("Timestamp and Duration", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try timestamp.Timestamp(1_800_000_000, I32(5)).encode(&mut w)
+        try test.eq(b"\x08\x80\xA4\xA7\xDA\x06\x10\x05", w.result())
+        try check_protoc("google/protobuf/timestamp.proto", "google.protobuf.Timestamp", "seconds: 1800000000 nanos: 5", w.result())
+        let r = w.result()
+        let t = try timestamp.Timestamp.decode(r, @local)
+        try test.eq(1_800_000_000, t.seconds)
+        try test.eq(I32(5), t.nanos)
+        mut buf2 = [64 of U8(0)]
+        mut w2 = io.SliceWriter.new(buf2[..])
+        try duration.Duration(-1, I32(-2)).encode(&mut w2)
+        try check_protoc("google/protobuf/duration.proto", "google.protobuf.Duration", "seconds: -1 nanos: -2", w2.result())
+        let r2 = w2.result()
+        let d = try duration.Duration.decode(r2, @local)
+        try test.eq(-1, d.seconds)
+        try test.eq(I32(-2), d.nanos)
+    })
+    google_suite.test("Any with a Timestamp in it", fun() {
+        let @local = Arena()
+        mut inner_buf = [64 of U8(0)]
+        mut inner = io.SliceWriter.new(inner_buf[..])
+        try timestamp.Timestamp(1, I32(0)).encode(&mut inner)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try any.Any("x/google.protobuf.Timestamp", inner.result()).encode(&mut w)
+        try check_protoc("google/protobuf/any.proto", "google.protobuf.Any", #"type_url: "x/google.protobuf.Timestamp" value: "\\010\\001""#, w.result())
+        let r = w.result()
+        let a = try any.Any.decode(r, @local)
+        try test.eq("x/google.protobuf.Timestamp", a.type_url)
+        let inner_r = a.value
+        let t = try timestamp.Timestamp.decode(inner_r, @local)
+        try test.eq(1, t.seconds)
+    })
+    google_suite.test("Empty, FieldMask and SourceContext", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try empty.Empty().encode(&mut w)
+        try test.eq(b"", w.result())
+        let mask = field_mask.FieldMask.new(@local)
+        mask.paths.push("user.name")
+        mask.paths.push("id")
+        try mask.encode(&mut w)
+        try test.eq(b"\x0A\x09user.name\x0A\x02id", w.result())
+        try check_protoc("google/protobuf/field_mask.proto", "google.protobuf.FieldMask", #"paths: "user.name" paths: "id""#, w.result())
+        let r = w.result()
+        let m = try field_mask.FieldMask.decode(r, @local)
+        try test.eq(["user.name", "id"][..], m.paths.to_slice(@local))
+        mut buf2 = [64 of U8(0)]
+        mut w2 = io.SliceWriter.new(buf2[..])
+        try source_context.SourceContext("a.proto").encode(&mut w2)
+        try check_protoc("google/protobuf/source_context.proto", "google.protobuf.SourceContext", #"file_name: "a.proto""#, w2.result())
+    })
+    google_suite.test("wrappers", fun() {
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try wrappers.DoubleValue(1.5).encode(&mut w)
+        try check_protoc("google/protobuf/wrappers.proto", "google.protobuf.DoubleValue", "value: 1.5", w.result())
+        mut buf2 = [64 of U8(0)]
+        mut w2 = io.SliceWriter.new(buf2[..])
+        try wrappers.UInt64Value(U64(300)).encode(&mut w2)
+        try check_protoc("google/protobuf/wrappers.proto", "google.protobuf.UInt64Value", "value: 300", w2.result())
+        mut buf3 = [64 of U8(0)]
+        mut w3 = io.SliceWriter.new(buf3[..])
+        try wrappers.StringValue("a").encode(&mut w3)
+        try check_protoc("google/protobuf/wrappers.proto", "google.protobuf.StringValue", #"value: "a""#, w3.result())
+        mut buf4 = [64 of U8(0)]
+        mut w4 = io.SliceWriter.new(buf4[..])
+        try wrappers.BoolValue(false).encode(&mut w4)
+        try check_protoc("google/protobuf/wrappers.proto", "google.protobuf.BoolValue", "value: false", w4.result())
+    })
+    google_suite.test("Type has messages with the names Option and Enum", fun() {
+        let @local = Arena()
+        let option = type.Option_("deprecated", Option(any.Any("t", b"\x01")))
+        mut field = type.Field.new(@local)
+        field.kind = type.FieldKind.type_string
+        field.cardinality = type.FieldCardinality.repeated
+        field.number = I32(7)
+        field.name = "tags"
+        field.options.push(option)
+        mut t = type.Type.new(@local)
+        t.name = "Person"
+        t.fields.push(field)
+        t.oneofs.push("contact")
+        t.source_context = Option(source_context.SourceContext("p.proto"))
+        t.syntax = type.Syntax.proto3
+        mut buf = [128 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try t.encode(&mut w)
+        try test.eq(w.result().len, t.encoded_size())
+        try check_protoc("google/protobuf/type.proto", "google.protobuf.Type", #"name: "Person" fields { kind: TYPE_STRING cardinality: CARDINALITY_REPEATED number: 7 name: "tags" options { name: "deprecated" value { type_url: "t" value: "\\001" } } } oneofs: "contact" source_context { file_name: "p.proto" } syntax: SYNTAX_PROTO3"#, w.result())
+        let r = w.result()
+        let d = try type.Type.decode(r, @local)
+        try test.eq("Person", d.name)
+        try test.eq(1, d.fields.len)
+        let f = d.fields.get(0)
+        try test.eq("tags", f.name)
+        try test.eq(I32(9), f.kind.number())
+        try test.eq("deprecated", f.options.get(0).name)
+        try test.eq(I32(1), d.syntax.number())
+        let enumeration = type.Enum_.new(@local)
+        enumeration.enumvalue.push(type.EnumValue("A", I32(1), enumeration.options))
+        mut buf2 = [64 of U8(0)]
+        mut w2 = io.SliceWriter.new(buf2[..])
+        try enumeration.encode(&mut w2)
+        try check_protoc("google/protobuf/type.proto", "google.protobuf.Enum", #"enumvalue { name: "A" number: 1 }"#, w2.result())
+    })
+    google_suite.test("Api uses types from other files", fun() {
+        let @local = Arena()
+        mut a = api.Api.new(@local)
+        a.name = "Shop"
+        mut method = api.Method.new(@local)
+        method.name = "Buy"
+        method.request_streaming = true
+        a.methods.push(method)
+        a.options.push(type.Option_("o", None()))
+        a.mixins.push(api.Mixin("M", "r"))
+        a.syntax = type.Syntax.editions
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try a.encode(&mut w)
+        try test.eq(w.result().len, a.encoded_size())
+        try check_protoc("google/protobuf/api.proto", "google.protobuf.Api", #"name: "Shop" methods { name: "Buy" request_streaming: true } options { name: "o" } mixins { name: "M" root: "r" } syntax: SYNTAX_EDITIONS"#, w.result())
+        let r = w.result()
+        let d = try api.Api.decode(r, @local)
+        try test.eq("Buy", d.methods.get(0).name)
+        try test.eq("o", d.options.get(0).name)
+        try test.eq("r", d.mixins.get(0).root)
+    })
+    #if not os.wasm
+    -- A `Value` can be a `Struct`, and a `Struct` contains `Value`s.
+    google_suite.test("struct.proto is rejected because its messages contain themselves", fun() {
+        let load = fun(path Str, @a Arena) !Str {
+            let file = fs.Path.from_str(f"test/protobuf/not_supported/{path}".build(@a))
+            let text []U8 = try fs.read_file(file, @a)
+            Str.from_utf8_lossy(text, @a)
+        }
+        let @local = Arena()
+        let result = protobuf.parse_files(["google/protobuf/struct.proto"][..], load, @local)
+        try test.err(result, protobuf.ParseErr.recursive_message)
+    })
+    #end
+    _ = google_suite.run()
+
+    let cling_sync_suite = test.Suite.new("cling-sync", @local)
+    #if not os.wasm
+    cling_sync_suite.test("the generated modules are up to date", fun() {
+        try protobuf.generate_files("test/protobuf/cling_sync", "test/protobuf/gen", prefix = "local.gen")
+    })
+    #end
+    cling_sync_suite.test("Revision", fun() {
+        let @local = Arena()
+        mut v = format.Revision.new(@local)
+        v.magic = "cling-revision"
+        v.timestamp = Option(format.Timestamp(1_800_000_000, U32(5)))
+        v.parent_revision_id = b"\x01\x02"
+        v.message = "first"
+        v.block_ids.push(b"\x03")
+        v.block_ids.push(b"\x04\x05")
+        mut buf = [128 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try v.encode(&mut w)
+        try test.eq(w.result().len, v.encoded_size())
+        try check_protoc("lib/format.proto", "lib.Revision", #"magic: "cling-revision" timestamp { sec: 1800000000 nsec: 5 } parent_revision_id: "\\001\\002" message: "first" block_ids: "\\003" block_ids: "\\004\\005""#, w.result())
+        let r = w.result()
+        let d = try format.Revision.decode(r, @local)
+        try test.eq("cling-revision", d.magic)
+        let t = try d.timestamp else { return test.ok(false, "no timestamp") }
+        try test.eq(1_800_000_000, t.sec)
+        try test.eq(b"\x01\x02", d.parent_revision_id)
+        try test.eq("", d.author)
+        try test.eq(2, d.block_ids.len)
+        try test.eq(b"\x04\x05", d.block_ids.get(1))
+    })
+    cling_sync_suite.test("a StagingEntry with types from lib/format.proto", fun() {
+        let @local = Arena()
+        mut m = format.PathMetadata.new(@local)
+        -- This is 0644, which is not a value of the enum.
+        m.file_mode = protobuf.enum_value.<format.FileMode>(I32(0x1A4))
+        m.size = 3
+        m.uid = U32(501)
+        mut e = workspace_format.StagingEntry.new(@local)
+        e.path = "a/b.txt"
+        e.metadata = Option(m)
+        e.ctime = Option(format.Timestamp(1, U32(2)))
+        e.inode = U64(0xFFFF_FFFF_FFFF_FFFF)
+        mut chunk = workspace_format.StagingEntryChunk.new(@local)
+        chunk.entries.push(e)
+        mut buf = [128 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try chunk.encode(&mut w)
+        try test.eq(w.result().len, chunk.encoded_size())
+        try check_protoc("workspace/format.proto", "workspace.StagingEntryChunk", #"entries { path: "a/b.txt" metadata { file_mode: 420 size: 3 uid: 501 } ctime { sec: 1 nsec: 2 } inode: 18446744073709551615 }"#, w.result())
+        let r = w.result()
+        let d = try workspace_format.StagingEntryChunk.decode(r, @local)
+        let entry = d.entries.get(0)
+        try test.eq("a/b.txt", entry.path)
+        try test.eq(U64(0xFFFF_FFFF_FFFF_FFFF), entry.inode)
+        let metadata = try entry.metadata else { return test.ok(false, "no metadata") }
+        try test.eq(I32(420), metadata.file_mode.number())
+        try test.eq(3, metadata.size)
+    })
+    _ = cling_sync_suite.run()
+
+    let suite = test.Suite.new("types from other files", @local)
+    #if not os.wasm
+    suite.test("the generated modules are up to date", fun() {
+        try protobuf.generate_files("test/protobuf/imports", "test/protobuf/gen", prefix = "local.gen")
+    })
+    #end
+    suite.test("happy path", fun() {
+        let @local = Arena()
+        let o = order.Order.new(@local)
+        let home = protobuf.EnumValue<address.AddressKind>(address.AddressKind.home)
+        let work = protobuf.EnumValue<address.AddressKind>(address.AddressKind.work)
+        mut m = o
+        m.address = address.Address("Berlin")
+        m.kind = work
+        m.old_kind = Option(home)
+        m.others.push(address.Address("Rom"))
+        m.kinds.push(home)
+        m.kinds.push(work)
+        m.by_name.set("a", address.Address("Oslo"))
+        m.kind_by_id.set(I32(7), work)
+        m.id = order.OrderIdText(common.Id("x"))
+        m.reader = billing_io.Reader(I32(5))
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try m.encode(&mut w)
+        try test.eq(w.result().len, m.encoded_size())
+        try check_protoc("shop/order.proto", "shop.v1.Order", #"address { city: "Berlin" } kind: KIND_WORK old_kind: KIND_HOME others { city: "Rom" } kinds: KIND_HOME kinds: KIND_WORK by_name { key: "a" value { city: "Oslo" } } kind_by_id { key: 7 value: KIND_WORK } text { text: "x" } reader { number: 5 }"#, w.result())
+        let r = w.result()
+        let d = try order.Order.decode(r, @local)
+        let d_address = try d.address else { panic("no address") }
+        try test.eq("Berlin", d_address.city)
+        try test.eq(1, d.kind.number().to_int())
+        let d_old_kind = try d.old_kind else { panic("no old_kind") }
+        try test.eq(0, d_old_kind.number().to_int())
+        try test.eq("Rom", d.others.get(0).city)
+        try test.eq(2, d.kinds.len)
+        let d_by_name = try d.by_name.get("a") else { panic("no entry") }
+        try test.eq("Oslo", d_by_name.city)
+        let d_kind_by_id = try d.kind_by_id.get(I32(7)) else { panic("no entry") }
+        try test.eq(1, d_kind_by_id.number().to_int())
+        match d.id {
+            case order.OrderIdText c: try test.eq("x", c.value.text)
+            else: panic("wrong member")
+        }
+        let d_reader = try d.reader else { panic("no reader") }
+        try test.eq(I32(5), d_reader.number)
+    })
+    -- Both messages are called `Id`, and both files `common.proto`.
+    suite.test("two types with the same name", fun() {
+        let @local = Arena()
+        mut m = order.Order.new(@local)
+        m.id = order.OrderIdNumber(shop_common.Id(300))
+        mut buf = [16 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try m.encode(&mut w)
+        try test.eq(b"\x42\x03\x08\xAC\x02", w.result())
+        let r = w.result()
+        let d = try order.Order.decode(r, @local)
+        match d.id {
+            case order.OrderIdNumber c: try test.eq(300, c.value.number)
+            else: panic("wrong member")
+        }
+    })
+    suite.test("a module with a common name does not collide with the generated code", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x03\x01\x00\x01\x12\x02\x08\x05\x1A\x02\x08\x06\x22\x04\x08\x07\x10\x01\x30\x01"
+        let d = try register.Register.decode(r, @local)
+        try test.eq(3, d.bits.len)
+        try test.eq(bits.Bit.one.number(), d.bits.get(0).number())
+        try test.eq(bits.Bit.zero.number(), d.bits.get(1).number())
+        try test.eq(bits.Bit.one.number(), d.bits.get(2).number())
+        let part = try d.part else { panic("no part") }
+        try test.eq(I32(5), part.id)
+        try test.eq(I32(6), d.parts.get(0).id)
+        let unit = try d.units.get(I32(7)) else { panic("no unit") }
+        try test.eq(data.Unit.kilo.number(), unit.number())
+        match d.last {
+            case register.RegisterLastLastUnit c: try test.eq(data.Unit.kilo.number(), c.value.number())
+            else: panic("wrong member")
+        }
+        mut w = io.SliceWriter.new(@local.slice.<U8>(100, 0))
+        try d.encode(&mut w)
+        try test.eq(r, w.result())
+    })
+    _ = suite.run()
+}

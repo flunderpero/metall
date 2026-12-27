@@ -1,0 +1,3018 @@
+--- # Protocol Buffers
+
+    Parse the text of a `.proto` file into a `Protobuf` with `Parser` and
+    generate Metall code from it with `Protobuf.generate()`. Only messages and
+    enums of the proto3 language are supported.
+
+    `generate_files()` does this for a whole folder of `.proto` files that can
+    import each other. Call it in a test, and the test fails when the generated
+    files are not up to date.
+
+    A message cannot contain itself, neither directly nor through another
+    message, and also not in a `repeated` field. This is a design decision
+    for now. It makes the depth of a message known from the `.proto` file, so data
+    from outside cannot make `decode()` overflow the stack.
+
+    An `extend` can only define options in proto3, and they do not change the
+    generated code. `google/protobuf/descriptor.proto` is the file with everything
+    that can be extended. It is a proto2 file, so it can be imported, but it is
+    never read. This is why a field cannot have a type from it.
+
+    The generated names follow the style of Metall. A name that cannot be used
+    gets an underscore, or more than one if that name is taken too:
+
+        enum phone_type     enum PhoneType
+        string firstName    first_name Str
+        string match        match_ Str
+        string _name        name Str
+        message Option      struct Option_
+
+    If two names would be the same, the first one in the file keeps it.
+
+    A module of another file keeps its name in the generated code. The names of
+    the parameters and variables start with `pb_`, so they do not hide it. Only
+    `protobuf` is taken.
+
+    If an enum has `allow_alias = true` and two values have the same number, only
+    the first one is generated. ---
+use std.cmp
+use std.io
+use std.list.List
+use std.map.Key
+use std.map.Map
+use std.pattern
+use std.scanner.ScanErr
+use std.scanner.StrScanner
+use std.set.Set
+use std.varint
+-- With this the generated code does not need `std.io`.
+pub use std.io.Writer
+#if not os.wasm
+use std.ffi.Ptr
+use std.fs
+use std.posix
+#end
+
+--- The names that generated code does not use, because Metall or the `use` lines have them already.
+
+    To add a name, pass a copy of this list with that name to the function that
+    generates the code. Names like `encode`, which the generated code itself
+    needs, do not have to be in the list. ---
+pub let default_reserved_words = [
+    "and", "break", "case", "continue", "defer", "else", "enum", "export", "extern", "false", "for", "fun",
+    "if", "in", "is", "let", "match", "mut", "nocopy", "noescape", "nostore", "not", "or", "pub",
+    "return", "shape", "struct", "sync", "true", "try", "union", "unsafe", "unsync", "use", "when",
+    "Arena", "Bool", "DebugIntern", "Enum", "Err", "F32", "FBStr", "FStr", "Float", "HasFmt",
+    "I128", "I16", "I32", "I8", "Int", "Iter", "List", "Map", "None", "Option", "Range", "Result",
+    "Rune", "Slice", "Str", "StrWriter", "U128", "U16", "U32", "U64", "U8",
+][..]
+
+let max_field_number = 536870911
+
+-- protoc has the same limit.
+let max_message_depth = 31
+
+-- This file is never read, see the top of this module.
+let descriptor_path = "google/protobuf/descriptor.proto"
+
+-- Every generated file starts with this.
+let generated_marker = "--- Generated from "
+
+-- These are the functions that every generated message and enum has.
+let message_functions = ["new", "encode", "write_fields", "encoded_size", "decode", "merge"][..]
+let enum_functions = ["number", "from_number"][..]
+
+pub enum ParseErr Err =
+    --- The file does not start with `syntax = "proto3";`. ---
+    | not_proto3
+    --- A field number is 0 or larger than 536870911, or below 1000 in an `extend`. ---
+    | bad_field_number
+    --- A field number is between 19000 and 19999. Protocol Buffers keeps these for itself. ---
+    | reserved_field_number
+    --- Two fields of a message have the same number, or two fields that extend the same options. ---
+    | duplicate_field_number
+    --- A field or a `oneof` has the name of something else in the message. ---
+    | duplicate_field_name
+    --- An enum has no values, or its first value is not 0. ---
+    | first_enum_value_not_zero
+    --- An enum value does not fit into 32 bits. ---
+    | bad_enum_number
+    --- Two values of an enum have the same number, and `allow_alias` is not `true`. ---
+    | duplicate_enum_number
+    --- Two values of an enum have the same name, or differ only in case, in
+        underscores or in the name of the enum in front.
+
+        Enum values also share their names with everything that stands next to
+        the enum, so two enums in one message cannot both have a value `UNKNOWN`. ---
+    | duplicate_enum_name
+    --- Two types have the same name, or a type has the name of something else next to it. ---
+    | duplicate_type_name
+    --- A message contains itself, directly or through another message. ---
+    | recursive_message
+    --- More than 31 messages are defined inside each other. ---
+    | message_too_deep
+    --- A `oneof` has no fields. ---
+    | empty_oneof
+    --- A field in a `oneof` is `repeated` or `optional`. ---
+    | label_in_oneof
+    --- A `map` stands in a `oneof`. ---
+    | map_in_oneof
+    --- A `map` is `repeated` or `optional`. ---
+    | label_on_map
+    --- The keys of a `map` are not `string`, `bool` or one of the integer types. ---
+    | bad_map_key
+    --- An `extend` is for something else than options, like `google.protobuf.FieldOptions`. ---
+    | extend_not_allowed
+    --- A `map` stands in an `extend`. ---
+    | map_in_extend
+    --- The file has more than one `package` line. ---
+    | duplicate_package
+    --- The option `deprecated` or `packed` is there twice. ---
+    | duplicate_option
+    --- The option `deprecated` or `packed` is not `true` or `false`. ---
+    | bad_option_value
+    --- The option `packed` is `true` at a field that cannot be packed. ---
+    | packed_not_allowed
+    --- A field has the option `default`, which only proto2 has. ---
+    | default_not_allowed
+    --- A field or an enum value has a name from a `reserved` line. ---
+    | name_is_reserved
+    --- A field or an enum value has a number from a `reserved` line. ---
+    | number_is_reserved
+    --- A number in a `reserved` line is too small or too large, or a range ends before it starts. ---
+    | bad_reserved_range
+    --- A name or a number is `reserved` twice. ---
+    | duplicate_reserved
+    --- A file has two `import` lines with the same path. ---
+    | duplicate_import
+    --- The path of a file is empty or absolute, or it contains `.`, `..`, `//` or a backslash. ---
+    | bad_import_path
+    --- A file imports itself, directly or through another file. ---
+    | recursive_import
+    --- The file has an `import`, but `parse_file()` reads only one file. Use `parse_files()`. ---
+    | unresolved_import
+
+pub enum GenerateErr Err =
+    --- A field has a type that is neither a scalar type of proto3 nor an enum or a message of the file or its imports. ---
+    | unknown_type
+    --- Two `.proto` files would become the same Metall module, like `a/x.proto` and `b/x.proto` in one package. ---
+    | duplicate_module
+    --- A generated file would replace a file that was not generated. ---
+    | not_generated
+    --- Some generated files were not up to date. They are now, so run the program again. ---
+    | files_changed
+
+--- Violations of the binary format. ---
+pub enum DecodeErr Err =
+    --- The data ends inside a field. ---
+    | cut_off
+    --- A field number is 0 or larger than 536870911. ---
+    | bad_field_number
+    --- The wire type is one of the two that do not exist. ---
+    | bad_wire_type
+    --- The data has a group. Only proto2 has them, and they are not supported yet. ---
+    | unsupported_group
+    --- A `string` field is not valid UTF-8. ---
+    | malformed_utf8
+
+--- Parse a whole `.proto` file or single parts of it.
+
+    Every function skips the whitespace and comments in front of what it
+    parses. It stops behind it and behind the comments that follow. ---
+pub struct Parser {
+    s StrScanner
+    --- The text of the comment that belongs to the message or field that starts here. ---
+    comment Str
+    --- Everything that must not be there twice, by its full name, like `Person.Phone.number`.
+
+        Numbers are here too, like `Person.Phone#1`. ---
+    names &mut Set<Str>
+    symbols &mut List<Symbol>
+    --- The full name of the message that is being parsed, or an empty string. ---
+    scope Str
+    --- How many messages are open at the moment. ---
+    depth Int
+    @a Arena
+}
+
+--- Create a parser for `s`. The results can contain slices of `s`. ---
+pub fun Parser.new(s Str, @a Arena) Parser {
+    mut p = Parser(StrScanner.new(s), "", Set<Str>.new(16, @a), List<Symbol>.new(16, @a), "", 0, @a)
+    _ = p.read_comments(is_start = true)
+    p
+}
+
+--- Parse everything up to the end as the content of a `.proto` file.
+
+    The file must start with `syntax = "proto3";`. protoc reads a file
+    without a syntax line as proto2, which is not supported. A file with
+    an `import` is an error, use `parse_files()` for it. ---
+pub fun Parser.parse_file(p &mut Parser) !Protobuf {
+    let file = try p.parse_unlinked("")
+    for import in file.imports.iter() {
+        if import.path != descriptor_path {
+            return ParseErr.unresolved_import
+        }
+    }
+    let files = Map<Str, Protobuf>.new(1, p.@a)
+    link_file(file, files, p.@a)
+}
+
+--- Parse the files at `paths` and all files they import.
+
+    `load` returns the text of the file with the given path. The path is
+    exactly what stands behind `import`, so it does not depend on the file
+    with the `import`. Each file is loaded once.
+
+    The result starts with the files at `paths`, in this order. ---
+pub fun parse_files(paths []Str, load fun(Str, Arena) !Str, @a Arena) !&mut List<Protobuf> {
+    let @local = Arena()
+    let waiting = List<Str>.from_slice(paths, @a)
+    let unlinked = List<Protobuf>.new(paths.len, @a)
+    let by_path = Map<Str, Protobuf>.new(16, @a)
+    mut next = 0
+    for next < waiting.len {
+        let path = waiting.get(next)
+        next += 1
+        if by_path.has(path) {
+            continue
+        }
+        for part in path.lsplit("/") {
+            if part == "" or part == "." or part == ".." or part.contains("\\") {
+                return ParseErr.bad_import_path
+            }
+        }
+        let source = try load(path, @a)
+        mut parser = Parser.new(source, @a)
+        let file = try parser.parse_unlinked(path)
+        unlinked.push(file)
+        by_path.set(path, file)
+        for import in file.imports.iter() {
+            if import.path != descriptor_path {
+                waiting.push(import.path)
+            }
+        }
+    }
+    let needs = List<Need>.new(16, @local)
+    for file in unlinked.iter() {
+        for import in file.imports.iter() {
+            needs.push(Need(file.path, import.path))
+        }
+    }
+    if has_circle(needs, @local) {
+        return ParseErr.recursive_import
+    }
+    try check_names(unlinked)
+    let files = List<Protobuf>.new(unlinked.len, @a)
+    for file in unlinked.iter() {
+        let linked = try link_file(file, by_path, @a)
+        files.push(linked)
+    }
+    files
+}
+
+--- Parse an enum, like `enum PhoneType { PHONE_TYPE_MOBILE = 0; }`. ---
+pub fun Parser.parse_enum(p &mut Parser) !Enumeration {
+    let head = try p.read_head("enum", SymbolKind.enumeration)
+    let options = List<ProtoOption>.new(0, p.@a)
+    let reserved = Reserved(List<ReservedRange>.new(0, p.@a), List<Str>.new(0, p.@a))
+    let values = List<Enumerator>.new(8, p.@a)
+    for not p.accept_token("}") {
+        if p.accept_token(";") {
+            _ = p.read_comments()
+            continue
+        }
+        when p.peek_ident() {
+            case "option": try p.parse_option_line(options)
+            case "reserved": try p.parse_reserved(reserved, I32.min_value.to_int(), I32.max_value.to_int())
+            else:
+                let value = try p.parse_enum_value(head.full_name)
+                if values.len == 0 and value.number != 0 {
+                    return ParseErr.first_enum_value_not_zero
+                }
+                values.push(value)
+        }
+    }
+    _ = p.read_comments()
+    if values.len == 0 {
+        return ParseErr.first_enum_value_not_zero
+    }
+    -- The option can also stand behind the values.
+    let allow_alias = find_option(options, "allow_alias") == "true"
+    let numbers = Map<Str, I32>.new(16, p.@a)
+    for value in values.iter() {
+        -- protoc compares the names like this, because some languages change them to this style.
+        let short_name = without_enum_name(head.name, value.name)
+        let lower_name = short_name.fold_case(p.@a)
+        let plain_name = camel_case(lower_name, p.@a)
+        if numbers.get(plain_name).or_default(value.number) != value.number {
+            return ParseErr.duplicate_enum_name
+        }
+        numbers.set(plain_name, value.number)
+        if not allow_alias {
+            try p.claim(f"{head.full_name}#{value.number}".build(p.@a), ParseErr.duplicate_enum_number)
+        }
+        try reserved.check(value.name, value.number.to_int())
+    }
+    Enumeration(head.name, head.full_name, options, reserved, values, head.comment, p.symbols)
+}
+
+--- Parse a message, like `message Person { string name = 1; }`. ---
+pub fun Parser.parse_message(p &mut Parser) !Message {
+    let head = try p.read_head("message", SymbolKind.message)
+    if p.depth == max_message_depth {
+        return ParseErr.message_too_deep
+    }
+    let outer_scope = p.scope
+    p.scope = head.full_name
+    p.depth += 1
+    let options = List<ProtoOption>.new(0, p.@a)
+    let reserved = Reserved(List<ReservedRange>.new(0, p.@a), List<Str>.new(0, p.@a))
+    let enums = List<Enumeration>.new(0, p.@a)
+    let messages = List<Message>.new(0, p.@a)
+    let extensions = List<Extension>.new(0, p.@a)
+    let oneofs = List<Oneof>.new(0, p.@a)
+    let fields = List<Field>.new(8, p.@a)
+    for not p.accept_token("}") {
+        if p.accept_token(";") {
+            _ = p.read_comments()
+            continue
+        }
+        when p.peek_ident() {
+            case "option": try p.parse_option_line(options)
+            case "reserved": try p.parse_reserved(reserved, 1, max_field_number)
+            case "enum":
+                let enumeration = try p.parse_enum()
+                enums.push(enumeration)
+            case "message":
+                let message = try p.parse_message()
+                messages.push(message)
+            case "extend":
+                let extension = try p.parse_extension()
+                extensions.push(extension)
+            case "oneof":
+                let oneof = try p.parse_oneof(fields)
+                oneofs.push(oneof)
+            else:
+                let field = try p.parse_member(SymbolKind.field, head.full_name)
+                fields.push(field)
+        }
+    }
+    _ = p.read_comments()
+    p.scope = outer_scope
+    p.depth -= 1
+    for field in fields.iter() {
+        try reserved.check(field.name, field.number)
+    }
+    Message(head.name, head.full_name, options, reserved, enums, messages, extensions, oneofs, fields, head.comment, p.symbols)
+}
+
+--- Parse a field, like `string name = 1;`. ---
+pub fun Parser.parse_field(p &mut Parser) !Field {
+    let above = p.comment
+    let is_repeated = p.peek_ident() == "repeated"
+    let is_optional = p.peek_ident() == "optional"
+    if is_repeated or is_optional {
+        _ = try p.read_ident()
+    }
+    mut key_type_name = ""
+    let start = p.s
+    -- `map` can also be the name of a message.
+    if p.read_ident().or_default("") == "map" and p.accept_token("<") {
+        if is_repeated or is_optional {
+            return ParseErr.label_on_map
+        }
+        key_type_name = try p.read_type_name()
+        try p.expect_token(",")
+        when key_type_name {
+            case "double" or "float" or "bytes": return ParseErr.bad_map_key
+            else: _ = try scalar_coding(key_type_name) else { return ParseErr.bad_map_key }
+        }
+    } else {
+        p.s = start
+    }
+    let type_name = try p.read_type_name()
+    if key_type_name != "" {
+        try p.expect_token(">")
+    }
+    let name = try p.read_ident()
+    try p.expect_token("=")
+    let number = try p.read_number(1, max_field_number, ParseErr.bad_field_number)
+    if number >= 19000 and number <= 19999 {
+        return ParseErr.reserved_field_number
+    }
+    let options = try p.parse_option_list()
+    if find_option(options, "default") != "" {
+        return ParseErr.default_not_allowed
+    }
+    let can_be_packed = is_repeated and type_name != "string" and type_name != "bytes"
+    if find_option(options, "packed") == "true" and not can_be_packed {
+        return ParseErr.packed_not_allowed
+    }
+    let behind = try p.end_line(";")
+    let comment = p.join_comments(above, behind)
+    Field(name, type_name, key_type_name, "", "", is_repeated, is_optional, "", false, false, number, options, comment)
+}
+
+--- The content of a `.proto` file. ---
+pub struct Protobuf {
+    --- The path from `parse_files()`, like `shop/person.proto`, or an empty string. ---
+    pub path Str
+    --- The name behind `package`, like `shop.v1`, or an empty string.
+
+        It is part of the names in the file, but not of the names in Metall. ---
+    pub package Str
+    pub imports &mut List<Import>
+    pub options &mut List<ProtoOption>
+    pub enums &mut List<Enumeration>
+    pub messages &mut List<Message>
+    pub extensions &mut List<Extension>
+    --- All files whose types this file can use. Only `parse_files()` fills this. ---
+    pub imported &mut List<Protobuf>
+    symbols &mut List<Symbol>
+}
+
+--- Write the whole file as proto source, without a newline at the end.
+
+    All enums come before the messages, and all `extend` blocks behind them. Comments are only kept if they belong to
+    a message, an enum, a `oneof`, a field or an enum value. A `;` that ends
+    nothing is left out. ---
+pub fun Protobuf.fmt(p Protobuf, sw &mut StrWriter) void {
+    sw.write(#"syntax = "proto3";"#)
+    if p.package != "" {
+        sw.write(f"\n\npackage {p.package};")
+    }
+    for import, i in p.imports.iter() {
+        sw.write(if i == 0 { "\n\nimport " } else { "\nimport " })
+        sw.write(match import.kind {
+            case ImportKind.normal: ""
+            case ImportKind.public: "public "
+            case ImportKind.weak: "weak "
+        })
+        write_quoted(import.path, sw)
+        sw.write(";")
+    }
+    for option, i in p.options.iter() {
+        sw.write(if i == 0 { "\n\n" } else { "\n" })
+        sw.write(f"option {option.name} = {option.value};")
+    }
+    for enumeration in p.enums.iter() {
+        sw.write(f"\n\n{enumeration}")
+    }
+    for message in p.messages.iter() {
+        sw.write(f"\n\n{message}")
+    }
+    for extension in p.extensions.iter() {
+        sw.write(f"\n\n{extension}")
+    }
+}
+
+--- Write Metall code with an enum for each enum, and a struct with functions like `encode()` and `decode()` for each message.
+
+    The code needs `use std.protobuf`, which is not part of it.
+    With a `repeated` field it also needs `use std.list.List`, and with a `map`
+    field `use std.map.Map`. ---
+pub fun Protobuf.generate(p Protobuf, sw &mut StrWriter, reserved_words []Str = default_reserved_words) !void {
+    let @local = Arena()
+    let names = Names.new(p.symbols, p.imported, reserved_words, @local)
+    for enumeration, i in p.enums.iter() {
+        sw.write(if i > 0 { "\n\n" } else { "" })
+        enumeration.write_code(names, sw)
+    }
+    for message, i in p.messages.iter() {
+        sw.write(if i + p.enums.len > 0 { "\n\n" } else { "" })
+        try message.write_code(names, sw)
+    }
+}
+
+--- Write a whole Metall module: the `use` lines, and then the code of `generate()`.
+
+    `prefix` stands in front of the generated modules in the `use` lines. With
+    `local.gen`, the module `shop.v1.address` is used as `local.gen.shop.v1.address`. ---
+pub fun Protobuf.generate_module(p Protobuf, sw &mut StrWriter, prefix Str = "", reserved_words []Str = default_reserved_words) !void {
+    let @local = Arena()
+    let names = Names.new(p.symbols, p.imported, reserved_words, @local)
+    let messages = all_messages(p.messages, @local)
+    let used = Set<Str>.new(16, @local)
+    mut has_list = false
+    mut has_map = false
+    for message in messages.iter() {
+        for field in message.fields.iter() {
+            used.add(field.type_path)
+            has_list = has_list or field.is_repeated
+            has_map = has_map or field.key_type_name != ""
+        }
+    }
+    sw.write(generated_marker)
+    sw.write(f"`{p.path}`. Do not edit this file. ---\n")
+    sw.write(if has_list { "use std.list.List\n" } else { "" })
+    sw.write(if has_map { "use std.map.Map\n" } else { "" })
+    sw.write("use std.protobuf\n")
+    for imported in p.imported.iter() {
+        if used.has(imported.path) {
+            let module = names.module_name(imported.path)
+            let module_path = names.module_path(imported, @local)
+            let path = in_package(prefix, module_path, @local)
+            sw.write(if last_part(path) == module { f"use {path}\n" } else { f"use {module} = {path}\n" })
+        }
+    }
+    sw.write("\n")
+    try p.generate(sw, reserved_words)
+    sw.write("\n")
+}
+
+#if not os.wasm
+
+--- Generate a Metall module for every `.proto` file in `source_dir` and the folders in it.
+
+    The package decides the folder. `package shop.v1;` in `order.proto` becomes
+    the file `shop/v1/order.met` in `target_dir`. The path behind an `import`
+    starts at `source_dir`.
+
+    If a file was not up to date, the error is `files_changed` after all files are
+    written. This way a test can call the function, and no program works with
+    old code without anybody noticing. A generated file stays there when its
+    `.proto` file is deleted.
+
+    `prefix` is explained at `generate_module()`. ---
+pub fun generate_files(source_dir Str, target_dir Str, prefix Str = "", reserved_words []Str = default_reserved_words) !void {
+    let @local = Arena()
+    let paths = try find_proto_files(source_dir, @local)
+    let load = fun[source_dir](path Str, @a Arena) !Str {
+        let text []U8 = try fs.read_file(fs.Path.from_str(f"{source_dir}/{path}".build(@a)), @a)
+        Str.from_utf8_lossy(text, @a)
+    }
+    let path_slice = paths.to_slice(@local)
+    let files = try parse_files(path_slice, load, @local)
+    let modules = Set<Str>.new(16, @local)
+    -- Everything that can go wrong with the code comes before the first file is written.
+    let changed_modules = List<Str>.new(files.len, @local)
+    let changed_sources = List<Str>.new(files.len, @local)
+    for file in files.iter() {
+        let names = Names.new(file.symbols, file.imported, reserved_words, @local)
+        let module = names.module_path(file, @local)
+        if modules.has(module) {
+            return GenerateErr.duplicate_module
+        }
+        modules.add(module)
+        let sw = StrWriter.new(4096, @local)
+        try file.generate_module(sw, prefix, reserved_words)
+        let source = sw.as_str()
+        let old = match fs.read_file(module_file(target_dir, module, @local), @local) {
+            case Err e:
+                if e != io.IOErr.not_found {
+                    return e
+                }
+                ""
+            else bytes: Str.from_utf8_lossy(bytes, @local)
+        }
+        if old == source {
+            continue
+        }
+        if old != "" and not old.starts_with(generated_marker) {
+            return GenerateErr.not_generated
+        }
+        changed_modules.push(module)
+        changed_sources.push(source)
+    }
+    for module, i in changed_modules.iter() {
+        mut dir = target_dir
+        for part in without_last_part(module).lsplit(".") {
+            if part == "" {
+                continue
+            }
+            dir = f"{dir}/{part}".build(@local)
+            let c_path = try fs.Path.from_str(dir).to_cstr(@local)
+            posix.reset_errno()
+            let status = unsafe mkdir(c_path, U32(0o777))
+            if status != 0 {
+                let e = io.IOErr.from_errno(posix.errno())
+                if e != io.IOErr.already_exists {
+                    return e
+                }
+            }
+        }
+        let source = changed_sources.get(i)
+        try fs.write_file(module_file(target_dir, module, @local), source.as_bytes())
+    }
+    if changed_modules.len > 0 {
+        return GenerateErr.files_changed
+    }
+}
+
+fun module_file(target_dir Str, module Str, @a Arena) fs.Path {
+    let relative = replace_text(module, ".", "/", @a)
+    fs.Path.from_str(f"{target_dir}/{relative}.met".build(@a))
+}
+
+--- Return the paths of all `.proto` files in `dir` and the folders in it, sorted and without `dir`. ---
+fun find_proto_files(dir Str, @a Arena) !&mut List<Str> {
+    let found = List<Str>.new(16, @a)
+    let dirs = List<Str>.new(16, @a)
+    dirs.push("")
+    mut next = 0
+    for next < dirs.len {
+        let parent = dirs.get(next)
+        next += 1
+        let entries = try fs.read_dir(fs.Path.from_str(f"{dir}/{parent}".build(@a)), @a)
+        defer { entries.close() }
+        for item in entries {
+            let entry = try item
+            let name = Str.from_utf8_lossy(entry.name.as_bytes(), @a)
+            let path = f"{parent}{name}".build(@a)
+            when {
+                case entry.type == fs.FileType.dir: dirs.push(f"{path}/".build(@a))
+                case path == descriptor_path: void
+                case name.ends_with(".proto"): found.push(path)
+                else: void
+            }
+        }
+    }
+    found.sort_in_place(fun(a, b) { a.cmp(b) })
+    found
+}
+
+extern fun mkdir(path Ptr<U8>, mode U32) I32
+
+#end
+
+--- An `import` line of a `.proto` file. ---
+pub struct Import {
+    pub path Str
+    pub kind ImportKind
+}
+
+pub enum ImportKind U8 =
+    --- The file can use the types of the imported file. ---
+    | normal = 1
+    --- Everybody who imports the file can use the types of the imported file too. ---
+    | public = 2
+    --- This is the same as `normal`. ---
+    | weak = 3
+
+--- An `enum` of a `.proto` file. ---
+pub struct Enumeration {
+    pub name Str
+    --- The name with the messages around it but without the package, like `Person.PhoneType`. ---
+    pub full_name Str
+    pub options &mut List<ProtoOption>
+    pub reserved Reserved
+    pub values &mut List<Enumerator>
+    --- The text of the comment above the enum, or an empty string. ---
+    pub comment Str
+    symbols &mut List<Symbol>
+}
+
+--- Write the enum as proto source, with `indent` spaces in front of each line. ---
+pub fun Enumeration.fmt_ext(e Enumeration, sw &mut StrWriter, indent Int = 0) void {
+    write_proto_comment(e.comment, indent, sw)
+    write_line(f#"enum #{e.name} {"#, indent, sw)
+    if write_options_and_reserved(e.options, e.reserved, I32.max_value.to_int(), indent + 4, sw) {
+        sw.write("\n")
+    }
+    for value in e.values.iter() {
+        write_proto_comment(value.comment, indent + 4, sw)
+        write_indent(indent + 4, sw)
+        sw.write(f"{value.name} = {value.number}")
+        write_option_list(value.options, sw)
+        sw.write(";\n")
+    }
+    write_indent(indent, sw)
+    sw.write("}")
+}
+
+pub fun Enumeration.fmt(e Enumeration, sw &mut StrWriter) void { e.fmt_ext(sw) }
+
+--- Write the enum as a Metall enum that is a `ProtoEnum`. ---
+pub fun Enumeration.generate(e Enumeration, sw &mut StrWriter, reserved_words []Str = default_reserved_words) void {
+    let @local = Arena()
+    let symbols = symbols_of(e.full_name, e.symbols, @local)
+    let names = Names.new(symbols, List<Protobuf>.new(0, @local), reserved_words, @local)
+    e.write_code(names, sw)
+}
+
+--- One value of an `enum`. ---
+pub struct Enumerator {
+    --- The name as it is written in the file, like `PHONE_TYPE_HOME`. ---
+    pub name Str
+    pub number I32
+    pub options &mut List<ProtoOption>
+    --- The text of the comments above and behind the value, or an empty string. ---
+    pub comment Str
+}
+
+pub struct Message {
+    pub name Str
+    --- The name with the messages around it but without the package, like `Person.Phone`. ---
+    pub full_name Str
+    pub options &mut List<ProtoOption>
+    pub reserved Reserved
+    --- The enums that are defined inside the message. ---
+    pub enums &mut List<Enumeration>
+    --- The messages that are defined inside the message. ---
+    pub messages &mut List<Message>
+    --- The `extend` blocks inside the message. ---
+    pub extensions &mut List<Extension>
+    pub oneofs &mut List<Oneof>
+    --- All fields, also the ones in a `oneof`. ---
+    pub fields &mut List<Field>
+    --- The text of the comment above the message, or an empty string. ---
+    pub comment Str
+    symbols &mut List<Symbol>
+}
+
+--- Write the message as proto source, with `indent` spaces in front of each line.
+
+    The enums and messages inside it come before the fields. ---
+pub fun Message.fmt_ext(m Message, sw &mut StrWriter, indent Int = 0) void {
+    write_proto_comment(m.comment, indent, sw)
+    write_line(f#"message #{m.name} {"#, indent, sw)
+    -- An empty line stands between the options, each type and the fields.
+    mut gap = if write_options_and_reserved(m.options, m.reserved, max_field_number, indent + 4, sw) { "\n" } else { "" }
+    for enumeration in m.enums.iter() {
+        sw.write(gap)
+        enumeration.fmt_ext(sw, indent = indent + 4)
+        sw.write("\n")
+        gap = "\n"
+    }
+    for message in m.messages.iter() {
+        sw.write(gap)
+        message.fmt_ext(sw, indent = indent + 4)
+        sw.write("\n")
+        gap = "\n"
+    }
+    for extension in m.extensions.iter() {
+        sw.write(gap)
+        extension.fmt_ext(sw, indent = indent + 4)
+        sw.write("\n")
+        gap = "\n"
+    }
+    for field, i in m.fields.iter() {
+        sw.write(if i == 0 { gap } else { "" })
+        if field.oneof_name == "" {
+            field.fmt_ext(sw, indent = indent + 4)
+            sw.write("\n")
+            continue
+        }
+        if not is_first_member(m.fields, i) {
+            continue
+        }
+        let oneof = m.find_oneof(field.oneof_name)
+        write_proto_comment(oneof.comment, indent + 4, sw)
+        write_line(f#"oneof #{oneof.name} {"#, indent + 4, sw)
+        for option in oneof.options.iter() {
+            write_line(f"option {option.name} = {option.value};", indent + 8, sw)
+        }
+        for member in m.fields.iter() {
+            if member.oneof_name == oneof.name {
+                member.fmt_ext(sw, indent = indent + 8)
+                sw.write("\n")
+            }
+        }
+        write_line("}", indent + 4, sw)
+    }
+    write_indent(indent, sw)
+    sw.write("}")
+}
+
+pub fun Message.fmt(m Message, sw &mut StrWriter) void { m.fmt_ext(sw) }
+
+--- Write the message as a Metall struct with `new()`, `encode()`, `encoded_size()`, `decode()` and `merge()`.
+
+    The enums and messages inside it follow behind. Metall has no types inside
+    types, so `Phone` in `Person` becomes `PersonPhone`.
+
+    A `oneof` becomes a union. Each of its fields gets a struct of its own,
+    because a union cannot have the same type twice.
+
+    The enums and messages of the fields must be inside this message. Use
+    `Protobuf.generate()` for everything else. ---
+pub fun Message.generate(m Message, sw &mut StrWriter, reserved_words []Str = default_reserved_words) !void {
+    let @local = Arena()
+    let symbols = symbols_of(m.full_name, m.symbols, @local)
+    let names = Names.new(symbols, List<Protobuf>.new(0, @local), reserved_words, @local)
+    m.write_code(names, sw)
+}
+
+--- An option of a file, a message, a field or something else.
+
+    `deprecated` adds a note to the generated comment, and `packed` changes how
+    a field is encoded. All others have no effect. ---
+pub struct ProtoOption {
+    --- The name as it is written in the file, like `deprecated` or `(my.option).name`. ---
+    pub name Str
+    --- The value as it is written in the file. A string has its quotes. ---
+    pub value Str
+}
+
+--- What the `reserved` lines of a message or an enum contain. ---
+pub struct Reserved {
+    pub ranges &mut List<ReservedRange>
+    pub names &mut List<Str>
+}
+
+--- The numbers from `start` to `end`, both included. ---
+pub struct ReservedRange {
+    pub start Int
+    pub end Int
+}
+
+--- A `oneof` of a message. ---
+pub struct Oneof {
+    pub name Str
+    pub options &mut List<ProtoOption>
+    --- The text of the comment above it, or an empty string. ---
+    pub comment Str
+}
+
+--- An `extend` block, which defines options. No code is generated for it. ---
+pub struct Extension {
+    --- The type as it is written in the file, like `google.protobuf.FieldOptions`. ---
+    pub type_name Str
+    --- The options that it defines. ---
+    pub fields &mut List<Field>
+    --- The text of the comment above it, or an empty string. ---
+    pub comment Str
+}
+
+--- Write the `extend` block as proto source, with `indent` spaces in front of each line. ---
+pub fun Extension.fmt_ext(e Extension, sw &mut StrWriter, indent Int = 0) void {
+    write_proto_comment(e.comment, indent, sw)
+    write_line(f#"extend #{e.type_name} {"#, indent, sw)
+    for field in e.fields.iter() {
+        field.fmt_ext(sw, indent = indent + 4)
+        sw.write("\n")
+    }
+    write_indent(indent, sw)
+    sw.write("}")
+}
+
+pub fun Extension.fmt(e Extension, sw &mut StrWriter) void { e.fmt_ext(sw) }
+
+pub struct Field {
+    pub name Str
+    --- The type as it is written in the file, like `string` or `Phone`. ---
+    pub type_name Str
+    --- The type of the keys if the field is a `map`, or an empty string.
+
+        `type_name` is the type of the values then. ---
+    pub key_type_name Str
+    --- The full name of the enum or message, like `Person.Phone`, or an empty string.
+
+        Only `parse_file()` and `parse_files()` find this out. ---
+    pub full_type_name Str
+    --- The path of the file with the type if it is imported, or an empty string. ---
+    pub type_path Str
+    pub is_repeated Bool
+    --- Whether the field has the word `optional`.
+
+        Such a field tells a value that was not sent from one that is 0 or empty.
+        A message field always does, also without the word. ---
+    pub is_optional Bool
+    --- The name of the `oneof` around the field, or an empty string. ---
+    pub oneof_name Str
+    --- Whether `type_name` is an enum. Only `parse_file()` and `parse_files()` find this out. ---
+    pub is_enum Bool
+    --- Whether `type_name` is a message. Only `parse_file()` and `parse_files()` find this out. ---
+    pub is_message Bool
+    pub number Int
+    pub options &mut List<ProtoOption>
+    --- The text of the comments above and behind the field, or an empty string. ---
+    pub comment Str
+}
+
+--- Write the field as proto source, with `indent` spaces in front of each line. ---
+pub fun Field.fmt_ext(f Field, sw &mut StrWriter, indent Int = 0) void {
+    write_proto_comment(f.comment, indent, sw)
+    write_indent(indent, sw)
+    if f.is_repeated {
+        sw.write("repeated ")
+    }
+    if f.is_optional {
+        sw.write("optional ")
+    }
+    if f.key_type_name != "" {
+        sw.write(f"map<{f.key_type_name}, {f.type_name}>")
+    } else {
+        sw.write(f.type_name)
+    }
+    sw.write(f" {f.name} = {f.number}")
+    write_option_list(f.options, sw)
+    sw.write(";")
+}
+
+pub fun Field.fmt(f Field, sw &mut StrWriter) void { f.fmt_ext(sw) }
+
+--- Write the field as a field of a Metall struct, with `indent` spaces in front of each line.
+
+    The type must be a scalar type. ---
+pub fun Field.generate(f Field, sw &mut StrWriter, indent Int = 0, reserved_words []Str = default_reserved_words) !void {
+    let @local = Arena()
+    let names = Names.new(List<Symbol>.new(0, @local), List<Protobuf>.new(0, @local), reserved_words, @local)
+    let wanted = snake_case(f.name, @local)
+    let taken = new_set(message_functions, @local)
+    let name = names.free_name("", wanted, taken)
+    f.write_code(name, names, indent, sw)
+}
+
+--- What the generated code implements for every enum. ---
+pub shape ProtoEnum {
+    --- Return the number of the value in the `.proto` file. ---
+    pub fun ProtoEnum.number(e ProtoEnum) I32
+    --- Return the value with this number, or `None` if there is none. ---
+    pub fun ProtoEnum.from_number(number I32) ?ProtoEnum
+}
+
+--- The value of an enum field.
+
+    The sender can use a newer `.proto` file with more values. Their numbers
+    are kept as an `UnknownEnum`, and `encode()` writes them back. ---
+pub union EnumValue<T> = T | UnknownEnum
+
+--- A number that the enum does not have. ---
+pub struct UnknownEnum {
+    pub number I32
+}
+
+pub enum EnumErr Err =
+    --- The enum has no value with this number. ---
+    | unknown_value
+
+--- Return the value of the enum with this number, or an `UnknownEnum`. ---
+pub fun enum_value<T ProtoEnum>(number I32) EnumValue<T> {
+    match T.from_number(number) {
+        case None: UnknownEnum(number)
+        else known: known
+    }
+}
+
+--- Return the number that stands for the value in the binary format.
+
+    This is 1 for `PHONE_TYPE_HOME = 1`. For an unknown value it is the number
+    that was received. ---
+pub fun EnumValue.number<U ProtoEnum>(v EnumValue<U>) I32 {
+    match v {
+        case U known: known.number()
+        case UnknownEnum unknown: unknown.number
+    }
+}
+
+--- Return the value, or `default` if it is unknown. ---
+pub fun EnumValue.or_default(v EnumValue, default T) T {
+    match v {
+        case T known: known
+        case UnknownEnum: default
+    }
+}
+
+--- Return the value, or `EnumErr.unknown_value` if it is unknown. ---
+pub fun EnumValue.or_err(v EnumValue) !T {
+    match v {
+        case T known: known
+        case UnknownEnum: EnumErr.unknown_value
+    }
+}
+
+--- Collect values in a block of memory and write it to `w` whenever it is full.
+
+    Only the generated code uses this. The functions do not return errors, which
+    would make them a lot slower. `finish()` returns the first one. ---
+pub struct Encoder<W io.Writer<U8>> {
+    w &mut W
+    block []mut U8
+    pos Int
+    err ?Err
+}
+
+pub fun Encoder.new(w &mut W, block []mut U8) Encoder { Encoder(w, block, 0, None()) }
+
+--- Write what is still in the block and return the first error. ---
+pub fun Encoder.finish(e &mut Encoder) !void {
+    e.flush()
+    match e.err {
+        case None: void
+        else err: return err
+    }
+}
+
+fun Encoder.flush(e &mut Encoder) void {
+    e.write(e.block[..e.pos])
+    e.pos = 0
+}
+
+fun Encoder.write(e &mut Encoder, data []U8) void {
+    if e.err.is_none() {
+        try e.w.write(data) else err {
+            e.err = Option(err)
+            return void
+        }
+    }
+}
+
+--- Make sure that a tag and a number fit into the block. They take 20 bytes at most. ---
+pub fun Encoder.make_room(e &mut Encoder) void {
+    if e.block.len - e.pos < 20 {
+        e.flush()
+    }
+}
+
+--- Write the tag of a field. The number behind it needs no further `make_room()`. ---
+pub fun Encoder.tag(e &mut Encoder, tag U64) void {
+    e.make_room()
+    e.varint(tag)
+}
+
+--- Write `v`, for which `make_room()` or `tag()` made the room. ---
+pub fun Encoder.varint(e &mut Encoder, v U64) void {
+    if v < 0x80 {
+        e.block[e.pos] = v.to_u8_wrapping()
+        e.pos += 1
+        return void
+    }
+    e.long_varint(v)
+}
+
+fun Encoder.long_varint(e &mut Encoder, v U64) void {
+    mut rest = v
+    mut pos = e.pos
+    for rest >= 0x80 {
+        e.block[pos] = (rest & 0x7F).to_u8_wrapping() | 0x80
+        rest = rest >> 7
+        pos += 1
+    }
+    e.block[pos] = rest.to_u8_wrapping()
+    e.pos = pos + 1
+}
+
+--- Write the value of a field right behind `tag()`. ---
+pub fun Encoder.fixed32(e &mut Encoder, v U32) void {
+    let out = e.block[e.pos..e.pos + 4]
+    for i in 0..4 {
+        out[i] = (v >> (8 * i).to_u32_wrapping()).to_u8_wrapping()
+    }
+    e.pos += 4
+}
+
+--- Write the value of a field right behind `tag()`. ---
+pub fun Encoder.fixed64(e &mut Encoder, v U64) void {
+    let out = e.block[e.pos..e.pos + 8]
+    for i in 0..8 {
+        out[i] = (v >> (8 * i).to_u64_wrapping()).to_u8_wrapping()
+    }
+    e.pos += 8
+}
+
+--- Write all values of a packed field. ---
+pub fun Encoder.pack_fixed32<T>(e &mut Encoder, values []T, to_bits fun(T) U32) void {
+    mut rest = values
+    for rest.len > 0 {
+        e.make_room()
+        let count = cmp.min(rest.len, (e.block.len - e.pos) / 4)
+        let out = e.block[e.pos..e.pos + 4 * count]
+        for i in 0..count {
+            let v = to_bits(rest[i])
+            out[4 * i + 0] = v.to_u8_wrapping()
+            out[4 * i + 1] = (v >> 8).to_u8_wrapping()
+            out[4 * i + 2] = (v >> 16).to_u8_wrapping()
+            out[4 * i + 3] = (v >> 24).to_u8_wrapping()
+        }
+        e.pos += 4 * count
+        rest = rest[count..]
+    }
+}
+
+pub fun Encoder.pack_fixed64<T>(e &mut Encoder, values []T, to_bits fun(T) U64) void {
+    mut rest = values
+    for rest.len > 0 {
+        e.make_room()
+        let count = cmp.min(rest.len, (e.block.len - e.pos) / 8)
+        let out = e.block[e.pos..e.pos + 8 * count]
+        for i in 0..count {
+            let v = to_bits(rest[i])
+            out[8 * i + 0] = v.to_u8_wrapping()
+            out[8 * i + 1] = (v >> 8).to_u8_wrapping()
+            out[8 * i + 2] = (v >> 16).to_u8_wrapping()
+            out[8 * i + 3] = (v >> 24).to_u8_wrapping()
+            out[8 * i + 4] = (v >> 32).to_u8_wrapping()
+            out[8 * i + 5] = (v >> 40).to_u8_wrapping()
+            out[8 * i + 6] = (v >> 48).to_u8_wrapping()
+            out[8 * i + 7] = (v >> 56).to_u8_wrapping()
+        }
+        e.pos += 8 * count
+        rest = rest[count..]
+    }
+}
+
+--- Write the length of `v` and then `v`. ---
+pub fun Encoder.bytes(e &mut Encoder, v []U8) void {
+    e.varint(v.len.to_u64_wrapping())
+    if v.len <= e.block.len - e.pos {
+        _ = e.block[e.pos..e.pos + v.len].set(v)
+        e.pos += v.len
+        return void
+    }
+    -- A copy into the block would gain nothing.
+    e.flush()
+    e.write(v)
+}
+
+pub fun varint_size(v U64) Int {
+    if v < 0x80 {
+        return 1
+    }
+    -- Without a loop inside, the compiler can add up the sizes of many values at once.
+    mut size = 1
+    for i in 1..10 {
+        size += if v >> (7 * i).to_u64_wrapping() != 0 { 1 } else { 0 }
+    }
+    size
+}
+
+--- Return the size of a length and `len` bytes. ---
+pub fun len_size(len Int) Int { varint_size(len.to_u64_wrapping()) + len }
+
+pub fun zigzag(v Int) U64 { varint.zigzag(v) }
+
+pub fun unzigzag(v U64) Int { varint.unzigzag(v) }
+
+--- Like `unzigzag()`, but drop the high bits of a value that a 64-bit field wrote. ---
+pub fun unzigzag32(v U64) I32 { varint.unzigzag(v & 0xFFFF_FFFF).to_i32_wrapping() }
+
+-- todo: Limit how much memory a message can take. A few bytes of data can become
+--       a much larger value in a list or a map.
+
+--- Read values from a slice. Only the generated code uses this. ---
+pub struct Decoder {
+    data []U8
+    pos Int
+}
+
+pub fun Decoder.new(data []U8) Decoder { Decoder(data, 0) }
+
+--- Return how many bytes are left. ---
+pub fun Decoder.left(d &Decoder) Int { d.data.len - d.pos }
+
+pub fun Decoder.varint(d &mut Decoder) !U64 {
+    -- Most tags and lengths are a single byte. The same for two bytes made decoding slower.
+    if d.pos < d.data.len {
+        let first = d.data[d.pos]
+        if first < 0x80 {
+            d.pos += 1
+            return first.to_u64()
+        }
+    }
+    d.long_varint()
+}
+
+fun Decoder.long_varint(d &mut Decoder) !U64 {
+    mut v = U64(0)
+    mut shift = U64(0)
+    mut pos = d.pos
+    for pos < d.data.len {
+        let b = d.data[pos]
+        pos += 1
+        -- The first 9 bytes hold 63 bits, which leaves one bit for the last byte.
+        if shift == 63 and b > 1 {
+            return varint.ReadErr.out_of_range
+        }
+        v = v | ((b & 0x7F).to_u64() << shift)
+        if b < 0x80 {
+            d.pos = pos
+            return v
+        }
+        shift += 7
+    }
+    DecodeErr.cut_off
+}
+
+pub fun Decoder.fixed32(d &mut Decoder) !U32 {
+    let bytes = try d.take(4)
+    mut v = U32(0)
+    for i in 0..4 {
+        v = v | (bytes[i].to_u32() << (8 * i).to_u32_wrapping())
+    }
+    v
+}
+
+pub fun Decoder.fixed64(d &mut Decoder) !U64 {
+    let bytes = try d.take(8)
+    mut v = U64(0)
+    for i in 0..8 {
+        v = v | (bytes[i].to_u64() << (8 * i).to_u64_wrapping())
+    }
+    v
+}
+
+--- Append all values of a packed field to `out`. ---
+pub fun unpack_varint<T>(data []U8, out &mut List<T>, from_bits fun(U64) T) !void {
+    mut values = unsafe [64 uninit T]
+    mut count = 0
+    mut d = Decoder(data, 0)
+    for d.left() > 0 {
+        let bits = try d.varint()
+        values[count] = from_bits(bits)
+        count += 1
+        if count == values.len {
+            out.push_all(values[..])
+            count = 0
+        }
+    }
+    out.push_all(values[..count])
+}
+
+pub fun unpack_fixed32<T>(data []U8, out &mut List<T>, from_bits fun(U32) T) !void {
+    if data.len % 4 != 0 {
+        return DecodeErr.cut_off
+    }
+    mut values = [32 of from_bits(U32(0))]
+    mut d = Decoder(data, 0)
+    for d.left() > 0 {
+        let block = try d.take(cmp.min(d.left(), 128))
+        let count = block.len / 4
+        for i in 0..count {
+            let b = block[4 * i..4 * i + 4]
+            values[i] = from_bits(b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | (b[3].to_u32() << 24))
+        }
+        out.push_all(values[..count])
+    }
+}
+
+pub fun unpack_fixed64<T>(data []U8, out &mut List<T>, from_bits fun(U64) T) !void {
+    if data.len % 8 != 0 {
+        return DecodeErr.cut_off
+    }
+    mut values = [32 of from_bits(U64(0))]
+    mut d = Decoder(data, 0)
+    for d.left() > 0 {
+        let block = try d.take(cmp.min(d.left(), 256))
+        let count = block.len / 8
+        for i in 0..count {
+            let b = block[8 * i..8 * i + 8]
+            let low = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24)
+            let high = b[4].to_u64() | (b[5].to_u64() << 8) | (b[6].to_u64() << 16) | (b[7].to_u64() << 24)
+            values[i] = from_bits(low | (high << 32))
+        }
+        out.push_all(values[..count])
+    }
+}
+
+--- Read a length and return that many bytes. This is a view into the data. ---
+pub fun Decoder.bytes(d &mut Decoder) ![]U8 {
+    let len = try d.varint()
+    d.take(len.to_int_clamped())
+}
+
+pub fun Decoder.copy_bytes(d &mut Decoder, @a Arena) ![]U8 {
+    let bytes = try d.bytes()
+    bytes.copy(@a)
+}
+
+pub fun Decoder.string(d &mut Decoder, @a Arena) !Str {
+    let bytes = try d.bytes()
+    mut all = U8(0)
+    for b in bytes {
+        all = all | b
+    }
+    if all < 0x80 {
+        -- Plain ASCII is always valid.
+        let copy []U8 = bytes.copy(@a)
+        return unsafe copy.as_str()
+    }
+    try Str.from_utf8_checked(bytes, @a) else { return DecodeErr.malformed_utf8 }
+}
+
+fun Decoder.take(d &mut Decoder, len Int) ![]U8 {
+    if len > d.data.len - d.pos {
+        return DecodeErr.cut_off
+    }
+    let bytes = d.data[d.pos..d.pos + len]
+    d.pos += len
+    bytes
+}
+
+--- Drop the value behind `tag`, because the message has no such field or it has another wire type. ---
+pub fun Decoder.skip(d &mut Decoder, tag U64) !void {
+    let number = tag >> 3
+    if number == 0 or number > max_field_number.to_u64_wrapping() {
+        return DecodeErr.bad_field_number
+    }
+    when tag & 7 {
+        case 0: _ = try d.varint()
+        case 1: _ = try d.take(8)
+        case 2: _ = try d.bytes()
+        case 5: _ = try d.take(4)
+        case 3 or 4: return DecodeErr.unsupported_group
+        else: return DecodeErr.bad_wire_type
+    }
+}
+
+--- Parse a file, but do not look up the types of its fields. ---
+fun Parser.parse_unlinked(p &mut Parser, path Str) !Protobuf {
+    let has_syntax = p.accept_token("syntax") and p.accept_token("=")
+    if not has_syntax or p.read_string().or_default("") != "proto3" or not p.accept_token(";") {
+        return ParseErr.not_proto3
+    }
+    _ = p.read_comments()
+    mut file = Protobuf(
+        path,
+        "",
+        List<Import>.new(0, p.@a),
+        List<ProtoOption>.new(0, p.@a),
+        List<Enumeration>.new(0, p.@a),
+        List<Message>.new(4, p.@a),
+        List<Extension>.new(0, p.@a),
+        List<Protobuf>.new(0, p.@a),
+        p.symbols,
+    )
+    for {
+        p.skip_whitespace()
+        if p.s.is_at_end() {
+            break
+        }
+        if p.accept_token(";") {
+            _ = p.read_comments()
+            continue
+        }
+        when p.peek_ident() {
+            case "package":
+                if file.package != "" {
+                    return ParseErr.duplicate_package
+                }
+                _ = try p.read_ident()
+                file.package = try p.read_dotted_name()
+                _ = try p.end_line(";")
+            case "import":
+                let import = try p.parse_import()
+                for other in file.imports.iter() {
+                    if import.path == other.path {
+                        return ParseErr.duplicate_import
+                    }
+                }
+                file.imports.push(import)
+            case "option": try p.parse_option_line(file.options)
+            case "enum":
+                let enumeration = try p.parse_enum()
+                file.enums.push(enumeration)
+            case "extend":
+                let extension = try p.parse_extension()
+                file.extensions.push(extension)
+            else:
+                let message = try p.parse_message()
+                file.messages.push(message)
+        }
+    }
+    file
+}
+
+--- Parse a line like `import "a.proto";` or `import public "a.proto";`. ---
+fun Parser.parse_import(p &mut Parser) !Import {
+    _ = try p.read_ident()
+    let kind = when p.peek_ident() {
+        case "public": ImportKind.public
+        case "weak": ImportKind.weak
+        else: ImportKind.normal
+    }
+    if kind != ImportKind.normal {
+        _ = try p.read_ident()
+    }
+    mut path = try p.read_string()
+    p.skip_whitespace()
+    for p.is_at_quote() {
+        let more = try p.read_string()
+        path = path.concat(more, p.@a)
+        p.skip_whitespace()
+    }
+    _ = try p.end_line(";")
+    Import(path, kind)
+}
+
+--- Parse a block like `extend google.protobuf.FieldOptions { string note = 50000; }`. ---
+fun Parser.parse_extension(p &mut Parser) !Extension {
+    let comment = p.comment
+    _ = try p.read_ident()
+    let type_name = try p.read_type_name()
+    let full_name = if type_name.starts_with(".") { type_name } else { ".".concat(type_name, p.@a) }
+    when full_name {
+        case ".google.protobuf.FileOptions" or ".google.protobuf.MessageOptions" or ".google.protobuf.FieldOptions": void
+        case ".google.protobuf.OneofOptions" or ".google.protobuf.EnumOptions" or ".google.protobuf.EnumValueOptions": void
+        case ".google.protobuf.ServiceOptions" or ".google.protobuf.MethodOptions": void
+        else: return ParseErr.extend_not_allowed
+    }
+    _ = try p.end_line("{")
+    let fields = List<Field>.new(4, p.@a)
+    for fields.len == 0 or not p.accept_token("}") {
+        let field = try p.parse_field()
+        if field.key_type_name != "" {
+            return ParseErr.map_in_extend
+        }
+        -- Google keeps the numbers below for its own options.
+        if field.number < 1000 {
+            return ParseErr.bad_field_number
+        }
+        _ = try p.declare(SymbolKind.extension, p.scope, field.name)
+        -- Every `extend` for the same type shares its numbers, no matter in which message it stands.
+        try p.claim(f"{full_name}#{field.number}".build(p.@a), ParseErr.duplicate_field_number)
+        fields.push(field)
+    }
+    _ = p.read_comments()
+    Extension(type_name, fields, comment)
+}
+
+--- Parse a `oneof` and add its fields to `fields`. ---
+fun Parser.parse_oneof(p &mut Parser, fields &mut List<Field>) !Oneof {
+    let head = try p.read_head("oneof", SymbolKind.oneof)
+    let options = List<ProtoOption>.new(0, p.@a)
+    let len_before = fields.len
+    for not p.accept_token("}") {
+        if p.peek_ident() == "option" {
+            try p.parse_option_line(options)
+            continue
+        }
+        mut field = try p.parse_member(SymbolKind.member, head.full_name)
+        if field.is_repeated or field.is_optional {
+            return ParseErr.label_in_oneof
+        }
+        if field.key_type_name != "" {
+            return ParseErr.map_in_oneof
+        }
+        field.oneof_name = head.name
+        fields.push(field)
+    }
+    _ = p.read_comments()
+    if fields.len == len_before {
+        return ParseErr.empty_oneof
+    }
+    Oneof(head.name, options, head.comment)
+}
+
+--- Parse a field of a message or a `oneof`, and make sure that its name and number are free. ---
+fun Parser.parse_member(p &mut Parser, kind SymbolKind, owner Str) !Field {
+    let field = try p.parse_field()
+    try p.claim(f"{p.scope}#{field.number}".build(p.@a), ParseErr.duplicate_field_number)
+    _ = try p.declare(kind, owner, field.name)
+    field
+}
+
+fun Parser.parse_enum_value(p &mut Parser, enum_name Str) !Enumerator {
+    let above = p.comment
+    let name = try p.read_ident()
+    _ = try p.declare(SymbolKind.enum_value, enum_name, name)
+    try p.expect_token("=")
+    let number = try p.read_number(I32.min_value.to_int(), I32.max_value.to_int(), ParseErr.bad_enum_number)
+    let options = try p.parse_option_list()
+    let behind = try p.end_line(";")
+    let comment = p.join_comments(above, behind)
+    Enumerator(name, number.to_i32_wrapping(), options, comment)
+}
+
+--- Parse a line like `reserved 2, 9 to 11, 1000 to max;` or `reserved "a", "b";` and add it to `reserved`. ---
+fun Parser.parse_reserved(p &mut Parser, reserved Reserved, min Int, max Int) !void {
+    _ = try p.read_ident()
+    p.skip_whitespace()
+    let has_names = p.is_at_quote()
+    for {
+        if has_names {
+            let name = try p.read_string()
+            for other in reserved.names.iter() {
+                if name == other {
+                    return ParseErr.duplicate_reserved
+                }
+            }
+            reserved.names.push(name)
+        } else {
+            let start = try p.read_number(min, max, ParseErr.bad_reserved_range)
+            mut end = start
+            if p.peek_ident() == "to" {
+                _ = try p.read_ident()
+                if p.peek_ident() == "max" {
+                    _ = try p.read_ident()
+                    end = max
+                } else {
+                    end = try p.read_number(min, max, ParseErr.bad_reserved_range)
+                }
+            }
+            if end < start {
+                return ParseErr.bad_reserved_range
+            }
+            for other in reserved.ranges.iter() {
+                if start <= other.end and other.start <= end {
+                    return ParseErr.duplicate_reserved
+                }
+            }
+            reserved.ranges.push(ReservedRange(start, end))
+        }
+        if not p.accept_token(",") {
+            break
+        }
+    }
+    _ = try p.end_line(";")
+}
+
+--- Return an error if a field or an enum value cannot have this name or number. ---
+fun Reserved.check(r Reserved, name Str, number Int) !void {
+    for other in r.names.iter() {
+        if name == other {
+            return ParseErr.name_is_reserved
+        }
+    }
+    for range in r.ranges.iter() {
+        if number >= range.start and number <= range.end {
+            return ParseErr.number_is_reserved
+        }
+    }
+}
+
+--- Parse a line like `option deprecated = true;` and add it to `options`. ---
+fun Parser.parse_option_line(p &mut Parser, options &mut List<ProtoOption>) !void {
+    _ = try p.read_ident()
+    try p.parse_option(options)
+    _ = try p.end_line(";")
+}
+
+--- Parse options like `[deprecated = true, packed = false]`, if there are any. ---
+fun Parser.parse_option_list(p &mut Parser) !&mut List<ProtoOption> {
+    let options = List<ProtoOption>.new(0, p.@a)
+    if not p.accept_token("[") {
+        return options
+    }
+    for {
+        try p.parse_option(options)
+        if not p.accept_token(",") {
+            break
+        }
+    }
+    try p.expect_token("]")
+    options
+}
+
+--- Parse one option, like `deprecated = true` or `(my.option).name = "x"`, and add it to `options`. ---
+fun Parser.parse_option(p &mut Parser, options &mut List<ProtoOption>) !void {
+    mut name = ""
+    for {
+        if p.accept_token("(") {
+            let type_name = try p.read_type_name()
+            try p.expect_token(")")
+            name = f"{name}({type_name})".build(p.@a)
+        } else {
+            let part = try p.read_ident()
+            name = name.concat(part, p.@a)
+        }
+        if not p.accept_token(".") {
+            break
+        }
+        name = name.concat(".", p.@a)
+    }
+    try p.expect_token("=")
+    let value = try p.read_option_value()
+    if name == "deprecated" or name == "packed" {
+        if find_option(options, name) != "" {
+            return ParseErr.duplicate_option
+        }
+        if value != "true" and value != "false" {
+            return ParseErr.bad_option_value
+        }
+    }
+    options.push(ProtoOption(name, value))
+}
+
+--- Return the text of a value, like `true`, `-1.5`, `"a" "b"` or `{ name: "x" }`. ---
+fun Parser.read_option_value(p &mut Parser) !Str {
+    p.skip_whitespace()
+    let start = p.s.bytes_pos()
+    if p.s.accept("{") {
+        mut depth = 1
+        for depth > 0 {
+            p.skip_whitespace()
+            when {
+                case p.is_at_quote(): _ = try p.read_string()
+                case p.s.accept("{"): depth += 1
+                case p.s.accept("}"): depth -= 1
+                else: _ = try p.s.take(1)
+            }
+        }
+        return p.s.since_bytes_pos(start)
+    }
+    if p.is_at_quote() {
+        mut end = start
+        for p.is_at_quote() {
+            _ = try p.read_string()
+            end = p.s.bytes_pos()
+            p.skip_whitespace()
+        }
+        let text = p.s.since_bytes_pos(start).as_bytes()
+        return unsafe text[..end - start].as_str()
+    }
+    _ = p.s.accept("-")
+    let word = p.s.take_while(pattern.pred(fun(b U8) { is_ident_char(b) or b == '.' }))
+    let bytes = word.as_bytes()
+    if bytes.len == 0 {
+        return ScanErr.unexpected
+    }
+    -- The sign in `1.5e-3`.
+    if bytes[0].is_digit() and bytes[bytes.len - 1] | 0x20 == 'e' and p.s.accept(pattern.any_of(b"+-")) {
+        try p.s.expect(pattern.pred(U8.is_digit))
+        _ = p.s.take_while(pattern.pred(U8.is_digit))
+    }
+    p.s.since_bytes_pos(start)
+}
+
+--- Return the value of an option, or an empty string if it is not there. ---
+fun find_option(options &List<ProtoOption>, name Str) Str {
+    for option in options.iter() {
+        if option.name == name {
+            return option.value
+        }
+    }
+    ""
+}
+
+--- The start of a message, an enum or a `oneof`. ---
+struct Head {
+    comment Str
+    name Str
+    full_name Str
+}
+
+--- Read the start of a block, like `message Person {`. ---
+fun Parser.read_head(p &mut Parser, keyword Str, kind SymbolKind) !Head {
+    let comment = p.comment
+    let first = try p.read_ident()
+    if first != keyword {
+        return ScanErr.unexpected
+    }
+    let name = try p.read_ident()
+    let full_name = try p.declare(kind, p.scope, name)
+    _ = try p.end_line("{")
+    Head(comment, name, full_name)
+}
+
+--- Read the `;` or `{` at the end of a line, and return the comment behind it that belongs to the line. ---
+fun Parser.end_line(p &mut Parser, token Str) !Str {
+    try p.expect_token(token)
+    p.read_comments()
+}
+
+enum SymbolKind U8 =
+    | message = 1
+    | enumeration = 2
+    | field = 3
+    | oneof = 4
+    --- A field of a `oneof`. ---
+    | member = 5
+    | enum_value = 6
+    --- A field of an `extend`. ---
+    | extension = 7
+
+--- A name that a file defines. The parser collects them in the order of the file. ---
+struct Symbol {
+    kind SymbolKind
+    --- The full name of the message, enum or `oneof` around it, or an empty string. ---
+    owner Str
+    name Str
+    --- The name that must not be there twice, like `Person.HOME`.
+
+        It is without the `oneof` or the enum around it, because they share their
+        names with everything next to them. ---
+    full_name Str
+}
+
+--- Remember a name, and return its full name. ---
+fun Parser.declare(p &mut Parser, kind SymbolKind, owner Str, name Str) !Str {
+    let full_name = in_package(p.scope, name, p.@a)
+    try p.claim(full_name, kind.duplicate_err())
+    p.symbols.push(Symbol(kind, owner, name, full_name))
+    full_name
+}
+
+--- Return `error` if `name` is there already. ---
+fun Parser.claim(p &mut Parser, name Str, error ParseErr) !void {
+    if p.names.has(name) {
+        return error
+    }
+    p.names.add(name)
+}
+
+fun SymbolKind.duplicate_err(k SymbolKind) ParseErr {
+    match k {
+        case SymbolKind.message or SymbolKind.enumeration: ParseErr.duplicate_type_name
+        case SymbolKind.enum_value: ParseErr.duplicate_enum_name
+        else: ParseErr.duplicate_field_name
+    }
+}
+
+--- Read the name of a type, like `string`, `Person.Phone` or `.Person.Phone`. ---
+fun Parser.read_type_name(p &mut Parser) !Str {
+    let dot = if p.accept_token(".") { "." } else { "" }
+    let name = try p.read_dotted_name()
+    dot.concat(name, p.@a)
+}
+
+--- Read a name like `shop.v1`. Whitespace and comments around the dots are dropped. ---
+fun Parser.read_dotted_name(p &mut Parser) !Str {
+    mut name = try p.read_ident()
+    for p.accept_token(".") {
+        let part = try p.read_ident()
+        name = f"{name}.{part}".build(p.@a)
+    }
+    name
+}
+
+--- Read a letter or an underscore, followed by letters, digits and underscores. ---
+fun Parser.read_ident(p &mut Parser) !Str {
+    p.skip_whitespace()
+    let start = p.s.bytes_pos()
+    try p.s.expect(pattern.pred(fun(b U8) { b.is_alpha() or b == '_' }))
+    _ = p.s.take_while(pattern.pred(is_ident_char))
+    p.s.since_bytes_pos(start)
+}
+
+--- Return the next identifier without reading it, or an empty string if there is none. ---
+fun Parser.peek_ident(p &mut Parser) Str {
+    let start = p.s
+    let ident = p.read_ident().or_default("")
+    p.s = start
+    ident
+}
+
+fun is_ident_char(b U8) Bool { b.is_alnum() or b == '_' }
+
+--- Read a number that can have a sign. `error` is the one for a number that is too small or too large. ---
+fun Parser.read_number(p &mut Parser, min Int, max Int, error ParseErr) !Int {
+    let is_negative = p.accept_token("-")
+    let digits = try p.read_int() else e {
+        if e == NumParseErr.out_of_range {
+            return error
+        }
+        return e
+    }
+    let number = if is_negative { -digits } else { digits }
+    if number < min or number > max {
+        return error
+    }
+    number
+}
+
+--- Read an integer without a sign, like `16`, `0x10` or `020`.
+
+    A leading 0 means octal, as in C. ---
+fun Parser.read_int(p &mut Parser) !Int {
+    p.skip_whitespace()
+    if p.s.accept("0x") or p.s.accept("0X") {
+        return p.s.expect_int(16, signed = false)
+    }
+    let text = p.s.take_while(pattern.pred(U8.is_digit))
+    let digits = text.as_bytes()
+    if digits.len == 0 {
+        return ScanErr.unexpected
+    }
+    let base = if digits[0] == '0' { 8 } else { 10 }
+    Int.from_ascii_str(digits, base)
+}
+
+--- Read a string in single or double quotes. Return the text between them, with escapes as they are. ---
+fun Parser.read_string(p &mut Parser) !Str {
+    p.skip_whitespace()
+    let quote = if p.s.accept("'") { "'" } else { "\"" }
+    if quote == "\"" {
+        try p.s.expect(quote)
+    }
+    let start = p.s.bytes_pos()
+    for {
+        let text = p.s.since_bytes_pos(start)
+        if p.s.accept(quote) {
+            return text
+        }
+        if p.s.accept("\n") {
+            return ScanErr.unexpected
+        }
+        if p.s.accept("\\") and p.s.accept("\n") {
+            return ScanErr.unexpected
+        }
+        _ = try p.s.take(1)
+    }
+    panic("unreachable")
+}
+
+fun Parser.is_at_quote(p &Parser) Bool {
+    let next = p.s.peek().or_default(' ')
+    next == '"' or next == '\''
+}
+
+fun Parser.accept_token(p &mut Parser, token Str) Bool {
+    p.skip_whitespace()
+    p.s.accept(token.as_bytes())
+}
+
+fun Parser.expect_token(p &mut Parser, token Str) !void {
+    p.skip_whitespace()
+    try p.s.expect(token.as_bytes())
+}
+
+--- Skip whitespace and comments, which are allowed between any two tokens.
+
+    This stops in front of a malformed comment. The caller then fails on it as
+    an unexpected token. ---
+fun Parser.skip_whitespace(p &mut Parser) void {
+    for {
+        _ = p.s.take_while(pattern.any_of(b" \t\n\r\x0B\x0C"))
+        if not p.accept_line_comment() and not p.accept_block_comment() {
+            return void
+        }
+    }
+}
+
+--- Skip whitespace up to the end of the line. ---
+fun Parser.skip_blanks(p &mut Parser) void {
+    _ = p.s.take_while(pattern.any_of(b" \t\r\x0B\x0C"))
+}
+
+--- Step over a `//` comment and the newline behind it. ---
+fun Parser.accept_line_comment(p &mut Parser) Bool {
+    if not p.s.accept("//") {
+        return false
+    }
+    if p.s.take_until("\n").is_none() {
+        _ = p.s.rest()
+    }
+    true
+}
+
+--- Step over a block comment.
+
+    Stay put if it is not closed or if it has another `/*` in it. ---
+fun Parser.accept_block_comment(p &mut Parser) Bool {
+    let start = p.s
+    if not p.s.accept("/*") {
+        return false
+    }
+    let text = p.s.take_until("*/").or_default("/*")
+    if text.contains("/*") {
+        p.s = start
+        return false
+    }
+    true
+}
+
+--- Read the comments between two declarations and decide where they belong.
+
+    Call this right behind the `;`, `{` or `}` that ends the declaration before
+    them, or with `is_start` if there is none. Return the text of the comment
+    that belongs to the declaration before. The one for the declaration that
+    follows goes to `p.comment`.
+
+    The rules are those of protoc:
+
+    - A comment on the line of the declaration before belongs to that one.
+    - So does a comment on the lines below it, unless the next declaration
+      follows directly.
+    - A comment directly above a declaration belongs to that one.
+    - Any other comment belongs to nothing. ---
+fun Parser.read_comments(p &mut Parser, is_start Bool = false) Str {
+    p.comment = ""
+    mut behind = ""
+    mut can_be_behind = not is_start
+    if not is_start {
+        p.skip_blanks()
+        let start = p.s.bytes_pos()
+        if p.accept_line_comment() {
+            behind = clean_comment(p.s.since_bytes_pos(start), p.@a)
+            can_be_behind = false
+        } else {
+            let has_comment = p.accept_block_comment()
+            let comment = p.s.since_bytes_pos(start)
+            p.skip_blanks()
+            if not p.s.accept("\n") {
+                -- The next declaration is on the same line, so the comment could belong to either.
+                return ""
+            }
+            if has_comment {
+                behind = clean_comment(comment, p.@a)
+                can_be_behind = false
+            }
+        }
+    }
+    for {
+        p.skip_blanks()
+        let start = p.s.bytes_pos()
+        mut end = start
+        -- `//` comments on consecutive lines are one comment.
+        for p.accept_line_comment() {
+            end = p.s.bytes_pos()
+            p.skip_blanks()
+        }
+        if end == start {
+            if p.accept_block_comment() {
+                end = p.s.bytes_pos()
+                p.skip_blanks()
+                _ = p.s.accept("\n")
+                p.skip_blanks()
+            } else {
+                if p.s.accept("\n") {
+                    can_be_behind = false
+                    continue
+                }
+                return behind
+            }
+        }
+        let text = p.s.since_bytes_pos(start).as_bytes()
+        let comment = clean_comment(unsafe text[..end - start].as_str(), p.@a)
+        mut ahead = p.s
+        let is_above = not (ahead.is_at_end() or ahead.accept(pattern.any_of(b"\n}")) or ahead.accept("//") or ahead.accept("/*"))
+        if is_above {
+            p.comment = comment
+            return behind
+        }
+        if can_be_behind {
+            behind = comment
+            can_be_behind = false
+        }
+    }
+    panic("unreachable")
+}
+
+--- Return both comments with an empty line between them, or the one that is not empty. ---
+fun Parser.join_comments(p &Parser, above Str, behind Str) Str {
+    when {
+        case above == "": behind
+        case behind == "": above
+        else: f"{above}\n\n{behind}".build(p.@a)
+    }
+}
+
+--- Return the text of `//` comments or of a block comment without the comment markers. ---
+fun clean_comment(raw Str, @a Arena) Str {
+    let is_block = raw.starts_with("/*")
+    let sw = StrWriter.new(raw.bytes_len() + 1, @a)
+    let text = if is_block { raw.rtrim().rtrim(['/'][..]).rtrim(['*'][..]) } else { raw }
+    for line, i in text.lsplit("\n") {
+        if i > 0 {
+            sw.write("\n")
+        }
+        mut content = line.trim()
+        if not is_block or i == 0 {
+            -- This also removes the third slash of `///`.
+            content = content.ltrim(['/'][..])
+        }
+        if is_block {
+            content = content.ltrim(['*'][..])
+        }
+        -- Only one space, because more of them can be the indentation of a list or of code.
+        if content.starts_with(" ") {
+            content = content.substr(1)
+        }
+        sw.write(content)
+    }
+    sw.as_str().trim()
+}
+
+--- Return an error if two files define the same name. A package counts as a name too. ---
+fun check_names(files &List<Protobuf>) !void {
+    let @local = Arena()
+    let packages = Set<Str>.new(16, @local)
+    for file in files.iter() {
+        add_packages(file.package, packages)
+    }
+    let names = Set<Str>.new(64, @local)
+    for file in files.iter() {
+        for symbol in file.symbols.iter() {
+            let name = in_package(file.package, symbol.full_name, @local)
+            if packages.has(name) or names.has(name) {
+                return symbol.kind.duplicate_err()
+            }
+            names.add(name)
+        }
+    }
+}
+
+--- Add `package` and everything it stands in, like `shop.v1` and `shop`. ---
+fun add_packages(package Str, packages &mut Set<Str>) void {
+    mut rest = package
+    for rest != "" {
+        packages.add(rest)
+        rest = without_last_part(rest)
+    }
+}
+
+--- The types and packages that a file can use. ---
+struct Scope {
+    --- The types by their full name with the package. ---
+    types &mut Map<Str, ProtoType>
+    packages &mut Set<Str>
+    @a Arena
+}
+
+struct ProtoType {
+    --- The name without the package. ---
+    full_name Str
+    --- The path of the file, or an empty string for the file that uses the type. ---
+    path Str
+    is_enum Bool
+}
+
+--- Look up the types of all fields. `files` must contain everything that `file` imports.
+
+    A type that does not exist is not an error here, but in `generate()`. ---
+fun link_file(file Protobuf, files &Map<Str, Protobuf>, @a Arena) !Protobuf {
+    let @local = Arena()
+    let scope = Scope(Map<Str, ProtoType>.new(16, @local), Set<Str>.new(16, @local), @local)
+    scope.add_file(file, "")
+    let imported_files = List<Protobuf>.new(0, @a)
+    let paths = List<Str>.new(file.imports.len, @local)
+    for import in file.imports.iter() {
+        paths.push(import.path)
+    }
+    let seen = new_set([descriptor_path][..], @local)
+    mut next = 0
+    for next < paths.len {
+        let path = paths.get(next)
+        next += 1
+        if seen.has(path) {
+            continue
+        }
+        seen.add(path)
+        let imported = try files.get(path) else { panic("the import is not in `files`") }
+        imported_files.push(imported)
+        scope.add_file(imported, path)
+        for import in imported.imports.iter() {
+            if import.kind == ImportKind.public {
+                paths.push(import.path)
+            }
+        }
+    }
+    mut linked = file
+    linked.imported = imported_files
+    linked.messages = try scope.link_messages(file.messages, file.package, @a)
+    let needs = List<Need>.new(16, @local)
+    let all = all_messages(linked.messages, @local)
+    for message in all.iter() {
+        for field in message.fields.iter() {
+            -- Files do not import each other in a circle, so a message from another file cannot be part of one.
+            if field.is_message and field.type_path == "" {
+                needs.push(Need(message.full_name, field.full_type_name))
+            }
+        }
+    }
+    if has_circle(needs, @local) {
+        return ParseErr.recursive_message
+    }
+    linked
+}
+
+fun Scope.add_file(s Scope, file Protobuf, path Str) void {
+    add_packages(file.package, s.packages)
+    for symbol in file.symbols.iter() {
+        let is_enum = symbol.kind == SymbolKind.enumeration
+        if is_enum or symbol.kind == SymbolKind.message {
+            s.types.set(in_package(file.package, symbol.full_name, s.@a), ProtoType(symbol.full_name, path, is_enum))
+        }
+    }
+}
+
+--- Return copies of the messages in which the fields know what their types are. ---
+fun Scope.link_messages(s Scope, messages &List<Message>, package Str, @a Arena) !&mut List<Message> {
+    let all = List<Message>.new(messages.len, @a)
+    for message in messages.iter() {
+        let fields = List<Field>.new(message.fields.len, @a)
+        for field in message.fields.iter() {
+            mut linked = field
+            if scalar_coding(field.type_name).is_err() {
+                match s.find_type(field.type_name, in_package(package, message.full_name, s.@a)) {
+                    case None: void
+                    case ProtoType found:
+                        linked.full_type_name = found.full_name.copy(@a)
+                        linked.type_path = found.path.copy(@a)
+                        linked.is_enum = found.is_enum
+                        linked.is_message = not found.is_enum
+                }
+            }
+            if linked.is_message and find_option(field.options, "packed") == "true" {
+                return ParseErr.packed_not_allowed
+            }
+            fields.push(linked)
+        }
+        mut linked = message
+        linked.fields = fields
+        linked.messages = try s.link_messages(message.messages, package, @a)
+        all.push(linked)
+    }
+    all
+}
+
+--- Return the type that `type_name` means inside of the message `scope`, which starts with the package.
+
+    The search goes from the inside to the outside. The first scope that knows
+    the first part of the name decides, even if the rest is not there. ---
+fun Scope.find_type(s Scope, type_name Str, scope Str) ?ProtoType {
+    if type_name.starts_with(".") {
+        return s.types.get(type_name.substr(1))
+    }
+    let first = type_name.lsplit(".").next().or_default(type_name)
+    mut rest_of_scope = scope
+    for rest_of_scope != "" {
+        let found = f"{rest_of_scope}.{first}".build(s.@a)
+        if s.types.has(found) or s.packages.has(found) {
+            return s.types.get(f"{rest_of_scope}.{type_name}".build(s.@a))
+        }
+        rest_of_scope = without_last_part(rest_of_scope)
+    }
+    s.types.get(type_name)
+}
+
+--- Return the messages and everything nested in them. ---
+fun all_messages(messages &List<Message>, @a Arena) &mut List<Message> {
+    let all = List<Message>.new(messages.len, @a)
+    for message in messages.iter() {
+        all.push(message)
+    }
+    mut next = 0
+    for next < all.len {
+        let message = all.get(next)
+        for nested in message.messages.iter() {
+            all.push(nested)
+        }
+        next += 1
+    }
+    all
+}
+
+--- A file and one that it imports, or a message and the type of one of its fields. ---
+struct Need {
+    name Str
+    needed Str
+}
+
+--- Return whether something needs itself, directly or through something else. ---
+fun has_circle(needs &mut List<Need>, @a Arena) Bool {
+    mut left = needs
+    for left.len > 0 {
+        let names = Set<Str>.new(16, @a)
+        for need in left.iter() {
+            names.add(need.name)
+        }
+        -- What needs nothing itself cannot be part of a circle.
+        let rest = List<Need>.new(left.len, @a)
+        for need in left.iter() {
+            if names.has(need.needed) {
+                rest.push(need)
+            }
+        }
+        if rest.len == left.len {
+            return true
+        }
+        left = rest
+    }
+    false
+}
+
+--- Write `comment` as `//` lines, or nothing if it is empty. ---
+fun write_proto_comment(comment Str, indent Int, sw &mut StrWriter) void {
+    if comment == "" {
+        return void
+    }
+    for line in comment.lsplit("\n") {
+        write_line(if line == "" { f"//" } else { f"// {line}" }, indent, sw)
+    }
+}
+
+--- Write the `option` and `reserved` lines of a message or an enum. Return whether there are any.
+
+    `max` is the number that is written as `max`. ---
+fun write_options_and_reserved(options &List<ProtoOption>, reserved Reserved, max Int, indent Int, sw &mut StrWriter) Bool {
+    for option in options.iter() {
+        write_line(f"option {option.name} = {option.value};", indent, sw)
+    }
+    if reserved.ranges.len > 0 {
+        write_indent(indent, sw)
+        for range, i in reserved.ranges.iter() {
+            sw.write(if i == 0 { "reserved " } else { ", " })
+            sw.write(range.start)
+            when {
+                case range.end == range.start: void
+                case range.end == max: sw.write(" to max")
+                else: sw.write(f" to {range.end}")
+            }
+        }
+        sw.write(";\n")
+    }
+    if reserved.names.len > 0 {
+        write_indent(indent, sw)
+        for name, i in reserved.names.iter() {
+            sw.write(if i == 0 { "reserved " } else { ", " })
+            write_quoted(name, sw)
+        }
+        sw.write(";\n")
+    }
+    options.len + reserved.ranges.len + reserved.names.len > 0
+}
+
+--- Write the options of a field or an enum value, like ` [deprecated = true]`. ---
+fun write_option_list(options &List<ProtoOption>, sw &mut StrWriter) void {
+    for option, i in options.iter() {
+        sw.write(if i == 0 { " [" } else { ", " })
+        sw.write(f"{option.name} = {option.value}")
+    }
+    if options.len > 0 {
+        sw.write("]")
+    }
+}
+
+--- Write the text of a string in double quotes. Escapes stay as they are. ---
+fun write_quoted(text Str, sw &mut StrWriter) void {
+    sw.write("\"")
+    mut is_escaped = false
+    for rune in text.iter() {
+        -- A string in single quotes can contain this.
+        if rune == '"' and not is_escaped {
+            sw.write("\\")
+        }
+        is_escaped = rune == '\\' and not is_escaped
+        sw.write(rune)
+    }
+    sw.write("\"")
+}
+
+--- Return false if `fields[i]` is in a `oneof` and not the first field of it. ---
+fun is_first_member(fields &List<Field>, i Int) Bool {
+    let oneof_name = fields.get(i).oneof_name
+    for before in 0..i {
+        if oneof_name != "" and fields.get(before).oneof_name == oneof_name {
+            return false
+        }
+    }
+    true
+}
+
+fun Message.find_oneof(m Message, name Str) Oneof {
+    for oneof in m.oneofs.iter() {
+        if oneof.name == name {
+            return oneof
+        }
+    }
+    panic("the message has no such oneof")
+}
+
+--- The names that the generated code uses.
+
+    Another file has to get the same names for the types of a file that it
+    imports. So they depend only on that file and on the reserved words. ---
+struct Names {
+    reserved_words &mut Set<Str>
+    --- The names of the types are here as `a.proto:Person.Phone`, where the path is empty for the file itself.
+
+        A `oneof` and each field in it are types too. A field, a `oneof` or an enum
+        value is here as `a.proto#Person.first_name`. ---
+    names &mut Map<Str, Str>
+    --- The names in front of the types from other files by path, like `address` for `shop/address.proto`. ---
+    modules &mut Map<Str, Str>
+    @a Arena
+}
+
+fun Names.new(symbols &List<Symbol>, imported &List<Protobuf>, reserved_words []Str, @a Arena) Names {
+    let n = Names(new_set(reserved_words, @a), Map<Str, Str>.new(16, @a), Map<Str, Str>.new(16, @a), @a)
+    n.add("", symbols)
+    let taken = new_set(["protobuf"][..], @a)
+    for file in imported.iter() {
+        n.add(file.path, file.symbols)
+        let path = n.module_path(file, @a)
+        let last = last_part(path)
+        let name = if taken.has(last) { replace_text(path, ".", "_", @a) } else { last }
+        -- The names inside the generated functions start with `pb_`, and none of them ends with an underscore.
+        let wanted = if name.starts_with("pb_") { f"{name}_".build(@a) } else { name }
+        n.modules.set(file.path, n.free_name("", wanted, taken))
+    }
+    n
+}
+
+--- Name everything in one file. What comes first in the file gets the name without an underscore. ---
+fun Names.add(n Names, path Str, symbols &List<Symbol>) void {
+    -- The type parameter of the generated functions.
+    let taken = new_set(["PBWriter"][..], n.@a)
+    for symbol in symbols.iter() {
+        let functions = match symbol.kind {
+            case SymbolKind.message: message_functions
+            case SymbolKind.enumeration: enum_functions
+            else: message_functions[..0]
+        }
+        for function in functions {
+            taken.add(f"{symbol.full_name}.{function}".build(n.@a))
+        }
+        let long_name = in_package(symbol.owner, symbol.name, n.@a)
+        if symbol.kind != SymbolKind.field and symbol.kind != SymbolKind.enum_value and symbol.kind != SymbolKind.extension {
+            let wanted = start_with_letter(camel_case(long_name, n.@a), "X", n.@a)
+            n.names.set(f"{path}:{symbol.full_name}".build(n.@a), n.free_name("", wanted, taken))
+        }
+        if symbol.kind == SymbolKind.field or symbol.kind == SymbolKind.oneof or symbol.kind == SymbolKind.enum_value {
+            let is_value = symbol.kind == SymbolKind.enum_value
+            let short_name = if is_value { without_enum_name(last_part(symbol.owner), symbol.name) } else { symbol.name }
+            let wanted = snake_case(short_name, n.@a)
+            n.names.set(f"{path}#{long_name}".build(n.@a), n.free_name(f"{symbol.owner}.".build(n.@a), wanted, taken))
+        }
+    }
+}
+
+--- Add underscores to `wanted` until it is neither reserved nor in `taken`.
+
+    `taken` has the names of all owners, so each one is there behind its `owner`, like `Person.name`. ---
+fun Names.free_name(n Names, owner Str, wanted Str, taken &mut Set<Str>) Str {
+    mut name = wanted
+    for n.reserved_words.has(name) or taken.has(f"{owner}{name}".build(n.@a)) {
+        name = f"{name}_".build(n.@a)
+    }
+    taken.add(f"{owner}{name}".build(n.@a))
+    name
+}
+
+--- Return the name of an enum or a message without its module.
+
+    `path` is empty for the file that is being generated. ---
+fun Names.type_name(n Names, path Str, full_name Str) !Str {
+    match n.names.get(f"{path}:{full_name}".build(n.@a)) {
+        case None: GenerateErr.unknown_type
+        case Str name: name
+    }
+}
+
+--- Return the name of the union for a `oneof`, or of the struct for one of its fields. ---
+fun Names.member_type_name(n Names, message_name Str, name Str) !Str {
+    n.type_name("", f"{message_name}.{name}".build(n.@a))
+}
+
+--- Return the name of a field, a `oneof` or an enum value. `owner` is the message or the enum. ---
+fun Names.field_name(n Names, owner Str, name Str) Str {
+    try n.names.get(f"#{owner}.{name}".build(n.@a)) else { panic("the field has no name") }
+}
+
+fun Names.module_name(n Names, path Str) Str {
+    try n.modules.get(path) else { panic("the module has no name") }
+}
+
+--- Return the path of the Metall module for a file, like `shop.v1.order`. ---
+fun Names.module_path(n Names, file Protobuf, @a Arena) Str {
+    let file_name = file.path.rsplit("/").next().or_default(file.path)
+    let base = if file_name.ends_with(".proto") { without_last_part(file_name) } else { file_name }
+    let sw = StrWriter.new(64, @a)
+    for part in file.package.lsplit(".") {
+        if part != "" {
+            sw.write(n.module_part(part, @a))
+            sw.write(".")
+        }
+    }
+    sw.write(n.module_part(base, @a))
+    sw.as_str()
+}
+
+--- Return `part` as a name that a Metall module can have, like `my_file` for `My-file`. ---
+fun Names.module_part(n Names, part Str, @a Arena) Str {
+    let sw = StrWriter.new(part.bytes_len(), @a)
+    for b in part.as_bytes() {
+        let c = when {
+            case b.is_upper(): b + 32
+            case is_ident_char(b): b
+            else: U8('_')
+        }
+        sw.write(Rune.from_u32_lossy(c.to_u32()))
+    }
+    let name = start_with_letter(sw.as_str(), "x", @a)
+    -- A module with a name like `x_macro` has to contain a macro.
+    let is_taken = n.reserved_words.has(name) or name.ends_with("_macro")
+    if is_taken { f"{name}_".build(@a) } else { name }
+}
+
+--- Return the symbols of one message or enum and of everything in it. ---
+fun symbols_of(full_name Str, symbols &List<Symbol>, @a Arena) &mut List<Symbol> {
+    let found = List<Symbol>.new(16, @a)
+    let start = f"{full_name}.".build(@a)
+    for symbol in symbols.iter() {
+        if symbol.full_name == full_name or symbol.owner == full_name or symbol.owner.starts_with(start) {
+            found.push(symbol)
+        }
+    }
+    found
+}
+
+--- Return `first_name` for `firstName` or `FirstName`, and `http_server` for `HTTPServer`. ---
+fun snake_case(name Str, @a Arena) Str {
+    let bytes = name.as_bytes()
+    let sw = StrWriter.new(bytes.len * 2, @a)
+    for b, i in bytes {
+        if not b.is_upper() {
+            sw.write(Rune.from_u32_lossy(b.to_u32()))
+            continue
+        }
+        let is_behind_lower = i > 0 and (bytes[i - 1].is_digit() or bytes[i - 1].is_lower())
+        let is_behind_upper = i > 0 and bytes[i - 1].is_upper()
+        let is_before_lower = i + 1 < bytes.len and bytes[i + 1].is_lower()
+        if is_behind_lower or is_behind_upper and is_before_lower {
+            sw.write("_")
+        }
+        sw.write(Rune.from_u32_lossy(b.to_u32() + 32))
+    }
+    start_with_letter(sw.as_str(), "x", @a)
+}
+
+--- Return `PersonPhoneType` for `Person.phone_type`. ---
+fun camel_case(full_name Str, @a Arena) Str {
+    let sw = StrWriter.new(full_name.bytes_len(), @a)
+    mut is_start = true
+    for rune in full_name.iter() {
+        if rune == '_' or rune == '.' {
+            is_start = true
+            continue
+        }
+        sw.write(if is_start and rune.is_ascii_lower() { Rune.from_u32_lossy(rune.to_u32() - 32) } else { rune })
+        is_start = false
+    }
+    sw.as_str()
+}
+
+--- Return `name` without underscores in front.
+
+    If there is no letter in front then, `letter` is added, so `_1` becomes `x1`. ---
+fun start_with_letter(name Str, letter Str, @a Arena) Str {
+    let bytes = name.as_bytes()
+    mut start = 0
+    for start < bytes.len and bytes[start] == '_' {
+        start += 1
+    }
+    let rest = name.substr(start)
+    if start < bytes.len and bytes[start].is_alpha() { rest } else { f"{letter}{rest}".build(@a) }
+}
+
+--- Return `name` without the name of its enum in front, like `HOME` for `PHONE_TYPE_HOME` of `PhoneType`.
+
+    Values often start with the name of their enum, because in C++ all enums
+    share one namespace. The name stays as it is if the rest is not a name. ---
+fun without_enum_name(enum_name Str, name Str) Str {
+    let bytes = name.as_bytes()
+    -- `rest` starts behind the enum name, ignoring case and underscores.
+    mut rest = 0
+    for wanted in enum_name.as_bytes() {
+        if wanted == '_' {
+            continue
+        }
+        for rest < bytes.len and bytes[rest] == '_' {
+            rest += 1
+        }
+        if rest == bytes.len or bytes[rest] | 0x20 != wanted | 0x20 {
+            return name
+        }
+        rest += 1
+    }
+    let has_prefix = rest + 1 < bytes.len and bytes[rest] == '_' and bytes[rest + 1].is_alpha()
+    if has_prefix { name.substr(rest + 1) } else { name }
+}
+
+fun Enumeration.write_code(e Enumeration, names Names, sw &mut StrWriter) void {
+    let @local = Arena()
+    let name = try names.type_name("", e.full_name) else { panic("the enum has no name") }
+    let cases = StrWriter.new(64, @local)
+    write_doc(with_deprecated(e.comment, e.options, @local), 0, sw)
+    sw.write(f"pub enum {name} I32 =\n")
+    let written = Set<I32>.new(16, @local)
+    for value in e.values.iter() {
+        if written.has(value.number) {
+            continue
+        }
+        written.add(value.number)
+        write_doc(with_deprecated(value.comment, value.options, @local), 4, sw)
+        let variant = names.field_name(e.full_name, value.name)
+        sw.write(f"    | {variant} = {value.number}\n")
+        cases.write(f"        case {value.number}: Option({name}.{variant})\n")
+    }
+    sw.write(fm#"
+
+        pub fun #{name}.number(pb_e #{name}) I32 { pb_e.tag }
+
+        pub fun #{name}.from_number(pb_number I32) ?#{name} {
+            when pb_number {
+
+        "#)
+    sw.write(cases.as_str())
+    sw.write("        else: None()\n    }\n}")
+}
+
+fun Message.write_code(m Message, names Names, sw &mut StrWriter) !void {
+    let @local = Arena()
+    let name = try names.type_name("", m.full_name)
+    write_doc(with_deprecated(m.comment, m.options, @local), 0, sw)
+    sw.write(f#"pub struct #{name} {\n"#)
+    -- The arguments of `new()`.
+    let defaults = StrWriter.new(64, @local)
+    for field, i in m.fields.iter() {
+        if not is_first_member(m.fields, i) {
+            continue
+        }
+        if field.oneof_name == "" {
+            let field_name = names.field_name(m.full_name, field.name)
+            try field.write_code(field_name, names, 4, sw)
+            sw.write("\n")
+        } else {
+            let field_name = names.field_name(m.full_name, field.oneof_name)
+            let union_name = try names.member_type_name(m.full_name, field.oneof_name)
+            write_doc(m.find_oneof(field.oneof_name).comment, 4, sw)
+            sw.write(f"    pub {field_name} {union_name}\n")
+        }
+        defaults.write(if i > 0 { ", " } else { "" })
+        defaults.write(try field.default_value(names, @local))
+    }
+    sw.write(fm#"
+        }
+
+        --- Return a message in which every field has its default value. ---
+        pub fun #{name}.new(@a Arena) #{name} {
+            #{name}(#{defaults.as_str()})
+        }
+
+        --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+        pub fun #{name}.encode<PBWriter protobuf.Writer<U8>>(pb_m &#{name}, pb_w &mut PBWriter) !void {
+            mut pb_block = unsafe [4096 uninit U8]
+            mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+            pb_m.write_fields(&mut pb_e)
+            try pb_e.finish()
+        }
+
+        --- Write the fields without the `finish()` at the end. ---
+        pub fun #{name}.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &#{name}, pb_e &mut protobuf.Encoder<PBWriter>) void {
+
+        "#)
+    try m.write_calls(names, false, sw)
+    sw.write(fm#"
+        }
+
+        --- Return how many bytes `encode()` writes. ---
+        pub fun #{name}.encoded_size(pb_m &#{name}) Int {
+            mut pb_size = 0
+
+        "#)
+    try m.write_calls(names, true, sw)
+    sw.write(fm#"
+            pb_size
+        }
+
+        pub fun #{name}.decode(pb_data []U8, @a Arena) !#{name} {
+            mut pb_m = #{name}.new(@a)
+            try pb_m.merge(pb_data, @a)
+            pb_m
+        }
+
+        --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+        pub fun #{name}.merge(pb_m &mut #{name}, pb_data []U8, @a Arena) !void {
+            mut pb_d = protobuf.Decoder.new(pb_data)
+            for pb_d.left() > 0 {
+                let pb_tag = try pb_d.varint()
+
+        "#)
+    if m.fields.len == 0 {
+        write_line("try pb_d.skip(pb_tag)", 8, sw)
+    } else {
+        write_line("when pb_tag {", 8, sw)
+        for field in m.fields.iter() {
+            try field.write_read_case(m, names, sw)
+        }
+        write_line("else: try pb_d.skip(pb_tag)", 12, sw)
+        write_line("}", 8, sw)
+    }
+    sw.write("    }\n}")
+    for oneof in m.oneofs.iter() {
+        let union_name = try names.member_type_name(m.full_name, oneof.name)
+        sw.write(f"\n\npub union {union_name} = None")
+        for field in m.fields.iter() {
+            if field.oneof_name == oneof.name {
+                let member_type = try names.member_type_name(m.full_name, field.name)
+                sw.write(f" | {member_type}")
+            }
+        }
+        for field in m.fields.iter() {
+            if field.oneof_name == oneof.name {
+                let coding = try field.coding(names, @local)
+                let member_type = try names.member_type_name(m.full_name, field.name)
+                sw.write("\n\n")
+                write_doc(with_deprecated(field.comment, field.options, @local), 0, sw)
+                sw.write(fm#"
+                    pub struct #{member_type} {
+                        pub value #{coding.type_name}
+                    }
+                    "#)
+            }
+        }
+    }
+    for enumeration in m.enums.iter() {
+        sw.write("\n\n")
+        enumeration.write_code(names, sw)
+    }
+    for message in m.messages.iter() {
+        sw.write("\n\n")
+        try message.write_code(names, sw)
+    }
+}
+
+fun Field.write_code(f Field, name Str, names Names, indent Int, sw &mut StrWriter) !void {
+    let @local = Arena()
+    let coding = try f.coding(names, @local)
+    write_doc(with_deprecated(f.comment, f.options, @local), indent, sw)
+    write_indent(indent, sw)
+    when {
+        case f.key_type_name != "":
+            let key = try scalar_coding(f.key_type_name)
+            sw.write(f"pub {name} &mut Map<{key.type_name}, {coding.type_name}>")
+        case f.is_repeated: sw.write(f"pub {name} &mut List<{coding.type_name}>")
+        case f.is_message or f.is_optional: sw.write(f"pub {name} ?{coding.type_name}")
+        else: sw.write(f"pub {name} {coding.type_name}")
+    }
+}
+
+--- Return the default of the field, as Metall code. ---
+fun Field.default_value(f Field, names Names, @a Arena) !Str {
+    let coding = try f.coding(names, @a)
+    when {
+        case f.key_type_name != "":
+            let key = try scalar_coding(f.key_type_name)
+            f"Map<{key.type_name}, {coding.type_name}>.new(1, @a)".build(@a)
+        case f.is_repeated: f"List<{coding.type_name}>.new(0, @a)".build(@a)
+        case f.is_message or f.is_optional or f.oneof_name != "": "None()"
+        else: coding.default
+    }
+}
+
+--- Write the code that encodes the fields, or with `is_size` the code that adds up their sizes. ---
+fun Message.write_calls(m Message, names Names, is_size Bool, sw &mut StrWriter) !void {
+    let @local = Arena()
+    -- protoc also writes the fields by number. This is only a convention, a
+    -- reader has to accept any order.
+    let fields = m.fields.to_slice(@local)
+    let by_number = List<Field>.from_slice(fields, @local)
+    by_number.sort_in_place(fun(a, b) { a.number.cmp(b.number) })
+    for field, i in by_number.iter() {
+        if not is_first_member(by_number, i) {
+            continue
+        }
+        if field.oneof_name == "" {
+            let field_name = names.field_name(m.full_name, field.name)
+            try field.write_field(f"pb_m.{field_name}".build(@local), names, is_size, sw)
+            continue
+        }
+        -- The whole `oneof` stands where its lowest number is. prost does the same.
+        let oneof_name = names.field_name(m.full_name, field.oneof_name)
+        write_line(f#"match pb_m.#{oneof_name} {"#, 4, sw)
+        for member in by_number.iter() {
+            if member.oneof_name == field.oneof_name {
+                let member_type = try names.member_type_name(m.full_name, member.name)
+                let coding = try member.coding(names, @local)
+                write_line(f"case {member_type} pb_c:", 8, sw)
+                coding.write_value(member.number, "pb_c.value", is_size, 12, sw)
+            }
+        }
+        write_line("case None: void", 8, sw)
+        write_line("}", 4, sw)
+    }
+}
+
+--- Write the code that encodes the field in `value`, or with `is_size` the code that adds its size. ---
+fun Field.write_field(f Field, value Str, names Names, is_size Bool, sw &mut StrWriter) !void {
+    let @local = Arena()
+    let coding = try f.coding(names, @local)
+    let can_be_packed = coding.wire_type != WireType.len
+    when {
+        case f.key_type_name != "":
+            let key = try scalar_coding(f.key_type_name)
+            write_line(f#"for pb_entry in #{value}.iter() {"#, 4, sw)
+            write_line(f"let pb_entry_size = 2 + {key.size("pb_entry.key", @local)} + {coding.size("pb_entry.value", @local)}", 8, sw)
+            if is_size {
+                write_line(f"pb_size += {tag_size(f.number)} + protobuf.len_size(pb_entry_size)", 8, sw)
+            } else {
+                write_line(f"pb_e.tag({WireType.len.tag_of(f.number)})", 8, sw)
+                write_line("pb_e.varint(pb_entry_size.to_u64_wrapping())", 8, sw)
+                key.write_value(1, "pb_entry.key", false, 8, sw)
+                coding.write_value(2, "pb_entry.value", false, 8, sw)
+            }
+        case f.is_repeated and can_be_packed and find_option(f.options, "packed") != "false":
+            write_line(f#"if #{value}.len > 0 {"#, 4, sw)
+            if coding.fixed_size() == 0 {
+                write_line("mut pb_len = 0", 8, sw)
+                write_line(f#"for pb_v in #{value}.iter() {"#, 8, sw)
+                write_line(f"pb_len += {coding.size("pb_v", @local)}", 12, sw)
+                write_line("}", 8, sw)
+            } else {
+                write_line(f"let pb_len = {coding.fixed_size()} * {value}.len", 8, sw)
+            }
+            if is_size {
+                write_line(f"pb_size += {tag_size(f.number)} + protobuf.len_size(pb_len)", 8, sw)
+            } else {
+                let to_bits = fill_in(coding.encode, "pb_v", @local)
+                write_line(f"pb_e.tag({WireType.len.tag_of(f.number)})", 8, sw)
+                write_line("pb_e.varint(pb_len.to_u64_wrapping())", 8, sw)
+                if coding.wire_type == WireType.varint {
+                    write_line(f#"for pb_v in #{value}.iter() {"#, 8, sw)
+                    write_line("pb_e.make_room()", 12, sw)
+                    write_line(f"pb_e.varint({to_bits})", 12, sw)
+                    write_line("}", 8, sw)
+                } else {
+                    write_line(f#"for pb_vs in #{value}.segments() {"#, 8, sw)
+                    write_line(f#"pb_e.pack_#{coding.function()}(pb_vs, fun(pb_v) { #{to_bits} })"#, 12, sw)
+                    write_line("}", 8, sw)
+                }
+            }
+        case f.is_repeated:
+            write_line(f#"for pb_v in #{value}.iter() {"#, 4, sw)
+            coding.write_value(f.number, "pb_v", is_size, 8, sw)
+        case f.is_message or f.is_optional:
+            write_line(f#"match #{value} {"#, 4, sw)
+            write_line("case None: void", 8, sw)
+            write_line("else pb_v:", 8, sw)
+            coding.write_value(f.number, "pb_v", is_size, 12, sw)
+        else:
+            write_line(f#"if #{coding.is_set(value, @local)} {"#, 4, sw)
+            coding.write_value(f.number, value, is_size, 8, sw)
+    }
+    write_line("}", 4, sw)
+}
+
+--- Write the branches of `merge()` for the field. ---
+fun Field.write_read_case(f Field, m Message, names Names, sw &mut StrWriter) !void {
+    let @local = Arena()
+    let coding = try f.coding(names, @local)
+    let proto_name = if f.oneof_name == "" { f.name } else { f.oneof_name }
+    let field = f"pb_m.{names.field_name(m.full_name, proto_name)}".build(@local)
+    let member_type = if f.oneof_name == "" { "Option" } else { try names.member_type_name(m.full_name, f.name) }
+    let tag = coding.wire_type.tag_of(f.number)
+    let read = fill_in(coding.decode, "pb_d", @local)
+    when {
+        case f.key_type_name != "":
+            let key = try scalar_coding(f.key_type_name)
+            let read_key = fill_in(key.decode, "pb_entry", @local)
+            write_line(f"case {WireType.len.tag_of(f.number)}:", 12, sw)
+            write_line("let pb_data = try pb_d.bytes()", 16, sw)
+            write_line("mut pb_entry = protobuf.Decoder.new(pb_data)", 16, sw)
+            write_line(f"mut pb_key {key.type_name} = {key.default}", 16, sw)
+            write_line(f"mut pb_value {coding.type_name} = {coding.default}", 16, sw)
+            write_line("for pb_entry.left() > 0 {", 16, sw)
+            write_line("let pb_entry_tag = try pb_entry.varint()", 20, sw)
+            write_line("when pb_entry_tag {", 20, sw)
+            write_line(f"case {key.wire_type.tag_of(1)}: pb_key = {read_key}", 24, sw)
+            if f.is_message {
+                write_line(f"case {coding.wire_type.tag_of(2)}:", 24, sw)
+                write_line("let pb_value_data = try pb_entry.bytes()", 28, sw)
+                write_line("try pb_value.merge(pb_value_data, @a)", 28, sw)
+            } else {
+                let read_value = fill_in(coding.decode, "pb_entry", @local)
+                write_line(f"case {coding.wire_type.tag_of(2)}: pb_value = {read_value}", 24, sw)
+            }
+            write_line("else: try pb_entry.skip(pb_entry_tag)", 24, sw)
+            write_line("}", 20, sw)
+            write_line("}", 16, sw)
+            write_line(f"{field}.set(pb_key, pb_value)", 16, sw)
+        case f.is_message and f.is_repeated:
+            write_line(f"case {tag}:", 12, sw)
+            write_line("let pb_data = try pb_d.bytes()", 16, sw)
+            write_line(f"mut pb_v = {coding.default}", 16, sw)
+            write_line("try pb_v.merge(pb_data, @a)", 16, sw)
+            write_line(f"{field}.push(pb_v)", 16, sw)
+        case f.is_message:
+            write_line(f"case {tag}:", 12, sw)
+            write_line("let pb_data = try pb_d.bytes()", 16, sw)
+            -- A message that comes twice is merged, as proto3 demands.
+            write_line(f#"mut pb_v = match #{field} {"#, 16, sw)
+            if f.oneof_name == "" {
+                write_line(f"case None: {coding.default}", 20, sw)
+                write_line("else pb_known: pb_known", 20, sw)
+            } else {
+                write_line(f"case {member_type} pb_c: pb_c.value", 20, sw)
+                write_line(f"else: {coding.default}", 20, sw)
+            }
+            write_line("}", 16, sw)
+            write_line("try pb_v.merge(pb_data, @a)", 16, sw)
+            write_line(f"{field} = {member_type}(pb_v)", 16, sw)
+        case f.is_repeated:
+            write_line(f"case {tag}:", 12, sw)
+            write_line(f"let pb_v = {read}", 16, sw)
+            write_line(f"{field}.push(pb_v)", 16, sw)
+            if coding.wire_type != WireType.len {
+                -- `from_bits` is the code behind reading the bits, like `Float.from_bits(pb_bits)`.
+                let read_bits = f"try $.{coding.function()}()".build(@local)
+                let from_bits = replace_text(coding.decode, read_bits, "pb_bits", @local)
+                write_line(f"case {WireType.len.tag_of(f.number)}:", 12, sw)
+                write_line("let pb_data = try pb_d.bytes()", 16, sw)
+                write_line(f#"try protobuf.unpack_#{coding.function()}(pb_data, #{field}, fun(pb_bits) { #{from_bits} })"#, 16, sw)
+            }
+        case f.oneof_name == "" and not f.is_optional: write_line(f"case {tag}: {field} = {read}", 12, sw)
+        else: write_line(f"case {tag}: {field} = {member_type}({read})", 12, sw)
+    }
+}
+
+--- This is how the value of a field is stored. ---
+enum WireType U64 =
+    | varint = 0
+    | fixed64 = 1
+    --- The length in bytes as a varint and then the bytes. ---
+    | len = 2
+    | fixed32 = 5
+
+--- Return what stands in front of the value of a field. ---
+fun WireType.tag_of(w WireType, number Int) U64 { (number.to_u64_wrapping() << 3) | w.tag }
+
+fun tag_size(number Int) Int { varint.size(number.to_u64_wrapping() << 3) }
+
+--- The Metall code for the values of one type. ---
+struct Coding {
+    type_name Str
+    default Str
+    wire_type WireType
+    --- This turns a value into what `Encoder` writes. `$` is the value. It is empty for a message. ---
+    encode Str
+    --- This reads a value. `$` is the `Decoder`. ---
+    decode Str
+}
+
+fun scalar_coding(type_name Str) !Coding {
+    let varint = WireType.varint
+    let fixed32 = WireType.fixed32
+    let fixed64 = WireType.fixed64
+    let len = WireType.len
+    when type_name {
+        case "double": Coding("Float", "0.0", fixed64, "$.to_bits()", "Float.from_bits(try $.fixed64())")
+        case "float": Coding("F32", "F32(0.0)", fixed32, "$.to_bits()", "F32.from_bits(try $.fixed32())")
+        -- A negative `int32` is stored as 64 bits, so that an `int64` field can read it.
+        case "int32": Coding("I32", "I32(0)", varint, "$.to_int().to_u64_wrapping()", "(try $.varint()).to_i32_wrapping()")
+        case "int64": Coding("Int", "0", varint, "$.to_u64_wrapping()", "(try $.varint()).to_int_wrapping()")
+        case "uint32": Coding("U32", "U32(0)", varint, "$.to_u64()", "(try $.varint()).to_u32_wrapping()")
+        case "uint64": Coding("U64", "U64(0)", varint, "$", "try $.varint()")
+        case "sint32": Coding("I32", "I32(0)", varint, "protobuf.zigzag($.to_int())", "protobuf.unzigzag32(try $.varint())")
+        case "sint64": Coding("Int", "0", varint, "protobuf.zigzag($)", "protobuf.unzigzag(try $.varint())")
+        case "fixed32": Coding("U32", "U32(0)", fixed32, "$", "try $.fixed32()")
+        case "fixed64": Coding("U64", "U64(0)", fixed64, "$", "try $.fixed64()")
+        case "sfixed32": Coding("I32", "I32(0)", fixed32, "$.to_u32_wrapping()", "(try $.fixed32()).to_i32_wrapping()")
+        case "sfixed64": Coding("Int", "0", fixed64, "$.to_u64_wrapping()", "(try $.fixed64()).to_int_wrapping()")
+        case "bool": Coding("Bool", "false", varint, "if $ { U64(1) } else { U64(0) }", "(try $.varint()) != 0")
+        case "string": Coding("Str", #""""#, len, "$.as_bytes()", "try $.string(@a)")
+        case "bytes": Coding("[]U8", #"b"""#, len, "$", "try $.copy_bytes(@a)")
+        else: return GenerateErr.unknown_type
+    }
+}
+
+--- Return the code for one value of the field. ---
+fun Field.coding(f Field, names Names, @a Arena) !Coding {
+    if not f.is_message and not f.is_enum {
+        return scalar_coding(f.type_name)
+    }
+    let type_name = try names.type_name(f.type_path, f.full_type_name)
+    let name = if f.type_path == "" {
+        type_name
+    } else {
+        let module = names.module_name(f.type_path)
+        f"{module}.{type_name}".build(@a)
+    }
+    if f.is_message {
+        return Coding(name, f"{name}.new(@a)".build(@a), WireType.len, "", "")
+    }
+    Coding(
+        f"protobuf.EnumValue<{name}>".build(@a),
+        f"protobuf.enum_value.<{name}>(0)".build(@a),
+        WireType.varint,
+        "$.number().to_int().to_u64_wrapping()",
+        f"protobuf.enum_value.<{name}>((try $.varint()).to_i32_wrapping())".build(@a),
+    )
+}
+
+--- Return how many bytes each value takes, or 0 if they differ. ---
+fun Coding.fixed_size(c Coding) Int {
+    match c.wire_type {
+        case WireType.fixed64: 8
+        case WireType.fixed32: 4
+        else: if c.type_name == "Bool" { 1 } else { 0 }
+    }
+}
+
+--- Return the name of the function of `Encoder` that writes a value. ---
+fun Coding.function(c Coding) Str {
+    match c.wire_type {
+        case WireType.varint: "varint"
+        case WireType.fixed64: "fixed64"
+        case WireType.len: "bytes"
+        case WireType.fixed32: "fixed32"
+    }
+}
+
+--- Return the code for the size of `value`. ---
+fun Coding.size(c Coding, value Str, @a Arena) Str {
+    let encoded = fill_in(c.encode, value, @a)
+    when {
+        case c.encode == "": f"protobuf.len_size({value}.encoded_size())".build(@a)
+        case c.wire_type == WireType.len: f"protobuf.len_size({encoded}.len)".build(@a)
+        case c.fixed_size() > 0: f"{c.fixed_size()}".build(@a)
+        else: f"protobuf.varint_size({encoded})".build(@a)
+    }
+}
+
+--- Return the condition for `value` not being the default. ---
+fun Coding.is_set(c Coding, value Str, @a Arena) Str {
+    let encoded = fill_in(c.encode, value, @a)
+    when {
+        case c.type_name == "Bool": value
+        case c.wire_type == WireType.len: f"{encoded}.len > 0".build(@a)
+        -- This compares the bits, because -0.0 is not the default and has to be written.
+        case c.type_name == "Float" or c.type_name == "F32": f"{encoded} != 0".build(@a)
+        case c.type_name.starts_with("protobuf."): f"{value}.number() != 0".build(@a)
+        else: f"{value} != 0".build(@a)
+    }
+}
+
+--- Write the code that encodes `value` with its tag, or with `is_size` the code that adds the size of both. ---
+fun Coding.write_value(c Coding, number Int, value Str, is_size Bool, indent Int, sw &mut StrWriter) void {
+    let @local = Arena()
+    if is_size {
+        write_line(f"pb_size += {tag_size(number)} + {c.size(value, @local)}", indent, sw)
+        return void
+    }
+    write_line(f"pb_e.tag({c.wire_type.tag_of(number)})", indent, sw)
+    if c.encode == "" {
+        write_line(f"pb_e.varint({value}.encoded_size().to_u64_wrapping())", indent, sw)
+        write_line(f"{value}.write_fields(pb_e)", indent, sw)
+    } else {
+        let encoded = fill_in(c.encode, value, @local)
+        write_line(f"pb_e.{c.function()}({encoded})", indent, sw)
+    }
+}
+
+--- Return `code` with `value` in place of `$`. ---
+fun fill_in(code Str, value Str, @a Arena) Str { replace_text(code, "$", value, @a) }
+
+--- Write `comment` as a doc comment of Metall, or nothing if it is empty. ---
+fun write_doc(comment Str, indent Int, sw &mut StrWriter) void {
+    if comment == "" {
+        return void
+    }
+    write_indent(indent, sw)
+    sw.write("--- ")
+    for line, i in comment.lsplit("\n") {
+        if i > 0 {
+            sw.write("\n")
+            if line != "" {
+                write_indent(indent + 4, sw)
+            }
+        }
+        -- Three dashes in a row would end the block.
+        mut dashes = 0
+        for rune in line.iter() {
+            dashes = if rune == '-' { dashes + 1 } else { 0 }
+            if dashes == 3 {
+                sw.write(" ")
+                dashes = 1
+            }
+            sw.write(rune)
+        }
+    }
+    sw.write(" ---\n")
+}
+
+--- Add a note to a comment if the option `deprecated` is set. ---
+fun with_deprecated(comment Str, options &List<ProtoOption>, @a Arena) Str {
+    when {
+        case find_option(options, "deprecated") != "true": comment
+        case comment == "": "Deprecated."
+        else: f"{comment}\n\nDeprecated.".build(@a)
+    }
+}
+
+fun write_line<T HasFmt>(line T, indent Int, sw &mut StrWriter) void {
+    write_indent(indent, sw)
+    sw.write(line)
+    sw.write("\n")
+}
+
+fun write_indent(indent Int, sw &mut StrWriter) void {
+    for _ in 0..indent {
+        sw.write(" ")
+    }
+}
+
+fun replace_text(text Str, old Str, new Str, @a Arena) Str {
+    let sw = StrWriter.new(64, @a)
+    for part, i in text.lsplit(old) {
+        sw.write(if i == 0 { "" } else { new })
+        sw.write(part)
+    }
+    sw.as_str()
+}
+
+fun new_set(values []Str, @a Arena) &mut Set<Str> {
+    let set = Set<Str>.new(16, @a)
+    for value in values {
+        set.add(value)
+    }
+    set
+}
+
+fun in_package(package Str, name Str, @a Arena) Str {
+    if package == "" { name } else { f"{package}.{name}".build(@a) }
+}
+
+--- Return `a.b` for `a.b.c`, and an empty string for `a`. ---
+fun without_last_part(name Str) Str {
+    match name.rfind(".") {
+        case None: ""
+        case Range dot: unsafe name.as_bytes()[..dot.start].as_str()
+    }
+}
+
+--- Return `c` for `a.b.c`. ---
+fun last_part(name Str) Str { name.rsplit(".").next().or_default(name) }

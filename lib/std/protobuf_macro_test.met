@@ -1,0 +1,28 @@
+use std.io
+use std.protobuf
+use std.protobuf_macro
+use std.test
+
+protobuf_macro.apply(m#"
+    syntax = "proto3";
+
+    message Person {
+        string name = 1;
+    }
+    "#)
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("protobuf_macro", @local)
+    suite.test("happy path", fun() {
+        let @local = Arena()
+        mut buf = [16 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Person("Ada").encode(&mut w)
+        let r = w.result()
+        let p = try Person.decode(r, @local)
+        try test.eq("Ada", p.name)
+    })
+    _ = suite.run()
+}

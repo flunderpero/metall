@@ -1,0 +1,12 @@
+syntax = "proto3";
+
+package billing;
+
+message Part {
+    int32 id = 1;
+}
+
+enum Unit {
+    UNIT_PIECE = 0;
+    UNIT_KILO = 1;
+}

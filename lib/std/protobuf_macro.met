@@ -1,0 +1,13 @@
+--- Generate Metall code from a `.proto` file at compile time. ---
+use std.protobuf
+
+--- Declare a struct for each message in `source`, the content of a `.proto` file.
+
+    The calling file needs `use std.protobuf`, and with a `repeated` field also
+    `use std.list.List`, and with a `map` field `use std.map.Map`. ---
+pub fun apply(source Str, sw &mut StrWriter) void {
+    let @local = Arena()
+    mut parser = protobuf.Parser.new(source, @local)
+    let file = try parser.parse_file() else { panic("cannot parse the proto source") }
+    try file.generate(sw) else { panic("cannot generate code for the proto source") }
+}

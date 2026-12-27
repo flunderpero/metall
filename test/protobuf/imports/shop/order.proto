@@ -1,0 +1,30 @@
+syntax = "proto3";
+
+package shop.v1;
+
+import "billing/common.proto";
+import "billing/io.proto";
+import "shop/address.proto";
+import "shop/common.proto";
+
+// This has a type from another file in every kind of field.
+message Order {
+    Address address = 1;
+    Address.Kind kind = 2;
+    optional Address.Kind old_kind = 3;
+    repeated Address others = 4;
+    repeated Address.Kind kinds = 5;
+    map<string, Address> by_name = 6;
+    map<int32, Address.Kind> kind_by_id = 7;
+    oneof id {
+        shop.Id number = 8;
+        billing.Id text = 9;
+        Address.Kind id_kind = 10;
+    }
+    billing.Reader reader = 11;
+    Item item = 12;
+}
+
+message Item {
+    string name = 1;
+}

@@ -1,0 +1,50 @@
+// Workspace-side message definitions. See `lib/format.proto` for the
+// repository-side messages and the cling-options conventions.
+
+syntax = "proto3";
+package workspace;
+
+import "lib/format.proto";
+
+message StagingEntry {
+    // Length is capped by `lib.NewPath` (`lib.MaxPathLen`), which the
+    // Unmarshall path also runs.
+    string path = 1 [(lib.cling) = {type: "lib.Path"}];
+    lib.PathMetadata metadata = 2;
+    lib.Timestamp ctime = 3;
+    int64 size = 4;
+    uint64 inode = 5;
+}
+
+message StagingEntryChunk {
+    repeated StagingEntry entries = 1 [(lib.cling) = {max_length: 0x40000}];
+}
+
+// This says what one side did to a path since the last merge.
+enum StatusChange {
+    StatusChange_unchanged = 0;
+    StatusChange_added = 1;
+    StatusChange_modified = 2;
+    StatusChange_deleted = 3;
+}
+
+// This is a line of a status. A temporary file holds it until the status
+// reports it in display order.
+message StatusEntry {
+    lib.RevisionEntry entry = 1;
+    // This is what a change does to the repository. It is `unchanged` for a
+    // conflict.
+    StatusChange change = 2;
+    // For a conflict, these say what each side did to the path since the last
+    // merge.
+    StatusChange local = 3;
+    StatusChange repository = 4;
+}
+
+message StatusEntryChunk {
+    repeated StatusEntry entries = 1 [(lib.cling) = {max_length: 0x40000}];
+}
+
+// The following is only needed when used with `protoc` (which we don't use).
+
+option go_package = "github.com/cling-com/cling-sync/workspace";

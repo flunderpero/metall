@@ -1,0 +1,3136 @@
+use std.fmt
+use std.list.List
+use std.test
+use std.protobuf
+use std.scanner
+
+fun main() void {
+    let @local = Arena()
+
+    let parse_suite = test.Suite.new("parse", @local)
+    parse_suite.test("happy path", fun() {
+        let @local = Arena()
+        let source = m#"
+            syntax = "proto3";
+
+            message Person {
+                string name = 1;
+                int32 id = 2;
+            }
+
+            message Address {
+                string city = 1;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let r = try parser.parse_file()
+        let formatted = fmt.to_str(r, @local)
+        try test.eq(source, formatted)
+    })
+    parse_suite.test("a file that is not proto3 is rejected", fun() {
+        let @local = Arena()
+        mut empty = protobuf.Parser.new("", @local)
+        try test.err(empty.parse_file(), protobuf.ParseErr.not_proto3)
+        mut no_syntax = protobuf.Parser.new("message Person {}", @local)
+        try test.err(no_syntax.parse_file(), protobuf.ParseErr.not_proto3)
+        mut proto2 = protobuf.Parser.new(#"syntax = "proto2";"#, @local)
+        try test.err(proto2.parse_file(), protobuf.ParseErr.not_proto3)
+    })
+    parse_suite.test("a single message", fun() {
+        let @local = Arena()
+        let source = m"
+            message Person {
+                string name = 1;
+            }
+            "
+        mut parser = protobuf.Parser.new(source, @local)
+        let message = try parser.parse_message()
+        let formatted = fmt.to_str(message, @local)
+        try test.eq(source, formatted)
+    })
+    parse_suite.test("a single field", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("string name = 1;", @local)
+        let field = try parser.parse_field()
+        let formatted = fmt.to_str(field, @local)
+        try test.eq("string name = 1;", formatted)
+    })
+    parse_suite.test("repeated fields", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("repeated string names = 1; repeated/**/int32 ids = 2; repeatedly a = 3; string repeated = 4;", @local)
+        let names = try parser.parse_field()
+        try test.ok(names.is_repeated)
+        try test.eq("repeated string names = 1;", fmt.to_str(names, @local))
+        let ids = try parser.parse_field()
+        try test.eq("repeated int32 ids = 2;", fmt.to_str(ids, @local))
+        -- These only look like it.
+        let other_type = try parser.parse_field()
+        try test.eq(false, other_type.is_repeated)
+        try test.eq("repeatedly", other_type.type_name)
+        let other_name = try parser.parse_field()
+        try test.eq(false, other_name.is_repeated)
+        try test.eq("repeated", other_name.name)
+        mut twice_parser = protobuf.Parser.new("repeated repeated int32 a = 1;", @local)
+        try test.err(twice_parser.parse_field(), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("field numbers", fun() {
+        let number = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let field = try parser.parse_field()
+            field.number
+        }
+        try test.eq(1, try number("int32 a = 1;"))
+        try test.eq(536870911, try number("int32 a = 536870911;"))
+        try test.eq(18999, try number("int32 a = 18999;"))
+        try test.eq(20000, try number("int32 a = 20000;"))
+        -- A leading 0 means octal and 0x means hexadecimal.
+        try test.eq(8, try number("int32 a = 010;"))
+        try test.eq(16, try number("int32 a = 0x10;"))
+        try test.eq(31, try number("int32 a = 0X1f;"))
+        try test.eq(1, try number("int32 a=1;"))
+        try test.eq(1, try number("int32 a =\n1\t;"))
+    })
+    parse_suite.test("field numbers that are out of range are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let field = try parser.parse_field()
+            field.number
+        }
+        try test.err(parse("int32 a = 0;"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("int32 a = 00;"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("int32 a = 0x0;"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("int32 a = 536870912;"), protobuf.ParseErr.bad_field_number)
+        -- These do not fit into an Int.
+        try test.err(parse("int32 a = 99999999999999999999999;"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("int32 a = 0xFFFFFFFFFFFFFFFFFFFF;"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("int32 a = 19000;"), protobuf.ParseErr.reserved_field_number)
+        try test.err(parse("int32 a = 19999;"), protobuf.ParseErr.reserved_field_number)
+    })
+    parse_suite.test("text that is not a field number is rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let field = try parser.parse_field()
+            field.number
+        }
+        try test.err(parse("int32 a;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = ;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = -1;"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("int32 a = +1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = b;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1x;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1.0;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 2;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 0x;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 0xg;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1"), scanner.ScanErr.unexpected)
+        -- 8 is not an octal digit.
+        try test.err(parse("int32 a = 08;"), NumParseErr.malformed)
+        try test.err(parse("int32 a = 018;"), NumParseErr.malformed)
+    })
+    parse_suite.test("duplicate fields are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let message = try parser.parse_message()
+            message.fields.len
+        }
+        try test.err(parse("message A { int32 a = 1; int32 b = 1; }"), protobuf.ParseErr.duplicate_field_number)
+        try test.err(parse("message A { int32 a = 1; int32 b = 2; int32 c = 1; }"), protobuf.ParseErr.duplicate_field_number)
+        try test.err(parse("message A { int32 a = 1; int32 b = 0x1; }"), protobuf.ParseErr.duplicate_field_number)
+        try test.err(parse("message A { int32 a = 1; string a = 2; }"), protobuf.ParseErr.duplicate_field_name)
+        -- The numbers can be in any order.
+        try test.eq(2, try parse("message A { int32 a = 2; int32 b = 1; }"))
+    })
+    parse_suite.test("two messages can use the same fields", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(m#"
+            syntax = "proto3";
+            message A { int32 a = 1; }
+            message B { int32 a = 1; }
+            "#, @local)
+        let r = try parser.parse_file()
+        try test.eq(2, r.messages.len)
+    })
+    parse_suite.test("comments belong to the message or field next to them", fun() {
+        let @local = Arena()
+        -- `protoc --include_source_info` gives the same result for this file.
+        mut parser = protobuf.Parser.new(m#"
+            // The license.
+
+            syntax = "proto3"; // behind syntax
+            // above A
+            message A { // behind the brace
+                // first in A, but not above a
+
+                int32 a = 1;
+                // below a
+
+                // above b
+                int32 b = 2; // behind b
+                // above c, and not below b
+                int32 c = 3; /* behind c */
+                /* above d */
+                int32 d = 4; /* could be d or e */ int32 e = 5;
+                // below e
+                /* above f */
+                int32 f = 6;
+
+                // belongs to nothing
+
+                // above g
+                int32 g = 7;
+                // last in A
+            }
+            // above B
+            message B {}
+            // last in the file
+            "#, @local)
+        let r = try parser.parse_file()
+        let a = r.messages.get(0)
+        try test.eq("above A", a.comment)
+        try test.eq("below a", a.fields.get(0).comment)
+        try test.eq("above b\n\nbehind b", a.fields.get(1).comment)
+        try test.eq("above c, and not below b\n\nbehind c", a.fields.get(2).comment)
+        try test.eq("above d", a.fields.get(3).comment)
+        try test.eq("below e", a.fields.get(4).comment)
+        try test.eq("above f", a.fields.get(5).comment)
+        try test.eq("above g\n\nlast in A", a.fields.get(6).comment)
+        try test.eq("above B", r.messages.get(1).comment)
+    })
+    parse_suite.test("comments of a single message or field", fun() {
+        let @local = Arena()
+        mut message_parser = protobuf.Parser.new("// above\nmessage A {}", @local)
+        let message = try message_parser.parse_message()
+        try test.eq("above", message.comment)
+        mut detached_parser = protobuf.Parser.new("// not above\n\nmessage A {}", @local)
+        let detached = try detached_parser.parse_message()
+        try test.eq("", detached.comment)
+        mut field_parser = protobuf.Parser.new("int32 a = 1; // behind a\n// above b\nint32 b = 2;", @local)
+        let a = try field_parser.parse_field()
+        let b = try field_parser.parse_field()
+        try test.eq("behind a", a.comment)
+        try test.eq("above b", b.comment)
+    })
+    parse_suite.test("comment markers are removed", fun() {
+        let comment = fun(source Str, @a Arena) !Str {
+            mut parser = protobuf.Parser.new(source, @a)
+            let field = try parser.parse_field()
+            field.comment
+        }
+        let @local = Arena()
+        try test.eq("a", try comment("//a\nint32 a = 1;", @local))
+        try test.eq("a", try comment("/// a\nint32 a = 1;", @local))
+        try test.eq("a", try comment("/* a */\nint32 a = 1;", @local))
+        try test.eq("a", try comment("/** a */\nint32 a = 1;", @local))
+        try test.eq("a", try comment("/** a **/\nint32 a = 1;", @local))
+        try test.eq("a\nb", try comment("// a\n// b\nint32 a = 1;", @local))
+        try test.eq("a\n\nb", try comment("// a\n//\n// b\nint32 a = 1;", @local))
+        try test.eq("a\nb", try comment("// a  \r\n// b\r\nint32 a = 1;", @local))
+        try test.eq("a\n\nb", try comment("/*\n * a\n *\n * b\n */\nint32 a = 1;", @local))
+        try test.eq("a\nb", try comment("/* a\n   b */\nint32 a = 1;", @local))
+        -- The indentation behind the marker stays, for example for a list.
+        try test.eq("a:\n  - b", try comment("// a:\n//   - b\nint32 a = 1;", @local))
+        try test.eq("/etc \u{E4}\u{1F600}", try comment("// /etc \u{E4}\u{1F600}\nint32 a = 1;", @local))
+        try test.eq("", try comment("//\nint32 a = 1;", @local))
+        try test.eq("", try comment("/**/\nint32 a = 1;", @local))
+        try test.eq("", try comment("/***/\nint32 a = 1;", @local))
+        try test.eq("", try comment("//////////\nint32 a = 1;", @local))
+    })
+    parse_suite.test("fmt writes comments above", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(m"
+            // A person.
+            message Person {
+                /* The name.
+                 *
+                 * It can be empty. */
+                string name = 1;
+                int32 id = 2; // Unique.
+            }
+            ", @local)
+        let message = try parser.parse_message()
+        let formatted = fmt.to_str(message, @local)
+        let want = m"
+            // A person.
+            message Person {
+                // The name.
+                //
+                // It can be empty.
+                string name = 1;
+                // Unique.
+                int32 id = 2;
+            }
+            "
+        try test.eq(want, formatted)
+        -- The result has the same comments when it is parsed again.
+        mut again_parser = protobuf.Parser.new(want, @local)
+        let again = try again_parser.parse_message()
+        try test.eq(want, fmt.to_str(again, @local))
+    })
+    parse_suite.test("comments can contain code", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(m#"
+            syntax = "proto3";
+
+            // Not a block: /*
+            message Person { // {
+
+                // int32 old = 1;
+
+                string name = 1; /* } */
+
+                /* // */ int32 id = 2;
+                /**/ /***/
+            }
+            "#, @local)
+        let r = try parser.parse_file()
+        let person = r.messages.get(0)
+        try test.eq("Not a block: /*", person.comment)
+        try test.eq(2, person.fields.len)
+        try test.eq("}", person.fields.get(0).comment)
+    })
+    parse_suite.test("comments between all tokens", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(#"/**/syntax/**/=/**/"proto3"/**/;/**/message/**/A/**/{/**/int32/**/a/**/=/**/1/**/;/**/}/**/"#, @local)
+        let r = try parser.parse_file()
+        let formatted = fmt.to_str(r, @local)
+        try test.eq(m#"
+            syntax = "proto3";
+
+            message A {
+                int32 a = 1;
+            }
+            "#, formatted)
+    })
+    parse_suite.test("a comment at the end of the file", fun() {
+        let count = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.eq(0, try count(#"syntax = "proto3"; //"#))
+        try test.eq(0, try count(#"syntax = "proto3"; // message A {}"#))
+        try test.eq(0, try count(#"syntax = "proto3"; /* message A {} */"#))
+        try test.eq(1, try count("syntax = \"proto3\"; // a\r\nmessage A {}"))
+    })
+    parse_suite.test("malformed comments are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.err(parse(#"syntax = "proto3"; /* open"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; /*/"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; /* a /* b */"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; /* a /* b */ */"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; /"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; # a"#), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("a comment inside a token splits it", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let field = try parser.parse_field()
+            field.number
+        }
+        try test.err(parse("in/**/t32 a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a/**/b = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1/**/2;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 0x/**/1;"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("enums", fun() {
+        let @local = Arena()
+        let source = m#"
+            syntax = "proto3";
+
+            // The kind of a phone.
+            enum PhoneType {
+                // The default.
+                PHONE_TYPE_MOBILE = 0;
+                PHONE_TYPE_HOME = 1;
+                PHONE_TYPE_ODD = -1;
+            }
+
+            message Phone {
+                string number = 1;
+                PhoneType kind = 2;
+                repeated Later others = 3;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        -- `Later` stands below the message that uses it.
+        let rest = "\n\nenum Later { A = 0; }"
+        mut full_parser = protobuf.Parser.new(source.concat(rest, @local), @local)
+        let r = try full_parser.parse_file()
+        try test.eq(2, r.enums.len)
+        let phone_type = r.enums.get(0)
+        try test.eq("The kind of a phone.", phone_type.comment)
+        try test.eq("PHONE_TYPE_MOBILE", phone_type.values.get(0).name)
+        try test.eq("The default.", phone_type.values.get(0).comment)
+        try test.eq(I32(-1), phone_type.values.get(2).number)
+        let phone = r.messages.get(0)
+        try test.eq(false, phone.fields.get(0).is_enum)
+        try test.ok(phone.fields.get(1).is_enum)
+        try test.ok(phone.fields.get(2).is_enum)
+        try test.eq(false, phone.fields.get(2).is_message)
+        -- Without `Later` the source comes back as it is.
+        let same = try parser.parse_file()
+        try test.eq(source, fmt.to_str(same, @local))
+    })
+    parse_suite.test("enum numbers", fun() {
+        let last = fun(source Str) !I32 {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let e = try parser.parse_enum()
+            e.values.get(e.values.len - 1).number
+        }
+        try test.eq(I32(0), try last("enum E { A = 0; }"))
+        try test.eq(I32(0), try last("enum E { A = 0x0; }"))
+        try test.eq(I32(8), try last("enum E { A = 0; B = 010; }"))
+        try test.eq(I32(-16), try last("enum E { A = 0; B = - 0x10; }"))
+        try test.eq(I32.max_value, try last("enum E { A = 0; B = 2147483647; }"))
+        try test.eq(I32.min_value, try last("enum E { A = 0; B = -2147483648; }"))
+        try test.err(last("enum E { A = 0; B = 2147483648; }"), protobuf.ParseErr.bad_enum_number)
+        try test.err(last("enum E { A = 0; B = -2147483649; }"), protobuf.ParseErr.bad_enum_number)
+        try test.err(last("enum E { A = 0; B = 99999999999999999999; }"), protobuf.ParseErr.bad_enum_number)
+    })
+    parse_suite.test("malformed enums are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let e = try parser.parse_enum()
+            e.values.len
+        }
+        try test.err(parse("enum E {}"), protobuf.ParseErr.first_enum_value_not_zero)
+        try test.err(parse("enum E { A = 1; }"), protobuf.ParseErr.first_enum_value_not_zero)
+        try test.err(parse("enum E { A = 1; B = 0; }"), protobuf.ParseErr.first_enum_value_not_zero)
+        try test.err(parse("enum E { A = 0; B = 0; }"), protobuf.ParseErr.duplicate_enum_number)
+        try test.err(parse("enum E { A = 0; A = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        -- protoc rejects these too, because both are `a` without the name of the enum.
+        try test.err(parse("enum E { E_A = 0; a = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse("enum E { A = 0 }"), scanner.ScanErr.unexpected)
+        try test.err(parse("enum E { A; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("enum E { int32 a = 0; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("enum { A = 0; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message E { A = 0; }"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("enum values that protoc sees as the same name are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let e = try parser.parse_enum()
+            e.values.len
+        }
+        try test.err(parse("enum E { a = 0; A = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse("enum E { A = 0; E_A = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse("enum E { NOT = 0; NOT_ = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse("enum E { A_B = 0; a__b = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.eq(2, try parse("enum E { AT_WORK = 0; AtWork = 1; }"))
+        try test.err(parse("enum E { A1 = 0; A_1 = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.eq(2, try parse("enum E { AB = 0; A_B = 1; }"))
+        try test.eq(2, try parse("enum E { _1 = 0; X1 = 1; }"))
+        -- The number of one value can be the name of another.
+        try test.eq(2, try parse("enum E { _1 = 0; A = 1; }"))
+    })
+    parse_suite.test("two enum values can have the same number with allow_alias", fun() {
+        let @local = Arena()
+        let source = m#"
+            enum Status {
+                option allow_alias = true;
+
+                STATUS_UNKNOWN = 0;
+                STATUS_STARTED = 1;
+                STATUS_RUNNING = 1;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let e = try parser.parse_enum()
+        try test.eq(3, e.values.len)
+        try test.eq("STATUS_RUNNING", e.values.get(2).name)
+        try test.eq(I32(1), e.values.get(2).number)
+        try test.eq(source, fmt.to_str(e, @local))
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let e = try parser.parse_enum()
+            e.values.len
+        }
+        try test.eq(2, try parse("enum E { A = 0; B = 0; option allow_alias = true; }"))
+        try test.eq(3, try parse("enum E { option allow_alias = true; X = 0; E_A = 1; A = 1; }"))
+        try test.err(parse("enum E { option allow_alias = false; A = 0; B = 0; }"), protobuf.ParseErr.duplicate_enum_number)
+        -- The same name still needs the same number, and nothing can be there twice in full.
+        try test.err(parse("enum E { option allow_alias = true; A = 0; B = 0; E_B = 1; }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse("enum E { option allow_alias = true; A = 0; A = 0; }"), protobuf.ParseErr.duplicate_enum_name)
+    })
+    parse_suite.test("optional fields", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("optional int32 age = 1; int32 optional = 2; optional .optional.X x = 3; .optional o = 4;", @local)
+        let age = try parser.parse_field()
+        try test.eq("age", age.name)
+        try test.eq("int32", age.type_name)
+        try test.ok(age.is_optional)
+        try test.eq(false, age.is_repeated)
+        try test.eq("optional int32 age = 1;", fmt.to_str(age, @local))
+        let field_name = try parser.parse_field()
+        try test.eq("optional", field_name.name)
+        try test.eq(false, field_name.is_optional)
+        let type_name = try parser.parse_field()
+        try test.eq(".optional.X", type_name.type_name)
+        try test.ok(type_name.is_optional)
+        let only_type = try parser.parse_field()
+        try test.eq(".optional", only_type.type_name)
+        try test.eq(false, only_type.is_optional)
+    })
+    parse_suite.test("oneof", fun() {
+        let @local = Arena()
+        let source = m#"
+            message Person {
+                int32 id = 9;
+                // How to reach the person.
+                oneof contact {
+                    // The address.
+                    string email = 1;
+                    string nick = 2;
+                }
+                oneof other {
+                    bool any = 3;
+                }
+                string name = 4;
+                oneof last {
+                    .oneof x = 5;
+                }
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let m = try parser.parse_message()
+        try test.eq(source, fmt.to_str(m, @local))
+        try test.eq(3, m.oneofs.len)
+        try test.eq("contact", m.oneofs.get(0).name)
+        try test.eq("How to reach the person.", m.oneofs.get(0).comment)
+        try test.eq("other", m.oneofs.get(1).name)
+        try test.eq("", m.oneofs.get(1).comment)
+        try test.eq(6, m.fields.len)
+        try test.eq("", m.fields.get(0).oneof_name)
+        try test.eq("contact", m.fields.get(1).oneof_name)
+        try test.eq("The address.", m.fields.get(1).comment)
+        try test.eq("contact", m.fields.get(2).oneof_name)
+        try test.eq("other", m.fields.get(3).oneof_name)
+        try test.eq("", m.fields.get(4).oneof_name)
+        try test.eq("last", m.fields.get(5).oneof_name)
+        try test.eq(".oneof", m.fields.get(5).type_name)
+    })
+    parse_suite.test("malformed oneofs are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let m = try parser.parse_message()
+            m.fields.len
+        }
+        try test.err(parse("message A { oneof o {} }"), protobuf.ParseErr.empty_oneof)
+        try test.err(parse("message A { int32 a = 1; oneof o {} }"), protobuf.ParseErr.empty_oneof)
+        try test.err(parse("message A { oneof o { int32 a = 1; } oneof p {} }"), protobuf.ParseErr.empty_oneof)
+        try test.err(parse("message A { oneof o { repeated int32 a = 1; } }"), protobuf.ParseErr.label_in_oneof)
+        try test.err(parse("message A { oneof o { optional int32 a = 1; } }"), protobuf.ParseErr.label_in_oneof)
+        try test.err(parse("message A { oneof o { message M {} } }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { oneof o { enum E { X = 0; } } }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { oneof o { oneof p { int32 a = 1; } } }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { oneof { int32 a = 1; } }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { oneof o { int32 a = 1; }"), scanner.ScanErr.unexpected)
+        -- The fields and the `oneof` itself share names and numbers with the rest of the message.
+        try test.err(parse("message A { oneof o { int32 a = 1; } int32 a = 2; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("message A { oneof o { int32 a = 1; } int32 b = 1; }"), protobuf.ParseErr.duplicate_field_number)
+        try test.err(parse("message A { oneof o { int32 a = 1; } int32 o = 2; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("message A { oneof o { int32 o = 1; } }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("message A { oneof o { int32 a = 1; } oneof o { int32 b = 2; } }"), protobuf.ParseErr.duplicate_field_name)
+        -- protoc accepts these, but the types have the same name in Metall.
+    })
+    parse_suite.test("map fields", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("map<string, .A.B> scores = 1; map < int32 , map > other = 2; map m = 3; int32 map = 4;", @local)
+        let scores = try parser.parse_field()
+        try test.eq("scores", scores.name)
+        try test.eq("string", scores.key_type_name)
+        try test.eq(".A.B", scores.type_name)
+        try test.eq(1, scores.number)
+        try test.eq("map<string, .A.B> scores = 1;", fmt.to_str(scores, @local))
+        let other = try parser.parse_field()
+        try test.eq("int32", other.key_type_name)
+        try test.eq("map", other.type_name)
+        -- Without a `<` it is the name of a message.
+        let message = try parser.parse_field()
+        try test.eq("", message.key_type_name)
+        try test.eq("map", message.type_name)
+        let name = try parser.parse_field()
+        try test.eq("", name.key_type_name)
+        try test.eq("map", name.name)
+    })
+    parse_suite.test("the keys of a map", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let f = try parser.parse_field()
+            f.number
+        }
+        try test.eq(1, try parse("map<int32, bytes> a = 1;"))
+        try test.eq(1, try parse("map<int64, bytes> a = 1;"))
+        try test.eq(1, try parse("map<uint32, bytes> a = 1;"))
+        try test.eq(1, try parse("map<uint64, bytes> a = 1;"))
+        try test.eq(1, try parse("map<sint32, bytes> a = 1;"))
+        try test.eq(1, try parse("map<sint64, bytes> a = 1;"))
+        try test.eq(1, try parse("map<fixed32, bytes> a = 1;"))
+        try test.eq(1, try parse("map<fixed64, bytes> a = 1;"))
+        try test.eq(1, try parse("map<sfixed32, bytes> a = 1;"))
+        try test.eq(1, try parse("map<sfixed64, bytes> a = 1;"))
+        try test.eq(1, try parse("map<bool, bytes> a = 1;"))
+        try test.eq(1, try parse("map<string, bytes> a = 1;"))
+        try test.err(parse("map<double, int32> a = 1;"), protobuf.ParseErr.bad_map_key)
+        try test.err(parse("map<float, int32> a = 1;"), protobuf.ParseErr.bad_map_key)
+        try test.err(parse("map<bytes, int32> a = 1;"), protobuf.ParseErr.bad_map_key)
+        try test.err(parse("map<E, int32> a = 1;"), protobuf.ParseErr.bad_map_key)
+        try test.err(parse("map<.A.B, int32> a = 1;"), protobuf.ParseErr.bad_map_key)
+    })
+    parse_suite.test("malformed maps are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let m = try parser.parse_message()
+            m.fields.len
+        }
+        try test.err(parse("message A { repeated map<int32, int32> a = 1; }"), protobuf.ParseErr.label_on_map)
+        try test.err(parse("message A { optional map<int32, int32> a = 1; }"), protobuf.ParseErr.label_on_map)
+        try test.err(parse("message A { oneof o { map<int32, int32> a = 1; } }"), protobuf.ParseErr.map_in_oneof)
+        try test.err(parse("message A { map<int32, map<int32, int32>> a = 1; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { map<int32, repeated int32> a = 1; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { map<int32> a = 1; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { map<> a = 1; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { map<int32, int32 a = 1; }"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("package, options and reserved", fun() {
+        let @local = Arena()
+        let source = m#"
+            syntax = "proto3";
+
+            package shop.v1;
+
+            option go_package = "example.com/shop";
+            option optimize_for = SPEED;
+
+            enum Kind {
+                option deprecated = true;
+                reserved -5 to -2, 7, 100 to max;
+                reserved "OLD";
+
+                KIND_NONE = 0;
+                KIND_NEW = 1 [deprecated = true];
+            }
+
+            message Person {
+                option deprecated = false;
+                reserved 2, 9 to 11, 1000 to max;
+                reserved "email", "nick";
+
+                string name = 1 [deprecated = true, json_name = "n"];
+                oneof contact {
+                    option (my.option).name = "x";
+                    string phone = 3 [(size) = -1.5e-3];
+                }
+            }
+
+            message Empty {
+                reserved 1;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let r = try parser.parse_file()
+        try test.eq(source, fmt.to_str(r, @local))
+        try test.eq("shop.v1", r.package)
+        try test.eq(2, r.options.len)
+        try test.eq("go_package", r.options.get(0).name)
+        try test.eq(#""example.com/shop""#, r.options.get(0).value)
+        try test.eq("SPEED", r.options.get(1).value)
+        let person = r.messages.get(0)
+        -- The package is not part of the name.
+        try test.eq("Person", person.full_name)
+        try test.eq("deprecated", person.options.get(0).name)
+        try test.eq(9, person.reserved.ranges.get(1).start)
+        try test.eq(11, person.reserved.ranges.get(1).end)
+        try test.eq(536870911, person.reserved.ranges.get(2).end)
+        try test.eq("nick", person.reserved.names.get(1))
+        try test.eq(2, person.fields.get(0).options.len)
+        try test.eq("(my.option).name", person.oneofs.get(0).options.get(0).name)
+        try test.eq("(size)", person.fields.get(1).options.get(0).name)
+        try test.eq("-1.5e-3", person.fields.get(1).options.get(0).value)
+        let kind = r.enums.get(0)
+        try test.eq(-5, kind.reserved.ranges.get(0).start)
+        try test.eq(2147483647, kind.reserved.ranges.get(2).end)
+        try test.eq("deprecated", kind.values.get(1).options.get(0).name)
+    })
+    parse_suite.test("strings in single quotes", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("syntax = 'proto3'; option a = 'x\"y'; message A { reserved 'b'; }", @local)
+        let r = try parser.parse_file()
+        try test.eq("'x\"y'", r.options.get(0).value)
+        try test.eq("b", r.messages.get(0).reserved.names.get(0))
+    })
+    parse_suite.test("package", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.eq(0, try parse("package a;"))
+        try test.eq(0, try parse("package a . b ;"))
+        try test.eq(1, try parse("message A {} package a.b.c;"))
+        try test.err(parse("package a; package a;"), protobuf.ParseErr.duplicate_package)
+        try test.err(parse("package ;"), scanner.ScanErr.unexpected)
+        try test.err(parse("package .a;"), scanner.ScanErr.unexpected)
+        try test.err(parse("package a.;"), scanner.ScanErr.unexpected)
+        try test.err(parse("package a"), scanner.ScanErr.unexpected)
+    })
+    -- These are the rules of protoc.
+    parse_suite.test("type names with a package", fun() {
+        -- Return the type of the first field of the last message.
+        let find = fun(source Str, @a Arena) !Str {
+            let file = #"syntax = "proto3"; package shop.v1; "#.concat(source, @a)
+            mut parser = protobuf.Parser.new(file, @a)
+            let r = try parser.parse_file()
+            let last = r.messages.get(r.messages.len - 1)
+            last.fields.get(0).full_type_name
+        }
+        let @local = Arena()
+        try test.eq("P.X", try find("message P { message X {} } message A { P.X a = 1; }", @local))
+        try test.eq("P.X", try find("message P { message X {} } message A { v1.P.X a = 1; }", @local))
+        try test.eq("P.X", try find("message P { message X {} } message A { shop.v1.P.X a = 1; }", @local))
+        try test.eq("P.X", try find("message P { message X {} } message A { .shop.v1.P.X a = 1; }", @local))
+        -- A name with a dot in front needs the package.
+        try test.eq("", try find("message P {} message A { .P a = 1; }", @local))
+        try test.eq("", try find("message P {} message A { .v1.P a = 1; }", @local))
+        try test.eq("", try find("message P {} message A { other.P a = 1; }", @local))
+        -- `shop` is `A.shop` here.
+        try test.eq("", try find("message P {} message A { message shop {} shop.v1.P a = 1; }", @local))
+        -- The package is not a type.
+        try test.eq("", try find("message A { shop.v1 a = 1; }", @local))
+    })
+    parse_suite.test("values of options", fun() {
+        let value = fun(source Str, @a Arena) !Str {
+            mut parser = protobuf.Parser.new(f"int32 a = 1 [(x) = {source}];".build(@a), @a)
+            let f = try parser.parse_field()
+            f.options.get(0).value
+        }
+        let @local = Arena()
+        try test.eq("true", try value("true", @local))
+        try test.eq("17", try value("17", @local))
+        try test.eq("0x1F", try value("0x1F", @local))
+        try test.eq("-1", try value("-1", @local))
+        try test.eq("-inf", try value("-inf", @local))
+        try test.eq("1.5E+3", try value("1.5E+3", @local))
+        try test.eq("\"a\"", try value("\"a\"", @local))
+        try test.eq("\"a\" 'b'", try value("\"a\" 'b' ", @local))
+        try test.eq("\"]\\\";\"", try value("\"]\\\";\"", @local))
+        try test.eq("\"\\\\\"", try value("\"\\\\\"", @local))
+        try test.eq("{}", try value("{}", @local))
+        -- Braces in strings and comments do not count.
+        try test.eq("{ a: { b: \"}\" } /* } */ c: [1, 2] }", try value("{ a: { b: \"}\" } /* } */ c: [1, 2] }", @local))
+    })
+    parse_suite.test("malformed options are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let f = try parser.parse_field()
+            f.number
+        }
+        try test.err(parse("int32 a = 1 [];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [deprecated];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [deprecated = ];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [deprecated = true,];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [deprecated = true;"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [(a = 1];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [() = 1];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [a. = 1];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [a = 1e+];"), scanner.ScanErr.unexpected)
+        try test.err(parse("int32 a = 1 [a = 'x];"), scanner.ScanErr.end_of_input)
+        try test.err(parse("int32 a = 1 [a = { b: 1 ];"), scanner.ScanErr.end_of_input)
+        try test.err(parse("int32 a = 1 [deprecated = 1];"), protobuf.ParseErr.bad_option_value)
+        try test.err(parse("int32 a = 1 [deprecated = 'true'];"), protobuf.ParseErr.bad_option_value)
+        try test.err(parse("int32 a = 1 [packed = yes];"), protobuf.ParseErr.bad_option_value)
+        try test.err(parse("int32 a = 1 [deprecated = true, deprecated = true];"), protobuf.ParseErr.duplicate_option)
+        try test.err(parse("int32 a = 1 [default = 5];"), protobuf.ParseErr.default_not_allowed)
+        try test.err(parse("int32 a = 1 [a = 'x\ny'];"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("fields that can be packed", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.eq(1, try parse("message A { repeated int32 a = 1 [packed = true]; }"))
+        try test.eq(1, try parse("enum E { X = 0; } message A { repeated E a = 1 [packed = true]; }"))
+        try test.eq(1, try parse("message A { int32 a = 1 [packed = false]; repeated string b = 2 [packed = false]; }"))
+        try test.err(parse("message A { int32 a = 1 [packed = true]; }"), protobuf.ParseErr.packed_not_allowed)
+        try test.err(parse("message A { optional int32 a = 1 [packed = true]; }"), protobuf.ParseErr.packed_not_allowed)
+        try test.err(parse("message A { repeated string a = 1 [packed = true]; }"), protobuf.ParseErr.packed_not_allowed)
+        try test.err(parse("message A { repeated bytes a = 1 [packed = true]; }"), protobuf.ParseErr.packed_not_allowed)
+        try test.err(parse("message A { map<int32, int32> a = 1 [packed = true]; }"), protobuf.ParseErr.packed_not_allowed)
+        try test.err(parse("message M {} message A { repeated M a = 1 [packed = true]; }"), protobuf.ParseErr.packed_not_allowed)
+    })
+    parse_suite.test("reserved names and numbers of a message", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let m = try parser.parse_message()
+            m.fields.len
+        }
+        try test.eq(1, try parse("message A { reserved 2 to 4; int32 a = 5; }"))
+        try test.eq(1, try parse("message A { reserved 5 to 5; reserved 0x10, 010; int32 a = 1; }"))
+        try test.eq(1, try parse("message A { reserved 19000 to 19999, 536870911; int32 a = 1; }"))
+        -- Only fields count.
+        try test.eq(1, try parse("message A { reserved \"o\", \"M\"; message M {} oneof o { int32 a = 1; } }"))
+        try test.err(parse("message A { reserved 2; int32 a = 2; }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("message A { int32 a = 2; reserved 2; }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("message A { reserved 2 to 4; int32 a = 4; }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("message A { reserved 2 to max; int32 a = 536870911; }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("message A { reserved 2; oneof o { int32 a = 2; } }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("message A { reserved 'a'; int32 a = 1; }"), protobuf.ParseErr.name_is_reserved)
+        try test.err(parse("message A { int32 b = 1; reserved 'a', 'b'; }"), protobuf.ParseErr.name_is_reserved)
+        try test.err(parse("message A { reserved 2, 2; }"), protobuf.ParseErr.duplicate_reserved)
+        try test.err(parse("message A { reserved 2 to 5, 4; }"), protobuf.ParseErr.duplicate_reserved)
+        try test.err(parse("message A { reserved 4; reserved 2 to 5; }"), protobuf.ParseErr.duplicate_reserved)
+        try test.err(parse("message A { reserved 'a'; reserved 'a'; }"), protobuf.ParseErr.duplicate_reserved)
+        try test.err(parse("message A { reserved 0; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("message A { reserved -1; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("message A { reserved 5 to 3; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("message A { reserved 536870912; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("message A { reserved 99999999999999999999; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("message A { reserved ; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { reserved a; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { reserved max; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { reserved 2, 'a'; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { reserved 'a', 2; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { reserved 2,; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { reserved 2 to; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("message A { oneof o { reserved 2; int32 a = 1; } }"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("reserved names and numbers of an enum", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let e = try parser.parse_enum()
+            e.values.len
+        }
+        try test.eq(1, try parse("enum E { reserved -2147483648, 2147483647; X = 0; }"))
+        try test.err(parse("enum E { X = 0; reserved 0; }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("enum E { X = 0; reserved -5 to -2; Y = -3; }"), protobuf.ParseErr.number_is_reserved)
+        try test.err(parse("enum E { X = 0; reserved 'X'; }"), protobuf.ParseErr.name_is_reserved)
+        try test.err(parse("enum E { X = 0; reserved -2 to -5; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("enum E { X = 0; reserved 2147483648; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("enum E { X = 0; reserved -2147483649; }"), protobuf.ParseErr.bad_reserved_range)
+        try test.err(parse("enum E { X = 0; reserved -5 to max, 7; }"), protobuf.ParseErr.duplicate_reserved)
+    })
+    parse_suite.test("files that import other files", fun() {
+        let @local = Arena()
+        let main = m#"
+            syntax = "proto3";
+
+            package shop.v1;
+
+            import "shop/address.proto";
+            import public "money.proto";
+            import weak "weak.proto";
+
+            option go_package = "example.com/shop";
+
+            message Order {
+                Address address = 1;
+                Address.Kind kind = 2;
+                repeated money.Coin coins = 3;
+                map<string, .shop.v1.Address> by_name = 4;
+                Item item = 5;
+                string text = 6;
+            }
+
+            message Item {
+            }
+            "#
+        let address = m#"
+            syntax = "proto3";
+
+            package shop.v1;
+
+            import "money.proto";
+
+            message Address {
+                enum Kind {
+                    HOME = 0;
+                }
+
+                money.Coin rent = 1;
+            }
+            "#
+        let loaded = List<Str>.new(8, @local)
+        let load = fun[main, address, loaded](path Str, @a Arena) !Str {
+            loaded.push(path)
+            when path {
+                case "main.proto": main
+                case "shop/address.proto": address
+                case "money.proto": #"syntax = "proto3"; package money; message Coin {}"#
+                case "weak.proto": #"syntax = "proto3";"#
+                else: return scanner.ScanErr.end_of_input
+            }
+        }
+        let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+        try test.eq(["main.proto", "shop/address.proto", "money.proto", "weak.proto"][..], loaded.to_slice(@local))
+        try test.eq(4, files.len)
+        let file = files.get(0)
+        try test.eq("main.proto", file.path)
+        try test.eq(main, fmt.to_str(file, @local))
+        try test.eq("shop/address.proto", files.get(1).path)
+        try test.eq(address, fmt.to_str(files.get(1), @local))
+        try test.eq(3, file.imports.len)
+        try test.eq("money.proto", file.imports.get(1).path)
+        try test.ok(file.imports.get(1).kind == protobuf.ImportKind.public)
+        let fields = file.messages.get(0).fields
+        try test.eq("Address", fields.get(0).full_type_name)
+        try test.eq("shop/address.proto", fields.get(0).type_path)
+        try test.ok(fields.get(0).is_message)
+        try test.eq("Address.Kind", fields.get(1).full_type_name)
+        try test.eq("shop/address.proto", fields.get(1).type_path)
+        try test.ok(fields.get(1).is_enum)
+        try test.eq("Coin", fields.get(2).full_type_name)
+        try test.eq("money.proto", fields.get(2).type_path)
+        try test.eq("Address", fields.get(3).full_type_name)
+        try test.eq("shop/address.proto", fields.get(3).type_path)
+        -- This one is in the same file.
+        try test.eq("Item", fields.get(4).full_type_name)
+        try test.eq("", fields.get(4).type_path)
+        try test.eq("", fields.get(5).full_type_name)
+        try test.eq("", fields.get(5).type_path)
+        try test.eq("money.proto", files.get(1).messages.get(0).fields.get(0).type_path)
+    })
+    parse_suite.test("several files at once", fun() {
+        let @local = Arena()
+        let load = fun(path Str, @a Arena) !Str {
+            when path {
+                case "a.proto": #"syntax = "proto3"; import "c.proto"; message A { C c = 1; }"#
+                case "b.proto": #"syntax = "proto3"; import "a.proto"; import "c.proto"; message B { C c = 1; }"#
+                case "c.proto": #"syntax = "proto3"; message C {}"#
+                else: return scanner.ScanErr.end_of_input
+            }
+        }
+        let files = try protobuf.parse_files(["b.proto", "a.proto", "b.proto"][..], load, @local)
+        try test.eq(3, files.len)
+        try test.eq("b.proto", files.get(0).path)
+        try test.eq("a.proto", files.get(1).path)
+        try test.eq("c.proto", files.get(2).path)
+        let no_paths = List<Str>.new(0, @local)
+        let none = try protobuf.parse_files(no_paths.to_slice(@local), load, @local)
+        try test.eq(0, none.len)
+    })
+    -- These are the rules of protoc.
+    parse_suite.test("type names from other files", fun() {
+        -- Compare the path and the name of the type of the first field in `main.proto`.
+        let check = fun(want Str, source Str) !void {
+            let @local = Arena()
+            let load = fun[source](path Str, @a Arena) !Str {
+                when path {
+                    case "main.proto": #"syntax = "proto3"; "#.concat(source, @a)
+                    case "a.proto": #"syntax = "proto3"; package shop.v1; message P { message X {} }"#
+                    case "uses_a.proto": #"syntax = "proto3"; import "a.proto"; message U {}"#
+                    case "public.proto": #"syntax = "proto3"; import public "a.proto";"#
+                    case "public2.proto": #"syntax = "proto3"; import public "public.proto";"#
+                    case "other.proto": #"syntax = "proto3"; package other; message P {} message O {}"#
+                    case "bare.proto": #"syntax = "proto3"; message N {} message P {}"#
+                    else: return scanner.ScanErr.end_of_input
+                }
+            }
+            let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+            let field = files.get(0).messages.get(0).fields.get(0)
+            try test.eq(want, f"{field.type_path}:{field.full_type_name}".build(@local))
+        }
+        try check("a.proto:P", #"import "a.proto"; message A { shop.v1.P p = 1; }"#)
+        try check("a.proto:P.X", #"message A { shop.v1.P.X p = 1; } import "a.proto";"#)
+        try check("a.proto:P", #"package shop.v1; import "a.proto"; message A { P p = 1; }"#)
+        try check("a.proto:P", #"package shop.v2; import "a.proto"; message A { v1.P p = 1; }"#)
+        try check(":", #"import "a.proto"; message A { P p = 1; }"#)
+        -- Only `import public` passes on what a file imports.
+        try check(":", #"import "uses_a.proto"; message A { shop.v1.P p = 1; }"#)
+        try check("a.proto:P", #"import "public.proto"; message A { shop.v1.P p = 1; }"#)
+        try check("a.proto:P", #"import "public2.proto"; message A { shop.v1.P p = 1; }"#)
+        -- The innermost scope wins.
+        try check("bare.proto:N", #"package shop.v1; import "bare.proto"; message A { N p = 1; }"#)
+        try check("a.proto:P", #"package shop.v1; import "bare.proto"; import "a.proto"; message A { P p = 1; }"#)
+        try check("bare.proto:P", #"package shop.v1; import "bare.proto"; import "a.proto"; message A { .P p = 1; }"#)
+        try check(":P", #"package shop.v1; import "other.proto"; message A { P p = 1; } message P {}"#)
+        try check("other.proto:P", #"package shop.v1; import "other.proto"; message A { other.P p = 1; } message P {}"#)
+        try check(":", #"import "other.proto"; message A { other.O p = 1; message other {} }"#)
+    })
+    parse_suite.test("import lines", fun() {
+        -- Parse `main.proto` with this source. The other files are always the same.
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let load = fun[source](path Str, @a Arena) !Str {
+                when path {
+                    case "main.proto": #"syntax = "proto3"; "#.concat(source, @a)
+                    case "a.proto": #"syntax = "proto3"; message A {}"#
+                    case "public.proto": #"syntax = "proto3"; "#
+                    case #"q"uote.proto"#: #"syntax = "proto3"; "#
+                    else: return scanner.ScanErr.end_of_input
+                }
+            }
+            let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+            files.len
+        }
+        try test.eq(1, try parse(#""#))
+        try test.eq(2, try parse(#"import 'a.proto';"#))
+        try test.eq(2, try parse(#"import "a." 'proto' ;"#))
+        try test.eq(3, try parse(#"import/**/"a.proto";import public"public.proto";"#))
+        try test.err(parse(#"import a.proto;"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import;"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import "a.proto""#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import foo "a.proto";"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import public;"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import public weak "a.proto";"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import "a.proto", "public.proto";"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"import "a.proto"; import "a.proto";"#), protobuf.ParseErr.duplicate_import)
+        try test.err(parse(#"import "a.proto"; import public "a.proto";"#), protobuf.ParseErr.duplicate_import)
+        -- The error of `load` comes back as it is.
+        try test.err(parse(#"import "missing.proto";"#), scanner.ScanErr.end_of_input)
+    })
+    parse_suite.test("paths that protoc does not allow are rejected", fun() {
+        let parse = fun(path Str) !Int {
+            let @local = Arena()
+            let load = fun(path Str, @a Arena) !Str { #"syntax = "proto3";"# }
+            let files = try protobuf.parse_files([path][..], load, @local)
+            files.len
+        }
+        try test.eq(1, try parse("a/b/.c..proto"))
+        try test.err(parse(""), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("/a.proto"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("./a.proto"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("a/./b.proto"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("../a.proto"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("a/../b.proto"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("a//b.proto"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("a/"), protobuf.ParseErr.bad_import_path)
+        try test.err(parse("a\\b.proto"), protobuf.ParseErr.bad_import_path)
+    })
+    parse_suite.test("files that import each other are rejected", fun() {
+        -- Parse `main.proto` with this source. The other files are always the same.
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let load = fun[source](path Str, @a Arena) !Str {
+                when path {
+                    case "main.proto": #"syntax = "proto3"; "#.concat(source, @a)
+                    case "a.proto": #"syntax = "proto3"; import "b.proto";"#
+                    case "b.proto": #"syntax = "proto3"; import "a.proto";"#
+                    case "back.proto": #"syntax = "proto3"; import "main.proto";"#
+                    else: return scanner.ScanErr.end_of_input
+                }
+            }
+            let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+            files.len
+        }
+        try test.err(parse(#"import "main.proto";"#), protobuf.ParseErr.recursive_import)
+        try test.err(parse(#"import "back.proto";"#), protobuf.ParseErr.recursive_import)
+        try test.err(parse(#"import "a.proto";"#), protobuf.ParseErr.recursive_import)
+    })
+    parse_suite.test("names that are in two files are rejected", fun() {
+        -- Parse `main.proto` with this source. The other files are always the same.
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let load = fun[source](path Str, @a Arena) !Str {
+                when path {
+                    case "main.proto": #"syntax = "proto3"; "#.concat(source, @a)
+                    case "a.proto": #"syntax = "proto3"; package shop.v1; message P { message X {} } enum E { Z = 0; }"#
+                    case "same.proto": #"syntax = "proto3"; package shop.v1; message P {}"#
+                    case "uses_a.proto": #"syntax = "proto3"; import "a.proto";"#
+                    else: return scanner.ScanErr.end_of_input
+                }
+            }
+            let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+            files.len
+        }
+        try test.eq(2, try parse(#"import "a.proto"; message P {} enum E { Z = 0; }"#))
+        try test.eq(2, try parse(#"package shop.v1; import "a.proto"; message X {} message A { message P {} }"#))
+        try test.err(parse(#"package shop.v1; import "a.proto"; message P {}"#), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse(#"package shop.v1; import "a.proto"; enum P { Q = 0; }"#), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse(#"package shop.v1; import "a.proto"; message Z {}"#), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse(#"package shop.v1; import "a.proto"; enum F { Z = 0; }"#), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse(#"import "a.proto"; import "same.proto";"#), protobuf.ParseErr.duplicate_type_name)
+        -- `main.proto` cannot use `P`, but it is still the same name.
+        try test.err(parse(#"package shop.v1; import "uses_a.proto"; message P {}"#), protobuf.ParseErr.duplicate_type_name)
+        -- `shop` is a package.
+        try test.err(parse(#"import "a.proto"; message shop {}"#), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse(#"import "a.proto"; enum F { shop = 0; }"#), protobuf.ParseErr.duplicate_enum_name)
+    })
+    parse_suite.test("fields with a type from another file", fun() {
+        -- Parse `main.proto` with this source. The other files are always the same.
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let load = fun[source](path Str, @a Arena) !Str {
+                when path {
+                    case "main.proto": #"syntax = "proto3"; "#.concat(source, @a)
+                    case "a.proto": #"syntax = "proto3"; message M { N n = 1; } message N {} enum E { Z = 0; }"#
+                    case "loop.proto": #"syntax = "proto3"; message L { L l = 1; }"#
+                    else: return scanner.ScanErr.end_of_input
+                }
+            }
+            let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+            files.len
+        }
+        try test.eq(2, try parse(#"import "a.proto"; message A { M m = 1; map<string, N> n = 2; }"#))
+        try test.eq(2, try parse(#"import "a.proto"; message A { repeated E e = 1 [packed = true]; }"#))
+        try test.err(parse(#"import "a.proto"; message A { repeated M m = 1 [packed = true]; }"#), protobuf.ParseErr.packed_not_allowed)
+        try test.err(parse(#"import "loop.proto";"#), protobuf.ParseErr.recursive_message)
+    })
+    parse_suite.test("parse_file rejects an import", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(#"syntax = "proto3"; import "a.proto";"#, @local)
+        try test.err(parser.parse_file(), protobuf.ParseErr.unresolved_import)
+    })
+    parse_suite.test("extend", fun() {
+        let @local = Arena()
+        let source = m#"
+            syntax = "proto3";
+
+            import "google/protobuf/descriptor.proto";
+
+            message A {
+                // Inside a message.
+                extend .google.protobuf.MessageOptions {
+                    int32 level = 1000;
+                }
+
+                string a = 1 [(note) = {text: "}"}];
+            }
+
+            message Note {
+                string text = 1;
+            }
+
+            // New options.
+            extend google.protobuf.FieldOptions {
+                // The first one.
+                Note note = 50000;
+                repeated string tags = 50001 [deprecated = true];
+            }
+
+            extend google.protobuf.EnumOptions {
+                optional bool is_public = 50000;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let file = try parser.parse_file()
+        try test.eq(source, fmt.to_str(file, @local))
+        try test.eq(2, file.extensions.len)
+        let extension = file.extensions.get(0)
+        try test.eq("google.protobuf.FieldOptions", extension.type_name)
+        try test.eq("New options.", extension.comment)
+        try test.eq(2, extension.fields.len)
+        try test.eq("note", extension.fields.get(0).name)
+        try test.eq("The first one.", extension.fields.get(0).comment)
+        try test.eq(50001, extension.fields.get(1).number)
+        try test.eq("level", file.messages.get(0).extensions.get(0).fields.get(0).name)
+        -- The generated code knows nothing about it.
+        let sw = StrWriter.new(1024, @local)
+        try file.messages.get(0).generate(sw)
+        try test.contains_str(sw.as_str(), "pub struct A {\n    pub a Str\n}")
+        try test.ok(not sw.as_str().rfind("level").is_some(), sw.as_str())
+    })
+    parse_suite.test("malformed extends are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; message O {} "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.extensions.len
+        }
+        try test.err(parse("extend O { int32 x = 1000; }"), protobuf.ParseErr.extend_not_allowed)
+        try test.err(parse("extend FieldOptions { int32 x = 1000; }"), protobuf.ParseErr.extend_not_allowed)
+        try test.err(parse("extend google.protobuf.FileDescriptorProto { int32 x = 1000; }"), protobuf.ParseErr.extend_not_allowed)
+        try test.err(parse("extend google.protobuf.ExtensionRangeOptions { int32 x = 1000; }"), protobuf.ParseErr.extend_not_allowed)
+        try test.err(parse("extend google.protobuf.FieldOptions {}"), scanner.ScanErr.unexpected)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 x = 1000;"), scanner.ScanErr.unexpected)
+        try test.err(parse("extend { int32 x = 1000; }"), scanner.ScanErr.unexpected)
+        try test.err(parse("extend google.protobuf.FieldOptions { oneof a { int32 x = 1000; } }"), scanner.ScanErr.unexpected)
+        try test.err(parse("extend google.protobuf.FieldOptions { map<int32, int32> x = 1000; }"), protobuf.ParseErr.map_in_extend)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 x = 999; }"), protobuf.ParseErr.bad_field_number)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 x = 19000; }"), protobuf.ParseErr.reserved_field_number)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 x = 1000; int32 y = 1000; }"), protobuf.ParseErr.duplicate_field_number)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 x = 1000; } extend .google.protobuf.FieldOptions { int32 y = 1000; }"), protobuf.ParseErr.duplicate_field_number)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 x = 1000; int32 x = 1001; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("extend google.protobuf.FieldOptions { int32 O = 1000; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("message M { extend google.protobuf.FieldOptions { int32 x = 1000; } int32 x = 1; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.eq(2, try parse("extend google.protobuf.FieldOptions { int32 x = 1000; } extend google.protobuf.FileOptions { int32 y = 1000; }"))
+        try test.eq(0, try parse("message M { extend google.protobuf.FieldOptions { int32 x = 1000; } } message N { int32 x = 1; }"))
+    })
+    parse_suite.test("a semicolon that ends nothing is skipped", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(m#"
+            syntax = "proto3";;
+            package a;;
+            option go_package = "x"; ;
+            // About A.
+            message A {
+                ;
+                reserved 5;;
+                int32 a = 1;; // Lost.
+                // About B.
+                message B {};
+                // About O.
+                oneof o {
+                    int32 b = 2;
+                };
+                // About c.
+                int32 c = 3;
+            };
+            // About E.
+            enum E {
+                ;
+                X = 0;; Y = 1;
+                option deprecated = true;;
+            };;
+            "#, @local)
+        let file = try parser.parse_file()
+        try test.eq(m#"
+            syntax = "proto3";
+
+            package a;
+
+            option go_package = "x";
+
+            // About E.
+            enum E {
+                option deprecated = true;
+
+                X = 0;
+                Y = 1;
+            }
+
+            // About A.
+            message A {
+                reserved 5;
+
+                // About B.
+                message B {
+                }
+
+                int32 a = 1;
+                // About O.
+                oneof o {
+                    int32 b = 2;
+                }
+                // About c.
+                int32 c = 3;
+            }
+            "#, fmt.to_str(file, @local))
+    })
+    parse_suite.test("semicolons where protoc does not allow them are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.err(parse(#"; syntax = "proto3"; message A {}"#), protobuf.ParseErr.not_proto3)
+        try test.err(parse(#"syntax = "proto3"; message A { oneof o { ; int32 a = 1; } }"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; message A { oneof o { int32 a = 1;; } }"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; extend google.protobuf.FieldOptions { int32 a = 1000;; }"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; message A; {}"#), scanner.ScanErr.unexpected)
+        try test.err(parse(#"syntax = "proto3"; enum E { ; }"#), protobuf.ParseErr.first_enum_value_not_zero)
+        try test.eq(1, try parse(#"syntax = "proto3"; extend google.protobuf.FieldOptions { int32 a = 1000; }; message A { ; }"#))
+        try test.eq(0, try parse(#"syntax = "proto3";;"#))
+    })
+    parse_suite.test("descriptor.proto is imported but never loaded", fun() {
+        let @local = Arena()
+        let load = fun(path Str, @a Arena) !Str {
+            when path {
+                case "a.proto": #"syntax = "proto3"; package a; import public "google/protobuf/descriptor.proto"; extend google.protobuf.FieldOptions { int32 x = 1000; }"#
+                case "same.proto": #"syntax = "proto3"; package a; import "a.proto"; import "google/protobuf/descriptor.proto"; extend google.protobuf.FileOptions { int32 x = 1000; }"#
+                case "main.proto": #"syntax = "proto3"; import "a.proto"; import "google/protobuf/descriptor.proto"; message M { int32 b = 1 [(a.x) = 5]; }"#
+                else: panic(path)
+            }
+        }
+        let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+        try test.eq(2, files.len)
+        try test.eq(2, files.get(0).imports.len)
+        try test.eq(1, files.get(0).imported.len)
+        try test.err(protobuf.parse_files(["same.proto"][..], load, @local), protobuf.ParseErr.duplicate_field_name)
+    })
+    parse_suite.test("quotes in strings are written with a backslash", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(#"syntax = "proto3"; message A { reserved 'a"b', "c\\"d", 'e\\\\'; }"#, @local)
+        let r = try parser.parse_file()
+        let expected = m#"
+            syntax = "proto3";
+
+            message A {
+                reserved "a\\"b", "c\\"d", "e\\\\";
+            }
+            "#
+        try test.eq(expected, fmt.to_str(r, @local))
+    })
+    parse_suite.test("malformed labels are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let f = try parser.parse_field()
+            f.number
+        }
+        try test.err(parse("optional a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("optional optional int32 a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("optional repeated int32 a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("repeated optional int32 a = 1;"), scanner.ScanErr.unexpected)
+        -- Only proto2 has `required`.
+        try test.err(parse("required int32 a = 1;"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("message fields", fun() {
+        let @local = Arena()
+        -- `Address` stands below the message that uses it.
+        mut parser = protobuf.Parser.new(#"syntax = "proto3"; message Person { string name = 1; Address home = 2; repeated Address others = 3; Addres typo = 4; } message Address {}"#, @local)
+        let r = try parser.parse_file()
+        let person = r.messages.get(0)
+        try test.eq(false, person.fields.get(0).is_message)
+        try test.ok(person.fields.get(1).is_message)
+        try test.eq(false, person.fields.get(1).is_enum)
+        try test.ok(person.fields.get(2).is_message)
+        try test.eq(false, person.fields.get(3).is_message)
+        let sw = StrWriter.new(32, @local)
+        try test.err(r.generate(sw), protobuf.GenerateErr.unknown_type)
+    })
+    parse_suite.test("messages and enums inside a message", fun() {
+        let @local = Arena()
+        let source = m#"
+            syntax = "proto3";
+
+            message Person {
+                // The kind of a phone.
+                enum PhoneType {
+                    // The default.
+                    MOBILE = 0;
+                    HOME = 1;
+                }
+
+                // A phone.
+                message Phone {
+                    message Prefix {
+                    }
+
+                    // The number.
+                    string number = 1;
+                    PhoneType kind = 2;
+                    Prefix prefix = 3;
+                }
+
+                repeated Phone phones = 1;
+            }
+
+            message Book {
+                Person.Phone.Prefix prefix = 1;
+                repeated .Person.PhoneType kinds = 2;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let r = try parser.parse_file()
+        try test.eq(source, fmt.to_str(r, @local))
+        try test.eq(2, r.messages.len)
+        let person = r.messages.get(0)
+        try test.eq("Person", person.full_name)
+        try test.eq("PhoneType", person.enums.get(0).name)
+        try test.eq("Person.PhoneType", person.enums.get(0).full_name)
+        let phone = person.messages.get(0)
+        try test.eq("Phone", phone.name)
+        try test.eq("Person.Phone", phone.full_name)
+        try test.eq("A phone.", phone.comment)
+        try test.eq("Person.Phone.Prefix", phone.messages.get(0).full_name)
+        try test.eq("", phone.fields.get(0).full_type_name)
+        try test.eq("Person.PhoneType", phone.fields.get(1).full_type_name)
+        try test.ok(phone.fields.get(1).is_enum)
+        try test.eq("Person.Phone.Prefix", phone.fields.get(2).full_type_name)
+        try test.eq("Person.Phone", person.fields.get(0).full_type_name)
+        let book = r.messages.get(1)
+        try test.eq("Person.Phone.Prefix", book.fields.get(0).type_name)
+        try test.eq("Person.Phone.Prefix", book.fields.get(0).full_type_name)
+        try test.eq(".Person.PhoneType", book.fields.get(1).type_name)
+        try test.eq("Person.PhoneType", book.fields.get(1).full_type_name)
+        try test.ok(book.fields.get(1).is_repeated)
+    })
+    -- These are the rules of protoc.
+    parse_suite.test("a type name is searched from the inside to the outside", fun() {
+        -- Return the type of the first field of the last message.
+        let find = fun(source Str, @a Arena) !Str {
+            let file = #"syntax = "proto3"; "#.concat(source, @a)
+            mut parser = protobuf.Parser.new(file, @a)
+            let r = try parser.parse_file()
+            let last = r.messages.get(r.messages.len - 1)
+            last.fields.get(0).full_type_name
+        }
+        let @local = Arena()
+        try test.eq("A.T", try find("message T {} message A { message T {} T t = 1; }", @local))
+        try test.eq("T", try find("message T {} message A { message T {} .T t = 1; }", @local))
+        try test.eq("A.B.C", try find("message A { message B { message C {} } B.C c = 1; }", @local))
+        try test.eq("A.B", try find("message A { message B {} A . B b = 1; }", @local))
+        -- A field is not a type, so the search goes on.
+        try test.eq("b", try find("message b {} message A { b c = 1; int32 b = 2; }", @local))
+        try test.eq("b.C", try find("message b { message C {} } message A { b.C c = 1; int32 b = 2; }", @local))
+        -- A scalar type wins over a message with its name.
+        try test.eq("", try find("message A { message string {} string s = 1; }", @local))
+        try test.eq("repeated.X", try find("message repeated { message X {} } message A { repeated .repeated.X a = 1; }", @local))
+        -- These are not found.
+        try test.eq("", try find("message A { message B {} } message D { B b = 1; }", @local))
+        try test.eq("", try find("message A { message B {} .B b = 1; }", @local))
+        -- `B` is `A.B` here, and that has no `C`.
+        try test.eq("", try find("message B { message C {} } message A { message B {} B.C c = 1; }", @local))
+        try test.eq("", try find("message b { message C {} } message A { enum b { X = 0; } b.C c = 1; }", @local))
+    })
+    parse_suite.test("malformed type names are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let f = try parser.parse_field()
+            f.number
+        }
+        try test.err(parse(". a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("A. = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("A..B a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("..A a = 1;"), scanner.ScanErr.unexpected)
+        try test.err(parse("A.1 a = 1;"), scanner.ScanErr.unexpected)
+    })
+    parse_suite.test("messages can be 31 levels deep", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let m = try parser.parse_message()
+            m.messages.len
+        }
+        let @local = Arena()
+        let open = "message A { ".repeat(31, @local)
+        let close = "} ".repeat(31, @local)
+        try test.eq(1, try parse(open.concat(close, @local)))
+        let deeper_open = "message A { ".repeat(32, @local)
+        let deeper_close = "} ".repeat(32, @local)
+        try test.err(parse(deeper_open.concat(deeper_close, @local)), protobuf.ParseErr.message_too_deep)
+        -- Messages next to each other do not count.
+        let siblings = "message B { message M1 {} message M2 {} message M3 {} message M4 {} message M5 {} message M6 {} message M7 {} message M8 {} message M9 {} message M10 {} message M11 {} message M12 {} message M13 {} message M14 {} message M15 {} message M16 {} message M17 {} message M18 {} message M19 {} message M20 {} message M21 {} message M22 {} message M23 {} message M24 {} message M25 {} message M26 {} message M27 {} message M28 {} message M29 {} message M30 {} message M31 {} message M32 {} message M33 {} message M34 {} message M35 {} message M36 {} message M37 {} message M38 {} message M39 {} message M40 {} }"
+        try test.eq(40, try parse(siblings))
+    })
+    parse_suite.test("recursive messages are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.err(parse("message A { A a = 1; }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { repeated A a = 1; }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { B b = 1; } message B { A a = 1; }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { B b = 1; } message B { repeated C c = 1; } message C { A a = 1; }"), protobuf.ParseErr.recursive_message)
+        -- `A` is not recursive, but it contains `B`, which is.
+        try test.err(parse("message A { B b = 1; } message B { B b = 1; }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A {} message B { A a = 1; B b = 2; }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { message B { A a = 1; } B b = 1; }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { message B { B b = 1; } }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { oneof o { A a = 1; } }"), protobuf.ParseErr.recursive_message)
+        try test.err(parse("message A { map<int32, A> a = 1; }"), protobuf.ParseErr.recursive_message)
+    })
+    parse_suite.test("messages that contain other messages are not recursive", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.eq(3, try parse("message A { B b = 1; } message B { C c = 1; } message C {}"))
+        try test.eq(3, try parse("message C {} message B { C c = 1; } message A { B b = 1; }"))
+        try test.eq(20, try parse("message M1 { M2 m = 1; } message M2 { M3 m = 1; } message M3 { M4 m = 1; } message M4 { M5 m = 1; } message M5 { M6 m = 1; } message M6 { M7 m = 1; } message M7 { M8 m = 1; } message M8 { M9 m = 1; } message M9 { M10 m = 1; } message M10 { M11 m = 1; } message M11 { M12 m = 1; } message M12 { M13 m = 1; } message M13 { M14 m = 1; } message M14 { M15 m = 1; } message M15 { M16 m = 1; } message M16 { M17 m = 1; } message M17 { M18 m = 1; } message M18 { M19 m = 1; } message M19 { M20 m = 1; } message M20 {}"))
+        -- `A` reaches `D` in two ways.
+        try test.eq(4, try parse("message A { B b = 1; C c = 2; } message B { D d = 1; } message C { D d = 1; } message D {}"))
+        try test.eq(2, try parse("message A { B x = 1; B y = 2; repeated B z = 3; } message B {}"))
+        -- `B` stands inside of `A`, but `A` has no field with it.
+        try test.eq(1, try parse("message A { message B { A a = 1; } }"))
+        -- A field can have the name of its message.
+        try test.eq(1, try parse("message A { int32 A = 1; }"))
+    })
+    parse_suite.test("duplicate type names are rejected", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.err(parse("message A {} message A {}"), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse("enum A { X = 0; } enum A { Y = 0; }"), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse("enum A { X = 0; } message A {}"), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse("message A {} enum A { X = 0; }"), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse("message A { message B {} enum B { X = 0; } }"), protobuf.ParseErr.duplicate_type_name)
+        try test.eq(2, try parse("message A { message T {} } message B { message T {} }"))
+    })
+    parse_suite.test("types, fields and enum values in one place cannot share a name", fun() {
+        let parse = fun(source Str) !Int {
+            let @local = Arena()
+            let file = #"syntax = "proto3"; "#.concat(source, @local)
+            mut parser = protobuf.Parser.new(file, @local)
+            let r = try parser.parse_file()
+            r.messages.len
+        }
+        try test.err(parse("message A { message B {} int32 B = 1; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("message A { int32 B = 1; message B {} }"), protobuf.ParseErr.duplicate_type_name)
+        try test.err(parse("message A { enum E { X = 0; } int32 X = 1; }"), protobuf.ParseErr.duplicate_field_name)
+        try test.err(parse("message A { enum E { X = 0; } enum F { X = 0; } }"), protobuf.ParseErr.duplicate_enum_name)
+        try test.err(parse("enum E { M = 0; } message M {}"), protobuf.ParseErr.duplicate_type_name)
+        try test.eq(2, try parse("message A { enum E { X = 0; } } message B { enum E { X = 0; } }"))
+    })
+    _ = parse_suite.run()
+
+    let generate_suite = test.Suite.new("generate", @local)
+    -- This shows what the generated code looks like. `protobuf_generate_test.met`
+    -- runs it.
+    generate_suite.test("happy path", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(m#"
+            syntax = "proto3";
+
+            // A person in the address book.
+            message Person {
+                // The full name.
+                //
+                // It can be empty.
+                string name = 1;
+                int32 id = 2; // Unique in the address book.
+            }
+
+            message Scalars {
+                double a_double = 1;
+                float a_float = 2;
+                int32 an_int32 = 3;
+                int64 an_int64 = 4;
+                uint32 a_uint32 = 5;
+                uint64 a_uint64 = 6;
+                sint32 a_sint32 = 7;
+                sint64 a_sint64 = 8;
+                fixed32 a_fixed32 = 9;
+                fixed64 a_fixed64 = 10;
+                sfixed32 a_sfixed32 = 11;
+                sfixed64 a_sfixed64 = 12;
+                bool a_bool = 13;
+                string a_string = 14;
+                bytes some_bytes = 15;
+            }
+
+            message Repeated {
+                repeated int32 numbers = 1;
+                // Can be empty.
+                repeated string strings = 2;
+                repeated bytes blobs = 3;
+            }
+
+            // The kind of a phone.
+            enum PhoneType {
+                PHONE_TYPE_MOBILE = 0; // The default.
+                PHONE_TYPE_HOME = 1;
+                PHONE_TYPE_ODD = -1;
+            }
+
+            message Phone {
+                PhoneType kind = 1;
+                repeated PhoneType others = 2;
+            }
+
+            // A place to meet.
+            message Room {
+                enum Size {
+                    SIZE_SMALL = 0;
+                    SIZE_LARGE = 1;
+                }
+
+                // Something to sit on.
+                message Chair {
+                    int32 legs = 1;
+                }
+
+                Size size = 1;
+                repeated Chair chairs = 2;
+            }
+
+            message Settings {
+                optional int32 volume = 1;
+                optional string theme = 2;
+                optional PhoneType phone_type = 3;
+                optional Phone phone = 4;
+            }
+
+            message Contact {
+                int32 id = 4;
+                // How to reach somebody.
+                oneof how {
+                    // The address.
+                    string email = 1;
+                    Phone phone_number = 2;
+                    PhoneType any_phone = 5;
+                }
+                string note = 3;
+            }
+
+            message Phonebook {
+                // The number for each name.
+                map<string, int32> numbers = 1;
+                map<int32, Phone> phones = 2;
+                map<bool, PhoneType> types = 3;
+            }
+
+            // A message from the past.
+            message Old {
+                option deprecated = true;
+                reserved 3, 9 to max;
+                reserved "gone";
+
+                // The name.
+                string name = 1 [deprecated = true];
+                repeated int32 numbers = 2 [packed = false];
+            }
+
+            message Household {
+                Phone phone = 1;
+                repeated Person members = 2;
+            }
+
+            message Empty {}
+            "#, @local)
+        let r = try parser.parse_file()
+        let sw = StrWriter.new(8192, @local)
+        try r.generate(sw)
+        try test.eq(m#"
+            --- The kind of a phone. ---
+            pub enum PhoneType I32 =
+                --- The default. ---
+                | mobile = 0
+                | home = 1
+                | odd = -1
+
+            pub fun PhoneType.number(pb_e PhoneType) I32 { pb_e.tag }
+
+            pub fun PhoneType.from_number(pb_number I32) ?PhoneType {
+                when pb_number {
+                    case 0: Option(PhoneType.mobile)
+                    case 1: Option(PhoneType.home)
+                    case -1: Option(PhoneType.odd)
+                    else: None()
+                }
+            }
+
+            --- A person in the address book. ---
+            pub struct Person {
+                --- The full name.
+
+                    It can be empty. ---
+                pub name Str
+                --- Unique in the address book. ---
+                pub id I32
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Person.new(@a Arena) Person {
+                Person("", I32(0))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Person.encode<PBWriter protobuf.Writer<U8>>(pb_m &Person, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Person.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Person, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.name.as_bytes().len > 0 {
+                    pb_e.tag(10)
+                    pb_e.bytes(pb_m.name.as_bytes())
+                }
+                if pb_m.id != 0 {
+                    pb_e.tag(16)
+                    pb_e.varint(pb_m.id.to_int().to_u64_wrapping())
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Person.encoded_size(pb_m &Person) Int {
+                mut pb_size = 0
+                if pb_m.name.as_bytes().len > 0 {
+                    pb_size += 1 + protobuf.len_size(pb_m.name.as_bytes().len)
+                }
+                if pb_m.id != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.id.to_int().to_u64_wrapping())
+                }
+                pb_size
+            }
+
+            pub fun Person.decode(pb_data []U8, @a Arena) !Person {
+                mut pb_m = Person.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Person.merge(pb_m &mut Person, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 10: pb_m.name = try pb_d.string(@a)
+                        case 16: pb_m.id = (try pb_d.varint()).to_i32_wrapping()
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Scalars {
+                pub a_double Float
+                pub a_float F32
+                pub an_int32 I32
+                pub an_int64 Int
+                pub a_uint32 U32
+                pub a_uint64 U64
+                pub a_sint32 I32
+                pub a_sint64 Int
+                pub a_fixed32 U32
+                pub a_fixed64 U64
+                pub a_sfixed32 I32
+                pub a_sfixed64 Int
+                pub a_bool Bool
+                pub a_string Str
+                pub some_bytes []U8
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Scalars.new(@a Arena) Scalars {
+                Scalars(0.0, F32(0.0), I32(0), 0, U32(0), U64(0), I32(0), 0, U32(0), U64(0), I32(0), 0, false, "", b"")
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Scalars.encode<PBWriter protobuf.Writer<U8>>(pb_m &Scalars, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Scalars.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Scalars, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.a_double.to_bits() != 0 {
+                    pb_e.tag(9)
+                    pb_e.fixed64(pb_m.a_double.to_bits())
+                }
+                if pb_m.a_float.to_bits() != 0 {
+                    pb_e.tag(21)
+                    pb_e.fixed32(pb_m.a_float.to_bits())
+                }
+                if pb_m.an_int32 != 0 {
+                    pb_e.tag(24)
+                    pb_e.varint(pb_m.an_int32.to_int().to_u64_wrapping())
+                }
+                if pb_m.an_int64 != 0 {
+                    pb_e.tag(32)
+                    pb_e.varint(pb_m.an_int64.to_u64_wrapping())
+                }
+                if pb_m.a_uint32 != 0 {
+                    pb_e.tag(40)
+                    pb_e.varint(pb_m.a_uint32.to_u64())
+                }
+                if pb_m.a_uint64 != 0 {
+                    pb_e.tag(48)
+                    pb_e.varint(pb_m.a_uint64)
+                }
+                if pb_m.a_sint32 != 0 {
+                    pb_e.tag(56)
+                    pb_e.varint(protobuf.zigzag(pb_m.a_sint32.to_int()))
+                }
+                if pb_m.a_sint64 != 0 {
+                    pb_e.tag(64)
+                    pb_e.varint(protobuf.zigzag(pb_m.a_sint64))
+                }
+                if pb_m.a_fixed32 != 0 {
+                    pb_e.tag(77)
+                    pb_e.fixed32(pb_m.a_fixed32)
+                }
+                if pb_m.a_fixed64 != 0 {
+                    pb_e.tag(81)
+                    pb_e.fixed64(pb_m.a_fixed64)
+                }
+                if pb_m.a_sfixed32 != 0 {
+                    pb_e.tag(93)
+                    pb_e.fixed32(pb_m.a_sfixed32.to_u32_wrapping())
+                }
+                if pb_m.a_sfixed64 != 0 {
+                    pb_e.tag(97)
+                    pb_e.fixed64(pb_m.a_sfixed64.to_u64_wrapping())
+                }
+                if pb_m.a_bool {
+                    pb_e.tag(104)
+                    pb_e.varint(if pb_m.a_bool { U64(1) } else { U64(0) })
+                }
+                if pb_m.a_string.as_bytes().len > 0 {
+                    pb_e.tag(114)
+                    pb_e.bytes(pb_m.a_string.as_bytes())
+                }
+                if pb_m.some_bytes.len > 0 {
+                    pb_e.tag(122)
+                    pb_e.bytes(pb_m.some_bytes)
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Scalars.encoded_size(pb_m &Scalars) Int {
+                mut pb_size = 0
+                if pb_m.a_double.to_bits() != 0 {
+                    pb_size += 1 + 8
+                }
+                if pb_m.a_float.to_bits() != 0 {
+                    pb_size += 1 + 4
+                }
+                if pb_m.an_int32 != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.an_int32.to_int().to_u64_wrapping())
+                }
+                if pb_m.an_int64 != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.an_int64.to_u64_wrapping())
+                }
+                if pb_m.a_uint32 != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.a_uint32.to_u64())
+                }
+                if pb_m.a_uint64 != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.a_uint64)
+                }
+                if pb_m.a_sint32 != 0 {
+                    pb_size += 1 + protobuf.varint_size(protobuf.zigzag(pb_m.a_sint32.to_int()))
+                }
+                if pb_m.a_sint64 != 0 {
+                    pb_size += 1 + protobuf.varint_size(protobuf.zigzag(pb_m.a_sint64))
+                }
+                if pb_m.a_fixed32 != 0 {
+                    pb_size += 1 + 4
+                }
+                if pb_m.a_fixed64 != 0 {
+                    pb_size += 1 + 8
+                }
+                if pb_m.a_sfixed32 != 0 {
+                    pb_size += 1 + 4
+                }
+                if pb_m.a_sfixed64 != 0 {
+                    pb_size += 1 + 8
+                }
+                if pb_m.a_bool {
+                    pb_size += 1 + 1
+                }
+                if pb_m.a_string.as_bytes().len > 0 {
+                    pb_size += 1 + protobuf.len_size(pb_m.a_string.as_bytes().len)
+                }
+                if pb_m.some_bytes.len > 0 {
+                    pb_size += 1 + protobuf.len_size(pb_m.some_bytes.len)
+                }
+                pb_size
+            }
+
+            pub fun Scalars.decode(pb_data []U8, @a Arena) !Scalars {
+                mut pb_m = Scalars.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Scalars.merge(pb_m &mut Scalars, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 9: pb_m.a_double = Float.from_bits(try pb_d.fixed64())
+                        case 21: pb_m.a_float = F32.from_bits(try pb_d.fixed32())
+                        case 24: pb_m.an_int32 = (try pb_d.varint()).to_i32_wrapping()
+                        case 32: pb_m.an_int64 = (try pb_d.varint()).to_int_wrapping()
+                        case 40: pb_m.a_uint32 = (try pb_d.varint()).to_u32_wrapping()
+                        case 48: pb_m.a_uint64 = try pb_d.varint()
+                        case 56: pb_m.a_sint32 = protobuf.unzigzag32(try pb_d.varint())
+                        case 64: pb_m.a_sint64 = protobuf.unzigzag(try pb_d.varint())
+                        case 77: pb_m.a_fixed32 = try pb_d.fixed32()
+                        case 81: pb_m.a_fixed64 = try pb_d.fixed64()
+                        case 93: pb_m.a_sfixed32 = (try pb_d.fixed32()).to_i32_wrapping()
+                        case 97: pb_m.a_sfixed64 = (try pb_d.fixed64()).to_int_wrapping()
+                        case 104: pb_m.a_bool = (try pb_d.varint()) != 0
+                        case 114: pb_m.a_string = try pb_d.string(@a)
+                        case 122: pb_m.some_bytes = try pb_d.copy_bytes(@a)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Repeated {
+                pub numbers &mut List<I32>
+                --- Can be empty. ---
+                pub strings &mut List<Str>
+                pub blobs &mut List<[]U8>
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Repeated.new(@a Arena) Repeated {
+                Repeated(List<I32>.new(0, @a), List<Str>.new(0, @a), List<[]U8>.new(0, @a))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Repeated.encode<PBWriter protobuf.Writer<U8>>(pb_m &Repeated, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Repeated.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Repeated, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.numbers.len > 0 {
+                    mut pb_len = 0
+                    for pb_v in pb_m.numbers.iter() {
+                        pb_len += protobuf.varint_size(pb_v.to_int().to_u64_wrapping())
+                    }
+                    pb_e.tag(10)
+                    pb_e.varint(pb_len.to_u64_wrapping())
+                    for pb_v in pb_m.numbers.iter() {
+                        pb_e.make_room()
+                        pb_e.varint(pb_v.to_int().to_u64_wrapping())
+                    }
+                }
+                for pb_v in pb_m.strings.iter() {
+                    pb_e.tag(18)
+                    pb_e.bytes(pb_v.as_bytes())
+                }
+                for pb_v in pb_m.blobs.iter() {
+                    pb_e.tag(26)
+                    pb_e.bytes(pb_v)
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Repeated.encoded_size(pb_m &Repeated) Int {
+                mut pb_size = 0
+                if pb_m.numbers.len > 0 {
+                    mut pb_len = 0
+                    for pb_v in pb_m.numbers.iter() {
+                        pb_len += protobuf.varint_size(pb_v.to_int().to_u64_wrapping())
+                    }
+                    pb_size += 1 + protobuf.len_size(pb_len)
+                }
+                for pb_v in pb_m.strings.iter() {
+                    pb_size += 1 + protobuf.len_size(pb_v.as_bytes().len)
+                }
+                for pb_v in pb_m.blobs.iter() {
+                    pb_size += 1 + protobuf.len_size(pb_v.len)
+                }
+                pb_size
+            }
+
+            pub fun Repeated.decode(pb_data []U8, @a Arena) !Repeated {
+                mut pb_m = Repeated.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Repeated.merge(pb_m &mut Repeated, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 8:
+                            let pb_v = (try pb_d.varint()).to_i32_wrapping()
+                            pb_m.numbers.push(pb_v)
+                        case 10:
+                            let pb_data = try pb_d.bytes()
+                            try protobuf.unpack_varint(pb_data, pb_m.numbers, fun(pb_bits) { (pb_bits).to_i32_wrapping() })
+                        case 18:
+                            let pb_v = try pb_d.string(@a)
+                            pb_m.strings.push(pb_v)
+                        case 26:
+                            let pb_v = try pb_d.copy_bytes(@a)
+                            pb_m.blobs.push(pb_v)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Phone {
+                pub kind protobuf.EnumValue<PhoneType>
+                pub others &mut List<protobuf.EnumValue<PhoneType>>
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Phone.new(@a Arena) Phone {
+                Phone(protobuf.enum_value.<PhoneType>(0), List<protobuf.EnumValue<PhoneType>>.new(0, @a))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Phone.encode<PBWriter protobuf.Writer<U8>>(pb_m &Phone, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Phone.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Phone, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.kind.number() != 0 {
+                    pb_e.tag(8)
+                    pb_e.varint(pb_m.kind.number().to_int().to_u64_wrapping())
+                }
+                if pb_m.others.len > 0 {
+                    mut pb_len = 0
+                    for pb_v in pb_m.others.iter() {
+                        pb_len += protobuf.varint_size(pb_v.number().to_int().to_u64_wrapping())
+                    }
+                    pb_e.tag(18)
+                    pb_e.varint(pb_len.to_u64_wrapping())
+                    for pb_v in pb_m.others.iter() {
+                        pb_e.make_room()
+                        pb_e.varint(pb_v.number().to_int().to_u64_wrapping())
+                    }
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Phone.encoded_size(pb_m &Phone) Int {
+                mut pb_size = 0
+                if pb_m.kind.number() != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.kind.number().to_int().to_u64_wrapping())
+                }
+                if pb_m.others.len > 0 {
+                    mut pb_len = 0
+                    for pb_v in pb_m.others.iter() {
+                        pb_len += protobuf.varint_size(pb_v.number().to_int().to_u64_wrapping())
+                    }
+                    pb_size += 1 + protobuf.len_size(pb_len)
+                }
+                pb_size
+            }
+
+            pub fun Phone.decode(pb_data []U8, @a Arena) !Phone {
+                mut pb_m = Phone.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Phone.merge(pb_m &mut Phone, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 8: pb_m.kind = protobuf.enum_value.<PhoneType>((try pb_d.varint()).to_i32_wrapping())
+                        case 16:
+                            let pb_v = protobuf.enum_value.<PhoneType>((try pb_d.varint()).to_i32_wrapping())
+                            pb_m.others.push(pb_v)
+                        case 18:
+                            let pb_data = try pb_d.bytes()
+                            try protobuf.unpack_varint(pb_data, pb_m.others, fun(pb_bits) { protobuf.enum_value.<PhoneType>((pb_bits).to_i32_wrapping()) })
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            --- A place to meet. ---
+            pub struct Room {
+                pub size protobuf.EnumValue<RoomSize>
+                pub chairs &mut List<RoomChair>
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Room.new(@a Arena) Room {
+                Room(protobuf.enum_value.<RoomSize>(0), List<RoomChair>.new(0, @a))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Room.encode<PBWriter protobuf.Writer<U8>>(pb_m &Room, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Room.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Room, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.size.number() != 0 {
+                    pb_e.tag(8)
+                    pb_e.varint(pb_m.size.number().to_int().to_u64_wrapping())
+                }
+                for pb_v in pb_m.chairs.iter() {
+                    pb_e.tag(18)
+                    pb_e.varint(pb_v.encoded_size().to_u64_wrapping())
+                    pb_v.write_fields(pb_e)
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Room.encoded_size(pb_m &Room) Int {
+                mut pb_size = 0
+                if pb_m.size.number() != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.size.number().to_int().to_u64_wrapping())
+                }
+                for pb_v in pb_m.chairs.iter() {
+                    pb_size += 1 + protobuf.len_size(pb_v.encoded_size())
+                }
+                pb_size
+            }
+
+            pub fun Room.decode(pb_data []U8, @a Arena) !Room {
+                mut pb_m = Room.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Room.merge(pb_m &mut Room, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 8: pb_m.size = protobuf.enum_value.<RoomSize>((try pb_d.varint()).to_i32_wrapping())
+                        case 18:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_v = RoomChair.new(@a)
+                            try pb_v.merge(pb_data, @a)
+                            pb_m.chairs.push(pb_v)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub enum RoomSize I32 =
+                | small = 0
+                | large = 1
+
+            pub fun RoomSize.number(pb_e RoomSize) I32 { pb_e.tag }
+
+            pub fun RoomSize.from_number(pb_number I32) ?RoomSize {
+                when pb_number {
+                    case 0: Option(RoomSize.small)
+                    case 1: Option(RoomSize.large)
+                    else: None()
+                }
+            }
+
+            --- Something to sit on. ---
+            pub struct RoomChair {
+                pub legs I32
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun RoomChair.new(@a Arena) RoomChair {
+                RoomChair(I32(0))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun RoomChair.encode<PBWriter protobuf.Writer<U8>>(pb_m &RoomChair, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun RoomChair.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &RoomChair, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.legs != 0 {
+                    pb_e.tag(8)
+                    pb_e.varint(pb_m.legs.to_int().to_u64_wrapping())
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun RoomChair.encoded_size(pb_m &RoomChair) Int {
+                mut pb_size = 0
+                if pb_m.legs != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.legs.to_int().to_u64_wrapping())
+                }
+                pb_size
+            }
+
+            pub fun RoomChair.decode(pb_data []U8, @a Arena) !RoomChair {
+                mut pb_m = RoomChair.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun RoomChair.merge(pb_m &mut RoomChair, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 8: pb_m.legs = (try pb_d.varint()).to_i32_wrapping()
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Settings {
+                pub volume ?I32
+                pub theme ?Str
+                pub phone_type ?protobuf.EnumValue<PhoneType>
+                pub phone ?Phone
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Settings.new(@a Arena) Settings {
+                Settings(None(), None(), None(), None())
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Settings.encode<PBWriter protobuf.Writer<U8>>(pb_m &Settings, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Settings.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Settings, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                match pb_m.volume {
+                    case None: void
+                    else pb_v:
+                        pb_e.tag(8)
+                        pb_e.varint(pb_v.to_int().to_u64_wrapping())
+                }
+                match pb_m.theme {
+                    case None: void
+                    else pb_v:
+                        pb_e.tag(18)
+                        pb_e.bytes(pb_v.as_bytes())
+                }
+                match pb_m.phone_type {
+                    case None: void
+                    else pb_v:
+                        pb_e.tag(24)
+                        pb_e.varint(pb_v.number().to_int().to_u64_wrapping())
+                }
+                match pb_m.phone {
+                    case None: void
+                    else pb_v:
+                        pb_e.tag(34)
+                        pb_e.varint(pb_v.encoded_size().to_u64_wrapping())
+                        pb_v.write_fields(pb_e)
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Settings.encoded_size(pb_m &Settings) Int {
+                mut pb_size = 0
+                match pb_m.volume {
+                    case None: void
+                    else pb_v:
+                        pb_size += 1 + protobuf.varint_size(pb_v.to_int().to_u64_wrapping())
+                }
+                match pb_m.theme {
+                    case None: void
+                    else pb_v:
+                        pb_size += 1 + protobuf.len_size(pb_v.as_bytes().len)
+                }
+                match pb_m.phone_type {
+                    case None: void
+                    else pb_v:
+                        pb_size += 1 + protobuf.varint_size(pb_v.number().to_int().to_u64_wrapping())
+                }
+                match pb_m.phone {
+                    case None: void
+                    else pb_v:
+                        pb_size += 1 + protobuf.len_size(pb_v.encoded_size())
+                }
+                pb_size
+            }
+
+            pub fun Settings.decode(pb_data []U8, @a Arena) !Settings {
+                mut pb_m = Settings.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Settings.merge(pb_m &mut Settings, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 8: pb_m.volume = Option((try pb_d.varint()).to_i32_wrapping())
+                        case 18: pb_m.theme = Option(try pb_d.string(@a))
+                        case 24: pb_m.phone_type = Option(protobuf.enum_value.<PhoneType>((try pb_d.varint()).to_i32_wrapping()))
+                        case 34:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_v = match pb_m.phone {
+                                case None: Phone.new(@a)
+                                else pb_known: pb_known
+                            }
+                            try pb_v.merge(pb_data, @a)
+                            pb_m.phone = Option(pb_v)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Contact {
+                pub id I32
+                --- How to reach somebody. ---
+                pub how ContactHow
+                pub note Str
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Contact.new(@a Arena) Contact {
+                Contact(I32(0), None(), "")
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Contact.encode<PBWriter protobuf.Writer<U8>>(pb_m &Contact, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Contact.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Contact, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                match pb_m.how {
+                    case ContactHowEmail pb_c:
+                        pb_e.tag(10)
+                        pb_e.bytes(pb_c.value.as_bytes())
+                    case ContactHowPhoneNumber pb_c:
+                        pb_e.tag(18)
+                        pb_e.varint(pb_c.value.encoded_size().to_u64_wrapping())
+                        pb_c.value.write_fields(pb_e)
+                    case ContactHowAnyPhone pb_c:
+                        pb_e.tag(40)
+                        pb_e.varint(pb_c.value.number().to_int().to_u64_wrapping())
+                    case None: void
+                }
+                if pb_m.note.as_bytes().len > 0 {
+                    pb_e.tag(26)
+                    pb_e.bytes(pb_m.note.as_bytes())
+                }
+                if pb_m.id != 0 {
+                    pb_e.tag(32)
+                    pb_e.varint(pb_m.id.to_int().to_u64_wrapping())
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Contact.encoded_size(pb_m &Contact) Int {
+                mut pb_size = 0
+                match pb_m.how {
+                    case ContactHowEmail pb_c:
+                        pb_size += 1 + protobuf.len_size(pb_c.value.as_bytes().len)
+                    case ContactHowPhoneNumber pb_c:
+                        pb_size += 1 + protobuf.len_size(pb_c.value.encoded_size())
+                    case ContactHowAnyPhone pb_c:
+                        pb_size += 1 + protobuf.varint_size(pb_c.value.number().to_int().to_u64_wrapping())
+                    case None: void
+                }
+                if pb_m.note.as_bytes().len > 0 {
+                    pb_size += 1 + protobuf.len_size(pb_m.note.as_bytes().len)
+                }
+                if pb_m.id != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.id.to_int().to_u64_wrapping())
+                }
+                pb_size
+            }
+
+            pub fun Contact.decode(pb_data []U8, @a Arena) !Contact {
+                mut pb_m = Contact.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Contact.merge(pb_m &mut Contact, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 32: pb_m.id = (try pb_d.varint()).to_i32_wrapping()
+                        case 10: pb_m.how = ContactHowEmail(try pb_d.string(@a))
+                        case 18:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_v = match pb_m.how {
+                                case ContactHowPhoneNumber pb_c: pb_c.value
+                                else: Phone.new(@a)
+                            }
+                            try pb_v.merge(pb_data, @a)
+                            pb_m.how = ContactHowPhoneNumber(pb_v)
+                        case 40: pb_m.how = ContactHowAnyPhone(protobuf.enum_value.<PhoneType>((try pb_d.varint()).to_i32_wrapping()))
+                        case 26: pb_m.note = try pb_d.string(@a)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub union ContactHow = None | ContactHowEmail | ContactHowPhoneNumber | ContactHowAnyPhone
+
+            --- The address. ---
+            pub struct ContactHowEmail {
+                pub value Str
+            }
+
+            pub struct ContactHowPhoneNumber {
+                pub value Phone
+            }
+
+            pub struct ContactHowAnyPhone {
+                pub value protobuf.EnumValue<PhoneType>
+            }
+
+            pub struct Phonebook {
+                --- The number for each name. ---
+                pub numbers &mut Map<Str, I32>
+                pub phones &mut Map<I32, Phone>
+                pub types &mut Map<Bool, protobuf.EnumValue<PhoneType>>
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Phonebook.new(@a Arena) Phonebook {
+                Phonebook(Map<Str, I32>.new(1, @a), Map<I32, Phone>.new(1, @a), Map<Bool, protobuf.EnumValue<PhoneType>>.new(1, @a))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Phonebook.encode<PBWriter protobuf.Writer<U8>>(pb_m &Phonebook, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Phonebook.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Phonebook, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                for pb_entry in pb_m.numbers.iter() {
+                    let pb_entry_size = 2 + protobuf.len_size(pb_entry.key.as_bytes().len) + protobuf.varint_size(pb_entry.value.to_int().to_u64_wrapping())
+                    pb_e.tag(10)
+                    pb_e.varint(pb_entry_size.to_u64_wrapping())
+                    pb_e.tag(10)
+                    pb_e.bytes(pb_entry.key.as_bytes())
+                    pb_e.tag(16)
+                    pb_e.varint(pb_entry.value.to_int().to_u64_wrapping())
+                }
+                for pb_entry in pb_m.phones.iter() {
+                    let pb_entry_size = 2 + protobuf.varint_size(pb_entry.key.to_int().to_u64_wrapping()) + protobuf.len_size(pb_entry.value.encoded_size())
+                    pb_e.tag(18)
+                    pb_e.varint(pb_entry_size.to_u64_wrapping())
+                    pb_e.tag(8)
+                    pb_e.varint(pb_entry.key.to_int().to_u64_wrapping())
+                    pb_e.tag(18)
+                    pb_e.varint(pb_entry.value.encoded_size().to_u64_wrapping())
+                    pb_entry.value.write_fields(pb_e)
+                }
+                for pb_entry in pb_m.types.iter() {
+                    let pb_entry_size = 2 + 1 + protobuf.varint_size(pb_entry.value.number().to_int().to_u64_wrapping())
+                    pb_e.tag(26)
+                    pb_e.varint(pb_entry_size.to_u64_wrapping())
+                    pb_e.tag(8)
+                    pb_e.varint(if pb_entry.key { U64(1) } else { U64(0) })
+                    pb_e.tag(16)
+                    pb_e.varint(pb_entry.value.number().to_int().to_u64_wrapping())
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Phonebook.encoded_size(pb_m &Phonebook) Int {
+                mut pb_size = 0
+                for pb_entry in pb_m.numbers.iter() {
+                    let pb_entry_size = 2 + protobuf.len_size(pb_entry.key.as_bytes().len) + protobuf.varint_size(pb_entry.value.to_int().to_u64_wrapping())
+                    pb_size += 1 + protobuf.len_size(pb_entry_size)
+                }
+                for pb_entry in pb_m.phones.iter() {
+                    let pb_entry_size = 2 + protobuf.varint_size(pb_entry.key.to_int().to_u64_wrapping()) + protobuf.len_size(pb_entry.value.encoded_size())
+                    pb_size += 1 + protobuf.len_size(pb_entry_size)
+                }
+                for pb_entry in pb_m.types.iter() {
+                    let pb_entry_size = 2 + 1 + protobuf.varint_size(pb_entry.value.number().to_int().to_u64_wrapping())
+                    pb_size += 1 + protobuf.len_size(pb_entry_size)
+                }
+                pb_size
+            }
+
+            pub fun Phonebook.decode(pb_data []U8, @a Arena) !Phonebook {
+                mut pb_m = Phonebook.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Phonebook.merge(pb_m &mut Phonebook, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 10:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_entry = protobuf.Decoder.new(pb_data)
+                            mut pb_key Str = ""
+                            mut pb_value I32 = I32(0)
+                            for pb_entry.left() > 0 {
+                                let pb_entry_tag = try pb_entry.varint()
+                                when pb_entry_tag {
+                                    case 10: pb_key = try pb_entry.string(@a)
+                                    case 16: pb_value = (try pb_entry.varint()).to_i32_wrapping()
+                                    else: try pb_entry.skip(pb_entry_tag)
+                                }
+                            }
+                            pb_m.numbers.set(pb_key, pb_value)
+                        case 18:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_entry = protobuf.Decoder.new(pb_data)
+                            mut pb_key I32 = I32(0)
+                            mut pb_value Phone = Phone.new(@a)
+                            for pb_entry.left() > 0 {
+                                let pb_entry_tag = try pb_entry.varint()
+                                when pb_entry_tag {
+                                    case 8: pb_key = (try pb_entry.varint()).to_i32_wrapping()
+                                    case 18:
+                                        let pb_value_data = try pb_entry.bytes()
+                                        try pb_value.merge(pb_value_data, @a)
+                                    else: try pb_entry.skip(pb_entry_tag)
+                                }
+                            }
+                            pb_m.phones.set(pb_key, pb_value)
+                        case 26:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_entry = protobuf.Decoder.new(pb_data)
+                            mut pb_key Bool = false
+                            mut pb_value protobuf.EnumValue<PhoneType> = protobuf.enum_value.<PhoneType>(0)
+                            for pb_entry.left() > 0 {
+                                let pb_entry_tag = try pb_entry.varint()
+                                when pb_entry_tag {
+                                    case 8: pb_key = (try pb_entry.varint()) != 0
+                                    case 16: pb_value = protobuf.enum_value.<PhoneType>((try pb_entry.varint()).to_i32_wrapping())
+                                    else: try pb_entry.skip(pb_entry_tag)
+                                }
+                            }
+                            pb_m.types.set(pb_key, pb_value)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            --- A message from the past.
+
+                Deprecated. ---
+            pub struct Old {
+                --- The name.
+
+                    Deprecated. ---
+                pub name Str
+                pub numbers &mut List<I32>
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Old.new(@a Arena) Old {
+                Old("", List<I32>.new(0, @a))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Old.encode<PBWriter protobuf.Writer<U8>>(pb_m &Old, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Old.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Old, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.name.as_bytes().len > 0 {
+                    pb_e.tag(10)
+                    pb_e.bytes(pb_m.name.as_bytes())
+                }
+                for pb_v in pb_m.numbers.iter() {
+                    pb_e.tag(16)
+                    pb_e.varint(pb_v.to_int().to_u64_wrapping())
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Old.encoded_size(pb_m &Old) Int {
+                mut pb_size = 0
+                if pb_m.name.as_bytes().len > 0 {
+                    pb_size += 1 + protobuf.len_size(pb_m.name.as_bytes().len)
+                }
+                for pb_v in pb_m.numbers.iter() {
+                    pb_size += 1 + protobuf.varint_size(pb_v.to_int().to_u64_wrapping())
+                }
+                pb_size
+            }
+
+            pub fun Old.decode(pb_data []U8, @a Arena) !Old {
+                mut pb_m = Old.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Old.merge(pb_m &mut Old, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 10: pb_m.name = try pb_d.string(@a)
+                        case 16:
+                            let pb_v = (try pb_d.varint()).to_i32_wrapping()
+                            pb_m.numbers.push(pb_v)
+                        case 18:
+                            let pb_data = try pb_d.bytes()
+                            try protobuf.unpack_varint(pb_data, pb_m.numbers, fun(pb_bits) { (pb_bits).to_i32_wrapping() })
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Household {
+                pub phone ?Phone
+                pub members &mut List<Person>
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Household.new(@a Arena) Household {
+                Household(None(), List<Person>.new(0, @a))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Household.encode<PBWriter protobuf.Writer<U8>>(pb_m &Household, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Household.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Household, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                match pb_m.phone {
+                    case None: void
+                    else pb_v:
+                        pb_e.tag(10)
+                        pb_e.varint(pb_v.encoded_size().to_u64_wrapping())
+                        pb_v.write_fields(pb_e)
+                }
+                for pb_v in pb_m.members.iter() {
+                    pb_e.tag(18)
+                    pb_e.varint(pb_v.encoded_size().to_u64_wrapping())
+                    pb_v.write_fields(pb_e)
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Household.encoded_size(pb_m &Household) Int {
+                mut pb_size = 0
+                match pb_m.phone {
+                    case None: void
+                    else pb_v:
+                        pb_size += 1 + protobuf.len_size(pb_v.encoded_size())
+                }
+                for pb_v in pb_m.members.iter() {
+                    pb_size += 1 + protobuf.len_size(pb_v.encoded_size())
+                }
+                pb_size
+            }
+
+            pub fun Household.decode(pb_data []U8, @a Arena) !Household {
+                mut pb_m = Household.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Household.merge(pb_m &mut Household, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 10:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_v = match pb_m.phone {
+                                case None: Phone.new(@a)
+                                else pb_known: pb_known
+                            }
+                            try pb_v.merge(pb_data, @a)
+                            pb_m.phone = Option(pb_v)
+                        case 18:
+                            let pb_data = try pb_d.bytes()
+                            mut pb_v = Person.new(@a)
+                            try pb_v.merge(pb_data, @a)
+                            pb_m.members.push(pb_v)
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+
+            pub struct Empty {
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun Empty.new(@a Arena) Empty {
+                Empty()
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun Empty.encode<PBWriter protobuf.Writer<U8>>(pb_m &Empty, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun Empty.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &Empty, pb_e &mut protobuf.Encoder<PBWriter>) void {
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun Empty.encoded_size(pb_m &Empty) Int {
+                mut pb_size = 0
+                pb_size
+            }
+
+            pub fun Empty.decode(pb_data []U8, @a Arena) !Empty {
+                mut pb_m = Empty.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun Empty.merge(pb_m &mut Empty, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    try pb_d.skip(pb_tag)
+                }
+            }
+            "#, sw.as_str())
+    })
+    -- The struct and `decode()` keep the order of the file.
+    generate_suite.test("encode writes the fields by number", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("message A { int32 b = 2; int32 a = 1; }", @local)
+        let message = try parser.parse_message()
+        let sw = StrWriter.new(1024, @local)
+        try message.generate(sw)
+        try test.eq(m#"
+            pub struct A {
+                pub b I32
+                pub a I32
+            }
+
+            --- Return a message in which every field has its default value. ---
+            pub fun A.new(@a Arena) A {
+                A(I32(0), I32(0))
+            }
+
+            --- Write the message to `pb_w`. If `pb_w` fails, it can already have a part of the message. ---
+            pub fun A.encode<PBWriter protobuf.Writer<U8>>(pb_m &A, pb_w &mut PBWriter) !void {
+                mut pb_block = unsafe [4096 uninit U8]
+                mut pb_e = protobuf.Encoder.new(pb_w, pb_block[..])
+                pb_m.write_fields(&mut pb_e)
+                try pb_e.finish()
+            }
+
+            --- Write the fields without the `finish()` at the end. ---
+            pub fun A.write_fields<PBWriter protobuf.Writer<U8>>(pb_m &A, pb_e &mut protobuf.Encoder<PBWriter>) void {
+                if pb_m.a != 0 {
+                    pb_e.tag(8)
+                    pb_e.varint(pb_m.a.to_int().to_u64_wrapping())
+                }
+                if pb_m.b != 0 {
+                    pb_e.tag(16)
+                    pb_e.varint(pb_m.b.to_int().to_u64_wrapping())
+                }
+            }
+
+            --- Return how many bytes `encode()` writes. ---
+            pub fun A.encoded_size(pb_m &A) Int {
+                mut pb_size = 0
+                if pb_m.a != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.a.to_int().to_u64_wrapping())
+                }
+                if pb_m.b != 0 {
+                    pb_size += 1 + protobuf.varint_size(pb_m.b.to_int().to_u64_wrapping())
+                }
+                pb_size
+            }
+
+            pub fun A.decode(pb_data []U8, @a Arena) !A {
+                mut pb_m = A.new(@a)
+                try pb_m.merge(pb_data, @a)
+                pb_m
+            }
+
+            --- Read `pb_data` into `pb_m`. Fields that are not in `pb_data` stay as they are. ---
+            pub fun A.merge(pb_m &mut A, pb_data []U8, @a Arena) !void {
+                mut pb_d = protobuf.Decoder.new(pb_data)
+                for pb_d.left() > 0 {
+                    let pb_tag = try pb_d.varint()
+                    when pb_tag {
+                        case 16: pb_m.b = (try pb_d.varint()).to_i32_wrapping()
+                        case 8: pb_m.a = (try pb_d.varint()).to_i32_wrapping()
+                        else: try pb_d.skip(pb_tag)
+                    }
+                }
+            }
+            "#, sw.as_str())
+    })
+    generate_suite.test("a comment cannot end the Metall comment", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("// a --- b ----- c -- d -\nint32 a = 1;", @local)
+        let field = try parser.parse_field()
+        let sw = StrWriter.new(64, @local)
+        try field.generate(sw)
+        try test.eq("--- a -- - b -- -- - c -- d - ---\npub a I32", sw.as_str())
+    })
+    generate_suite.test("an unknown type is rejected", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("strin name = 1;", @local)
+        let field = try parser.parse_field()
+        let sw = StrWriter.new(32, @local)
+        try test.err(field.generate(sw), protobuf.GenerateErr.unknown_type)
+        mut repeated_parser = protobuf.Parser.new("repeated strin name = 1;", @local)
+        let repeated = try repeated_parser.parse_field()
+        try test.err(repeated.generate(sw), protobuf.GenerateErr.unknown_type)
+    })
+    generate_suite.test("names of fields", fun() {
+        let generate = fun(source Str, @a Arena) !Str {
+            mut parser = protobuf.Parser.new(source, @a)
+            let field = try parser.parse_field()
+            let sw = StrWriter.new(64, @a)
+            try field.generate(sw)
+            sw.as_str()
+        }
+        let @local = Arena()
+        -- The style of Metall.
+        try test.eq("pub name Str", try generate("string Name = 1;", @local))
+        try test.eq("pub first_name Str", try generate("string firstName = 1;", @local))
+        try test.eq("pub first_name Str", try generate("string FIRST_NAME = 1;", @local))
+        try test.eq("pub http_server Str", try generate("string HTTPServer = 1;", @local))
+        try test.eq("pub user_id Str", try generate("string userID = 1;", @local))
+        try test.eq("pub line2_text Str", try generate("string line2Text = 1;", @local))
+        try test.eq("pub a__b_ Str", try generate("string a__b_ = 1;", @local))
+        -- A name starts with a letter.
+        try test.eq("pub name Str", try generate("string _name = 1;", @local))
+        try test.eq("pub first_name Str", try generate("string __FirstName = 1;", @local))
+        try test.eq("pub x1 Str", try generate("string _1 = 1;", @local))
+        try test.eq("pub x Str", try generate("string _ = 1;", @local))
+        try test.eq("pub x Str", try generate("string ___ = 1;", @local))
+        try test.eq("pub match_ Str", try generate("string _match = 1;", @local))
+        -- Reserved words and the functions of a message.
+        try test.eq("pub match_ Str", try generate("string match = 1;", @local))
+        try test.eq("pub match_ Str", try generate("string Match = 1;", @local))
+        try test.eq("pub in_ &mut List<Str>", try generate("repeated string in = 1;", @local))
+        try test.eq("pub use_ ?Str", try generate("optional string use = 1;", @local))
+        try test.eq("pub for_ &mut Map<Str, Str>", try generate("map<string, string> for = 1;", @local))
+        try test.eq("pub new_ Str", try generate("string new = 1;", @local))
+        -- These names are fine.
+        try test.eq("pub matches Str", try generate("string matches = 1;", @local))
+        try test.eq("pub match_ Str", try generate("string match_ = 1;", @local))
+        try test.eq("pub number Str", try generate("string number = 1;", @local))
+        try test.eq("pub option Str", try generate("string option = 1;", @local))
+    })
+    generate_suite.test("names of enum values", fun() {
+        -- Check the line for the first value.
+        let check = fun(want Str, source Str) !void {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let e = try parser.parse_enum()
+            let sw = StrWriter.new(256, @local)
+            e.generate(sw)
+            test.contains_str(sw.as_str(), f"\n    | {want} = 0\n".build(@local))
+        }
+        try check("home", "enum PhoneType { PHONE_TYPE_HOME = 0; }")
+        try check("at_work", "enum PhoneType { PHONE_TYPE_AT_WORK = 0; }")
+        try check("home", "enum PhoneType { PhoneType_Home = 0; }")
+        try check("get", "enum HTTPMethod { HTTP_METHOD_GET = 0; }")
+        try check("home", "enum phone_type { PHONE_TYPE_HOME = 0; }")
+        try check("home", "enum PhoneType { HOME = 0; }")
+        try check("at_work", "enum PhoneType { AtWork = 0; }")
+        -- These only start like the enum, or have nothing left that is a name.
+        try check("phone_home", "enum PhoneType { PHONE_HOME = 0; }")
+        try check("phone_types", "enum PhoneType { PHONE_TYPES = 0; }")
+        try check("phone_type", "enum PhoneType { PHONE_TYPE = 0; }")
+        try check("phone_type_", "enum PhoneType { PHONE_TYPE_ = 0; }")
+        try check("phone_type_2", "enum PhoneType { PHONE_TYPE_2 = 0; }")
+        -- A name starts with a letter.
+        try check("home", "enum PhoneType { _HOME = 0; }")
+        try check("home", "enum _PhoneType { PHONE_TYPE_HOME = 0; }")
+        try check("x1", "enum PhoneType { _1 = 0; }")
+        try check("x", "enum PhoneType { _ = 0; }")
+        -- Reserved words and the functions of an enum.
+        try check("true_", "enum Answer { ANSWER_TRUE = 0; }")
+        try check("not_", "enum Answer { Not = 0; }")
+        try check("number_", "enum Answer { NUMBER = 0; }")
+        try check("from_number_", "enum Answer { FROM_NUMBER = 0; }")
+        try check("new", "enum Answer { NEW = 0; }")
+    })
+    generate_suite.test("only the first of two enum values with the same number is generated", fun() {
+        let @local = Arena()
+        let source = m#"
+            enum Status {
+                option allow_alias = true;
+                STATUS_UNKNOWN = 0;
+                STATUS_STARTED = 1;
+                STATUS_RUNNING = 1;
+                STATUS_DONE = 2;
+                DONE = 2;
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let e = try parser.parse_enum()
+        let sw = StrWriter.new(256, @local)
+        e.generate(sw)
+        let want = m#"
+            pub enum Status I32 =
+                | unknown = 0
+                | started = 1
+                | done = 2
+
+            pub fun Status.number(pb_e Status) I32 { pb_e.tag }
+
+            pub fun Status.from_number(pb_number I32) ?Status {
+                when pb_number {
+                    case 0: Option(Status.unknown)
+                    case 1: Option(Status.started)
+                    case 2: Option(Status.done)
+                    else: None()
+                }
+            }
+            "#
+        try test.eq(want, sw.as_str())
+    })
+    generate_suite.test("names that are taken get one more underscore", fun() {
+        let generate = fun(source Str, @a Arena) !Str {
+            let file = #"syntax = "proto3"; "#.concat(source, @a)
+            mut parser = protobuf.Parser.new(file, @a)
+            let r = try parser.parse_file()
+            let sw = StrWriter.new(1024, @a)
+            try r.generate(sw)
+            sw.as_str()
+        }
+        let @local = Arena()
+        let fields = try generate("message A { string match = 1; int32 match_ = 2; bool Match = 3; }", @local)
+        try test.contains_str(fields, "{\n    pub match_ Str\n    pub match__ I32\n    pub match___ Bool\n}")
+        try test.contains_str(fields, "pb_e.varint(pb_m.match__.to_int().to_u64_wrapping())")
+        let underscores = try generate("message A { string _name = 1; int32 name = 2; bool __name = 3; }", @local)
+        try test.contains_str(underscores, "{\n    pub name Str\n    pub name_ I32\n    pub name__ Bool\n}")
+        let types = try generate("message _A {} message A {} message B { _A one = 1; A two = 2; }", @local)
+        try test.contains_str(types, "{\n    pub one ?A\n    pub two ?A_\n}")
+        let first = try generate("message A { int32 match_ = 2; string match = 1; }", @local)
+        try test.contains_str(first, "{\n    pub match_ I32\n    pub match__ Str\n}")
+        let oneof = try generate("message A { string use = 1; oneof use_ { string b = 2; } }", @local)
+        try test.contains_str(oneof, "{\n    pub use_ Str\n    pub use__ AUse\n}")
+        let values = try generate("enum E { AT_WORK = 0; AtWork = 1; }", @local)
+        try test.contains_str(values, "    | at_work = 0\n    | at_work_ = 1\n")
+        let members = try generate("message A { oneof o { int32 a_b = 1; int32 aB = 2; } }", @local)
+        try test.contains_str(members, "pub union AO = None | AOAB | AOAB_\n")
+        -- The fields of a `oneof` are types in Metall, so they do not take the name of a field.
+        let member = try generate("message A { oneof b { string match = 2; } string match_ = 1; }", @local)
+        try test.contains_str(member, "{\n    pub b AB\n    pub match_ Str\n}")
+    })
+    generate_suite.test("the first type in the file keeps its name", fun() {
+        let generate = fun(source Str, @a Arena) !Str {
+            let file = #"syntax = "proto3"; "#.concat(source, @a)
+            mut parser = protobuf.Parser.new(file, @a)
+            let r = try parser.parse_file()
+            let sw = StrWriter.new(1024, @a)
+            try r.generate(sw)
+            sw.as_str()
+        }
+        let @local = Arena()
+        let top_first = try generate("message AB { int32 x = 1; } message A { message B {} B b = 1; AB c = 2; }", @local)
+        try test.contains_str(top_first, "pub struct AB {\n    pub x I32\n}")
+        try test.contains_str(top_first, "pub struct A {\n    pub b ?AB_\n    pub c ?AB\n}")
+        let nested_first = try generate("message A { message B {} B b = 1; AB c = 2; } message AB { int32 x = 1; }", @local)
+        try test.contains_str(nested_first, "pub struct A {\n    pub b ?AB\n    pub c ?AB_\n}")
+        try test.contains_str(nested_first, "pub struct AB_ {\n    pub x I32\n}")
+        -- The enums are generated first, but this one stands last in the file.
+        let enum_last = try generate("message A { message B {} } enum AB { X = 0; }", @local)
+        try test.contains_str(enum_last, "pub enum AB_ I32 =")
+        let oneof_last = try generate("message A { message Contact {} oneof contact { int32 a = 1; } }", @local)
+        try test.contains_str(oneof_last, "pub contact AContact_\n")
+        let oneof_first = try generate("message A { oneof contact { int32 a = 1; } message ContactA {} message Contact {} }", @local)
+        try test.contains_str(oneof_first, "pub union AContact = None | AContactA\n")
+        try test.contains_str(oneof_first, "pub struct AContactA_ {")
+        try test.contains_str(oneof_first, "pub struct AContact_ {")
+    })
+    generate_suite.test("names of types", fun() {
+        let check = fun(want Str, source Str) !void {
+            let @local = Arena()
+            mut parser = protobuf.Parser.new(source, @local)
+            let message = try parser.parse_message()
+            let sw = StrWriter.new(1024, @local)
+            try message.generate(sw)
+            test.contains_str(sw.as_str(), f"pub struct {want} ".build(@local))
+        }
+        try check("Person", "message person {}")
+        try check("PhoneNumber", "message phone_number {}")
+        try check("HTTPServer", "message HTTPServer {}")
+        try check("PersonPhoneNumber", "message person { message phone_number {} }")
+        try check("Person", "message _person {}")
+        try check("PersonPhone", "message _Person { message _Phone {} }")
+        try check("X1", "message _1 {}")
+        try check("X", "message _ {}")
+        try check("Person1", "message Person { message _1 {} }")
+        try check("Option_", "message _Option {}")
+        try check("Option_", "message Option {}")
+        try check("Option_", "message option {}")
+        try check("W", "message W {}")
+        try check("PBWriter_", "message PBWriter {}")
+        -- Only the whole name counts.
+        try check("PersonOption", "message Person { message Option {} }")
+    })
+    generate_suite.test("your own list of reserved words", fun() {
+        let @local = Arena()
+        let words = ["street", "Address"][..]
+        mut parser = protobuf.Parser.new(#"syntax = "proto3"; message Address { string street = 1; string match = 2; string new = 3; }"#, @local)
+        let file = try parser.parse_file()
+        let sw = StrWriter.new(1024, @local)
+        try file.generate(sw, reserved_words = words)
+        -- The list replaces the default, but `new` is a function of every message.
+        try test.contains_str(sw.as_str(), "pub struct Address_ {\n    pub street_ Str\n    pub match Str\n    pub new_ Str\n}")
+        let module = StrWriter.new(1024, @local)
+        try file.generate_module(module, reserved_words = words)
+        try test.contains_str(module.as_str(), "pub struct Address_ {\n    pub street_ Str\n")
+        let message = StrWriter.new(1024, @local)
+        try file.messages.get(0).generate(message, reserved_words = words)
+        try test.contains_str(message.as_str(), "pub struct Address_ {\n    pub street_ Str\n")
+        let field = StrWriter.new(64, @local)
+        try file.messages.get(0).fields.get(0).generate(field, reserved_words = words)
+        try test.eq("pub street_ Str", field.as_str())
+    })
+    generate_suite.test("a single message needs its types inside of it", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new(#"syntax = "proto3"; message A { message B {} B b = 1; } message C { A a = 1; }"#, @local)
+        let file = try parser.parse_file()
+        let sw = StrWriter.new(1024, @local)
+        try file.messages.get(0).generate(sw)
+        try test.contains_str(sw.as_str(), "    pub b ?AB\n")
+        try test.err(file.messages.get(1).generate(sw), protobuf.GenerateErr.unknown_type)
+    })
+    generate_suite.test("an imported type has the same name as in its own file", fun() {
+        let @local = Arena()
+        let load = fun(path Str, @a Arena) !Str {
+            when path {
+                case "a.proto": #"syntax = "proto3"; package a; message A { message B {} } message AB {} message option {} enum street { X = 0; }"#
+                else: #"syntax = "proto3"; import "a.proto"; message AB { a.A.B one = 1; a.AB two = 2; a.option three = 3; a.street four = 4; AB2 five = 5; } message AB2 {}"#
+            }
+        }
+        let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+        let words = ["Option", "Street"][..]
+        let main = StrWriter.new(4096, @local)
+        try files.get(0).generate_module(main, reserved_words = words)
+        try test.contains_str(main.as_str(), "    pub one ?a.AB\n    pub two ?a.AB_\n    pub three ?a.Option_\n    pub four protobuf.EnumValue<a.Street_>\n    pub five ?AB2\n")
+        let imported = StrWriter.new(4096, @local)
+        try files.get(1).generate_module(imported, reserved_words = words)
+        try test.contains_str(imported.as_str(), "pub struct AB_ {")
+        try test.contains_str(imported.as_str(), "pub struct Option_ {")
+        try test.contains_str(imported.as_str(), "pub enum Street_ I32 =")
+    })
+    generate_suite.test("fmt keeps a name that is a keyword", fun() {
+        let @local = Arena()
+        mut parser = protobuf.Parser.new("string match = 1;", @local)
+        let field = try parser.parse_field()
+        let sw = StrWriter.new(64, @local)
+        field.fmt(sw)
+        try test.eq("string match = 1;", sw.as_str())
+    })
+    generate_suite.test("fmt keeps the underscore at the start of a name", fun() {
+        let @local = Arena()
+        let source = m#"
+            syntax = "proto3";
+
+            package _a._1;
+
+            message _B {
+                reserved "_old";
+
+                _B2 _ = 1;
+            }
+
+            message _B2 {
+            }
+            "#
+        mut parser = protobuf.Parser.new(source, @local)
+        let file = try parser.parse_file()
+        let sw = StrWriter.new(256, @local)
+        file.fmt(sw)
+        try test.eq(source, sw.as_str())
+    })
+    generate_suite.test("the module of an imported file", fun() {
+        -- Generate a file with a field of the type `P` from the file `path`.
+        let check = fun(path Str, package Str, use_line Str, field_type Str) !void {
+            let @local = Arena()
+            let load = fun[path, package](p Str, @a Arena) !Str {
+                let package_line = if package == "" { "" } else { f"package {package};".build(@a) }
+                if p == path {
+                    return #"syntax = "proto3"; "#.concat(package_line, @a).concat(" message P {}", @a)
+                }
+                let field = if package == "" { "P" } else { f"{package}.P".build(@a) }
+                let sw = StrWriter.new(64, @a)
+                sw.write("syntax = 'proto3'; import '")
+                sw.write(path)
+                sw.write("'; message Main { ")
+                sw.write(field)
+                sw.write(" p = 1; }")
+                sw.as_str()
+            }
+            let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+            let sw = StrWriter.new(1024, @local)
+            try files.get(0).generate_module(sw)
+            let code = sw.as_str()
+            try test.contains_str(code, f"\n{use_line}\n".build(@local))
+            try test.contains_str(code, f"pub p ?{field_type}\n".build(@local))
+        }
+        try check("a.proto", "", "use a", "a.P")
+        try check("my-file.v2.proto", "", "use my_file_v2", "my_file_v2.P")
+        try check("x/A.proto", "Shop.V1", "use shop.v1.a", "a.P")
+        try check("1.proto", "", "use x1", "x1.P")
+        try check("_a.proto", "_b.__", "use b.x.a", "a.P")
+        try check("match.proto", "for.x", "use for_.x.match_", "match_.P")
+        try check("Match.proto", "", "use match_", "match_.P")
+        try check("a_macro.proto", "", "use a_macro_", "a_macro_.P")
+        -- Common names stay as they are.
+        try check("io.proto", "shop.v1", "use shop.v1.io", "io.P")
+        try check("m.proto", "b", "use b.m", "m.P")
+        try check("data.proto", "", "use data", "data.P")
+        try check("tag.proto", "entry", "use entry.tag", "tag.P")
+        -- These are the only names that the generated code needs for itself.
+        try check("protobuf.proto", "shop", "use shop_protobuf = shop.protobuf", "shop_protobuf.P")
+        try check("protobuf.proto", "", "use protobuf_ = protobuf", "protobuf_.P")
+        try check("pb_data.proto", "shop", "use pb_data_ = shop.pb_data", "pb_data_.P")
+        try check("protobuf.proto", "pb", "use pb_protobuf_ = pb.protobuf", "pb_protobuf_.P")
+    })
+    generate_suite.test("a module only uses what it needs", fun() {
+        let @local = Arena()
+        let load = fun(path Str, @a Arena) !Str {
+            when path {
+                case "a.proto": #"syntax = "proto3"; package a; message P {}"#
+                case "b.proto": #"syntax = "proto3"; package b; message P {}"#
+                else: #"syntax = "proto3"; import "a.proto"; import "b.proto"; message Main { message Inner { repeated b.P p = 1; } }"#
+            }
+        }
+        let files = try protobuf.parse_files(["main.proto"][..], load, @local)
+        let sw = StrWriter.new(1024, @local)
+        try files.get(0).generate_module(sw, prefix = "local.gen")
+        let start = m#"
+            --- Generated from `main.proto`. Do not edit this file. ---
+            use std.list.List
+            use std.protobuf
+            use local.gen.b.b
+
+            pub struct Main {
+            "#
+        try test.ok(sw.as_str().starts_with(start), sw.as_str())
+    })
+    _ = generate_suite.run()
+}

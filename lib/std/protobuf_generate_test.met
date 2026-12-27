@@ -1,0 +1,2275 @@
+--- Run the code that `std.protobuf` generates. ---
+use std.fmt
+use std.io
+use std.varint
+use std.list.List
+use std.map.Map
+use std.protobuf
+use std.protobuf_generate_test_macro
+use std.test
+#if not os.wasm
+use std.fs
+use std.os
+#end
+
+protobuf_generate_test_macro.apply(m#"
+    syntax = "proto3";
+
+    package shop.v1;
+
+    option go_package = "example.com/shop";
+
+    // -------------------------
+    // A person --- with dashes.
+    // -------------------------
+    message Person {
+        /* The name.
+         *
+         *   - It can be empty. */
+        string name = 1; // Not unique.
+        int32 id = 2;
+    }
+
+    message Scalars {
+        double a_double = 1;
+        float a_float = 2;
+        int32 an_int32 = 3;
+        int64 an_int64 = 4;
+        uint32 a_uint32 = 5;
+        uint64 a_uint64 = 6;
+        sint32 a_sint32 = 7;
+        sint64 a_sint64 = 8;
+        fixed32 a_fixed32 = 9;
+        fixed64 a_fixed64 = 10;
+        sfixed32 a_sfixed32 = 11;
+        sfixed64 a_sfixed64 = 12;
+        bool a_bool = 13;
+        string a_string = 14;
+        bytes some_bytes = 15;
+    }
+
+    message Empty {}
+
+    message Unordered {
+        int32 third = 3;
+        string first = 1;
+        int32 twentieth = 20;
+        bool second = 2;
+    }
+
+    message Repeated {
+        repeated double some_double = 1;
+        repeated float some_float = 2;
+        repeated int32 some_int32 = 3;
+        repeated int64 some_int64 = 4;
+        repeated uint32 some_uint32 = 5;
+        repeated uint64 some_uint64 = 6;
+        repeated sint32 some_sint32 = 7;
+        repeated sint64 some_sint64 = 8;
+        repeated fixed32 some_fixed32 = 9;
+        repeated fixed64 some_fixed64 = 10;
+        repeated sfixed32 some_sfixed32 = 11;
+        repeated sfixed64 some_sfixed64 = 12;
+        repeated bool some_bool = 13;
+        repeated string some_string = 14;
+        repeated bytes some_bytes = 15;
+    }
+
+    enum PhoneType {
+        PHONE_TYPE_MOBILE = 0;
+        PHONE_TYPE_HOME = 1;
+        PHONE_TYPE_LARGEST = 2147483647;
+        PHONE_TYPE_SMALLEST = -2147483648;
+    }
+
+    enum State {
+        option allow_alias = true;
+        STATE_UNKNOWN = 0;
+        STATE_STARTED = 1;
+        STATE_RUNNING = 1;
+    }
+
+    message Job {
+        State state = 1;
+    }
+
+    message Phone {
+        PhoneType kind = 1;
+        repeated PhoneType others = 2;
+    }
+
+    message Numbers {
+        bool one_byte = 15;
+        bool two_bytes = 16;
+        repeated int32 two_bytes_list = 2047;
+        string three_bytes = 2048;
+        fixed32 five_bytes = 536870911;
+    }
+
+    message Customer {
+        string name = 1;
+        Address home = 2;
+        repeated Address others = 3;
+    }
+
+    message Address {
+        string street = 1;
+        int32 zip = 2;
+        repeated int32 tags = 3;
+    }
+
+    message Order {
+        Customer customer = 1;
+        int32 amount = 2;
+    }
+
+    message Room {
+        enum Size {
+            SIZE_SMALL = 0;
+            SIZE_LARGE = 1;
+        }
+
+        message Chair {
+            message Cushion {
+                string color = 1;
+            }
+
+            int32 legs = 1;
+            Cushion cushion = 2;
+        }
+
+        Size size = 1;
+        repeated Chair chairs = 2;
+    }
+
+    message Shop {
+        Room.Chair.Cushion bestseller = 1;
+        repeated .shop.v1.Room.Size sizes = 2;
+    }
+
+    message Optionals {
+        optional double maybe_double = 1;
+        optional float maybe_float = 2;
+        optional int32 maybe_int32 = 3;
+        optional int64 maybe_int64 = 4;
+        optional uint32 maybe_uint32 = 5;
+        optional uint64 maybe_uint64 = 6;
+        optional sint32 maybe_sint32 = 7;
+        optional sint64 maybe_sint64 = 8;
+        optional fixed32 maybe_fixed32 = 9;
+        optional fixed64 maybe_fixed64 = 10;
+        optional sfixed32 maybe_sfixed32 = 11;
+        optional sfixed64 maybe_sfixed64 = 12;
+        optional bool maybe_bool = 13;
+        optional string maybe_string = 14;
+        optional bytes maybe_bytes = 15;
+        optional PhoneType maybe_enum = 16;
+        optional Address maybe_message = 17;
+    }
+
+    message Contact {
+        int32 id = 9;
+        oneof how {
+            string email = 1;
+            string nick_name = 2;
+            Address home = 3;
+            int32 number = 5;
+            PhoneType kind = 6;
+        }
+        string note = 4;
+    }
+
+    message AnyScalar {
+        oneof value {
+            double a_double = 1;
+            float a_float = 2;
+            int32 a_int32 = 3;
+            int64 a_int64 = 4;
+            uint32 a_uint32 = 5;
+            uint64 a_uint64 = 6;
+            sint32 a_sint32 = 7;
+            sint64 a_sint64 = 8;
+            fixed32 a_fixed32 = 9;
+            fixed64 a_fixed64 = 10;
+            sfixed32 a_sfixed32 = 11;
+            sfixed64 a_sfixed64 = 12;
+            bool a_bool = 13;
+            string a_string = 14;
+            bytes a_bytes = 15;
+        }
+    }
+
+    message Scores {
+        map<string, int32> points = 1;
+        map<int32, Address> places = 2;
+        map<bool, PhoneType> kinds = 3;
+        string name = 4;
+    }
+
+    message MapKeys {
+        map<int32, int32> by_int32 = 3;
+        map<int64, int32> by_int64 = 4;
+        map<uint32, int32> by_uint32 = 5;
+        map<uint64, int32> by_uint64 = 6;
+        map<sint32, int32> by_sint32 = 7;
+        map<sint64, int32> by_sint64 = 8;
+        map<fixed32, int32> by_fixed32 = 9;
+        map<fixed64, int32> by_fixed64 = 10;
+        map<sfixed32, int32> by_sfixed32 = 11;
+        map<sfixed64, int32> by_sfixed64 = 12;
+        map<bool, int32> by_bool = 13;
+        map<string, int32> by_string = 14;
+    }
+
+    message MapValues {
+        map<int32, double> to_double = 1;
+        map<int32, float> to_float = 2;
+        map<int32, int32> to_int32 = 3;
+        map<int32, int64> to_int64 = 4;
+        map<int32, uint32> to_uint32 = 5;
+        map<int32, uint64> to_uint64 = 6;
+        map<int32, sint32> to_sint32 = 7;
+        map<int32, sint64> to_sint64 = 8;
+        map<int32, fixed32> to_fixed32 = 9;
+        map<int32, fixed64> to_fixed64 = 10;
+        map<int32, sfixed32> to_sfixed32 = 11;
+        map<int32, sfixed64> to_sfixed64 = 12;
+        map<int32, bool> to_bool = 13;
+        map<int32, string> to_string = 14;
+        map<int32, bytes> to_bytes = 15;
+    }
+
+    message Unpacked {
+        reserved 9 to max;
+        reserved "old";
+        option deprecated = true;
+        repeated int32 numbers = 1 [packed = false];
+        repeated .shop.v1.PhoneType kinds = 2 [packed = false];
+        repeated double floats = 3 [packed = false];
+        repeated string texts = 4 [packed = false];
+        repeated int32 packed = 5 [packed = true];
+        // protoc warns if a text contains this field, so no test does.
+        int32 old_number = 6 [deprecated = true, json_name = "old"];
+    }
+
+    message Lists {
+        repeated int32 numbers = 1;
+        repeated string strings = 2;
+        repeated fixed32 fixed = 3;
+    }
+
+    enum Answer {
+        ANSWER_NUMBER = 0;
+        ANSWER_TRUE = 1;
+        ANSWER_NOT = 2;
+    }
+
+    message Renamed {
+        string match = 1;
+        repeated int32 in = 2;
+        map<string, int32> use = 3;
+        optional Answer when = 4;
+        Empty new = 5;
+        repeated int32 for = 6 [packed = false];
+        oneof try {
+            string return = 7;
+            Person encode = 8;
+        }
+        int32 encoded_size = 9;
+        int32 decode = 10;
+        int32 merge = 11;
+    }
+
+    message Keywords {
+        bool and = 1;
+        bool break = 2;
+        bool case = 3;
+        bool continue = 4;
+        bool defer = 5;
+        bool else = 6;
+        bool enum = 7;
+        bool export = 8;
+        bool extern = 9;
+        bool false = 10;
+        bool for = 11;
+        bool fun = 12;
+        bool if = 13;
+        bool in = 14;
+        bool is = 15;
+        bool let = 16;
+        bool match = 17;
+        bool mut = 18;
+        bool nocopy = 19;
+        bool noescape = 20;
+        bool nostore = 21;
+        bool not = 22;
+        bool or = 23;
+        bool pub = 24;
+        bool return = 25;
+        bool shape = 26;
+        bool struct = 27;
+        bool sync = 28;
+        bool true = 29;
+        bool try = 30;
+        bool union = 31;
+        bool unsafe = 32;
+        bool unsync = 33;
+        bool use = 34;
+        bool when = 35;
+    }
+
+    message Arena {}
+    message Bool {}
+    message DebugIntern {}
+    message Enum {}
+    message Err {}
+    message F32 {}
+    message FBStr {}
+    message FStr {}
+    message Float {}
+    message HasFmt {}
+    message I128 {}
+    message I16 {}
+    message I32 {}
+    message I8 {}
+    message Int {}
+    message Iter {}
+    message List {}
+    message Map {}
+    message None {}
+    message Option {}
+    message Range {}
+    message Result {}
+    message Rune {}
+    message Slice {}
+    message Str {}
+    message StrWriter {}
+    message U128 {}
+    message U16 {}
+    message U32 {}
+    message U64 {}
+    message U8 {}
+    message R {}
+    message W {}
+
+    message _Hidden {
+        string _name = 1;
+        repeated int32 __ = 2;
+        _Kind _1 = 3;
+        oneof _which {
+            string _a = 4;
+        }
+
+        enum _Kind {
+            _NONE = 0;
+            _2 = 2;
+        }
+    }
+
+    enum color {
+        COLOR_RED = 0;
+        COLOR_BLUE = 1;
+    }
+
+    message some_types {
+        Option option = 1;
+        repeated List lists = 2;
+        map<string, Str> texts = 3;
+        W writer = 4;
+        color ColorOfThis = 5;
+        oneof Which {
+            Map aMap = 6;
+            color other_color = 7;
+        }
+    }
+    "#)
+
+--- Check that protoc encodes a message to `want`.
+
+    `text` is the message in the text format of protoc. This does nothing if
+    protoc is not installed. ---
+fun check_protoc(message Str, text Str, want []U8) !void {
+    #if not os.wasm
+    if not is_protoc_installed() {
+        return void
+    }
+    let @local = Arena()
+    let mktemp = try os.shell_output(["mktemp", "-d"][..], @local)
+    let dir = Str.from_utf8_lossy(mktemp, @local).trim()
+    defer { _ = os.shell_checked(["rm", "-rf", dir][..], @local) }
+    let source_file = f"{dir}/test.proto".build(@local)
+    let text_file = f"{dir}/message.txt".build(@local)
+    try fs.write_file(fs.Path.from_str(source_file), proto_source.as_bytes())
+    try fs.write_file(fs.Path.from_str(text_file), text.as_bytes())
+    let encode = f"--encode=shop.v1.{message}".build(@local)
+    let result = try os.shell(["protoc", "-I", dir, encode, source_file, "<", text_file][..], @local)
+    let output = Str.from_utf8_lossy(result.output, @local)
+    try test.eq(0, result.status, output)
+    try test.eq(want, result.output, "protoc")
+    #end
+}
+
+#if not os.wasm
+fun is_protoc_installed() Bool {
+    let @local = Arena()
+    match os.shell(["protoc", "--version"][..], @local) {
+        case Err: false
+        else result: result.status == 0
+    }
+}
+#end
+
+--- Remember the size of every call and fail after `max_calls` calls. ---
+struct RecordingWriter {
+    sizes &mut List<Int>
+    max_calls Int
+}
+
+pub fun RecordingWriter.write(w &mut RecordingWriter, data []U8) !void {
+    w.sizes.push(data.len)
+    if w.sizes.len > w.max_calls {
+        return io.IOErr.no_space
+    }
+}
+
+fun main() void {
+    let @local = Arena()
+
+    #if not os.wasm
+    if not is_protoc_installed() {
+        io.println("protoc not installed, skipping the comparison with protoc")
+    }
+    #end
+
+    let suite = test.Suite.new("generated code", @local)
+    suite.test("scalar types", fun() {
+        let s = Scalars(
+            1.5,
+            F32(2.5),
+            I32.min_value,
+            Int.min_value,
+            U32.max_value,
+            U64.max_value,
+            I32(-7),
+            -8,
+            U32(9),
+            U64(10),
+            I32(-11),
+            -12,
+            true,
+            "hello",
+            b"\x00\xff",
+        )
+        try test.eq(1.5, s.a_double)
+        try test.eq(F32(2.5), s.a_float)
+        try test.eq(I32.min_value, s.an_int32)
+        try test.eq(Int.min_value, s.an_int64)
+        try test.eq(U32.max_value, s.a_uint32)
+        try test.eq(U64.max_value, s.a_uint64)
+        try test.eq(I32(-7), s.a_sint32)
+        try test.eq(-8, s.a_sint64)
+        try test.eq(U32(9), s.a_fixed32)
+        try test.eq(U64(10), s.a_fixed64)
+        try test.eq(I32(-11), s.a_sfixed32)
+        try test.eq(-12, s.a_sfixed64)
+        try test.eq(true, s.a_bool)
+        try test.eq("hello", s.a_string)
+        try test.eq(b"\x00\xff", s.some_bytes)
+    })
+    suite.test("a message without fields", fun() {
+        _ = Empty()
+    })
+    suite.test("encode a string and an int32", fun() {
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Person("Ada", I32(7)).encode(&mut w)
+        try test.eq(b"\x0A\x03Ada\x10\x07", w.result())
+        try check_protoc("Person", #"name: "Ada" id: 7"#, w.result())
+    })
+    suite.test("a string is encoded as UTF-8", fun() {
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Person("\u{E4}\u{1F600}", I32(1)).encode(&mut w)
+        try test.eq(b"\x0A\x06\xC3\xA4\xF0\x9F\x98\x80\x10\x01", w.result())
+        try check_protoc("Person", "name: \"\u{E4}\u{1F600}\" id: 1", w.result())
+    })
+    suite.test("a negative int32 takes 10 bytes", fun() {
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Person("a", I32(-1)).encode(&mut w)
+        try test.eq(b"\x0A\x01a\x10\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01", w.result())
+        try check_protoc("Person", #"name: "a" id: -1"#, w.result())
+    })
+    suite.test("a field that is empty or 0 is left out", fun() {
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Person("", I32(0)).encode(&mut w)
+        try test.eq(b"", w.result())
+        try check_protoc("Person", #"name: "" id: 0"#, w.result())
+    })
+    suite.test("fields are written by number", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let u = Unordered(I32(3), "a", I32(20), true)
+        try u.encode(&mut w)
+        try test.eq(w.result().len, u.encoded_size())
+        try test.eq(b"\x0A\x01a\x10\x01\x18\x03\xA0\x01\x14", w.result())
+        try check_protoc("Unordered", #"third: 3 first: "a" twentieth: 20 second: true"#, w.result())
+        let r = w.result()
+        let d = try Unordered.decode(r, @local)
+        try test.eq(I32(3), d.third)
+        try test.eq("a", d.first)
+        try test.eq(I32(20), d.twentieth)
+        try test.eq(true, d.second)
+    })
+    suite.test("encode and decode every scalar type", fun() {
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let s = Scalars(
+            1.5,
+            F32(2.5),
+            I32(3),
+            4,
+            U32(5),
+            U64(6),
+            I32(-7),
+            -8,
+            U32(9),
+            U64(10),
+            I32(-11),
+            -12,
+            true,
+            "hello",
+            b"\x00\xFF",
+        )
+        try s.encode(&mut w)
+        try test.eq(w.result().len, s.encoded_size())
+        let want = [
+            U8(0x09), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F,
+            0x15, 0x00, 0x00, 0x20, 0x40,
+            0x18, 0x03,
+            0x20, 0x04,
+            0x28, 0x05,
+            0x30, 0x06,
+            0x38, 0x0D,
+            0x40, 0x0F,
+            0x4D, 0x09, 0x00, 0x00, 0x00,
+            0x51, 0x0A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x5D, 0xF5, 0xFF, 0xFF, 0xFF,
+            0x61, 0xF4, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x68, 0x01,
+            0x72, 0x05, 0x68, 0x65, 0x6C, 0x6C, 0x6F,
+            0x7A, 0x02, 0x00, 0xFF,
+        ]
+        try test.eq(want[..], w.result())
+        try check_protoc("Scalars", m#"
+            a_double: 1.5
+            a_float: 2.5
+            an_int32: 3
+            an_int64: 4
+            a_uint32: 5
+            a_uint64: 6
+            a_sint32: -7
+            a_sint64: -8
+            a_fixed32: 9
+            a_fixed64: 10
+            a_sfixed32: -11
+            a_sfixed64: -12
+            a_bool: true
+            a_string: "hello"
+            some_bytes: "\\000\\377"
+            "#, w.result())
+        let @local = Arena()
+        let r = want[..]
+        let d = try Scalars.decode(r, @local)
+        try test.eq(1.5, d.a_double)
+        try test.eq(F32(2.5), d.a_float)
+        try test.eq(I32(3), d.an_int32)
+        try test.eq(4, d.an_int64)
+        try test.eq(U32(5), d.a_uint32)
+        try test.eq(U64(6), d.a_uint64)
+        try test.eq(I32(-7), d.a_sint32)
+        try test.eq(-8, d.a_sint64)
+        try test.eq(U32(9), d.a_fixed32)
+        try test.eq(U64(10), d.a_fixed64)
+        try test.eq(I32(-11), d.a_sfixed32)
+        try test.eq(-12, d.a_sfixed64)
+        try test.eq(true, d.a_bool)
+        try test.eq("hello", d.a_string)
+        try test.eq(b"\x00\xFF", d.some_bytes)
+    })
+    -- 0, false and empty values are left out, but -0.0 is not the same as 0.
+    suite.test("encode and decode the smallest values", fun() {
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let s = Scalars(
+            -0.0,
+            F32(-0.0),
+            I32.min_value,
+            Int.min_value,
+            U32(0),
+            U64(0),
+            I32.min_value,
+            Int.min_value,
+            U32(0),
+            U64(0),
+            I32.min_value,
+            Int.min_value,
+            false,
+            "",
+            b"",
+        )
+        try s.encode(&mut w)
+        try test.eq(w.result().len, s.encoded_size())
+        let want = [
+            U8(0x09), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0x15, 0x00, 0x00, 0x00, 0x80,
+            0x18, 0x80, 0x80, 0x80, 0x80, 0xF8, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x20, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01,
+            0x38, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x40, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x5D, 0x00, 0x00, 0x00, 0x80,
+            0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+        ]
+        try test.eq(want[..], w.result())
+        try check_protoc("Scalars", m#"
+            a_double: -0.0
+            a_float: -0.0
+            an_int32: -2147483648
+            an_int64: -9223372036854775808
+            a_uint32: 0
+            a_uint64: 0
+            a_sint32: -2147483648
+            a_sint64: -9223372036854775808
+            a_fixed32: 0
+            a_fixed64: 0
+            a_sfixed32: -2147483648
+            a_sfixed64: -9223372036854775808
+            a_bool: false
+            a_string: ""
+            some_bytes: ""
+            "#, w.result())
+        let @local = Arena()
+        let r = want[..]
+        let d = try Scalars.decode(r, @local)
+        try test.eq(-0.0, d.a_double)
+        try test.eq(F32(-0.0), d.a_float)
+        try test.eq(I32.min_value, d.an_int32)
+        try test.eq(Int.min_value, d.an_int64)
+        try test.eq(U32(0), d.a_uint32)
+        try test.eq(U64(0), d.a_uint64)
+        try test.eq(I32.min_value, d.a_sint32)
+        try test.eq(Int.min_value, d.a_sint64)
+        try test.eq(U32(0), d.a_fixed32)
+        try test.eq(U64(0), d.a_fixed64)
+        try test.eq(I32.min_value, d.a_sfixed32)
+        try test.eq(Int.min_value, d.a_sfixed64)
+        try test.eq(false, d.a_bool)
+        try test.eq("", d.a_string)
+        try test.eq(b"", d.some_bytes)
+        -- `-0.0 == 0.0` is true, so look at the text.
+        try test.eq("-0", fmt.to_str(d.a_double, @local))
+        try test.eq("-0", fmt.to_str(d.a_float, @local))
+    })
+    suite.test("encode and decode the largest integers", fun() {
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let s = Scalars(
+            0.0,
+            F32(0.0),
+            I32.max_value,
+            Int.max_value,
+            U32.max_value,
+            U64.max_value,
+            I32.max_value,
+            Int.max_value,
+            U32.max_value,
+            U64.max_value,
+            I32.max_value,
+            Int.max_value,
+            false,
+            "",
+            b"",
+        )
+        try s.encode(&mut w)
+        try test.eq(w.result().len, s.encoded_size())
+        let want = [
+            U8(0x18), 0xFF, 0xFF, 0xFF, 0xFF, 0x07,
+            0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x38, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x40, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x4D, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x51, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x5D, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x61, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+        ]
+        try test.eq(want[..], w.result())
+        try check_protoc("Scalars", m#"
+            an_int32: 2147483647
+            an_int64: 9223372036854775807
+            a_uint32: 4294967295
+            a_uint64: 18446744073709551615
+            a_sint32: 2147483647
+            a_sint64: 9223372036854775807
+            a_fixed32: 4294967295
+            a_fixed64: 18446744073709551615
+            a_sfixed32: 2147483647
+            a_sfixed64: 9223372036854775807
+            "#, w.result())
+        let @local = Arena()
+        let r = want[..]
+        let d = try Scalars.decode(r, @local)
+        try test.eq(0.0, d.a_double)
+        try test.eq(F32(0.0), d.a_float)
+        try test.eq(I32.max_value, d.an_int32)
+        try test.eq(Int.max_value, d.an_int64)
+        try test.eq(U32.max_value, d.a_uint32)
+        try test.eq(U64.max_value, d.a_uint64)
+        try test.eq(I32.max_value, d.a_sint32)
+        try test.eq(Int.max_value, d.a_sint64)
+        try test.eq(U32.max_value, d.a_fixed32)
+        try test.eq(U64.max_value, d.a_fixed64)
+        try test.eq(I32.max_value, d.a_sfixed32)
+        try test.eq(Int.max_value, d.a_sfixed64)
+        try test.eq(false, d.a_bool)
+        try test.eq("", d.a_string)
+        try test.eq(b"", d.some_bytes)
+    })
+    suite.test("encode and decode repeated fields of every scalar type", fun() {
+        let @local = Arena()
+        mut buf = [512 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let m = Repeated(
+            List<Float>.from_slice([1.5, 0.0, -2.0][..], @local),
+            List<F32>.from_slice([F32(2.5), F32(0.0)][..], @local),
+            List<I32>.from_slice([I32(1), I32(0), I32(-1), I32(300)][..], @local),
+            List<Int>.from_slice([Int.min_value, Int.max_value][..], @local),
+            List<U32>.from_slice([U32(0), U32.max_value][..], @local),
+            List<U64>.from_slice([U64(0), U64.max_value][..], @local),
+            List<I32>.from_slice([I32.min_value, I32(0), I32.max_value][..], @local),
+            List<Int>.from_slice([Int.min_value, Int.max_value][..], @local),
+            List<U32>.from_slice([U32(1), U32.max_value][..], @local),
+            List<U64>.from_slice([U64(1), U64.max_value][..], @local),
+            List<I32>.from_slice([I32.min_value, I32.max_value][..], @local),
+            List<Int>.from_slice([Int.min_value, Int.max_value][..], @local),
+            List<Bool>.from_slice([true, false, true][..], @local),
+            List<Str>.from_slice(["a", "", "hello"][..], @local),
+            List<[]U8>.from_slice([b"\x00\xFF", b""][..], @local),
+        )
+        try m.encode(&mut w)
+        try test.eq(w.result().len, m.encoded_size())
+        let want = [
+            U8(0x0A), 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0,
+            0x12, 0x08, 0x00, 0x00, 0x20, 0x40, 0x00, 0x00, 0x00, 0x00,
+            0x1A, 0x0E, 0x01, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0xAC, 0x02,
+            0x22, 0x13, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x2A, 0x06, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x32, 0x0B, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x3A, 0x0B, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x00, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x42, 0x14, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x4A, 0x08, 0x01, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x52, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x5A, 0x08, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x62, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x6A, 0x03, 0x01, 0x00, 0x01,
+            0x72, 0x01, 0x61,
+            0x72, 0x00,
+            0x72, 0x05, 0x68, 0x65, 0x6C, 0x6C, 0x6F,
+            0x7A, 0x02, 0x00, 0xFF,
+            0x7A, 0x00,
+        ]
+        try test.eq(want[..], w.result())
+        try check_protoc("Repeated", m#"
+            some_double: 1.5 some_double: 0.0 some_double: -2.0
+            some_float: 2.5 some_float: 0.0
+            some_int32: 1 some_int32: 0 some_int32: -1 some_int32: 300
+            some_int64: -9223372036854775808 some_int64: 9223372036854775807
+            some_uint32: 0 some_uint32: 4294967295
+            some_uint64: 0 some_uint64: 18446744073709551615
+            some_sint32: -2147483648 some_sint32: 0 some_sint32: 2147483647
+            some_sint64: -9223372036854775808 some_sint64: 9223372036854775807
+            some_fixed32: 1 some_fixed32: 4294967295
+            some_fixed64: 1 some_fixed64: 18446744073709551615
+            some_sfixed32: -2147483648 some_sfixed32: 2147483647
+            some_sfixed64: -9223372036854775808 some_sfixed64: 9223372036854775807
+            some_bool: true some_bool: false some_bool: true
+            some_string: "a" some_string: "" some_string: "hello"
+            some_bytes: "\\000\\377" some_bytes: ""
+            "#, w.result())
+        let r = want[..]
+        let d = try Repeated.decode(r, @local)
+        try test.eq([1.5, 0.0, -2.0][..], d.some_double.to_slice(@local))
+        try test.eq([F32(2.5), F32(0.0)][..], d.some_float.to_slice(@local))
+        try test.eq([I32(1), I32(0), I32(-1), I32(300)][..], d.some_int32.to_slice(@local))
+        try test.eq([Int.min_value, Int.max_value][..], d.some_int64.to_slice(@local))
+        try test.eq([U32(0), U32.max_value][..], d.some_uint32.to_slice(@local))
+        try test.eq([U64(0), U64.max_value][..], d.some_uint64.to_slice(@local))
+        try test.eq([I32.min_value, I32(0), I32.max_value][..], d.some_sint32.to_slice(@local))
+        try test.eq([Int.min_value, Int.max_value][..], d.some_sint64.to_slice(@local))
+        try test.eq([U32(1), U32.max_value][..], d.some_fixed32.to_slice(@local))
+        try test.eq([U64(1), U64.max_value][..], d.some_fixed64.to_slice(@local))
+        try test.eq([I32.min_value, I32.max_value][..], d.some_sfixed32.to_slice(@local))
+        try test.eq([Int.min_value, Int.max_value][..], d.some_sfixed64.to_slice(@local))
+        try test.eq([true, false, true][..], d.some_bool.to_slice(@local))
+        try test.eq(["a", "", "hello"][..], d.some_string.to_slice(@local))
+        try test.eq([b"\x00\xFF", b""][..], d.some_bytes.to_slice(@local))
+    })
+    suite.test("repeated fields without values are left out", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let m = Lists(List<I32>.new(0, @local), List<Str>.new(0, @local), List<U32>.new(0, @local))
+        try m.encode(&mut w)
+        try test.eq(w.result().len, m.encoded_size())
+        try test.eq(b"", w.result())
+        try check_protoc("Lists", "", w.result())
+        let r = b""
+        let d = try Lists.decode(r, @local)
+        try test.eq(0, d.numbers.len)
+        try test.eq(0, d.strings.len)
+        try test.eq(0, d.fixed.len)
+    })
+    suite.test("encode and decode enums", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let others = List<protobuf.EnumValue<PhoneType>>.new(4, @local)
+        others.push(PhoneType.mobile)
+        others.push(PhoneType.largest)
+        others.push(PhoneType.smallest)
+        try Phone(PhoneType.home, others).encode(&mut w)
+        try test.eq(b"\x08\x01\x12\x10\x00\xFF\xFF\xFF\xFF\x07\x80\x80\x80\x80\xF8\xFF\xFF\xFF\xFF\x01", w.result())
+        try check_protoc("Phone", "kind: PHONE_TYPE_HOME others: PHONE_TYPE_MOBILE others: PHONE_TYPE_LARGEST others: PHONE_TYPE_SMALLEST", w.result())
+        let r = w.result()
+        let d = try Phone.decode(r, @local)
+        try test.ok(d.kind.or_default(PhoneType.mobile) == PhoneType.home)
+        try test.eq(3, d.others.len)
+        try test.ok(d.others.get(0).or_default(PhoneType.home) == PhoneType.mobile)
+        try test.ok(d.others.get(1).or_default(PhoneType.home) == PhoneType.largest)
+        try test.ok(d.others.get(2).or_default(PhoneType.home) == PhoneType.smallest)
+    })
+    suite.test("an enum value of 0 is left out", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Phone(PhoneType.mobile, List<protobuf.EnumValue<PhoneType>>.new(0, @local)).encode(&mut w)
+        try test.eq(b"", w.result())
+        try check_protoc("Phone", "kind: PHONE_TYPE_MOBILE", w.result())
+        let r = b""
+        let d = try Phone.decode(r, @local)
+        try test.ok(d.kind.or_default(PhoneType.home) == PhoneType.mobile)
+    })
+    -- The sender can have a newer proto file.
+    suite.test("unknown enum values are kept", fun() {
+        let @local = Arena()
+        let data = b"\x08\x07\x12\x03\x00\x01\x07"
+        let r = data
+        let d = try Phone.decode(r, @local)
+        match d.kind {
+            case PhoneType: try test.ok(false, "7 is not a PhoneType")
+            case protobuf.UnknownEnum unknown: try test.eq(I32(7), unknown.number)
+        }
+        try test.eq(I32(7), d.kind.number())
+        try test.ok(d.kind.or_default(PhoneType.home) == PhoneType.home)
+        try test.err(d.kind.or_err(), protobuf.EnumErr.unknown_value)
+        let known = try d.others.get(1).or_err()
+        try test.ok(known == PhoneType.home)
+        try test.eq(I32(7), d.others.get(2).number())
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try d.encode(&mut w)
+        try test.eq(w.result().len, d.encoded_size())
+        try test.eq(data, w.result())
+        try check_protoc("Phone", "kind: 7 others: PHONE_TYPE_MOBILE others: PHONE_TYPE_HOME others: 7", w.result())
+    })
+    suite.test("encoded_size", fun() {
+        let @local = Arena()
+        try test.eq(7, Person("Ada", I32(7)).encoded_size())
+        try test.eq(11, Person("", I32(-1)).encoded_size())
+        try test.eq(0, Person("", I32(0)).encoded_size())
+        try test.eq(0, Empty().encoded_size())
+        -- The length of the string takes one byte up to 127, and then two.
+        try test.eq(129, Person("a".repeat(127, @local), I32(0)).encoded_size())
+        try test.eq(131, Person("a".repeat(128, @local), I32(0)).encoded_size())
+        let no_kinds = List<protobuf.EnumValue<PhoneType>>.new(0, @local)
+        try test.eq(2, Phone(PhoneType.home, no_kinds).encoded_size())
+        try test.eq(3, Phone(protobuf.UnknownEnum(300), no_kinds).encoded_size())
+    })
+    suite.test("large field numbers take more bytes", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        let n = Numbers(true, true, List<I32>.from_slice([I32(1), I32(300)][..], @local), "a", U32(1))
+        try n.encode(&mut w)
+        try test.eq(b"\x78\x01\x80\x01\x01\xFA\x7F\x03\x01\xAC\x02\x82\x80\x01\x01a\xFD\xFF\xFF\xFF\x0F\x01\x00\x00\x00", w.result())
+        try test.eq(25, n.encoded_size())
+        try check_protoc("Numbers", #"one_byte: true two_bytes: true two_bytes_list: 1 two_bytes_list: 300 three_bytes: "a" five_bytes: 1"#, w.result())
+    })
+    suite.test("encode and decode messages in messages", fun() {
+        let @local = Arena()
+        mut home = Address.new(@local)
+        home.street = "Elm"
+        home.zip = I32(5)
+        home.tags.push(I32(1))
+        home.tags.push(I32(2))
+        mut customer = Customer.new(@local)
+        customer.name = "Ada"
+        customer.home = home
+        mut other = Address.new(@local)
+        other.zip = I32(7)
+        customer.others.push(other)
+        -- An empty message in a list is written too.
+        customer.others.push(Address.new(@local))
+        let order = Order(customer, I32(300))
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try order.encode(&mut w)
+        try test.eq(b"\x0A\x18\x0A\x03Ada\x12\x0B\x0A\x03Elm\x10\x05\x1A\x02\x01\x02\x1A\x02\x10\x07\x1A\x00\x10\xAC\x02", w.result())
+        try test.eq(29, order.encoded_size())
+        try check_protoc("Order", m#"
+            customer {
+                name: "Ada"
+                home { street: "Elm" zip: 5 tags: 1 tags: 2 }
+                others { zip: 7 }
+                others {}
+            }
+            amount: 300
+            "#, w.result())
+        let r = w.result()
+        let d = try Order.decode(r, @local)
+        try test.eq(I32(300), d.amount)
+        let decoded = try d.customer else { panic("customer is missing") }
+        try test.eq("Ada", decoded.name)
+        let decoded_home = try decoded.home else { panic("home is missing") }
+        try test.eq("Elm", decoded_home.street)
+        try test.eq(I32(5), decoded_home.zip)
+        try test.eq([I32(1), I32(2)][..], decoded_home.tags.to_slice(@local))
+        try test.eq(2, decoded.others.len)
+        try test.eq(I32(7), decoded.others.get(0).zip)
+        try test.eq("", decoded.others.get(1).street)
+    })
+    suite.test("a message that is missing is not the same as an empty one", fun() {
+        let @local = Arena()
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try Order(None(), I32(0)).encode(&mut w)
+        try test.eq(b"", w.result())
+        try test.eq(0, Order(None(), I32(0)).encoded_size())
+        try check_protoc("Order", "", w.result())
+        try Order(Customer.new(@local), I32(0)).encode(&mut w)
+        try test.eq(b"\x0A\x00", w.result())
+        try test.eq(2, Order(Customer.new(@local), I32(0)).encoded_size())
+        try check_protoc("Order", "customer {}", w.result())
+        let missing = b""
+        try test.eq(true, (try Order.decode(missing, @local)).customer.is_none())
+        let empty = b"\x0A\x00"
+        try test.eq(true, (try Order.decode(empty, @local)).customer.is_some())
+    })
+    suite.test("the length of a message can take more than one byte", fun() {
+        let @local = Arena()
+        let street = "a".repeat(126, @local)
+        mut home = Address.new(@local)
+        home.street = street
+        mut customer = Customer.new(@local)
+        customer.home = home
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try customer.encode(&mut w)
+        try test.eq(b"\x12\x80\x01\x0A\x7E", w.result()[..5])
+        try test.eq(131, w.result().len)
+        try test.eq(131, customer.encoded_size())
+        let r = w.result()
+        let d = try Customer.decode(r, @local)
+        let decoded_home = try d.home else { panic("home is missing") }
+        try test.eq(street, decoded_home.street)
+    })
+    suite.test("optional fields without a value are left out", fun() {
+        let @local = Arena()
+        let o = Optionals.new(@local)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try o.encode(&mut w)
+        try test.eq(b"", w.result())
+        try test.eq(0, o.encoded_size())
+        try check_protoc("Optionals", "", w.result())
+        let r = b""
+        let d = try Optionals.decode(r, @local)
+        try test.eq(true, d.maybe_double.is_none())
+        try test.eq(true, d.maybe_float.is_none())
+        try test.eq(true, d.maybe_int32.is_none())
+        try test.eq(true, d.maybe_int64.is_none())
+        try test.eq(true, d.maybe_uint32.is_none())
+        try test.eq(true, d.maybe_uint64.is_none())
+        try test.eq(true, d.maybe_sint32.is_none())
+        try test.eq(true, d.maybe_sint64.is_none())
+        try test.eq(true, d.maybe_fixed32.is_none())
+        try test.eq(true, d.maybe_fixed64.is_none())
+        try test.eq(true, d.maybe_sfixed32.is_none())
+        try test.eq(true, d.maybe_sfixed64.is_none())
+        try test.eq(true, d.maybe_bool.is_none())
+        try test.eq(true, d.maybe_string.is_none())
+        try test.eq(true, d.maybe_bytes.is_none())
+        try test.eq(true, d.maybe_enum.is_none())
+        try test.eq(true, d.maybe_message.is_none())
+    })
+    suite.test("optional fields that are 0, false or empty are written", fun() {
+        let @local = Arena()
+        let o = Optionals(
+            0.0,
+            F32(0.0),
+            I32(0),
+            0,
+            U32(0),
+            U64(0),
+            I32(0),
+            0,
+            U32(0),
+            U64(0),
+            I32(0),
+            0,
+            false,
+            "",
+            b"",
+            protobuf.EnumValue<PhoneType>(PhoneType.mobile),
+            Address.new(@local),
+        )
+        mut buf = [128 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try o.encode(&mut w)
+        let want = [
+            U8(0x09), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x15, 0x00, 0x00, 0x00, 0x00,
+            0x18, 0x00,
+            0x20, 0x00,
+            0x28, 0x00,
+            0x30, 0x00,
+            0x38, 0x00,
+            0x40, 0x00,
+            0x4D, 0x00, 0x00, 0x00, 0x00,
+            0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x5D, 0x00, 0x00, 0x00, 0x00,
+            0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x68, 0x00,
+            0x72, 0x00,
+            0x7A, 0x00,
+            0x80, 0x01, 0x00,
+            0x8A, 0x01, 0x00,
+        ]
+        try test.eq(want[..], w.result())
+        try test.eq(w.result().len, o.encoded_size())
+        try check_protoc("Optionals", m#"
+            maybe_double: 0
+            maybe_float: 0
+            maybe_int32: 0
+            maybe_int64: 0
+            maybe_uint32: 0
+            maybe_uint64: 0
+            maybe_sint32: 0
+            maybe_sint64: 0
+            maybe_fixed32: 0
+            maybe_fixed64: 0
+            maybe_sfixed32: 0
+            maybe_sfixed64: 0
+            maybe_bool: false
+            maybe_string: ""
+            maybe_bytes: ""
+            maybe_enum: PHONE_TYPE_MOBILE
+            maybe_message {}
+            "#, w.result())
+        let r = want[..]
+        let d = try Optionals.decode(r, @local)
+        let a_double = try d.maybe_double else { panic("maybe_double is missing") }
+        try test.eq(0.0, a_double)
+        let a_float = try d.maybe_float else { panic("maybe_float is missing") }
+        try test.eq(F32(0.0), a_float)
+        let a_int32 = try d.maybe_int32 else { panic("maybe_int32 is missing") }
+        try test.eq(I32(0), a_int32)
+        let a_int64 = try d.maybe_int64 else { panic("maybe_int64 is missing") }
+        try test.eq(0, a_int64)
+        let a_uint32 = try d.maybe_uint32 else { panic("maybe_uint32 is missing") }
+        try test.eq(U32(0), a_uint32)
+        let a_uint64 = try d.maybe_uint64 else { panic("maybe_uint64 is missing") }
+        try test.eq(U64(0), a_uint64)
+        let a_sint32 = try d.maybe_sint32 else { panic("maybe_sint32 is missing") }
+        try test.eq(I32(0), a_sint32)
+        let a_sint64 = try d.maybe_sint64 else { panic("maybe_sint64 is missing") }
+        try test.eq(0, a_sint64)
+        let a_fixed32 = try d.maybe_fixed32 else { panic("maybe_fixed32 is missing") }
+        try test.eq(U32(0), a_fixed32)
+        let a_fixed64 = try d.maybe_fixed64 else { panic("maybe_fixed64 is missing") }
+        try test.eq(U64(0), a_fixed64)
+        let a_sfixed32 = try d.maybe_sfixed32 else { panic("maybe_sfixed32 is missing") }
+        try test.eq(I32(0), a_sfixed32)
+        let a_sfixed64 = try d.maybe_sfixed64 else { panic("maybe_sfixed64 is missing") }
+        try test.eq(0, a_sfixed64)
+        let a_bool = try d.maybe_bool else { panic("maybe_bool is missing") }
+        try test.eq(false, a_bool)
+        let a_string = try d.maybe_string else { panic("maybe_string is missing") }
+        try test.eq("", a_string)
+        let a_bytes = try d.maybe_bytes else { panic("maybe_bytes is missing") }
+        try test.eq(b"", a_bytes)
+        let an_enum = try d.maybe_enum else { panic("maybe_enum is missing") }
+        try test.ok(an_enum.or_default(PhoneType.home) == PhoneType.mobile)
+        try test.eq(true, d.maybe_message.is_some())
+    })
+    suite.test("optional fields with other values", fun() {
+        let @local = Arena()
+        mut address = Address.new(@local)
+        address.zip = I32(5)
+        let o = Optionals(
+            1.5,
+            F32(-0.0),
+            I32(-1),
+            4,
+            U32(5),
+            U64.max_value,
+            I32(-7),
+            -8,
+            U32(9),
+            U64(10),
+            I32(-11),
+            -12,
+            true,
+            "hello",
+            b"\x00\xFF",
+            protobuf.EnumValue<PhoneType>(protobuf.UnknownEnum(300)),
+            address,
+        )
+        mut buf = [128 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try o.encode(&mut w)
+        try test.eq(w.result().len, o.encoded_size())
+        try check_protoc("Optionals", m#"
+            maybe_double: 1.5
+            maybe_float: -0.0
+            maybe_int32: -1
+            maybe_int64: 4
+            maybe_uint32: 5
+            maybe_uint64: 18446744073709551615
+            maybe_sint32: -7
+            maybe_sint64: -8
+            maybe_fixed32: 9
+            maybe_fixed64: 10
+            maybe_sfixed32: -11
+            maybe_sfixed64: -12
+            maybe_bool: true
+            maybe_string: "hello"
+            maybe_bytes: "\\000\\377"
+            maybe_enum: 300
+            maybe_message { zip: 5 }
+            "#, w.result())
+        let r = w.result()
+        let d = try Optionals.decode(r, @local)
+        let a_double = try d.maybe_double else { panic("maybe_double is missing") }
+        try test.eq(1.5, a_double)
+        let a_float = try d.maybe_float else { panic("maybe_float is missing") }
+        try test.eq(F32(-0.0), a_float)
+        let a_int32 = try d.maybe_int32 else { panic("maybe_int32 is missing") }
+        try test.eq(I32(-1), a_int32)
+        let a_int64 = try d.maybe_int64 else { panic("maybe_int64 is missing") }
+        try test.eq(4, a_int64)
+        let a_uint32 = try d.maybe_uint32 else { panic("maybe_uint32 is missing") }
+        try test.eq(U32(5), a_uint32)
+        let a_uint64 = try d.maybe_uint64 else { panic("maybe_uint64 is missing") }
+        try test.eq(U64.max_value, a_uint64)
+        let a_sint32 = try d.maybe_sint32 else { panic("maybe_sint32 is missing") }
+        try test.eq(I32(-7), a_sint32)
+        let a_sint64 = try d.maybe_sint64 else { panic("maybe_sint64 is missing") }
+        try test.eq(-8, a_sint64)
+        let a_fixed32 = try d.maybe_fixed32 else { panic("maybe_fixed32 is missing") }
+        try test.eq(U32(9), a_fixed32)
+        let a_fixed64 = try d.maybe_fixed64 else { panic("maybe_fixed64 is missing") }
+        try test.eq(U64(10), a_fixed64)
+        let a_sfixed32 = try d.maybe_sfixed32 else { panic("maybe_sfixed32 is missing") }
+        try test.eq(I32(-11), a_sfixed32)
+        let a_sfixed64 = try d.maybe_sfixed64 else { panic("maybe_sfixed64 is missing") }
+        try test.eq(-12, a_sfixed64)
+        let a_bool = try d.maybe_bool else { panic("maybe_bool is missing") }
+        try test.eq(true, a_bool)
+        let a_string = try d.maybe_string else { panic("maybe_string is missing") }
+        try test.eq("hello", a_string)
+        let a_bytes = try d.maybe_bytes else { panic("maybe_bytes is missing") }
+        try test.eq(b"\x00\xFF", a_bytes)
+        let an_enum = try d.maybe_enum else { panic("maybe_enum is missing") }
+        try test.eq(I32(300), an_enum.number())
+        let a_message = try d.maybe_message else { panic("maybe_message is missing") }
+        try test.eq(I32(5), a_message.zip)
+    })
+    suite.test("oneof", fun() {
+        let @local = Arena()
+        mut c = Contact.new(@local)
+        c.id = I32(7)
+        c.how = ContactHowNickName("ada")
+        c.note = "x"
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try c.encode(&mut w)
+        try test.eq(b"\x12\x03ada\x22\x01x\x48\x07", w.result())
+        try test.eq(w.result().len, c.encoded_size())
+        try check_protoc("Contact", #"id: 7 nick_name: "ada" note: "x""#, w.result())
+        let r = w.result()
+        let d = try Contact.decode(r, @local)
+        try test.eq(I32(7), d.id)
+        try test.eq("x", d.note)
+        match d.how {
+            case ContactHowNickName how: try test.eq("ada", how.value)
+            else: try test.ok(false, "not a nick_name")
+        }
+    })
+    suite.test("names that Metall cannot use get an underscore", fun() {
+        let @local = Arena()
+        mut m = Renamed.new(@local)
+        m.match_ = "a"
+        m.in_.push(I32(1))
+        m.use_.set("k", I32(2))
+        m.when_ = Option(protobuf.enum_value.<Answer>(I32(2)))
+        m.new_ = Option(Empty())
+        m.for_.push(I32(3))
+        m.try_ = RenamedTryEncode(Person("b", I32(4)))
+        m.encoded_size_ = I32(5)
+        m.decode_ = I32(6)
+        m.merge_ = I32(7)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try m.encode(&mut w)
+        try test.eq(b"\x0A\x01a\x12\x01\x01\x1A\x05\x0A\x01k\x10\x02\x20\x02\x2A\x00\x30\x03\x42\x05\x0A\x01b\x10\x04\x48\x05\x50\x06\x58\x07", w.result())
+        try test.eq(w.result().len, m.encoded_size())
+        try check_protoc("Renamed", #"match: "a" in: 1 use { key: "k" value: 2 } when: ANSWER_NOT new {} for: 3 encode { name: "b" id: 4 } encoded_size: 5 decode: 6 merge: 7"#, w.result())
+        let r = w.result()
+        let d = try Renamed.decode(r, @local)
+        try test.eq("a", d.match_)
+        try test.eq([I32(1)][..], d.in_.to_slice(@local))
+        try test.eq(I32(2), d.use_.get("k").or_default(I32(0)))
+        try test.eq([I32(3)][..], d.for_.to_slice(@local))
+        try test.eq(I32(5), d.encoded_size_)
+        try test.eq(I32(6), d.decode_)
+        try test.eq(I32(7), d.merge_)
+        try test.ok(d.new_.is_some(), "new_ has no value")
+        let answer = try d.when_ else { return test.ok(false, "when_ has no value") }
+        try test.eq(I32(2), answer.number())
+        match d.try_ {
+            case RenamedTryEncode c: try test.eq("b", c.value.name)
+            else: try test.ok(false, "not encode")
+        }
+    })
+    suite.test("every keyword of Metall can be a field name", fun() {
+        let @local = Arena()
+        mut k = Keywords.new(@local)
+        k.and_ = true
+        k.when_ = true
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try k.encode(&mut w)
+        try test.eq(b"\x08\x01\x98\x02\x01", w.result())
+        try check_protoc("Keywords", "and: true when: true", w.result())
+    })
+    suite.test("types with names that Metall cannot use", fun() {
+        let @local = Arena()
+        mut t = SomeTypes.new(@local)
+        t.option = Option(Option_())
+        t.lists.push(List_())
+        t.texts.set("k", Str_())
+        t.writer = Option(W())
+        t.color_of_this = Color.blue
+        t.which = SomeTypesWhichAMap(Map_())
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try t.encode(&mut w)
+        try test.eq(b"\x0A\x00\x12\x00\x1A\x05\x0A\x01k\x12\x00\x22\x00\x28\x01\x32\x00", w.result())
+        try test.eq(w.result().len, t.encoded_size())
+        try check_protoc("some_types", #"option {} lists {} texts { key: "k" value {} } writer {} ColorOfThis: COLOR_BLUE aMap {}"#, w.result())
+        let r = w.result()
+        let d = try SomeTypes.decode(r, @local)
+        try test.ok(d.option.is_some(), "option has no value")
+        try test.eq(1, d.lists.len)
+        try test.ok(d.texts.has("k"), "texts has no key k")
+        try test.eq(I32(1), d.color_of_this.number())
+        match d.which {
+            case SomeTypesWhichAMap: void
+            else: try test.ok(false, "not aMap")
+        }
+    })
+    suite.test("names that start with an underscore", fun() {
+        let @local = Arena()
+        mut h = Hidden.new(@local)
+        h.name = "a"
+        h.x.push(I32(1))
+        h.x1 = HiddenKind.x2
+        h.which = HiddenWhichA("b")
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try h.encode(&mut w)
+        try test.eq(b"\x0A\x01a\x12\x01\x01\x18\x02\x22\x01b", w.result())
+        try check_protoc("_Hidden", #"_name: "a" __: 1 _1: _2 _a: "b""#, w.result())
+        let r = w.result()
+        let d = try Hidden.decode(r, @local)
+        try test.eq("a", d.name)
+        try test.eq(I32(2), d.x1.number())
+    })
+    suite.test("a repeated field with empty messages", fun() {
+        let @local = Arena()
+        mut t = SomeTypes.new(@local)
+        for _ in 0..5 {
+            t.lists.push(List_())
+        }
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try t.encode(&mut w)
+        try test.eq(b"\x12\x00\x12\x00\x12\x00\x12\x00\x12\x00", w.result())
+        try test.eq(w.result().len, t.encoded_size())
+        try check_protoc("some_types", "lists {} lists {} lists {} lists {} lists {}", w.result())
+        let r = w.result()
+        let d = try SomeTypes.decode(r, @local)
+        try test.eq(5, d.lists.len)
+    })
+    suite.test("a oneof without a value is left out", fun() {
+        let @local = Arena()
+        let c = Contact.new(@local)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try c.encode(&mut w)
+        try test.eq(b"", w.result())
+        try test.eq(0, c.encoded_size())
+        try check_protoc("Contact", "", w.result())
+        let r = b""
+        let d = try Contact.decode(r, @local)
+        match d.how {
+            case None: void
+            else: try test.ok(false, "the oneof has a value")
+        }
+    })
+    suite.test("messages and enums in a oneof", fun() {
+        let @local = Arena()
+        mut address = Address.new(@local)
+        address.zip = I32(5)
+        mut c = Contact.new(@local)
+        c.how = ContactHowHome(address)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try c.encode(&mut w)
+        try test.eq(b"\x1A\x02\x10\x05", w.result())
+        try test.eq(4, c.encoded_size())
+        try check_protoc("Contact", "home { zip: 5 }", w.result())
+        let r = w.result()
+        let d = try Contact.decode(r, @local)
+        match d.how {
+            case ContactHowHome how: try test.eq(I32(5), how.value.zip)
+            else: try test.ok(false, "not a home")
+        }
+        c.how = ContactHowKind(PhoneType.home)
+        mut enum_buf = [64 of U8(0)]
+        mut enum_w = io.SliceWriter.new(enum_buf[..])
+        try c.encode(&mut enum_w)
+        try test.eq(b"\x30\x01", enum_w.result())
+        try test.eq(2, c.encoded_size())
+        try check_protoc("Contact", "kind: PHONE_TYPE_HOME", enum_w.result())
+        let enum_r = enum_w.result()
+        let e = try Contact.decode(enum_r, @local)
+        match e.how {
+            case ContactHowKind how: try test.ok(how.value.or_default(PhoneType.mobile) == PhoneType.home)
+            else: try test.ok(false, "not a kind")
+        }
+    })
+    -- The value says which field is set, so it cannot be left out.
+    suite.test("a value in a oneof that is 0, false or empty is written", fun() {
+        let check = fun(v AnyScalar, want []U8, text Str) !void {
+            let @local = Arena()
+            mut buf = [64 of U8(0)]
+            mut w = io.SliceWriter.new(buf[..])
+            try v.encode(&mut w)
+            try test.eq(want, w.result())
+            try test.eq(want.len, v.encoded_size())
+            try check_protoc("AnyScalar", text, w.result())
+            let r = want
+            let d = try AnyScalar.decode(r, @local)
+            mut again_buf = [64 of U8(0)]
+            mut again = io.SliceWriter.new(again_buf[..])
+            try d.encode(&mut again)
+            try test.eq(want, again.result())
+        }
+        try check(AnyScalar(AnyScalarValueADouble(0.0)), b"\x09\x00\x00\x00\x00\x00\x00\x00\x00", "a_double: 0")
+        try check(AnyScalar(AnyScalarValueAFloat(F32(0.0))), b"\x15\x00\x00\x00\x00", "a_float: 0")
+        try check(AnyScalar(AnyScalarValueAInt32(I32(0))), b"\x18\x00", "a_int32: 0")
+        try check(AnyScalar(AnyScalarValueAInt64(0)), b"\x20\x00", "a_int64: 0")
+        try check(AnyScalar(AnyScalarValueAUint32(U32(0))), b"\x28\x00", "a_uint32: 0")
+        try check(AnyScalar(AnyScalarValueAUint64(U64(0))), b"\x30\x00", "a_uint64: 0")
+        try check(AnyScalar(AnyScalarValueASint32(I32(0))), b"\x38\x00", "a_sint32: 0")
+        try check(AnyScalar(AnyScalarValueASint64(0)), b"\x40\x00", "a_sint64: 0")
+        try check(AnyScalar(AnyScalarValueAFixed32(U32(0))), b"\x4D\x00\x00\x00\x00", "a_fixed32: 0")
+        try check(AnyScalar(AnyScalarValueAFixed64(U64(0))), b"\x51\x00\x00\x00\x00\x00\x00\x00\x00", "a_fixed64: 0")
+        try check(AnyScalar(AnyScalarValueASfixed32(I32(0))), b"\x5D\x00\x00\x00\x00", "a_sfixed32: 0")
+        try check(AnyScalar(AnyScalarValueASfixed64(0)), b"\x61\x00\x00\x00\x00\x00\x00\x00\x00", "a_sfixed64: 0")
+        try check(AnyScalar(AnyScalarValueABool(false)), b"\x68\x00", "a_bool: false")
+        try check(AnyScalar(AnyScalarValueAString("")), b"\x72\x00", #"a_string: """#)
+        try check(AnyScalar(AnyScalarValueABytes(b"")), b"\x7A\x00", #"a_bytes: """#)
+    })
+    -- protoc writes `note` first here. Any order is allowed.
+    suite.test("a oneof is written where its lowest number is", fun() {
+        let @local = Arena()
+        mut c = Contact.new(@local)
+        c.how = ContactHowNumber(I32(1))
+        c.note = "x"
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try c.encode(&mut w)
+        try test.eq(b"\x28\x01\x22\x01x", w.result())
+    })
+    suite.test("maps", fun() {
+        let @local = Arena()
+        mut address = Address.new(@local)
+        address.zip = I32(5)
+        let s = Scores.new(@local)
+        s.points.set("Ada", I32(7))
+        s.places.set(I32(-1), address)
+        s.kinds.set(true, PhoneType.home)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try s.encode(&mut w)
+        try test.eq(b"\x0A\x07\x0A\x03Ada\x10\x07\x12\x0F\x08\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01\x12\x02\x10\x05\x1A\x04\x08\x01\x10\x01", w.result())
+        try test.eq(w.result().len, s.encoded_size())
+        try check_protoc("Scores", m#"
+            points { key: "Ada" value: 7 }
+            places { key: -1 value { zip: 5 } }
+            kinds { key: true value: PHONE_TYPE_HOME }
+            "#, w.result())
+        let r = w.result()
+        let d = try Scores.decode(r, @local)
+        try test.eq(1, d.points.len)
+        try test.eq(I32(7), d.points.get("Ada").or_default(I32(0)))
+        let place = try d.places.get(I32(-1)) else { panic("the place is missing") }
+        try test.eq(I32(5), place.zip)
+        let kind = try d.kinds.get(true) else { panic("the kind is missing") }
+        try test.ok(kind.or_default(PhoneType.mobile) == PhoneType.home)
+    })
+    suite.test("a map without entries is left out", fun() {
+        let @local = Arena()
+        let s = Scores.new(@local)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try s.encode(&mut w)
+        try test.eq(b"", w.result())
+        try test.eq(0, s.encoded_size())
+        let r = b""
+        let d = try Scores.decode(r, @local)
+        try test.eq(0, d.points.len)
+    })
+    suite.test("a key or value in a map that is 0, false or empty is written", fun() {
+        let @local = Arena()
+        let s = Scores.new(@local)
+        s.points.set("", I32(0))
+        s.places.set(I32(0), Address.new(@local))
+        s.kinds.set(false, PhoneType.mobile)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try s.encode(&mut w)
+        try test.eq(b"\x0A\x04\x0A\x00\x10\x00\x12\x04\x08\x00\x12\x00\x1A\x04\x08\x00\x10\x00", w.result())
+        try test.eq(w.result().len, s.encoded_size())
+        try check_protoc("Scores", #"points { key: "" value: 0 } places { key: 0 value {} } kinds { key: false value: PHONE_TYPE_MOBILE }"#, w.result())
+    })
+    suite.test("a map with many entries", fun() {
+        let @local = Arena()
+        let s = Scores.new(@local)
+        for i in 0..1000 {
+            s.points.set(fmt.to_str(i, @local), i.to_i32_wrapping())
+        }
+        mut w = io.SliceWriter.new(@local.slice.<U8>(32768, 0))
+        try s.encode(&mut w)
+        try test.eq(w.result().len, s.encoded_size())
+        let r = w.result()
+        let d = try Scores.decode(r, @local)
+        try test.eq(1000, d.points.len)
+        for i in 0..1000 {
+            try test.eq(i.to_i32_wrapping(), d.points.get(fmt.to_str(i, @local)).or_default(I32(-1)))
+        }
+    })
+    suite.test("maps with every key type", fun() {
+        let @local = Arena()
+        let m = MapKeys.new(@local)
+        m.by_int32.set(I32(-1), I32(3))
+        m.by_int64.set(4, I32(4))
+        m.by_uint32.set(U32(5), I32(5))
+        m.by_uint64.set(U64.max_value, I32(6))
+        m.by_sint32.set(I32(-7), I32(7))
+        m.by_sint64.set(-8, I32(8))
+        m.by_fixed32.set(U32(9), I32(9))
+        m.by_fixed64.set(U64(10), I32(10))
+        m.by_sfixed32.set(I32(-11), I32(11))
+        m.by_sfixed64.set(-12, I32(12))
+        m.by_bool.set(true, I32(13))
+        m.by_string.set("hello", I32(14))
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try m.encode(&mut w)
+        try test.eq(w.result().len, m.encoded_size())
+        try check_protoc("MapKeys", m#"
+            by_int32 { key: -1 value: 3 }
+            by_int64 { key: 4 value: 4 }
+            by_uint32 { key: 5 value: 5 }
+            by_uint64 { key: 18446744073709551615 value: 6 }
+            by_sint32 { key: -7 value: 7 }
+            by_sint64 { key: -8 value: 8 }
+            by_fixed32 { key: 9 value: 9 }
+            by_fixed64 { key: 10 value: 10 }
+            by_sfixed32 { key: -11 value: 11 }
+            by_sfixed64 { key: -12 value: 12 }
+            by_bool { key: true value: 13 }
+            by_string { key: "hello" value: 14 }
+            "#, w.result())
+        let r = w.result()
+        let d = try MapKeys.decode(r, @local)
+        let of_int32 = try d.by_int32.get(I32(-1)) else { panic("by_int32 is empty") }
+        try test.eq(I32(3), of_int32)
+        let of_int64 = try d.by_int64.get(4) else { panic("by_int64 is empty") }
+        try test.eq(I32(4), of_int64)
+        let of_uint32 = try d.by_uint32.get(U32(5)) else { panic("by_uint32 is empty") }
+        try test.eq(I32(5), of_uint32)
+        let of_uint64 = try d.by_uint64.get(U64.max_value) else { panic("by_uint64 is empty") }
+        try test.eq(I32(6), of_uint64)
+        let of_sint32 = try d.by_sint32.get(I32(-7)) else { panic("by_sint32 is empty") }
+        try test.eq(I32(7), of_sint32)
+        let of_sint64 = try d.by_sint64.get(-8) else { panic("by_sint64 is empty") }
+        try test.eq(I32(8), of_sint64)
+        let of_fixed32 = try d.by_fixed32.get(U32(9)) else { panic("by_fixed32 is empty") }
+        try test.eq(I32(9), of_fixed32)
+        let of_fixed64 = try d.by_fixed64.get(U64(10)) else { panic("by_fixed64 is empty") }
+        try test.eq(I32(10), of_fixed64)
+        let of_sfixed32 = try d.by_sfixed32.get(I32(-11)) else { panic("by_sfixed32 is empty") }
+        try test.eq(I32(11), of_sfixed32)
+        let of_sfixed64 = try d.by_sfixed64.get(-12) else { panic("by_sfixed64 is empty") }
+        try test.eq(I32(12), of_sfixed64)
+        let of_bool = try d.by_bool.get(true) else { panic("by_bool is empty") }
+        try test.eq(I32(13), of_bool)
+        let of_string = try d.by_string.get("hello") else { panic("by_string is empty") }
+        try test.eq(I32(14), of_string)
+    })
+    suite.test("maps with every value type", fun() {
+        let @local = Arena()
+        let m = MapValues.new(@local)
+        m.to_double.set(I32(1), 1.5)
+        m.to_float.set(I32(1), F32(2.5))
+        m.to_int32.set(I32(1), I32(-1))
+        m.to_int64.set(I32(1), 4)
+        m.to_uint32.set(I32(1), U32(5))
+        m.to_uint64.set(I32(1), U64.max_value)
+        m.to_sint32.set(I32(1), I32(-7))
+        m.to_sint64.set(I32(1), -8)
+        m.to_fixed32.set(I32(1), U32(9))
+        m.to_fixed64.set(I32(1), U64(10))
+        m.to_sfixed32.set(I32(1), I32(-11))
+        m.to_sfixed64.set(I32(1), -12)
+        m.to_bool.set(I32(1), true)
+        m.to_string.set(I32(1), "hello")
+        m.to_bytes.set(I32(1), b"\x00\xFF")
+        mut buf = [256 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try m.encode(&mut w)
+        try test.eq(w.result().len, m.encoded_size())
+        try check_protoc("MapValues", m#"
+            to_double { key: 1 value: 1.5 }
+            to_float { key: 1 value: 2.5 }
+            to_int32 { key: 1 value: -1 }
+            to_int64 { key: 1 value: 4 }
+            to_uint32 { key: 1 value: 5 }
+            to_uint64 { key: 1 value: 18446744073709551615 }
+            to_sint32 { key: 1 value: -7 }
+            to_sint64 { key: 1 value: -8 }
+            to_fixed32 { key: 1 value: 9 }
+            to_fixed64 { key: 1 value: 10 }
+            to_sfixed32 { key: 1 value: -11 }
+            to_sfixed64 { key: 1 value: -12 }
+            to_bool { key: 1 value: true }
+            to_string { key: 1 value: "hello" }
+            to_bytes { key: 1 value: "\\000\\377" }
+            "#, w.result())
+        let r = w.result()
+        let d = try MapValues.decode(r, @local)
+        let a_double = try d.to_double.get(I32(1)) else { panic("to_double is empty") }
+        try test.eq(1.5, a_double)
+        let a_float = try d.to_float.get(I32(1)) else { panic("to_float is empty") }
+        try test.eq(F32(2.5), a_float)
+        let a_int32 = try d.to_int32.get(I32(1)) else { panic("to_int32 is empty") }
+        try test.eq(I32(-1), a_int32)
+        let a_int64 = try d.to_int64.get(I32(1)) else { panic("to_int64 is empty") }
+        try test.eq(4, a_int64)
+        let a_uint32 = try d.to_uint32.get(I32(1)) else { panic("to_uint32 is empty") }
+        try test.eq(U32(5), a_uint32)
+        let a_uint64 = try d.to_uint64.get(I32(1)) else { panic("to_uint64 is empty") }
+        try test.eq(U64.max_value, a_uint64)
+        let a_sint32 = try d.to_sint32.get(I32(1)) else { panic("to_sint32 is empty") }
+        try test.eq(I32(-7), a_sint32)
+        let a_sint64 = try d.to_sint64.get(I32(1)) else { panic("to_sint64 is empty") }
+        try test.eq(-8, a_sint64)
+        let a_fixed32 = try d.to_fixed32.get(I32(1)) else { panic("to_fixed32 is empty") }
+        try test.eq(U32(9), a_fixed32)
+        let a_fixed64 = try d.to_fixed64.get(I32(1)) else { panic("to_fixed64 is empty") }
+        try test.eq(U64(10), a_fixed64)
+        let a_sfixed32 = try d.to_sfixed32.get(I32(1)) else { panic("to_sfixed32 is empty") }
+        try test.eq(I32(-11), a_sfixed32)
+        let a_sfixed64 = try d.to_sfixed64.get(I32(1)) else { panic("to_sfixed64 is empty") }
+        try test.eq(-12, a_sfixed64)
+        let a_bool = try d.to_bool.get(I32(1)) else { panic("to_bool is empty") }
+        try test.eq(true, a_bool)
+        let a_string = try d.to_string.get(I32(1)) else { panic("to_string is empty") }
+        try test.eq("hello", a_string)
+        let a_bytes = try d.to_bytes.get(I32(1)) else { panic("to_bytes is empty") }
+        try test.eq(b"\x00\xFF", a_bytes)
+    })
+    suite.test("repeated fields that are not packed", fun() {
+        let @local = Arena()
+        let u = Unpacked.new(@local)
+        u.numbers.push(I32(1))
+        u.numbers.push(I32(0))
+        u.numbers.push(I32(-1))
+        u.kinds.push(PhoneType.home)
+        u.kinds.push(PhoneType.mobile)
+        u.floats.push(1.5)
+        u.floats.push(0.0)
+        u.texts.push("a")
+        u.texts.push("")
+        u.packed.push(I32(1))
+        u.packed.push(I32(2))
+        mut buf = [128 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try u.encode(&mut w)
+        try test.eq(b"\x08\x01\x08\x00\x08\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01\x10\x01\x10\x00\x19\x00\x00\x00\x00\x00\x00\xF8\x3F\x19\x00\x00\x00\x00\x00\x00\x00\x00\x22\x01a\x22\x00\x2A\x02\x01\x02", w.result())
+        try test.eq(w.result().len, u.encoded_size())
+        try check_protoc("Unpacked", #"numbers: 1 numbers: 0 numbers: -1 kinds: PHONE_TYPE_HOME kinds: PHONE_TYPE_MOBILE floats: 1.5 floats: 0 texts: "a" texts: "" packed: 1 packed: 2"#, w.result())
+        let r = w.result()
+        let d = try Unpacked.decode(r, @local)
+        try test.eq([I32(1), I32(0), I32(-1)][..], d.numbers.to_slice(@local))
+        try test.eq(2, d.kinds.len)
+        try test.eq([1.5, 0.0][..], d.floats.to_slice(@local))
+        try test.eq(["a", ""][..], d.texts.to_slice(@local))
+        try test.eq([I32(1), I32(2)][..], d.packed.to_slice(@local))
+    })
+    suite.test("types inside a message", fun() {
+        let @local = Arena()
+        let cushion = RoomChairCushion("red")
+        mut room = Room.new(@local)
+        room.size = RoomSize.large
+        room.chairs.push(RoomChair(I32(4), cushion))
+        room.chairs.push(RoomChair(I32(3), None()))
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try room.encode(&mut w)
+        try test.eq(b"\x08\x01\x12\x09\x08\x04\x12\x05\x0A\x03red\x12\x02\x08\x03", w.result())
+        try test.eq(w.result().len, room.encoded_size())
+        try check_protoc("Room", #"size: SIZE_LARGE chairs { legs: 4 cushion { color: "red" } } chairs { legs: 3 }"#, w.result())
+        let r = w.result()
+        let d = try Room.decode(r, @local)
+        try test.ok(d.size.or_default(RoomSize.small) == RoomSize.large)
+        try test.eq(2, d.chairs.len)
+        try test.eq(I32(4), d.chairs.get(0).legs)
+        let decoded = try d.chairs.get(0).cushion else { panic("the cushion is missing") }
+        try test.eq("red", decoded.color)
+        try test.eq(true, d.chairs.get(1).cushion.is_none())
+    })
+    suite.test("types inside another message", fun() {
+        let @local = Arena()
+        mut shop = Shop.new(@local)
+        shop.bestseller = RoomChairCushion("red")
+        shop.sizes.push(RoomSize.small)
+        shop.sizes.push(RoomSize.large)
+        mut buf = [64 of U8(0)]
+        mut w = io.SliceWriter.new(buf[..])
+        try shop.encode(&mut w)
+        try test.eq(b"\x0A\x05\x0A\x03red\x12\x02\x00\x01", w.result())
+        try check_protoc("Shop", #"bestseller { color: "red" } sizes: SIZE_SMALL sizes: SIZE_LARGE"#, w.result())
+        let r = w.result()
+        let d = try Shop.decode(r, @local)
+        let bestseller = try d.bestseller else { panic("the bestseller is missing") }
+        try test.eq("red", bestseller.color)
+        try test.ok(d.sizes.get(1).or_default(RoomSize.small) == RoomSize.large)
+    })
+    -- `encode()` collects the data in a block of 4096 bytes.
+    suite.test("a message ends anywhere near the end of the block", fun() {
+        let @local = Arena()
+        let long = "a".repeat(4200, @local)
+        let buf = @local.slice.<U8>(8192, 0)
+        for len in 4050..4130 {
+            let @local = Arena()
+            let name = unsafe long.as_bytes()[..len].as_str()
+            mut w = io.SliceWriter.new(buf)
+            try Person(name, I32.min_value).encode(&mut w)
+            -- The name has a tag and two bytes of length, the number a tag and ten bytes.
+            try test.eq(len + 14, w.result().len)
+            let d = try Person.decode(w.result(), @local)
+            try test.eq(name, d.name)
+            try test.eq(I32.min_value, d.id)
+        }
+    })
+    suite.test("lists that are larger than the block", fun() {
+        let @local = Arena()
+        -- The floats and bools move the end of the block to another place each time.
+        for shift in 0..12 {
+            let @local = Arena()
+            let m = Repeated.new(@local)
+            for i in 0..3000 {
+                m.some_double.push(i.to_float())
+                m.some_int32.push((i * -1000).to_i32_wrapping())
+                m.some_uint64.push(U64.max_value - i.to_u64_wrapping())
+                m.some_fixed32.push(i.to_u32_wrapping())
+                m.some_sfixed64.push(-i)
+                m.some_string.push("abc")
+            }
+            for _ in 0..shift {
+                m.some_bool.push(true)
+                m.some_float.push(F32(0.5))
+            }
+            mut w = io.SliceWriter.new(@local.slice.<U8>(200000, 0))
+            try m.encode(&mut w)
+            try test.eq(m.encoded_size(), w.result().len)
+            let d = try Repeated.decode(w.result(), @local)
+            try test.eq(3000, d.some_double.len)
+            try test.eq(3000, d.some_int32.len)
+            try test.eq(3000, d.some_uint64.len)
+            try test.eq(3000, d.some_fixed32.len)
+            try test.eq(3000, d.some_sfixed64.len)
+            try test.eq(3000, d.some_string.len)
+            try test.eq(shift, d.some_bool.len)
+            try test.eq(shift, d.some_float.len)
+            for i in 0..3000 {
+                try test.eq(i.to_float(), d.some_double.get(i))
+                try test.eq((i * -1000).to_i32_wrapping(), d.some_int32.get(i))
+                try test.eq(U64.max_value - i.to_u64_wrapping(), d.some_uint64.get(i))
+                try test.eq(i.to_u32_wrapping(), d.some_fixed32.get(i))
+                try test.eq(-i, d.some_sfixed64.get(i))
+                try test.eq("abc", d.some_string.get(i))
+            }
+        }
+    })
+    suite.test("a large value goes to the writer in one piece", fun() {
+        let @local = Arena()
+        let name = "a".repeat(10000, @local)
+        mut w = RecordingWriter(List<Int>.new(4, @local), 100)
+        try Person(name, I32(7)).encode(&mut w)
+        try test.eq(3, w.sizes.len)
+        try test.eq(3, w.sizes.get(0))
+        try test.eq(10000, w.sizes.get(1))
+        try test.eq(2, w.sizes.get(2))
+    })
+    suite.test("an error of the writer is returned and nothing is written after it", fun() {
+        let @local = Arena()
+        let name = "a".repeat(10000, @local)
+        mut first = RecordingWriter(List<Int>.new(4, @local), 0)
+        try test.err(Person(name, I32(7)).encode(&mut first), io.IOErr.no_space)
+        try test.eq(1, first.sizes.len)
+        mut second = RecordingWriter(List<Int>.new(4, @local), 1)
+        try test.err(Person(name, I32(7)).encode(&mut second), io.IOErr.no_space)
+        try test.eq(2, second.sizes.len)
+        mut last = RecordingWriter(List<Int>.new(4, @local), 2)
+        try test.err(Person(name, I32(7)).encode(&mut last), io.IOErr.no_space)
+        try test.eq(3, last.sizes.len)
+        mut small = io.SliceWriter.new(@local.slice.<U8>(4, 0))
+        try test.err(Person("Ada", I32(7)).encode(&mut small), io.IOErr.no_space)
+    })
+    _ = suite.run()
+
+    let decode_suite = test.Suite.new("decode", @local)
+    decode_suite.test("happy path", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x03Ada\x10\x07"
+        let p = try Person.decode(r, @local)
+        try test.eq("Ada", p.name)
+        try test.eq(I32(7), p.id)
+    })
+    decode_suite.test("a negative int32", fun() {
+        let @local = Arena()
+        let r = b"\x10\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01"
+        let p = try Person.decode(r, @local)
+        try test.eq(I32(-1), p.id)
+    })
+    decode_suite.test("an int32 keeps the low 32 bits of a larger value", fun() {
+        let @local = Arena()
+        -- This is 2^32 + 5.
+        let r = b"\x10\x85\x80\x80\x80\x10"
+        let p = try Person.decode(r, @local)
+        try test.eq(I32(5), p.id)
+    })
+    decode_suite.test("missing fields have the default value", fun() {
+        let @local = Arena()
+        let r = b""
+        let p = try Person.decode(r, @local)
+        try test.eq("", p.name)
+        try test.eq(I32(0), p.id)
+    })
+    decode_suite.test("fields in another order", fun() {
+        let @local = Arena()
+        let r = b"\x10\x07\x0A\x03Ada"
+        let p = try Person.decode(r, @local)
+        try test.eq("Ada", p.name)
+        try test.eq(I32(7), p.id)
+    })
+    decode_suite.test("the last value wins if a field comes twice", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x03Ada\x10\x07\x0A\x03Bob\x10\x08"
+        let p = try Person.decode(r, @local)
+        try test.eq("Bob", p.name)
+        try test.eq(I32(8), p.id)
+    })
+    decode_suite.test("unknown fields are skipped", fun() {
+        let @local = Arena()
+        -- Field 3 with each wire type: a varint, 8 bytes, a string and 4 bytes.
+        let r = b"\x18\x80\x01\x19\x01\x02\x03\x04\x05\x06\x07\x08\x1A\x02hi\x1D\x01\x02\x03\x04\x10\x07"
+        let p = try Person.decode(r, @local)
+        try test.eq(I32(7), p.id)
+        let empty = b"\x0A\x03Ada\x10\x07"
+        _ = try Empty.decode(empty, @local)
+    })
+    decode_suite.test("a field with the wrong wire type is skipped", fun() {
+        let @local = Arena()
+        -- After the good fields, `name` is a varint and `id` is a string.
+        let r = b"\x0A\x03Ada\x10\x07\x08\x05\x12\x02hi"
+        let p = try Person.decode(r, @local)
+        try test.eq("Ada", p.name)
+        try test.eq(I32(7), p.id)
+        -- `a_double`, `a_float` and `some_bytes` are varints.
+        let scalars = b"\x08\x05\x10\x05\x78\x05\x18\x07"
+        let s = try Scalars.decode(scalars, @local)
+        try test.eq(0.0, s.a_double)
+        try test.eq(F32(0.0), s.a_float)
+        try test.eq(b"", s.some_bytes)
+        try test.eq(I32(7), s.an_int32)
+    })
+    -- Both the string and the unknown field are larger than the buffers used to read them.
+    decode_suite.test("long values", fun() {
+        let @local = Arena()
+        let long = "a".repeat(10000, @local)
+        mut w = io.SliceWriter.new(@local.slice(30000, U8(0)))
+        try varint.write(U64(26), &mut w)
+        try varint.write(long.bytes_len().to_u64_wrapping(), &mut w)
+        try w.write(long.as_bytes())
+        try Person(long, I32(7)).encode(&mut w)
+        let r = w.result()
+        let p = try Person.decode(r, @local)
+        try test.eq(long, p.name)
+        try test.eq(I32(7), p.id)
+    })
+    decode_suite.test("repeated numbers that are not packed", fun() {
+        let @local = Arena()
+        let data = [
+            U8(0x09), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xF8, 0x3F, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0,
+            0x15, 0x00, 0x00, 0x20, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00,
+            0x18, 0x01, 0x18, 0x00, 0x18, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x18, 0xAC, 0x02,
+            0x20, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01, 0x20, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x28, 0x00, 0x28, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x30, 0x00, 0x30, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x38, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F, 0x38, 0x00, 0x38, 0xFE, 0xFF, 0xFF, 0xFF, 0x0F,
+            0x40, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x40, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+            0x4D, 0x01, 0x00, 0x00, 0x00, 0x4D, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x51, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x51, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0x5D, 0x00, 0x00, 0x00, 0x80, 0x5D, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x61, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F,
+            0x68, 0x01, 0x68, 0x00, 0x68, 0x01,
+        ]
+        let r = data[..]
+        let d = try Repeated.decode(r, @local)
+        try test.eq([1.5, 0.0, -2.0][..], d.some_double.to_slice(@local))
+        try test.eq([F32(2.5), F32(0.0)][..], d.some_float.to_slice(@local))
+        try test.eq([I32(1), I32(0), I32(-1), I32(300)][..], d.some_int32.to_slice(@local))
+        try test.eq([Int.min_value, Int.max_value][..], d.some_int64.to_slice(@local))
+        try test.eq([U32(0), U32.max_value][..], d.some_uint32.to_slice(@local))
+        try test.eq([U64(0), U64.max_value][..], d.some_uint64.to_slice(@local))
+        try test.eq([I32.min_value, I32(0), I32.max_value][..], d.some_sint32.to_slice(@local))
+        try test.eq([Int.min_value, Int.max_value][..], d.some_sint64.to_slice(@local))
+        try test.eq([U32(1), U32.max_value][..], d.some_fixed32.to_slice(@local))
+        try test.eq([U64(1), U64.max_value][..], d.some_fixed64.to_slice(@local))
+        try test.eq([I32.min_value, I32.max_value][..], d.some_sfixed32.to_slice(@local))
+        try test.eq([Int.min_value, Int.max_value][..], d.some_sfixed64.to_slice(@local))
+        try test.eq([true, false, true][..], d.some_bool.to_slice(@local))
+    })
+    decode_suite.test("repeated values that are spread over the message", fun() {
+        let @local = Arena()
+        -- `numbers` is packed, single, empty and packed again, with strings in between.
+        let r = b"\x0A\x02\x01\x02\x12\x01a\x08\x03\x12\x01b\x0A\x00\x0A\x01\x04"
+        let d = try Lists.decode(r, @local)
+        try test.eq([I32(1), I32(2), I32(3), I32(4)][..], d.numbers.to_slice(@local))
+        try test.eq(["a", "b"][..], d.strings.to_slice(@local))
+    })
+    decode_suite.test("repeated values with the wrong wire type are skipped", fun() {
+        let @local = Arena()
+        -- `numbers` as 4 bytes, `strings` as a varint, `fixed` as a varint, and then a good number.
+        let r = b"\x0D\x01\x02\x03\x04\x10\x05\x18\x05\x08\x07"
+        let d = try Lists.decode(r, @local)
+        try test.eq([I32(7)][..], d.numbers.to_slice(@local))
+        try test.eq(0, d.strings.len)
+        try test.eq(0, d.fixed.len)
+    })
+    decode_suite.test("malformed packed values are rejected", fun() {
+        let @local = Arena()
+        let decode = fun(data []U8, @a Arena) !Lists {
+            let r = data
+            Lists.decode(r, @a)
+        }
+        -- There is less data than the length says.
+        try test.err(decode(b"\x0A\x03\x01\x02", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01\x01", @local), protobuf.DecodeErr.cut_off)
+        -- The last value goes beyond the length, although there is more data.
+        try test.err(decode(b"\x0A\x02\x01\x80\x01\x08\x01", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x1A\x05\x01\x00\x00\x00\x02\x00\x00\x00", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x12\x01\xFF", @local), protobuf.DecodeErr.malformed_utf8)
+    })
+    decode_suite.test("packed varints are added to a list, 64 at a time", fun() {
+        let @local = Arena()
+        for len in [1, 63, 64, 65, 127, 128, 129][..] {
+            let @local = Arena()
+            let m = Repeated.new(@local)
+            for i in 0..len {
+                m.some_int64.push(i * 100)
+            }
+            mut w = io.SliceWriter.new(@local.slice.<U8>(1000, 0))
+            try m.encode(&mut w)
+            mut d = Repeated.new(@local)
+            d.some_int64.push(-1)
+            try d.merge(w.result(), @local)
+            try d.merge(w.result(), @local)
+            try test.eq(1 + 2 * len, d.some_int64.len)
+            try test.eq(-1, d.some_int64.get(0))
+            for i in 0..len {
+                try test.eq(i * 100, d.some_int64.get(1 + i))
+                try test.eq(i * 100, d.some_int64.get(1 + len + i))
+            }
+        }
+    })
+    decode_suite.test("a malformed varint behind 64 good ones is rejected", fun() {
+        let @local = Arena()
+        let cut_off = @local.slice.<U8>(67, 0x01)
+        cut_off[0] = 0x0A
+        cut_off[1] = 65
+        cut_off[66] = 0x80
+        try test.err(Lists.decode(cut_off, @local), protobuf.DecodeErr.cut_off)
+        let too_large = @local.slice.<U8>(76, 0xFF)
+        too_large[0] = 0x0A
+        too_large[1] = 74
+        for i in 2..66 {
+            too_large[i] = 0x01
+        }
+        too_large[75] = 0x02
+        try test.err(Lists.decode(too_large, @local), varint.ReadErr.out_of_range)
+    })
+    decode_suite.test("enums that are not packed or have the wrong wire type", fun() {
+        let @local = Arena()
+        -- `others` one by one, then `kind` as a string.
+        let r = b"\x10\x01\x10\x00\x08\x01\x0A\x01a"
+        let d = try Phone.decode(r, @local)
+        try test.eq(2, d.others.len)
+        try test.ok(d.others.get(0).or_default(PhoneType.mobile) == PhoneType.home)
+        try test.ok(d.others.get(1).or_default(PhoneType.home) == PhoneType.mobile)
+        try test.ok(d.kind.or_default(PhoneType.mobile) == PhoneType.home)
+    })
+    decode_suite.test("an enum value with two names is decoded as the first one", fun() {
+        let @local = Arena()
+        let d = try Job.decode(b"\x08\x01", @local)
+        try test.ok(d.state.or_default(State.unknown) == State.started)
+        mut w = io.SliceWriter.new(@local.slice.<U8>(10, 0))
+        try d.encode(&mut w)
+        try test.eq(b"\x08\x01", w.result())
+        try check_protoc("Job", "state: STATE_RUNNING", w.result())
+    })
+    -- protoc does the same.
+    decode_suite.test("a message that comes twice is merged", fun() {
+        let @local = Arena()
+        let r = b"\x12\x05\x0A\x01x\x18\x01\x12\x04\x10\x05\x18\x02"
+        let d = try Customer.decode(r, @local)
+        let home = try d.home else { panic("home is missing") }
+        try test.eq("x", home.street)
+        try test.eq(I32(5), home.zip)
+        try test.eq([I32(1), I32(2)][..], home.tags.to_slice(@local))
+    })
+    decode_suite.test("merge() keeps the fields that are not in the data", fun() {
+        let @local = Arena()
+        mut address = Address.new(@local)
+        address.street = "Elm"
+        address.zip = I32(5)
+        address.tags.push(I32(1))
+        let r = b"\x10\x07\x18\x02"
+        try address.merge(r, @local)
+        try test.eq("Elm", address.street)
+        try test.eq(I32(7), address.zip)
+        try test.eq([I32(1), I32(2)][..], address.tags.to_slice(@local))
+    })
+    decode_suite.test("message fields with the wrong wire type are skipped", fun() {
+        let @local = Arena()
+        let r = b"\x10\x05\x18\x05\x0A\x01a"
+        let d = try Customer.decode(r, @local)
+        try test.eq(true, d.home.is_none())
+        try test.eq(0, d.others.len)
+        try test.eq("a", d.name)
+    })
+    decode_suite.test("unknown fields inside a message are skipped", fun() {
+        let @local = Arena()
+        let r = b"\x12\x08\x7A\x02zz\x10\x07\x78\x01\x0A\x01a"
+        let d = try Customer.decode(r, @local)
+        let home = try d.home else { panic("home is missing") }
+        try test.eq(I32(7), home.zip)
+        try test.eq("a", d.name)
+    })
+    decode_suite.test("messages from a reader that returns one byte at a time", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x0D\x0A\x03Ada\x12\x06\x0A\x02ab\x10\x07\x10\x05"
+        let d = try Order.decode(r, @local)
+        try test.eq(I32(5), d.amount)
+        let customer = try d.customer else { panic("customer is missing") }
+        let home = try customer.home else { panic("home is missing") }
+        try test.eq("ab", home.street)
+        try test.eq(I32(7), home.zip)
+    })
+    decode_suite.test("a field cannot reach over the end of its message", fun() {
+        let decode = fun(data []U8) !Order {
+            let @local = Arena()
+            let r = data
+            _ = try Order.decode(r, @local)
+            Order(None(), I32(0))
+        }
+        -- The bytes that are missing in the message follow behind it.
+        try test.err(decode(b"\x0A\x02\x0A\x05hello"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x01\x0A\x01a"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x02\x12\x02\x10\x07"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x02\x20\xFF\x01"), protobuf.DecodeErr.cut_off)
+        -- The data ends before the message does.
+        try test.err(decode(b"\x0A\x05\x0A\x01a"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x05"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01"), protobuf.DecodeErr.cut_off)
+        -- Errors inside a message come out.
+        try test.err(decode(b"\x0A\x03\x0A\x01\xFF"), protobuf.DecodeErr.malformed_utf8)
+        try test.err(decode(b"\x0A\x01\x00"), protobuf.DecodeErr.bad_field_number)
+    })
+    decode_suite.test("the last value of an optional field wins, also if it is 0", fun() {
+        let @local = Arena()
+        let r = b"\x18\x05\x18\x00\x72\x01a\x72\x00"
+        let d = try Optionals.decode(r, @local)
+        let number = try d.maybe_int32 else { panic("maybe_int32 is missing") }
+        try test.eq(I32(0), number)
+        let text = try d.maybe_string else { panic("maybe_string is missing") }
+        try test.eq("", text)
+    })
+    decode_suite.test("optional fields with the wrong wire type are skipped", fun() {
+        let @local = Arena()
+        -- The second value of field 3 is packed, which only a repeated field can be.
+        let r = b"\x18\x05\x1A\x01\x07\x08\x01\x10\x01\x70\x01\x78\x01\x4A\x01a\x82\x01\x01\x01\x88\x01\x01"
+        let d = try Optionals.decode(r, @local)
+        let number = try d.maybe_int32 else { panic("maybe_int32 is missing") }
+        try test.eq(I32(5), number)
+        try test.eq(true, d.maybe_double.is_none())
+        try test.eq(true, d.maybe_float.is_none())
+        try test.eq(true, d.maybe_string.is_none())
+        try test.eq(true, d.maybe_bytes.is_none())
+        try test.eq(true, d.maybe_fixed32.is_none())
+        try test.eq(true, d.maybe_enum.is_none())
+        try test.eq(true, d.maybe_message.is_none())
+    })
+    decode_suite.test("malformed optional fields are rejected", fun() {
+        let decode = fun(data []U8) !void {
+            let @local = Arena()
+            let r = data
+            _ = try Optionals.decode(r, @local)
+        }
+        try test.err(decode(b"\x18"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x18\x80"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x15\x00\x00"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x72\x02a"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x72\x01\xFF"), protobuf.DecodeErr.malformed_utf8)
+    })
+    decode_suite.test("the last field of a oneof wins", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x01a\x28\x05"
+        let d = try Contact.decode(r, @local)
+        match d.how {
+            case ContactHowNumber how: try test.eq(I32(5), how.value)
+            else: try test.ok(false, "not a number")
+        }
+    })
+    decode_suite.test("a message in a oneof is merged with the one before it", fun() {
+        let @local = Arena()
+        let r = b"\x1A\x02\x10\x05\x1A\x03\x0A\x01x"
+        let d = try Contact.decode(r, @local)
+        match d.how {
+            case ContactHowHome how:
+                try test.eq(I32(5), how.value.zip)
+                try test.eq("x", how.value.street)
+            else: try test.ok(false, "not a home")
+        }
+        -- Another field in between drops the first message.
+        let other_r = b"\x1A\x02\x10\x05\x28\x01\x1A\x03\x0A\x01x"
+        let other = try Contact.decode(other_r, @local)
+        match other.how {
+            case ContactHowHome how:
+                try test.eq(I32(0), how.value.zip)
+                try test.eq("x", how.value.street)
+            else: try test.ok(false, "not a home")
+        }
+    })
+    decode_suite.test("a field of a oneof with the wrong wire type is skipped", fun() {
+        let @local = Arena()
+        -- `number` as bytes and `home` as a number.
+        let r = b"\x0A\x01a\x2A\x01\x05\x18\x01\x22\x01x"
+        let d = try Contact.decode(r, @local)
+        match d.how {
+            case ContactHowEmail how: try test.eq("a", how.value)
+            else: try test.ok(false, "not an email")
+        }
+        try test.eq("x", d.note)
+    })
+    decode_suite.test("malformed values in a oneof are rejected", fun() {
+        let decode = fun(data []U8) !void {
+            let @local = Arena()
+            let r = data
+            _ = try Contact.decode(r, @local)
+        }
+        try test.err(decode(b"\x0A\x02a"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x01\xFF"), protobuf.DecodeErr.malformed_utf8)
+        try test.err(decode(b"\x1A\x05\x10\x05"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x28"), protobuf.DecodeErr.cut_off)
+    })
+    decode_suite.test("a map entry without a key or a value has the default", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x00\x12\x00\x1A\x00\x22\x00\x2A\x00\x32\x00\x3A\x00\x42\x00\x4A\x00\x52\x00\x5A\x00\x62\x00\x6A\x00\x72\x00\x7A\x00"
+        let d = try MapValues.decode(r, @local)
+        let a_double = try d.to_double.get(I32(0)) else { panic("to_double is empty") }
+        try test.eq(0.0, a_double)
+        let a_float = try d.to_float.get(I32(0)) else { panic("to_float is empty") }
+        try test.eq(F32(0.0), a_float)
+        let a_int32 = try d.to_int32.get(I32(0)) else { panic("to_int32 is empty") }
+        try test.eq(I32(0), a_int32)
+        let a_int64 = try d.to_int64.get(I32(0)) else { panic("to_int64 is empty") }
+        try test.eq(0, a_int64)
+        let a_uint32 = try d.to_uint32.get(I32(0)) else { panic("to_uint32 is empty") }
+        try test.eq(U32(0), a_uint32)
+        let a_uint64 = try d.to_uint64.get(I32(0)) else { panic("to_uint64 is empty") }
+        try test.eq(U64(0), a_uint64)
+        let a_sint32 = try d.to_sint32.get(I32(0)) else { panic("to_sint32 is empty") }
+        try test.eq(I32(0), a_sint32)
+        let a_sint64 = try d.to_sint64.get(I32(0)) else { panic("to_sint64 is empty") }
+        try test.eq(0, a_sint64)
+        let a_fixed32 = try d.to_fixed32.get(I32(0)) else { panic("to_fixed32 is empty") }
+        try test.eq(U32(0), a_fixed32)
+        let a_fixed64 = try d.to_fixed64.get(I32(0)) else { panic("to_fixed64 is empty") }
+        try test.eq(U64(0), a_fixed64)
+        let a_sfixed32 = try d.to_sfixed32.get(I32(0)) else { panic("to_sfixed32 is empty") }
+        try test.eq(I32(0), a_sfixed32)
+        let a_sfixed64 = try d.to_sfixed64.get(I32(0)) else { panic("to_sfixed64 is empty") }
+        try test.eq(0, a_sfixed64)
+        let a_bool = try d.to_bool.get(I32(0)) else { panic("to_bool is empty") }
+        try test.eq(false, a_bool)
+        let a_string = try d.to_string.get(I32(0)) else { panic("to_string is empty") }
+        try test.eq("", a_string)
+        let a_bytes = try d.to_bytes.get(I32(0)) else { panic("to_bytes is empty") }
+        try test.eq(b"", a_bytes)
+        -- Only the key, and only the value.
+        let half_r = b"\x0A\x03\x0A\x01a\x0A\x02\x10\x05\x12\x02\x08\x03\x1A\x02\x08\x01"
+        let half = try Scores.decode(half_r, @local)
+        try test.eq(2, half.points.len)
+        try test.eq(I32(0), half.points.get("a").or_default(I32(-1)))
+        try test.eq(I32(5), half.points.get("").or_default(I32(-1)))
+        let place = try half.places.get(I32(3)) else { panic("the place is missing") }
+        try test.eq(I32(0), place.zip)
+        let kind = try half.kinds.get(true) else { panic("the kind is missing") }
+        try test.eq(I32(0), kind.number())
+    })
+    decode_suite.test("the last map entry with a key wins", fun() {
+        let @local = Arena()
+        let r = b"\x0A\x05\x0A\x01a\x10\x01\x0A\x05\x0A\x01a\x10\x02"
+        let d = try Scores.decode(r, @local)
+        try test.eq(1, d.points.len)
+        try test.eq(I32(2), d.points.get("a").or_default(I32(0)))
+        -- A message is replaced too, and not merged.
+        let message_r = b"\x12\x06\x08\x01\x12\x02\x10\x05\x12\x07\x08\x01\x12\x03\x0A\x01x"
+        let m = try Scores.decode(message_r, @local)
+        let place = try m.places.get(I32(1)) else { panic("the place is missing") }
+        try test.eq("x", place.street)
+        try test.eq(I32(0), place.zip)
+    })
+    decode_suite.test("unusual map entries", fun() {
+        let @local = Arena()
+        -- The value before the key, an unknown field, and a value with the wrong wire type.
+        let r = b"\x0A\x05\x10\x05\x0A\x01a\x0A\x07\x0A\x01b\x18\x09\x10\x06\x0A\x06\x0A\x01c\x12\x01\x07"
+        let d = try Scores.decode(r, @local)
+        try test.eq(3, d.points.len)
+        try test.eq(I32(5), d.points.get("a").or_default(I32(-1)))
+        try test.eq(I32(6), d.points.get("b").or_default(I32(-1)))
+        try test.eq(I32(0), d.points.get("c").or_default(I32(-1)))
+        -- Inside one entry a message that comes twice is merged.
+        let merge_r = b"\x12\x0B\x08\x01\x12\x02\x10\x05\x12\x03\x0A\x01x"
+        let m = try Scores.decode(merge_r, @local)
+        let place = try m.places.get(I32(1)) else { panic("the place is missing") }
+        try test.eq("x", place.street)
+        try test.eq(I32(5), place.zip)
+        -- The map itself has the wrong wire type.
+        let wrong_r = b"\x08\x05\x22\x01x"
+        let wrong = try Scores.decode(wrong_r, @local)
+        try test.eq(0, wrong.points.len)
+        try test.eq("x", wrong.name)
+        let enum_r = b"\x1A\x04\x08\x01\x10\x07"
+        let unknown = try Scores.decode(enum_r, @local)
+        let kind = try unknown.kinds.get(true) else { panic("the kind is missing") }
+        try test.eq(I32(7), kind.number())
+    })
+    decode_suite.test("malformed map entries are rejected", fun() {
+        let decode = fun(data []U8) !void {
+            let @local = Arena()
+            let r = data
+            _ = try Scores.decode(r, @local)
+        }
+        -- The key reaches over the end of the entry.
+        try test.err(decode(b"\x0A\x02\x0A\x05hello"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x05\x0A\x01a"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A"), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x03\x0A\x01\xFF"), protobuf.DecodeErr.malformed_utf8)
+        try test.err(decode(b"\x0A\x01\x00"), protobuf.DecodeErr.bad_field_number)
+        try test.err(decode(b"\x12\x05\x08\x01\x12\x05\x10"), protobuf.DecodeErr.cut_off)
+    })
+    decode_suite.test("a reader that returns one byte at a time", fun() {
+        let @local = Arena()
+        let r = b"\x4D\x09\x00\x00\x01\x51\x0A\x00\x00\x00\x00\x00\x00\x01\x72\x05hello"
+        let s = try Scalars.decode(r, @local)
+        try test.eq(U32(0x0100_0009), s.a_fixed32)
+        try test.eq(U64(0x0100_0000_0000_000A), s.a_fixed64)
+        try test.eq("hello", s.a_string)
+        let packed = b"\x1A\x08\x01\x00\x00\x00\x02\x00\x00\x01\x0A\x03\x85\x01\x02"
+        let l = try Lists.decode(packed, @local)
+        try test.eq([U32(1), U32(0x0100_0002)][..], l.fixed.to_slice(@local))
+        try test.eq([I32(133), I32(2)][..], l.numbers.to_slice(@local))
+    })
+    decode_suite.test("values that are too large for the type", fun() {
+        let @local = Arena()
+        -- A uint32 of 2^32 + 5, a sint32 of 2^32 + 5, which is -3 without the high bit, and a bool of 2.
+        let r = b"\x28\x85\x80\x80\x80\x10\x38\x85\x80\x80\x80\x10\x68\x02"
+        let s = try Scalars.decode(r, @local)
+        try test.eq(U32(5), s.a_uint32)
+        try test.eq(I32(-3), s.a_sint32)
+        try test.eq(true, s.a_bool)
+    })
+    decode_suite.test("data that is cut off is rejected", fun() {
+        let @local = Arena()
+        let decode = fun(data []U8, @a Arena) !Person {
+            let r = data
+            Person.decode(r, @a)
+        }
+        -- The data ends inside a tag, a length, a string, an int32 and an unknown field.
+        try test.err(decode(b"\x80", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x0A\x03Ad", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x10", @local), protobuf.DecodeErr.cut_off)
+        try test.err(decode(b"\x1D\x01", @local), protobuf.DecodeErr.cut_off)
+        -- The length of the string is the largest U64.
+        try test.err(decode(b"\x0A\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01Ada", @local), protobuf.DecodeErr.cut_off)
+    })
+    decode_suite.test("malformed data is rejected", fun() {
+        let @local = Arena()
+        let decode = fun(data []U8, @a Arena) !Person {
+            let r = data
+            Person.decode(r, @a)
+        }
+        try test.err(decode(b"\x0A\x01\xFF", @local), protobuf.DecodeErr.malformed_utf8)
+        -- Field number 0, and one more than the largest field number.
+        try test.err(decode(b"\x00\x01", @local), protobuf.DecodeErr.bad_field_number)
+        try test.err(decode(b"\x80\x80\x80\x80\x10\x01", @local), protobuf.DecodeErr.bad_field_number)
+        try test.err(decode(b"\x1B", @local), protobuf.DecodeErr.unsupported_group)
+        try test.err(decode(b"\x1E", @local), protobuf.DecodeErr.bad_wire_type)
+    })
+    _ = decode_suite.run()
+}

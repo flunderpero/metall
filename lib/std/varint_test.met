@@ -1,0 +1,98 @@
+use std.io.SliceReader
+use std.io.SliceWriter
+use std.test
+use std.varint
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("varint", @local)
+    suite.test("happy path", fun() {
+        mut buf = [10 of U8(0)]
+        mut w = SliceWriter.new(buf[..])
+        try varint.write(300, &mut w)
+        try test.eq(b"\xAC\x02", w.result())
+        mut r = SliceReader.new(w.result())
+        try test.eq(U64(300), try varint.read(&mut r))
+    })
+    suite.test("write", fun() {
+        let written = fun(v U64, @a Arena) ![]U8 {
+            mut w = SliceWriter.new(@a.slice(10, U8(0)))
+            try varint.write(v, &mut w)
+            w.result()
+        }
+        let @local = Arena()
+        try test.eq(b"\x00", try written(0, @local))
+        try test.eq(b"\x01", try written(1, @local))
+        try test.eq(b"\x7F", try written(127, @local))
+        try test.eq(b"\x80\x01", try written(128, @local))
+        try test.eq(b"\xFF\x7F", try written(16383, @local))
+        try test.eq(b"\x80\x80\x01", try written(16384, @local))
+        -- 2^63 - 1 is the largest value in 9 bytes.
+        try test.eq(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F", try written(0x7FFF_FFFF_FFFF_FFFF, @local))
+        try test.eq(b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01", try written(0x8000_0000_0000_0000, @local))
+        try test.eq(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01", try written(U64.max_value, @local))
+    })
+    suite.test("size", fun() {
+        try test.eq(1, varint.size(0))
+        try test.eq(1, varint.size(127))
+        try test.eq(2, varint.size(128))
+        try test.eq(2, varint.size(16383))
+        try test.eq(3, varint.size(16384))
+        try test.eq(9, varint.size(0x7FFF_FFFF_FFFF_FFFF))
+        try test.eq(10, varint.size(0x8000_0000_0000_0000))
+        try test.eq(10, varint.size(U64.max_value))
+    })
+    suite.test("read", fun() {
+        let read = fun(data []U8) !U64 {
+            mut r = SliceReader.new(data)
+            varint.read(&mut r)
+        }
+        try test.eq(U64(0), try read(b"\x00"))
+        try test.eq(U64(1), try read(b"\x01"))
+        try test.eq(U64(127), try read(b"\x7F"))
+        try test.eq(U64(128), try read(b"\x80\x01"))
+        try test.eq(U64(16383), try read(b"\xFF\x7F"))
+        try test.eq(U64(16384), try read(b"\x80\x80\x01"))
+        try test.eq(U64(0x7FFF_FFFF_FFFF_FFFF), try read(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x7F"))
+        try test.eq(U64.max_value, try read(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x01"))
+        -- More bytes than needed.
+        try test.eq(U64(0), try read(b"\x80\x00"))
+        try test.eq(U64(1), try read(b"\x81\x80\x80\x80\x80\x80\x80\x80\x80\x00"))
+    })
+    suite.test("read stops behind the value", fun() {
+        mut r = SliceReader.new(b"\xAC\x02\x07")
+        try test.eq(U64(300), try varint.read(&mut r))
+        try test.eq(b"\x07", r.remaining())
+    })
+    suite.test("read tells no value from a value that is cut off", fun() {
+        mut empty = SliceReader.new(b"")
+        try test.err(varint.read(&mut empty), varint.ReadErr.end_of_input)
+        mut cut_off = SliceReader.new(b"\x80\x80")
+        try test.err(varint.read(&mut cut_off), varint.ReadErr.cut_off)
+    })
+    suite.test("read rejects a value that is out of range", fun() {
+        -- The tenth byte has room for a single bit.
+        mut too_large = SliceReader.new(b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x02")
+        try test.err(varint.read(&mut too_large), varint.ReadErr.out_of_range)
+        mut eleven_bytes = SliceReader.new(b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x00")
+        try test.err(varint.read(&mut eleven_bytes), varint.ReadErr.out_of_range)
+    })
+    suite.test("zigzag", fun() {
+        try test.eq(U64(0), varint.zigzag(0))
+        try test.eq(U64(1), varint.zigzag(-1))
+        try test.eq(U64(2), varint.zigzag(1))
+        try test.eq(U64(3), varint.zigzag(-2))
+        try test.eq(U64.max_value - 1, varint.zigzag(Int.max_value))
+        try test.eq(U64.max_value, varint.zigzag(Int.min_value))
+    })
+    suite.test("unzigzag", fun() {
+        try test.eq(0, varint.unzigzag(0))
+        try test.eq(-1, varint.unzigzag(1))
+        try test.eq(1, varint.unzigzag(2))
+        try test.eq(-2, varint.unzigzag(3))
+        try test.eq(Int.max_value, varint.unzigzag(U64.max_value - 1))
+        try test.eq(Int.min_value, varint.unzigzag(U64.max_value))
+    })
+    _ = suite.run()
+}

@@ -1,0 +1,23 @@
+--- The macro for `protobuf_generate_test.met`. ---
+use std.protobuf
+
+--- Generate the code for `source`, and declare `source` itself as `proto_source`.
+
+    A macro takes only literals. This way the test can also pass the source to protoc
+    without a second copy of it. ---
+pub fun apply(source Str, sw &mut StrWriter) void {
+    let @local = Arena()
+    sw.write("let proto_source = \"")
+    for rune in source.iter() {
+        when rune {
+            case '"': sw.write("\\\"")
+            case '\\': sw.write("\\\\")
+            case '\n': sw.write("\\n")
+            else: sw.write(rune)
+        }
+    }
+    sw.write("\"\n\n")
+    mut parser = protobuf.Parser.new(source, @local)
+    let file = try parser.parse_file() else { panic("cannot parse the proto source") }
+    try file.generate(sw) else { panic("cannot generate code for the proto source") }
+}

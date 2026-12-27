@@ -1,0 +1,82 @@
+--- # Varint
+
+    Write and read integers with a variable length. Each byte holds 7 bits,
+    the lowest ones first, and its high bit says whether another byte
+    follows. So small values take one byte and the largest take ten. This
+    is the format of Protocol Buffers, and of LEB128 for unsigned integers.
+
+    For signed integers use `zigzag()` before `write()` and `unzigzag()` after `read()`. ---
+use std.io.Reader
+use std.io.Writer
+
+pub enum ReadErr Err =
+    --- There is nothing left to read. ---
+    | end_of_input
+    --- The input ends inside the value. ---
+    | cut_off
+    --- The value has more than 64 bits, or it takes more than 10 bytes. ---
+    | out_of_range
+
+--- Return how many bytes `write()` needs for `v`. ---
+pub fun size(v U64) Int {
+    mut size = 1
+    mut rest = v >> 7
+    for rest > 0 {
+        size += 1
+        rest = rest >> 7
+    }
+    size
+}
+
+--- Write `v` in as few bytes as possible. These are between 1 and 10. ---
+pub fun write<W Writer<U8>>(v U64, w &mut W) !void {
+    mut buf = [10 of U8(0)]
+    mut len = 0
+    mut rest = v
+    for rest >= 0x80 {
+        buf[len] = (rest & 0x7F).to_u8_wrapping() | 0x80
+        rest = rest >> 7
+        len += 1
+    }
+    buf[len] = rest.to_u8_wrapping()
+    try w.write(buf[..len + 1])
+}
+
+--- Read a value that is between 1 and 10 bytes long.
+
+    A value may take more bytes than it needs, like `80 00` for 0.
+
+    This reads one byte at a time and never more than the value. On an error
+    the bytes read so far are lost. ---
+pub fun read<R Reader<U8>>(r &mut R) !U64 {
+    mut buf = [1 of U8(0)]
+    mut v = U64(0)
+    for i in 0..10 {
+        let bytes = try r.read(buf[..])
+        if bytes.len == 0 {
+            return if i == 0 { ReadErr.end_of_input } else { ReadErr.cut_off }
+        }
+        let b = bytes[0]
+        -- The first 9 bytes hold 63 bits, which leaves one bit for the last byte.
+        if i == 9 and b > 1 {
+            break
+        }
+        v = v | ((b & 0x7F).to_u64() << (7 * i).to_u64_wrapping())
+        if b < 0x80 {
+            return v
+        }
+    }
+    ReadErr.out_of_range
+}
+
+--- Map 0, -1, 1, -2 to 0, 1, 2, 3 and so on.
+
+    Without this `write()` needs 10 bytes for every negative number. ---
+pub fun zigzag(v Int) U64 {
+    (v.to_u64_wrapping() << 1) ^ (v >> 63).to_u64_wrapping()
+}
+
+--- Return the integer that `zigzag()` mapped to `v`. ---
+pub fun unzigzag(v U64) Int {
+    ((v >> 1) ^ (U64(0) -% (v & 1))).to_int_wrapping()
+}

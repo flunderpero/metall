@@ -1,0 +1,8 @@
+syntax = "proto3";
+
+package billing;
+
+enum Bit {
+    BIT_ZERO = 0;
+    BIT_ONE = 1;
+}
