@@ -78,9 +78,9 @@ func (g *graph) checkMoves() {
 	for _, use := range g.fun.MoveUses {
 		// The storage that the value is moved out of: the slot of the local, or
 		// the part of it that the moved field is.
-		moved := Regions{}
+		moved := g.none()
 		for _, r := range g.slot(use.Moved) {
-			moved[r] = nil
+			moved.put(r, nil)
 		}
 		t := use.Moved.Type
 		for _, name := range strings.Split(use.Path, ".")[1:] {
@@ -93,7 +93,7 @@ func (g *graph) checkMoves() {
 		// is only what was in that storage.
 		from, read := g.slot(use.User), use.User.Type
 		if use.Self {
-			from, read = moved.sorted(), t
+			from, read = slices.Collect(moved.each()), t
 		}
 		at, made, points := g.pointsAt(read, from, moved)
 		if !points || (use.User == use.Moved && at.escaped) {
@@ -157,7 +157,7 @@ func noteLines(span base.Span, label string) []string {
 //
 // A raw pointer, a fun value and a value of a type parameter do not say what
 // is read through them. Everything behind them is followed.
-func (g *graph) pointsAt(t *types.Type, from []*Region, target Regions) (*Region, *Hop, bool) {
+func (g *graph) pointsAt(t *types.Type, from []*Region, target *Regions) (*Region, *Hop, bool) {
 	// One pointer and the storage that it is read out of. A nil type is a
 	// pointer that may be read as anything.
 	type read struct {
@@ -189,9 +189,9 @@ func (g *graph) pointsAt(t *types.Type, from []*Region, target Regions) (*Region
 				behind = pointerLeaves(k.Elem)
 			}
 		}
-		for _, y := range next.from.reach.sorted() {
-			if _, isTarget := target[y]; isTarget {
-				return y, next.from.reach[y], true
+		for y := range next.from.reach.each() {
+			if target.has(y) {
+				return y, next.from.reach.hop(y), true
 			}
 			for _, leaf := range behind {
 				todo = append(todo, read{pointer: leaf, from: y})

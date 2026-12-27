@@ -309,7 +309,6 @@ package lifetime
 import (
 	"cmp"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -332,16 +331,31 @@ const (
 // The last region points at itself, so it stands for its own depth and every
 // depth beyond. That is what makes a recursive body settle: one walking a
 // link deeper each round would otherwise name a new slot forever. Binding
-// that last slot reads everything beyond it (follow), so no value is unsound
+// that last slot reads everything beyond it (boundLink), so no value is unsound
 // and a larger one only names more depths apart.
 const maxDepth = 8
 
 // Check every function of the program and return the diagnostics.
+//
+// Only a report needs the steps a value took, and nearly every program has
+// nothing to report. So the first run records no steps. When it finds a
+// mistake, a second run records them and makes the reports.
 func Analyze(prog *mir.Program) base.Diagnostics {
+	if len(analyze(prog, false)) == 0 {
+		return nil
+	}
+	diags := analyze(prog, true)
+	if len(diags) == 0 {
+		panic(base.Errorf("lifetime: the run that records steps found no mistake, the one before it did"))
+	}
+	return diags
+}
+
+func analyze(prog *mir.Program, trace bool) base.Diagnostics {
 	a := &analysis{
+		trace:       trace,
 		graphs:      map[graphKey]*graph{},
 		order:       nil,
-		regions:     0,
 		reported:    map[reportKey]bool{},
 		diags:       nil,
 		allocations: map[mir.Expr]*allocation{},
@@ -361,12 +375,21 @@ func Analyze(prog *mir.Program) base.Diagnostics {
 	}
 	a.findRunners()
 	a.solve()
-	for _, g := range a.order {
-		g.report = true
-		g.walkBody()
-		g.verifyReach()
-		g.checkFlows()
-		g.checkMoves()
+	// While functions are solved, a call may hand over fewer functions than it
+	// does in the end. The graph made for them stands for no call of the
+	// program, so only the graphs that a reported one calls are reported.
+	for again := true; again; {
+		again = false
+		for _, g := range a.order {
+			if g.report || (g.handed != nil && !g.called) {
+				continue
+			}
+			g.report, again = true, true
+			g.walkBody()
+			g.verifyReach()
+			g.checkFlows()
+			g.checkMoves()
+		}
 	}
 	return a.diags
 }
@@ -376,13 +399,14 @@ func Analyze(prog *mir.Program) base.Diagnostics {
 // No region is shared between graphs. What one function knows about another
 // is that function's effects and nothing else.
 type analysis struct {
+	// Whether every value carries the steps it took.
+	trace bool
 	// A function has one graph for every set of functions that a call hands
 	// it as values. The graph for none is the one every function has.
 	graphs map[graphKey]*graph
 	// Every graph in the order it was made. They are solved and reported in
 	// that order.
-	order   []*graph
-	regions int
+	order []*graph
 	// Dropping a repeat of one message at one span is what turns one escape
 	// in a generic body into one diagnostic across its instances.
 	reported map[reportKey]bool
@@ -476,52 +500,65 @@ type reportKey struct {
 	message string
 }
 
-// Solve every function together: walk each until its reach is stable, then
-// repeat the round while any effects grew. A callee contributes its effects
-// so far, empty at first, which is the optimistic fixpoint recursion needs.
-// Reach and effects only grow, so the order functions are walked in changes
-// how many rounds it takes and never the answer. One thing is taken back: a
-// store of the struct holding a closure's captures, when a later walk finds
-// that the struct dies earlier (reachClosureMake).
+// Solve every function together until no effects grow any more. Reach and
+// effects only grow, so the order in which functions are walked changes how
+// many walks it takes and never the answer. One thing is taken back: a store
+// of the struct holding a closure's captures, when a later walk finds that
+// the struct dies earlier (reachClosureMake).
+//
+// A walk that comes to a call of a function nobody has walked yet solves that
+// function first (settle). So the effects of a callee are complete when its
+// caller reads them, unless the two call each other. Then the callee
+// contributes its effects so far, empty at first, and the caller is walked
+// again when they grow.
 //
 //	fun pick(s []Int, t []Int, n Int) []Int { if n <= 0 { t } else { pick(t, s, n - 1) } }
-//	-- round 1: returns t's storage. round 2: the self call swaps, returns both. stable
-//
-// A walk makes the graph of a called function when the call hands it functions
-// no call handed it before. That graph is solved in the same round, and the
-// rounds go on until none is made.
+//	-- walk 1: returns t's storage. walk 2: the self call swaps, returns both. stable
 func (a *analysis) solve() {
-	for {
-		grew := false
-		made := len(a.order)
+	for again := true; again; {
+		again = false
 		for i := 0; i < len(a.order); i++ { //nolint:intrange // a walk appends the graphs it makes
-			g := a.order[i]
-			for {
-				g.changed = false
-				g.walkBody()
-				if !g.changed {
-					break
-				}
-			}
-			if g.extractEffects() {
-				grew = true
+			if g := a.order[i]; g.stale {
+				g.settle()
+				again = true
 			}
 		}
-		if !grew && len(a.order) == made {
-			return
+	}
+}
+
+// Walk one function until its reach is stable, and have everyone who calls it
+// walked again if its effects grew.
+func (g *graph) settle() {
+	g.stale, g.walking = false, true
+	for g.changed = true; g.changed; {
+		g.changed = false
+		g.walkBody()
+	}
+	g.walking = false
+	if g.extractEffects() {
+		for caller := range g.callers {
+			caller.stale = true
 		}
 	}
 }
 
 // One piece of storage with one lifetime.
 type Region struct {
-	id   int
-	kind regionKind
+	// The position in graph.all.
+	index int
+	kind  regionKind
 	// The Scope block the region dies with. Nil means it outlives every block
 	// of the function: caller storage, globals, unknown memory.
 	scope *mir.Block
 	// The slot a call site names caller storage by (kindCaller).
 	at slot
+	// The caller storage that the slot names without its allocation, and the
+	// links before and after that one in its chain (kindCaller).
+	link, prev, next *Region
+	// The first region with the same slot, when this is not the first. What
+	// two calls of one function allocated in an arena of the caller is apart
+	// in the body, and the caller has one name for it.
+	first *Region
 	// The fields that lead to this region from the storage it is one part of,
 	// outermost first. Empty for storage a field read does not pick apart,
 	// which a struct becomes once a raw pointer is made into it.
@@ -530,7 +567,7 @@ type Region struct {
 	// not a part of anything.
 	whole []*Region
 	// Where a value read out of this storage may point.
-	reach Regions
+	reach *Regions
 	// The first `&` that borrowed the region. Reports blame it.
 	anchor *base.Span
 	// Whether a capture bounds the lifetime of a closure's captures (kindEnv).
@@ -541,7 +578,7 @@ type Region struct {
 	fstring bool
 	// What the `noescape` result points at (kindConfined, kindConfinedRead).
 	// The two regions of one result share the set.
-	object Regions
+	object *Regions
 	// Whether the `noescape` result is `nostore` as well (kindConfined,
 	// kindConfinedRead). A store through it takes nothing from outside its
 	// object.
@@ -550,7 +587,7 @@ type Region struct {
 	// storage was allocated. Each of them travels with every reference to the
 	// storage that the allocation hands out. Nil for storage that no
 	// allocation made.
-	through Regions
+	through *Regions
 	// This flag is set once a report says that a pointer at the region
 	// outlives it. A check that finds the same pointer later stays silent.
 	escaped bool
@@ -577,14 +614,22 @@ const (
 	kindFun          regionKind = 12 // a function that captured nothing, as a value
 )
 
-func (a *analysis) newRegion(kind regionKind, scope *mir.Block) *Region {
-	a.regions++
-	return &Region{
-		id: a.regions, kind: kind, scope: scope,
+func (g *graph) newRegion(kind regionKind, scope *mir.Block) *Region {
+	r := &Region{
+		index: len(g.all), kind: kind, scope: scope,
 		at:   slot{index: -1, part: 0, behind: 0, depth: 0, alloc: nil, allocPart: 0, fun: nil},
-		path: nil, whole: nil, reach: Regions{}, anchor: nil, bounded: false, fstring: false,
+		link: nil, prev: nil, next: nil, first: nil,
+		path: nil, whole: nil, reach: g.none(), anchor: nil, bounded: false, fstring: false,
 		object: nil, nostore: false, through: nil, escaped: false, fun: nil,
 	}
+	g.all = append(g.all, r)
+	if scope != nil {
+		g.scoped.put(r, nil)
+	}
+	if kind == kindCaller || kind == kindFun {
+		g.nameable.put(r, nil)
+	}
+	return r
 }
 
 // Make the storage of one value: a region per part, each knowing the fields
@@ -592,11 +637,14 @@ func (a *analysis) newRegion(kind regionKind, scope *mir.Block) *Region {
 //
 //	let p = Pair(&x, &y)     -- two regions, one for `p.a` and one for `p.b`
 //	let n = 1                -- one region
-func (a *analysis) newParts(kind regionKind, of []part, scope *mir.Block) []*Region {
+func (g *graph) newParts(kind regionKind, of []part, scope *mir.Block) []*Region {
 	out := make([]*Region, len(of))
 	for j, p := range of {
-		out[j] = a.newRegion(kind, scope)
+		out[j] = g.newRegion(kind, scope)
 		out[j].path, out[j].whole = p.path, out
+		if len(p.path) > 0 {
+			g.fields.put(out[j], nil)
+		}
 	}
 	return out
 }
@@ -643,158 +691,6 @@ type Hop struct {
 	inside *Hop
 }
 
-// A set of regions, each tagged with the step that brought it here.
-//
-// Merging keeps the receiver's tag for a region already present, so the
-// first step recorded wins and merges are deterministic.
-type Regions map[*Region]*Hop
-
-// Add every region of other that is missing. Reports whether any was.
-func (r Regions) add(other Regions) bool {
-	grew := false
-	for x, hop := range other {
-		if _, has := r[x]; !has {
-			r[x] = hop
-			grew = true
-		}
-	}
-	return grew
-}
-
-func (r Regions) union(other Regions) Regions {
-	out := Regions{}
-	out.add(r)
-	out.add(other)
-	return out
-}
-
-// Extend every tag by one step, in a copy.
-func (r Regions) step(span base.Span, what string) Regions {
-	out := make(Regions, len(r))
-	for x, hop := range r {
-		out[x] = &Hop{prev: hop, span: span, what: what, inside: nil}
-	}
-	return out
-}
-
-// The regions in a fixed order, which every report and every walk over a set
-// uses so that output does not depend on map iteration.
-func (r Regions) sorted() []*Region {
-	out := make([]*Region, 0, len(r))
-	for x := range r {
-		out = append(out, x)
-	}
-	slices.SortFunc(out, func(a, b *Region) int { return a.id - b.id })
-	return out
-}
-
-// Dereference: where a value read out of this storage may point.
-//
-// A value read through a pointer got here the way the pointer did, after the
-// way it got into that storage, so the two histories are spliced.
-func (r Regions) deref() Regions {
-	out := Regions{}
-	for _, x := range r.sorted() {
-		for y, hop := range x.reach {
-			if _, has := out[y]; !has {
-				out[y] = spliceHops(hop, r[x])
-			}
-		}
-	}
-	return out
-}
-
-// Keep what one part of a value can name, given the fields that lead to it.
-//
-// A region is dropped only when it stands for a different field of one of
-// those structs. Everything else is storage a field read does not pick apart,
-// and a field is part of its struct's storage, so it stays.
-//
-//	p.a      of {p.a, p.b}       {p.a}
-//	r.a      of {the arena}      {the arena}
-func (r Regions) selectPart(path []fieldStep) Regions {
-	for _, want := range path {
-		kept := Regions{}
-		for x, hop := range r {
-			other := slices.ContainsFunc(x.path, func(have fieldStep) bool {
-				return have.of == want.of && have.field != want.field
-			})
-			if !other {
-				kept[x] = hop
-			}
-		}
-		r = kept
-	}
-	return r
-}
-
-// What a slot of this depth names: the set after that many dereferences.
-//
-// The last link of a caller chain points at itself and so stands for its
-// depth and every depth beyond, which is what a body writing deeper than
-// maxDepth records. Binding it takes everything reachable from there, so a
-// shorter chain only ever names more storage than the body meant.
-func (r Regions) follow(depth int) Regions {
-	out := r
-	for range depth {
-		out = out.deref()
-	}
-	if depth == maxDepth {
-		out = out.reachable()
-	}
-	return out
-}
-
-// Everything reachable from the set through any number of dereferences, the
-// set itself included.
-//
-// Each step continues the history of the step before it, the same way one
-// dereference does, so a trace through it reads in flow order.
-func (r Regions) reachable() Regions {
-	out := Regions{}
-	out.add(r)
-	todo := r.sorted()
-	for len(todo) > 0 {
-		x := todo[len(todo)-1]
-		todo = todo[:len(todo)-1]
-		for _, y := range x.reach.sorted() {
-			if _, seen := out[y]; !seen {
-				out[y] = spliceHops(x.reach[y], out[x])
-				todo = append(todo, y)
-			}
-		}
-	}
-	return out
-}
-
-func (r Regions) hasKind(kind regionKind) bool {
-	for x := range r {
-		if x.kind == kind {
-			return true
-		}
-	}
-	return false
-}
-
-// Reports whether every region of the set is in other.
-func (r Regions) within(other Regions) bool {
-	for x := range r {
-		if _, has := other[x]; !has {
-			return false
-		}
-	}
-	return true
-}
-
-func (r Regions) hasAny(other Regions) bool {
-	for x := range r {
-		if _, has := other[x]; has {
-			return true
-		}
-	}
-	return false
-}
-
 // What a value may point at, one set per part of its type.
 //
 // A single set is a value nobody told apart: it stands for every part. No set
@@ -803,22 +699,22 @@ func (r Regions) hasAny(other Regions) bool {
 //	Pair(&x, &y)       [{slot of x}, {slot of y}]
 //	&x                 [{slot of x}]
 //	make_pair()        [what an unknown body may hand back]   every part may point there
-type Reach []Regions
+type Reach []*Regions
 
 // Everything the value may point at, whichever part holds it.
-func (v Reach) all() Regions {
-	if len(v) == 1 {
-		return v[0]
+func (v Reach) all() *Regions {
+	if len(v) == 0 {
+		return nil
 	}
-	out := Regions{}
-	for _, part := range v {
-		out.add(part)
+	out := v[0]
+	for _, part := range v[1:] {
+		out = out.union(part)
 	}
 	return out
 }
 
 // What part j of the value may point at.
-func (v Reach) part(j int) Regions {
+func (v Reach) part(j int) *Regions {
 	if len(v) > 1 {
 		return v[j]
 	}
@@ -838,6 +734,23 @@ func (v Reach) union(other Reach) Reach {
 type graph struct {
 	*analysis
 	fun *mir.Fun
+	// Every region of this graph.
+	all []*Region
+	// The regions a block owns, the ones a caller can name, the ones of those
+	// that share their slot with an earlier one, and the ones that are a field
+	// of a struct.
+	scoped, nameable, repeated, fields *Regions
+	// The first region of every slot that names an allocation.
+	firstAt map[slot]*Region
+	// Everyone who calls this function.
+	callers map[*graph]bool
+	// Whether the function has to be walked, because it never was or because
+	// the effects of something it calls grew.
+	stale bool
+	// Whether it is being walked right now.
+	walking bool
+	// Whether a graph that was reported calls this one.
+	called bool
 	// The functions that a call hands to this graph as values. Nil in the graph
 	// that every function has, the one for no function handed in. The capture
 	// struct of function n is caller storage, named like one more parameter:
@@ -846,13 +759,13 @@ type graph struct {
 	// The capture structs that each region points at from the start, because a
 	// function handed in sits at the slot the region points at. The caller
 	// handed them over like that, so no store of the body put them there.
-	seated map[*Region]Regions
+	seated map[*Region]*Regions
 	// Whether any region of this graph says a function. The arguments of a
 	// call bring no function along in a graph that has none.
 	funs bool
 	// The regions that are known to lead to no function (leadsToFun). It is
 	// emptied whenever a region comes to reach more.
-	noFun map[*Region]bool
+	noFun *Regions
 	// The regions of this function, each keyed by what it stands for: a MIR
 	// node (the arena, env, confined result or temporary that node creates),
 	// a switch candidate (its arm), or a function used as a value.
@@ -944,19 +857,28 @@ func (a *analysis) instance(f *mir.Fun, in *handed) *graph { //nolint:funlen // 
 		return made
 	}
 	g := &graph{
-		analysis: a, fun: f, handed: nil, seated: map[*Region]Regions{}, funs: false, noFun: map[*Region]bool{},
+		analysis: a, fun: f, all: nil, scoped: nil, nameable: nil, repeated: nil, fields: nil,
+		firstAt: map[slot]*Region{},
+		callers: map[*graph]bool{}, stale: true, walking: false, called: false,
+		handed: nil, seated: map[*Region]*Regions{}, funs: false, noFun: nil,
 		regions: map[any]*Region{}, slots: map[any][]*Region{},
 		allocs: map[allocKey][]*Region{},
-		global: a.newRegion(kindGlobal, nil), unknown: a.newRegion(kindUnknown, nil),
+		global: nil, unknown: nil,
 		chains: nil,
 		parent: map[*mir.Block]*mir.Block{}, cur: nil, loop: nil, claiming: false,
 		returns: nil, changed: false, report: false,
-		open: nil, effects: newFunEffects(len(parts(f.Return))),
+		open: nil, effects: nil,
+	}
+	g.scoped, g.nameable, g.repeated, g.fields, g.noFun = g.none(), g.none(), g.none(), g.none(), g.none()
+	g.global, g.unknown = g.newRegion(kindGlobal, nil), g.newRegion(kindUnknown, nil)
+	g.effects = &FunEffects{
+		Returns: make([]*Regions, len(parts(f.Return))), Writes: nil,
+		Mixed: map[*Region]*Regions{}, Retags: g.none(), Lumps: g.none(), size: 0,
 	}
 	a.graphs[key] = g
 	a.order = append(a.order, g)
-	g.global.reach = Regions{g.global: nil}
-	g.unknown.reach = Regions{g.unknown: nil}
+	g.global.reach.put(g.global, nil)
+	g.unknown.reach.put(g.unknown, nil)
 	var holders []*Region
 	for i, p := range f.Params {
 		if !carries(p.Type) {
@@ -977,14 +899,14 @@ func (a *analysis) instance(f *mir.Fun, in *handed) *graph { //nolint:funlen // 
 		return g
 	}
 	g.handed = in
-	heads := make([]Regions, len(in.funs))
+	heads := make([]*Regions, len(in.funs))
 	for n, h := range in.funs {
 		if captures(h.fun) == nil {
-			heads[n] = Regions{g.funRegion(h.fun): nil}
+			heads[n] = g.just(g.funRegion(h.fun), nil)
 			continue
 		}
 		heads[n] = g.callerStorage(len(f.Params)+n, 0, h.fun.Params[0].Type)
-		for r := range heads[n] {
+		for r := range heads[n].each() {
 			r.fun = h.fun
 		}
 	}
@@ -1004,12 +926,12 @@ func (a *analysis) instance(f *mir.Fun, in *handed) *graph { //nolint:funlen // 
 			panic(base.Errorf("lifetime: %s has no slot %v for a function handed in", f.Name, s.at))
 		}
 		for _, r := range holders {
-			if _, points := r.reach[link]; !points {
+			if !r.reach.has(link) {
 				continue
 			}
 			r.reach.add(heads[s.fun])
 			if g.seated[r] == nil {
-				g.seated[r] = Regions{}
+				g.seated[r] = g.none()
 			}
 			g.seated[r].add(heads[s.fun])
 		}
@@ -1059,8 +981,8 @@ func (g *graph) funRegion(f *mir.Fun) *Region {
 // one chain per part.
 //
 //	fun f(p &Pair) ...      -- `p.a`, what `p.a` holds, ... and the same for `p.b`
-func (g *graph) callerStorage(index, part int, t *types.Type) Regions {
-	out := Regions{}
+func (g *graph) callerStorage(index, part int, t *types.Type) *Regions {
+	out := g.none()
 	for behind, head := range g.newParts(kindCaller, partsBehind(t), nil) {
 		chain := make([]*Region, maxDepth+1)
 		chain[0] = head
@@ -1069,10 +991,14 @@ func (g *graph) callerStorage(index, part int, t *types.Type) Regions {
 		}
 		for d, r := range chain {
 			r.at = slot{index: index, part: part, behind: behind, depth: d, alloc: nil, allocPart: 0, fun: nil}
-			r.reach[chain[min(d+1, maxDepth)]] = nil
+			r.link, r.next = r, chain[min(d+1, maxDepth)]
+			r.reach.put(r.next, nil)
+			if d > 0 {
+				r.prev = chain[d-1]
+			}
 		}
 		g.chains = append(g.chains, chain)
-		out[head] = nil
+		out.put(head, nil)
 	}
 	return out
 }
@@ -1080,8 +1006,8 @@ func (g *graph) callerStorage(index, part int, t *types.Type) Regions {
 // Compute reach for the body once, from the top.
 func (g *graph) walkBody() {
 	for _, f := range g.globalFuns {
-		if g.global.reach.add(Regions{g.funRegion(f): nil}) {
-			clear(g.noFun)
+		if g.global.reach.put(g.funRegion(f), nil) {
+			g.noFun = g.none()
 		}
 	}
 	g.returns = g.returns.union(g.reachBlock(g.fun.Body))
@@ -1155,18 +1081,18 @@ func (g *graph) regionAt(key any, kind regionKind, scope *mir.Block) *Region {
 // Memory a foreign function handed out, a `noescape` result and the arm of a
 // match stand for storage nobody can look into here. What is allocated there
 // lands in it whole.
-func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Regions {
-	out := make([]Regions, len(parts(alloc.t)))
+func (g *graph) allocated(site mir.Expr, alloc *allocation, in *Regions) []*Regions { //nolint:funlen // one pass
+	out := make([]*Regions, len(parts(alloc.t)))
 	for j := range out {
-		out[j] = Regions{}
+		out[j] = g.none()
 	}
-	through := Regions{}
-	for r, hop := range in {
+	through := g.none()
+	for r := range in.each() {
 		if r.nostore {
-			through[r] = hop
+			through.put(r, in.hop(r))
 		}
 	}
-	for _, r := range in.sorted() {
+	for r := range in.each() {
 		kind, arena := kindAlloc, r
 		if alloc.isArena() {
 			kind = kindArena
@@ -1187,7 +1113,7 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 			continue
 		case kindConfined, kindConfinedRead, kindArm, kindUnknown:
 			for j := range out {
-				out[j][r] = in[r]
+				out[j].put(r, in.hop(r))
 			}
 			continue
 		}
@@ -1197,18 +1123,25 @@ func (g *graph) allocated(site mir.Expr, alloc *allocation, in Regions) []Region
 			made = g.newParts(kind, parts(alloc.t), r.scope)
 			g.funs = g.funs || alloc.fun != nil
 			for i, p := range made {
-				p.fun, p.through = alloc.fun, Regions{}
+				p.fun, p.through = alloc.fun, g.none()
 				if kind == kindCaller {
 					p.at = r.at
 					p.at.alloc, p.at.allocPart = alloc, i
+					p.link = r.link
+					if first, has := g.firstAt[p.at]; has {
+						p.first = first
+						g.repeated.put(p, nil)
+					} else {
+						g.firstAt[p.at] = p
+					}
 				}
 			}
 			g.changed = true
-			clear(g.noFun)
+			g.noFun = g.none()
 			g.allocs[key] = made
 		}
 		for j, p := range made {
-			out[j][p] = in[r]
+			out[j].put(p, in.hop(r))
 			if p.through.add(through) {
 				g.changed = true
 			}
@@ -1228,7 +1161,7 @@ type allocKey struct {
 // One case per MIR node. Statement-like nodes and nodes of a type that
 // cannot hold a pointer yield nothing. The nodes that can tell the parts of a
 // struct value apart are reachByPart's, and are read whole here.
-func (g *graph) reach(e mir.Expr) Regions { //nolint:gocyclo,funlen // one case per MIR node
+func (g *graph) reach(e mir.Expr) *Regions { //nolint:gocyclo,funlen // one case per MIR node
 	switch e := e.(type) {
 	case *mir.Block, *mir.Load, *mir.StructMake, *mir.If, *mir.Switch, *mir.Call, *mir.CallIndirect:
 		return g.reachByPart(e).all()
@@ -1241,30 +1174,32 @@ func (g *graph) reach(e mir.Expr) Regions { //nolint:gocyclo,funlen // one case 
 		// A store into a compiler temporary is invisible in the source and
 		// adds no step. A named one narrates the flow.
 		step := ""
-		if name := g.rootName(e.Place); name != "" {
-			step = fmt.Sprintf("stored into `%s` here", name)
+		if g.trace {
+			if name := g.rootName(e.Place); name != "" {
+				step = fmt.Sprintf("stored into `%s` here", name)
+			}
 		}
 		// Each part of the value goes into the regions that can hold it.
 		for j, p := range parts(e.Place.Type()) {
 			g.store(dst.selectPart(p.path), val.part(j), storeChannel(e.Place), e.Span(), step)
 		}
-		return Regions{}
+		return g.none()
 	case *mir.AddrOf:
 		return g.borrow(g.storage(e.Place), e.Span(), true)
 	case *mir.UnionMake:
 		if e.Value == nil {
-			return Regions{}
+			return g.none()
 		}
 		return g.reach(e.Value).step(e.Span(), "wrapped into a union here")
 	case *mir.ArrayMake:
-		out := Regions{}
+		out := g.none()
 		for _, el := range e.Elems {
 			out.add(g.reach(el))
 		}
 		return out
 	case *mir.ArrayFill:
 		if e.Value == nil {
-			return Regions{}
+			return g.none()
 		}
 		return g.reach(e.Value)
 	case *mir.SliceMake:
@@ -1277,21 +1212,21 @@ func (g *graph) reach(e mir.Expr) Regions { //nolint:gocyclo,funlen // one case 
 		g.loop, g.claiming = nil, true
 		g.reach(e.Body)
 		g.loop, g.claiming = prevLoop, prevClaiming
-		return Regions{}
+		return g.none()
 	case *mir.Return:
 		// The LEAVE rule for a return: every region scoped to the function
 		// dies with it, so the value may only reach unscoped ones.
 		val := g.reachByPart(e.Value)
 		val = g.leave(val, func(r *Region) bool { return r.scope != nil }, escReturn, e.Value.Span())
 		g.returns = g.returns.union(val)
-		return Regions{}
+		return g.none()
 	case *mir.ClosureMake:
 		return g.reachClosureMake(e)
 	case *mir.FunValue:
-		return Regions{g.funRegion(e.Fun): nil}
+		return g.just(g.funRegion(e.Fun), nil)
 	case *mir.ArenaCreate:
 		r := g.regionAt(e, kindArena, g.cur)
-		return Regions{r: &Hop{prev: nil, span: e.Span(), what: "arena created here", inside: nil}}
+		return g.just(r, &Hop{prev: nil, span: e.Span(), what: "arena created here", inside: nil})
 	case *mir.ArenaSub:
 		// A sub-arena is storage that its parent handed out, and it is an
 		// arena of its own.
@@ -1325,7 +1260,7 @@ func (g *graph) reach(e mir.Expr) Regions { //nolint:gocyclo,funlen // one case 
 		return g.allocate(e, e.Arena, t, val).union(old)
 	case *mir.ArenaDestroy:
 		g.reach(e.Arena)
-		return Regions{}
+		return g.none()
 	case *mir.PtrCast:
 		return g.lump(g.reach(e.Value))
 	case *mir.PtrOffset:
@@ -1340,30 +1275,30 @@ func (g *graph) reach(e mir.Expr) Regions { //nolint:gocyclo,funlen // one case 
 		return g.lump(g.reach(e.Slice))
 	case *mir.Len:
 		g.reach(e.Value)
-		return Regions{}
+		return g.none()
 	case *mir.PtrToInt:
 		g.reach(e.Value)
-		return Regions{}
+		return g.none()
 	case *mir.EnumFromTag:
 		g.reach(e.Value)
-		return Regions{}
+		return g.none()
 	case *mir.EnumData:
 		// The table it lives in is a constant global, which nothing outlives.
 		g.reach(e.Value)
-		return Regions{}
+		return g.none()
 	case *mir.Binary:
 		g.reach(e.LHS)
 		g.reach(e.RHS)
-		return Regions{}
+		return g.none()
 	case *mir.Unary:
 		g.reach(e.Operand)
-		return Regions{}
+		return g.none()
 	case *mir.Panic:
 		g.reach(e.Message)
-		return Regions{}
+		return g.none()
 	case *mir.Break, *mir.Continue, *mir.EmptySliceMake, *mir.IntConst, *mir.FloatConst,
 		*mir.BoolConst, *mir.StrConst, *mir.PtrNull, *mir.TypeLayout:
-		return Regions{}
+		return g.none()
 	default:
 		panic(base.Errorf("lifetime: unhandled MIR node %T", e))
 	}
@@ -1391,7 +1326,7 @@ func (g *graph) reachByPart(e mir.Expr) Reach {
 			if carries(p.t) {
 				out[j] = storage.selectPart(p.path).deref()
 			} else {
-				out[j] = Regions{}
+				out[j] = g.none()
 			}
 		}
 		return out
@@ -1433,16 +1368,16 @@ func (g *graph) reachByPart(e mir.Expr) Reach {
 //	p.*        reach(p)               the referent is wherever p points
 //	s[i]       reach(slot of s)       a slice element is in the backing the header points at
 //	arr[i]     {slot of arr}          an array element is inline
-func (g *graph) storage(p mir.Place) Regions {
+func (g *graph) storage(p mir.Place) *Regions {
 	switch p := p.(type) {
 	case *mir.LocalPlace:
-		out := Regions{}
+		out := g.none()
 		for _, r := range g.slot(p.Local) {
-			out[r] = nil
+			out.put(r, nil)
 		}
 		return out
 	case *mir.GlobalPlace:
-		return Regions{g.global: nil}
+		return g.just(g.global, nil)
 	case *mir.FieldPlace:
 		return g.storage(p.Base).selectPart([]fieldStep{{of: p.Base.Type(), field: p.Field}})
 	case *mir.DerefPlace:
@@ -1471,17 +1406,17 @@ func (g *graph) storage(p mir.Place) Regions {
 // narrate is false where the borrow is not written as one: cutting a slice
 // out of an array is where the array's storage starts travelling, and the
 // primary line already points at it.
-func (g *graph) borrow(storage Regions, span base.Span, narrate bool) Regions {
-	out := Regions{}
-	for _, r := range storage.sorted() {
+func (g *graph) borrow(storage *Regions, span base.Span, narrate bool) *Regions {
+	out := g.none()
+	for r := range storage.each() {
 		if r.anchor == nil {
 			r.anchor = &span
 		}
-		hop := storage[r]
+		hop := storage.hop(r)
 		if hop == nil && narrate {
 			hop = &Hop{prev: nil, span: span, what: "borrowed here", inside: nil}
 		}
-		out[r] = hop
+		out.put(r, hop)
 	}
 	return out
 }
@@ -1549,31 +1484,30 @@ func (g *graph) borrow(storage Regions, span base.Span, narrate bool) Regions {
 // does not carry it: the escape site is the store itself, and a step saying
 // so would only restate it.
 func (g *graph) store( //nolint:funlen // the two rules a store is held to, one after the other
-	dst, val Regions, channel string, site base.Span, step string,
+	dst, val *Regions, channel string, site base.Span, step string,
 ) {
-	into := dst.sorted()
-	for _, d := range into {
+	for d := range dst.each() {
 		if !d.nostore {
 			continue
 		}
 		own := d.object.reachable()
-		found := Regions{}
+		found := g.none()
 		found.add(val)
-		todo := val.sorted()
+		todo := slices.Collect(val.each())
 		for len(todo) > 0 {
 			x := todo[len(todo)-1]
 			todo = todo[:len(todo)-1]
-			if _, has := own[x]; has {
+			if own.has(x) {
 				continue
 			}
 			// Storage is the object's own when its arena handle was read
 			// through a `nostore` result of the object. The storage is new,
 			// and the one reference to it is held to this rule.
 			grown := false
-			for m := range x.through {
+			for m := range x.through.each() {
 				grown = grown || m.object.within(own)
 			}
-			var behind Regions
+			var behind *Regions
 			switch {
 			case x.kind == kindConfined || x.kind == kindConfinedRead:
 				// What another `noescape` result points at is judged in its place.
@@ -1586,61 +1520,60 @@ func (g *graph) store( //nolint:funlen // the two rules a store is held to, one 
 					g.reportAt(
 						site,
 						"a value from outside the object cannot be stored through a nostore result",
-						traceLines(found[x], site),
+						traceLines(found.hop(x), site),
 					)
 				}
 				return
 			}
-			for _, y := range behind.sorted() {
-				if _, seen := found[y]; !seen {
-					found[y] = behind[y]
+			for y := range behind.each() {
+				if found.put(y, behind.hop(y)) {
 					todo = append(todo, y)
 				}
 			}
 		}
 	}
 	reported := false
-	for _, d := range into {
+	for d := range dst.each() {
 		if d == g.unknown {
 			continue
 		}
-		kept := Regions{}
-		for _, x := range val.sorted() {
-			if g.outlives(x, d) {
-				kept[x] = val[x]
-				continue
-			}
-			if !g.report || reported {
-				continue
-			}
-			// What was read through a `noescape` result goes back into the
-			// object it was read from. It is the object's own again there, so
-			// the destination keeps only where it really points, and there is
-			// nothing to report.
-			if x.kind == kindConfinedRead {
-				from := x.object.reachable()
-				_, back := from[d]
-				// A destination that is a `noescape` result itself is in the
-				// object when one of the two objects holds the other. Storage
-				// with a lifetime that it points at is a destination of its own
-				// and is judged there. A result that points at nothing known is
-				// held by no object.
-				if d.kind == kindConfined || d.kind == kindConfinedRead {
-					back = x.object.within(d.object.reachable()) || (len(d.object) > 0 && d.object.within(from))
-				}
-				if back {
+		// Storage that no block owns outlives everything.
+		kept := val.filter(g.scoped, func(x *Region) bool { return g.outlives(x, d) })
+		if g.report && !reported && kept != val {
+			for x := range val.each() {
+				if kept.has(x) {
 					continue
 				}
+				// What was read through a `noescape` result goes back into the
+				// object it was read from. It is the object's own again there, so
+				// the destination keeps only where it really points, and there is
+				// nothing to report.
+				if x.kind == kindConfinedRead {
+					from := x.object.reachable()
+					back := from.has(d)
+					// A destination that is a `noescape` result itself is in the
+					// object when one of the two objects holds the other. Storage
+					// with a lifetime that it points at is a destination of its own
+					// and is judged there. A result that points at nothing known is
+					// held by no object.
+					if d.kind == kindConfined || d.kind == kindConfinedRead {
+						back = x.object.within(d.object.reachable()) || (d.object.len() > 0 && d.object.within(from))
+					}
+					if back {
+						continue
+					}
+				}
+				g.escape(x, val.hop(x), channel, site)
+				reported = true
+				break
 			}
-			g.escape(x, val[x], channel, site)
-			reported = true
 		}
 		if step != "" {
 			kept = kept.step(site, step)
 		}
 		if d.reach.add(kept) {
 			g.changed = true
-			clear(g.noFun)
+			g.noFun = g.none()
 		}
 		g.markMixed(d, kept)
 	}
@@ -1657,22 +1590,12 @@ func (g *graph) store( //nolint:funlen // the two rules a store is held to, one 
 //
 //	fun link(o &mut Obj) void { o.pair.long.back = o.pair.short.back }
 //	link(&mut local)      -- the node `long` points at may hold what the node `short` points at holds
-func (g *graph) markMixed(d *Region, val Regions) {
-	if d.kind != kindCaller || d.at.alloc != nil {
+func (g *graph) markMixed(d *Region, val *Regions) {
+	if d.kind != kindCaller || d.at.alloc != nil || !val.has(d.next) {
 		return
 	}
-	next := d.at
-	next.depth = min(next.depth+1, maxDepth)
-	for _, x := range val.sorted() {
-		if x.kind != kindCaller || x.at != next {
-			continue
-		}
-		if g.effects.Writes[d.at] == nil {
-			g.effects.Writes[d.at] = map[slot]*Hop{}
-		}
-		if _, has := g.effects.Writes[d.at][x.at]; !has {
-			g.effects.Writes[d.at][x.at] = val[x]
-		}
+	if g.effects.Mixed[d] == nil {
+		g.effects.Mixed[d] = g.just(d.next, val.hop(d.next))
 	}
 }
 
@@ -1685,41 +1608,12 @@ func (g *graph) markMixed(d *Region, val Regions) {
 // block. A confined result reaching what is read through it reaches storage
 // that dies with it. This function says so out loud on every program compiled.
 func (g *graph) verifyReach() {
-	g.everyRegion(func(r *Region) {
-		for _, x := range r.reach.sorted() {
+	for _, r := range g.all {
+		for x := range r.reach.each() {
 			if !g.outlives(x, r) {
 				panic(base.Errorf("lifetime: in %s, region %d of kind %d reaches shorter-lived region %d",
-					g.fun.Name, r.id, r.kind, x.id))
+					g.fun.Name, r.index, r.kind, x.index))
 			}
-		}
-	})
-}
-
-// Call visit once for every region of the function.
-func (g *graph) everyRegion(visit func(r *Region)) {
-	seen := map[*Region]bool{}
-	var walk func(r *Region)
-	walk = func(r *Region) {
-		if seen[r] {
-			return
-		}
-		seen[r] = true
-		visit(r)
-		for _, x := range r.reach.sorted() {
-			walk(x)
-		}
-	}
-	for _, r := range g.regions {
-		walk(r)
-	}
-	for _, slot := range g.slots {
-		for _, r := range slot {
-			walk(r)
-		}
-	}
-	for _, made := range g.allocs {
-		for _, r := range made {
-			walk(r)
 		}
 	}
 }
@@ -1768,12 +1662,7 @@ func (g *graph) leave(val Reach, dies func(*Region) bool, channel string, site b
 	}
 	out := make(Reach, len(val))
 	for j, part := range val {
-		out[j] = Regions{}
-		for x, hop := range part {
-			if !dies(x) {
-				out[j][x] = hop
-			}
-		}
+		out[j] = part.filter(g.scoped, func(x *Region) bool { return !dies(x) })
 	}
 	return out
 }
@@ -1786,7 +1675,7 @@ func (g *graph) leave(val Reach, dies func(*Region) bool, channel string, site b
 //
 //	mut arr = [1, 2, 3]
 //	arr[0..2]          -- {slot of arr}: dies with arr's block
-func (g *graph) reachSliceMake(e *mir.SliceMake) Regions {
+func (g *graph) reachSliceMake(e *mir.SliceMake) *Regions {
 	g.reach(e.Lo)
 	g.reach(e.Hi)
 	if isSliceType(e.Base.Type()) {
@@ -1797,12 +1686,12 @@ func (g *graph) reachSliceMake(e *mir.SliceMake) Regions {
 		return g.borrow(g.storage(b.Place), e.Span(), false)
 	case *mir.ArrayMake:
 		if b.Const {
-			return Regions{}
+			return g.none()
 		}
 	}
 	tmp := g.regionAt(e, kindTemp, g.cur)
-	g.store(Regions{tmp: nil}, g.reach(e.Base), escMutation, e.Span(), "")
-	return g.borrow(Regions{tmp: nil}, e.Span(), false)
+	g.store(g.just(tmp, nil), g.reach(e.Base), escMutation, e.Span(), "")
+	return g.borrow(g.just(tmp, nil), e.Span(), false)
 }
 
 // `@a.new(v)`, `@a.slice(n, v)`, `@a.grow(s, n, v)` for a v of type t: each
@@ -1815,7 +1704,7 @@ func (g *graph) reachSliceMake(e *mir.SliceMake) Regions {
 //	    mut z = 1
 //	    @a.new(&z)     -- the slot of z dies before the arena: rejected
 //	}
-func (g *graph) allocate(site mir.Expr, arena mir.Expr, t *types.Type, val Reach) Regions {
+func (g *graph) allocate(site mir.Expr, arena mir.Expr, t *types.Type, val Reach) *Regions {
 	alloc := g.allocations[site]
 	if alloc == nil {
 		alloc = &allocation{id: len(g.allocations) + 1, t: t, fun: nil}
@@ -1826,7 +1715,7 @@ func (g *graph) allocate(site mir.Expr, arena mir.Expr, t *types.Type, val Reach
 		g.allocations[site] = alloc
 	}
 	made := g.allocated(site, alloc, g.reach(arena))
-	out := Regions{}
+	out := g.none()
 	for j, dst := range made {
 		g.store(dst, val.part(j), escArena, site.Span(), "stored into an arena allocation here")
 		out.add(dst)
@@ -1849,21 +1738,19 @@ func (g *graph) allocate(site mir.Expr, arena mir.Expr, t *types.Type, val Reach
 //
 //	fun beside(q &&Int) &Int { ffi.ref_ptr(q).offset(1).read() }
 //	beside(&pair.a)                  -- `pair` is one piece from here on
-func (g *graph) lump(val Regions) Regions {
-	out := Regions{}
-	for _, x := range val.sorted() {
-		out[x] = val[x]
+func (g *graph) lump(val *Regions) *Regions {
+	out := g.none()
+	for x := range val.each() {
+		out.put(x, val.hop(x))
 		if x.kind == kindCaller {
-			g.effects.Lumps[x.at] = true
+			g.effects.Lumps.put(x, nil)
 		}
 		for _, part := range x.whole {
 			if part.path != nil {
 				part.path = nil
 				g.changed = true
 			}
-			if _, has := out[part]; !has {
-				out[part] = val[x]
-			}
+			out.put(part, val.hop(x))
 		}
 	}
 	return out
@@ -1924,15 +1811,15 @@ func (g *graph) reachSwitch(e *mir.Switch) Reach {
 //	    case Int &i: k = i    -- the arm dies before the slot of k: rejected
 //	}
 //	u = "gotcha"              -- k would read a Str pointer as an Int
-func (g *graph) bind(binding *mir.Local, bindRef, subjectIsRef bool, subject Regions, arm any, body *mir.Block) {
+func (g *graph) bind(binding *mir.Local, bindRef, subjectIsRef bool, subject *Regions, arm any, body *mir.Block) {
 	if binding == nil {
 		return
 	}
 	g.parent[body] = g.cur
-	var val Regions
+	var val *Regions
 	switch {
 	case bindRef:
-		val = subject.union(Regions{g.regionAt(arm, kindArm, body): nil})
+		val = subject.union(g.just(g.regionAt(arm, kindArm, body), nil))
 	case !carries(binding.Type):
 		return
 	case subjectIsRef:
@@ -1940,9 +1827,9 @@ func (g *graph) bind(binding *mir.Local, bindRef, subjectIsRef bool, subject Reg
 	default:
 		val = subject
 	}
-	dst := Regions{}
+	dst := g.none()
 	for _, r := range g.slot(binding) {
-		dst[r] = nil
+		dst.put(r, nil)
 	}
 	g.store(dst, val, escMutation, binding.Origin.Span, fmt.Sprintf("bound to `%s` here", binding.Name))
 }
@@ -1950,7 +1837,7 @@ func (g *graph) bind(binding *mir.Local, bindRef, subjectIsRef bool, subject Reg
 // Storage a by-reference match reads as one variant, open for as long as the
 // reading may still happen, and what a whole-union write into it reports.
 type openBind struct {
-	storage Regions
+	storage *Regions
 	message string
 }
 
@@ -1959,10 +1846,10 @@ type openBind struct {
 //
 // Caller storage so written is an effect the caller replays, recorded on
 // every walk. The check only reports, so it waits for the last one.
-func (g *graph) markRetag(site mir.Expr, storage Regions) {
-	for r := range storage {
+func (g *graph) markRetag(site mir.Expr, storage *Regions) {
+	for r := range storage.each() {
 		if r.kind == kindCaller {
-			g.effects.Retags[r.at] = true
+			g.effects.Retags.put(r, nil)
 		}
 	}
 	if !g.report {
@@ -1989,7 +1876,7 @@ func (g *graph) markRetag(site mir.Expr, storage Regions) {
 //	        case Int &mut i: { other.* = U("gotcha")   i.* }   -- other may be u
 //	    }
 //	}
-func mayRetag(written, borrowed Regions) bool {
+func mayRetag(written, borrowed *Regions) bool {
 	if written.hasAny(borrowed) {
 		return true
 	}
@@ -2010,18 +1897,23 @@ func mayRetag(written, borrowed Regions) bool {
 // the two regions, so a store through the result finds one of them among its
 // destinations. That is where a result that is `nostore` as well is held to
 // it.
-func (g *graph) confine(site mir.Expr, result Regions, nostore bool) Regions {
+func (g *graph) confine(site mir.Expr, result *Regions, nostore bool) *Regions {
 	r := g.regionAt(site, kindConfined, g.cur)
 	read := g.regionAt(confinedRead{site}, kindConfinedRead, g.cur)
 	if read.object == nil {
-		read.object = Regions{}
+		read.object = g.none()
 		r.object = read.object
 	}
-	read.object.add(result)
+	if read.object.add(result) || nostore && !r.nostore {
+		g.changed = true
+	}
 	r.nostore, read.nostore = r.nostore || nostore, read.nostore || nostore
-	r.reach[read] = nil
-	read.reach[read] = nil
-	return Regions{r: nil}
+	r.reach.put(read, nil)
+	if read.reach.put(read, nil) {
+		g.changed = true
+		g.noFun = g.none()
+	}
+	return g.just(r, nil)
 }
 
 // Names the content of the `noescape` result one call site makes.
@@ -2064,64 +1956,47 @@ type slot struct {
 	fun                        *mir.Fun
 }
 
-// The storage the slot names in one argument at a call site, given what the
-// argument may point at and its type. What the callee allocated is storage
-// of the site.
-func (g *graph) bindSlot(site mir.Expr, s slot, arg Reach, t *types.Type) Regions {
-	behind := partsBehind(parts(t)[s.part].t)[s.behind]
-	named := arg.part(s.part).selectPart(behind.path).follow(s.depth)
-	if s.alloc == nil {
-		return named
-	}
-	return g.allocated(site, s.alloc, named)[s.allocPart]
-}
-
 // What one function does to the storage its caller can name, which is what a
 // call site replays.
 //
-// Everything here is said in slots, never in regions, because the same record
-// has to make sense to every caller.
+// Everything here is said in the regions of the function that a caller can
+// name: caller storage, which has a slot, and functions. The caller binds each
+// of them to regions of its own (handover.bind).
 type FunEffects struct {
-	// Per part of the result, the slots it may reach.
+	// Per part of the result, what it may reach.
 	//
 	//	fun id(a &Int) &Int { a }                 -- Returns: [{0,0}]
 	//	fun first(s []&Int) &Int { s[0] }         -- Returns: [{0,1}]
 	//	fun pair(a &Int, b &Int) Pair { Pair(a, b) }   -- Returns: [{0,0}, {1,0}]
-	Returns []map[slot]bool
-	// Per slot written into, the slots the body stored there, each with the
-	// steps the value took in the body up to that store. A report at a call
-	// site prints them, so it shows the line that stored.
+	Returns []*Regions
+	// The storage written into, in the order of its slots, and what the body
+	// stored there. Each value has the steps it took in the body up to that
+	// store. A report at a call site prints them, so it shows the line that
+	// stored.
 	//
 	//	fun set(a &mut &Int, b &Int) void { a.* = b }  -- Writes: {0,0}: {1,0}, "stored into `a` here"
-	Writes map[slot]map[slot]*Hop
-	// The slots that receive a whole-union write.
+	Writes []write
+	// The stores of a link into the link before it (markMixed).
+	Mixed map[*Region]*Regions
+	// The storage that receives a whole-union write.
 	//
 	//	fun retag(u &mut U) void { u.* = U(B(2)) }     -- Retags: {0,0}
-	Retags map[slot]bool
-	// The slots a raw pointer is made into. What each one names is one piece
-	// to the caller from then on.
+	Retags *Regions
+	// The storage a raw pointer is made into. It is one piece to the caller
+	// from then on.
 	//
 	//	fun addr(p &Pair) Ptr<&Int> { ffi.ref_ptr(&p.a) }   -- Lumps: part `a` of {0,0}
-	Lumps map[slot]bool
+	Lumps *Regions
 	size  int
 }
 
-func newFunEffects(results int) *FunEffects {
-	eff := &FunEffects{
-		Returns: make([]map[slot]bool, results), Writes: map[slot]map[slot]*Hop{},
-		Retags: map[slot]bool{}, Lumps: map[slot]bool{}, size: 0,
-	}
-	for j := range eff.Returns {
-		eff.Returns[j] = map[slot]bool{}
-	}
-	return eff
+type write struct {
+	into *Region
+	val  *Regions
 }
 
-func sortedSlots[V any](m map[slot]V) []slot {
-	out := make([]slot, 0, len(m))
-	for s := range m {
-		out = append(out, s)
-	}
+// The order of slots, which reports and replays keep to.
+func compareSlots(a, b slot) int {
 	id := func(a *allocation) int {
 		if a == nil {
 			return 0
@@ -2134,10 +2009,13 @@ func sortedSlots[V any](m map[slot]V) []slot {
 		}
 		return f.Name
 	}
-	slices.SortFunc(out, func(a, b slot) int {
-		return cmp.Or(a.index-b.index, a.part-b.part, a.behind-b.behind, a.depth-b.depth,
-			id(a.alloc)-id(b.alloc), a.allocPart-b.allocPart, strings.Compare(name(a.fun), name(b.fun)))
-	})
+	return cmp.Or(a.index-b.index, a.part-b.part, a.behind-b.behind, a.depth-b.depth,
+		id(a.alloc)-id(b.alloc), a.allocPart-b.allocPart, strings.Compare(name(a.fun), name(b.fun)))
+}
+
+func (r *Regions) bySlot() []*Region {
+	out := slices.Collect(r.each())
+	slices.SortStableFunc(out, func(a, b *Region) int { return compareSlots(a.at, b.at) })
 	return out
 }
 
@@ -2149,60 +2027,57 @@ func sortedSlots[V any](m map[slot]V) []slot {
 // about memory a foreign function handed out, so there is nothing to tell.
 func (g *graph) extractEffects() bool {
 	eff := g.effects
-	size := len(eff.Retags) + len(eff.Lumps)
-	for j, slots := range eff.Returns {
-		for x := range g.returns.part(j) {
-			if x.kind == kindCaller || x.kind == kindFun {
-				slots[x.at] = true
-			}
+	size := eff.Retags.len() + eff.Lumps.len()
+	// The caller hears one region for every slot.
+	told := func(val *Regions) *Regions {
+		out := val.and(g.nameable)
+		for x := range val.and(g.repeated).each() {
+			out.put(x.first, val.hop(x))
+			out.remove(x)
 		}
-		size += len(slots)
+		return out
 	}
-	// A link of a chain reaches the next link without any store, and the
-	// capture struct of a function that sits there.
-	//
-	// Two regions can stand for one slot: what one expression allocated when
-	// it ran for two calls. The steps of the first one are kept, so a report
-	// names the same store every time the program is compiled.
-	writes := func(r, implied *Region) {
-		for _, x := range r.reach.sorted() {
-			named := x.kind == kindCaller || x.kind == kindFun
-			_, seated := g.seated[r][x]
-			if !named || x == implied || seated {
-				continue
-			}
-			if eff.Writes[r.at] == nil {
-				eff.Writes[r.at] = map[slot]*Hop{}
-			}
-			if eff.Writes[r.at][x.at] == nil {
-				eff.Writes[r.at][x.at] = r.reach[x]
-			}
+	for j := range eff.Returns {
+		eff.Returns[j] = told(g.returns.part(j))
+		size += eff.Returns[j].len()
+	}
+	written := map[*Region]*Regions{}
+	for r := range g.nameable.each() {
+		if r.kind != kindCaller {
+			continue
 		}
-	}
-	for _, chain := range g.chains {
-		for _, r := range chain {
-			writes(r, chain[min(r.at.depth+1, maxDepth)])
+		val := told(r.reach)
+		// A link of a chain reaches the next link without any store, and the
+		// capture struct of a function that sits there.
+		if r.at.alloc == nil {
+			val.remove(r.next)
 		}
-	}
-	allocs := slices.SortedFunc(maps.Values(g.allocs), func(a, b []*Region) int {
-		return a[0].id - b[0].id
-	})
-	for _, made := range allocs {
-		for _, r := range made {
-			if r.kind == kindCaller {
-				writes(r, nil)
-			}
+		for x := range g.seated[r].each() {
+			val.remove(x)
+		}
+		val.add(eff.Mixed[r])
+		if r.first != nil {
+			written[r.first].add(val)
+		} else {
+			written[r] = val
 		}
 	}
-	for _, w := range eff.Writes {
-		size += len(w)
+	eff.Writes = nil
+	for r, val := range written {
+		if n := val.len(); n > 0 {
+			size += n
+			eff.Writes = append(eff.Writes, write{into: r, val: val})
+		}
 	}
+	slices.SortFunc(eff.Writes, func(a, b write) int { return compareSlots(a.into.at, b.into.at) })
 	grew := size > eff.size
 	eff.size = size
-	for _, x := range g.global.reach.sorted() {
+	for x := range g.global.reach.each() {
 		if x.kind == kindFun && !slices.Contains(g.globalFuns, x.fun) {
 			g.globalFuns = append(g.globalFuns, x.fun)
-			grew = true
+			for _, other := range g.order {
+				other.stale = true
+			}
 		}
 	}
 	return grew
@@ -2228,51 +2103,41 @@ func (g *graph) call(site mir.Expr, f *mir.Fun, args []Reach, argExprs []mir.Exp
 		// the call answers for where that really points. The marks on its
 		// result bind the caller all the same.
 		if !carries(site.Type()) {
-			return Reach{Regions{}}
+			return Reach{g.none()}
 		}
-		out := Regions{g.unknown: nil}
+		out := g.just(g.unknown, nil)
 		if f.NoescapeReturn {
 			out.add(g.confine(site, out, f.NostoreReturn))
 		}
 		return Reach{out}
 	}
+	h.argExprs = argExprs
 	eff := h.callee.effects
-	// A slot the body named, narrated by the argument that carried it in. No
-	// argument carried in a function that captured nothing. A closure body has
-	// no name the reader wrote.
-	passed := fmt.Sprintf("passed to `%s` here", f.Name)
-	returned := fmt.Sprintf("returned from `%s` here", f.Name)
-	if f.Closure {
-		passed, returned = "passed to a called fun value here", "returned by a called fun value here"
-	}
-	// The effects name the same slot many times, so each is bound once.
-	names := map[slot]Regions{}
-	bound := func(s slot) Regions {
-		if named, done := names[s]; done {
-			return named
+	returned := ""
+	if g.trace {
+		// The argument that carried storage in narrates it. A closure body
+		// has no name the reader wrote.
+		h.passed = fmt.Sprintf("passed to `%s` here", f.Name)
+		returned = fmt.Sprintf("returned from `%s` here", f.Name)
+		if f.Closure {
+			h.passed, returned = "passed to a called fun value here", "returned by a called fun value here"
 		}
-		named := g.named(site, h, s)
-		if p := h.callee.param(s); p >= 0 {
-			named = named.step(argExprs[p].Span(), passed)
-		}
-		names[s] = named
-		return named
 	}
 	out := make(Reach, len(eff.Returns))
 	for j, part := range eff.Returns {
-		out[j] = Regions{}
-		for _, s := range sortedSlots(part) {
-			out[j].add(bound(s).step(site.Span(), returned))
+		out[j] = g.none()
+		for x := range part.each() {
+			out[j].add(g.bound(h, x).step(site.Span(), returned))
 		}
 	}
-	g.replayWrites(site, eff, bound)
-	retags := Regions{}
-	for _, target := range sortedSlots(eff.Retags) {
-		retags.add(bound(target))
+	g.replayWrites(h)
+	retags := g.none()
+	for x := range eff.Retags.each() {
+		retags.add(g.bound(h, x))
 	}
 	g.markRetag(site, retags)
-	for _, target := range sortedSlots(eff.Lumps) {
-		g.lump(bound(target))
+	for x := range eff.Lumps.each() {
+		g.lump(g.bound(h, x))
 	}
 	if f.NoescapeReturn && carries(site.Type()) {
 		confined := g.confine(site, out.all(), f.NostoreReturn)
@@ -2292,7 +2157,15 @@ type handover struct {
 	args []Reach
 	// The capture struct of each function handed in, in the order of
 	// callee.handed.funs.
-	envs []Regions
+	envs []*Regions
+	site mir.Expr
+	// What the regions of the callee are here, by their index. Links are
+	// remembered apart, before the step that says which argument brought them.
+	names, links []*Regions
+	// The expressions the arguments were read from, and the text of the step
+	// for them. The literal that makes a closure has none.
+	argExprs []mir.Expr
+	passed   string
 }
 
 // Find the graph that a call to f runs, and what the call hands to it. The
@@ -2328,10 +2201,10 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 		return nil
 	}
 	if !g.funs || !g.runsFuns[f] {
-		return &handover{callee: g.instance(f, nil), args: args, envs: nil}
+		return g.meet(site, g.instance(f, nil), args, nil)
 	}
 	var funs []handedFun
-	var envs []Regions
+	var envs []*Regions
 	index := map[handedFun]int{}
 	seated := map[seat]bool{}
 	var todo []int
@@ -2346,13 +2219,13 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 			for b, behind := range partsBehind(p.t) {
 				typed := []*types.Type{p.t, behind.t}
 				found := arg.part(j).selectPart(behind.path)
-				for d := 0; d <= maxDepth && len(found) > 0; d++ {
+				for d := 0; d <= maxDepth && found.len() > 0; d++ {
 					if d == maxDepth {
 						found = found.reachable()
 					}
 					at := slot{index: i, part: j, behind: b, depth: d, alloc: nil, allocPart: 0, fun: nil}
 					pointsAtFun := d >= len(typed) || typed[d] == nil || holdsFun(typed[d])
-					for _, r := range found.sorted() {
+					for r := range found.each() {
 						if r.fun == nil || !pointsAtFun {
 							continue
 						}
@@ -2362,11 +2235,10 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 							n = len(funs)
 							index[h] = n
 							funs = append(funs, h)
-							envs = append(envs, Regions{})
+							envs = append(envs, g.none())
 						}
 						seated[seat{at: at, fun: n}] = true
-						if _, has := envs[n][r]; !has {
-							envs[n][r] = found[r]
+						if envs[n].put(r, found.hop(r)) {
 							todo = append(todo, n)
 						}
 					}
@@ -2386,7 +2258,7 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 		}
 	}
 	if len(funs) == 0 {
-		return &handover{callee: g.instance(f, nil), args: args, envs: nil}
+		return g.meet(site, g.instance(f, nil), args, nil)
 	}
 	// The functions were found in an order that depends on this call site. Two
 	// calls that hand in the same functions at the same slots run one graph,
@@ -2400,11 +2272,11 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 	})
 	rank := make([]int, len(funs))
 	in := &handed{funs: make([]handedFun, len(funs)), seats: nil, key: "", by: g, at: site}
-	out := &handover{callee: nil, args: args, envs: make([]Regions, len(funs))}
+	ordered := make([]*Regions, len(funs))
 	var key strings.Builder
 	for n, found := range order {
 		rank[found] = n
-		in.funs[n], out.envs[n] = funs[found], envs[found]
+		in.funs[n], ordered[n] = funs[found], envs[found]
 		fmt.Fprintf(&key, "%d %s;", funs[found].param, funs[found].fun.Name)
 	}
 	for s := range seated {
@@ -2422,58 +2294,104 @@ func (g *graph) handOver(site mir.Expr, f *mir.Fun, args []Reach) *handover { //
 		fmt.Fprintf(&key, "%d.%d.%d.%d=%d;", s.at.index, s.at.part, s.at.behind, s.at.depth, s.fun)
 	}
 	in.key = key.String()
-	out.callee = g.instance(f, in)
-	return out
+	return g.meet(site, g.instance(f, in), args, ordered)
+}
+
+// Set up a call to a function, which is solved first if it can be.
+func (g *graph) meet(site mir.Expr, callee *graph, args []Reach, envs []*Regions) *handover {
+	if callee.stale && !callee.walking {
+		callee.settle()
+	}
+	callee.callers[g] = true
+	callee.called = callee.called || g.report
+	return &handover{
+		callee: callee, args: args, envs: envs, site: site,
+		names: make([]*Regions, len(callee.all)), links: make([]*Regions, len(callee.all)),
+		argExprs: nil, passed: "",
+	}
 }
 
 // Reports whether a function can be reached from the given storage.
 //
 // A search that finds none remembers every region it went through, so the
 // next one stops there.
-func (g *graph) leadsToFun(from Regions) bool {
-	var seen map[*Region]bool
-	todo := make([]*Region, 0, len(from))
-	for r := range from {
-		todo = append(todo, r)
-	}
+func (g *graph) leadsToFun(from *Regions) bool {
+	seen := g.none()
+	todo := slices.Collect(from.each())
 	for len(todo) > 0 {
 		r := todo[len(todo)-1]
 		todo = todo[:len(todo)-1]
-		if g.noFun[r] || seen[r] {
+		if g.noFun.has(r) || !seen.put(r, nil) {
 			continue
 		}
 		if r.fun != nil {
 			return true
 		}
-		if seen == nil {
-			seen = map[*Region]bool{}
-		}
-		seen[r] = true
-		for x := range r.reach {
+		for x := range r.reach.each() {
 			todo = append(todo, x)
 		}
 	}
-	for r := range seen {
-		g.noFun[r] = true
-	}
+	g.noFun.add(seen)
 	return false
 }
 
-// The storage that a slot of the called function names at the call site.
+// What a region of the called function stands for at the call site.
 //
-// A slot of a parameter is read out of the argument. A slot of the capture
-// struct of a function handed in is read out of that struct the same way. A
-// function that captured nothing is itself.
-func (g *graph) named(site mir.Expr, h *handover, s slot) Regions {
-	f := h.callee.fun
-	switch {
-	case s.fun != nil:
-		return Regions{g.funRegion(s.fun): nil}
-	case s.index < len(f.Params):
-		return g.bindSlot(site, s, h.args[s.index], f.Params[s.index].Type)
+// Slot {i,d} is what argument i points at after d dereferences, so binding a
+// link of a chain is binding the link before it and one dereference more. A
+// slot of the capture struct of a function handed in is read out of that
+// struct the same way. What the callee allocated is storage of the call site.
+// A function that captured nothing is itself.
+func (g *graph) bound(h *handover, x *Region) *Regions {
+	if x.kind == kindFun {
+		return g.just(g.funRegion(x.fun), nil)
 	}
-	n := s.index - len(f.Params)
-	return g.bindSlot(site, s, Reach{h.envs[n]}, h.callee.handed.funs[n].fun.Params[0].Type)
+	if x.index < len(h.names) && h.names[x.index] != nil {
+		return h.names[x.index]
+	}
+	out := g.boundLink(h, x.link)
+	if x.at.alloc != nil {
+		out = g.allocated(h.site, x.at.alloc, out)[x.at.allocPart]
+	}
+	if h.argExprs != nil {
+		out = out.step(h.argExprs[h.callee.param(x.at)].Span(), h.passed)
+	}
+	if x.index < len(h.names) {
+		h.names[x.index] = out
+	}
+	return out
+}
+
+// The last link of a chain points at itself and so stands for its depth and
+// every depth beyond, which is what a body writing deeper than maxDepth
+// records. Binding it takes everything reachable from there, so a shorter
+// chain only ever names more storage than the body meant.
+func (g *graph) boundLink(h *handover, x *Region) *Regions {
+	if h.links[x.index] != nil {
+		return h.links[x.index]
+	}
+	var out *Regions
+	if x.prev == nil {
+		params := h.callee.fun.Params
+		var arg Reach
+		var t *types.Type
+		if n := x.at.index - len(params); n < 0 {
+			arg, t = h.args[x.at.index], params[x.at.index].Type
+		} else {
+			arg, t = Reach{h.envs[n]}, h.callee.handed.funs[n].fun.Params[0].Type
+		}
+		out = arg.part(x.at.part).selectPart(partsBehind(parts(t)[x.at.part].t)[x.at.behind].path)
+	} else {
+		out = g.boundLink(h, x.prev).deref()
+	}
+	if x.at.depth == maxDepth {
+		out = out.reachable()
+	}
+	if out == nil {
+		out = g.none()
+	}
+	h.links[x.index] = out
+	return out
 }
 
 // The parameter that the storage a slot names came in under. It is -1 for a
@@ -2531,17 +2449,22 @@ func reachesFun(t *types.Type, seen map[*types.Type]bool) bool {
 //
 //	fun set(a &mut &Int, b &Int) void { a.* = b }    -- {0,0} receives {1,0}
 //	set(&mut y, &z)                                  -- reach(slot of y) grows by {slot of z}
-func (g *graph) replayWrites(site mir.Expr, eff *FunEffects, bound func(slot) Regions) {
-	for _, target := range sortedSlots(eff.Writes) {
-		val := Regions{}
-		for _, src := range sortedSlots(eff.Writes[target]) {
-			for x, hop := range bound(src) {
-				if _, has := val[x]; !has {
-					val[x] = &Hop{prev: hop, span: base.Span{}, what: "", inside: eff.Writes[target][src]}
+func (g *graph) replayWrites(h *handover) {
+	for _, w := range h.callee.effects.Writes {
+		val := g.none()
+		for src := range w.val.each() {
+			named := g.bound(h, src)
+			if !g.trace {
+				val.add(named)
+				continue
+			}
+			for x := range named.each() {
+				if !val.has(x) {
+					val.put(x, &Hop{prev: named.hop(x), span: base.Span{}, what: "", inside: w.val.hop(src)})
 				}
 			}
 		}
-		g.store(bound(target), val, escMutation, site.Span(), "")
+		g.store(g.bound(h, w.into), val, escMutation, h.site.Span(), "")
 	}
 }
 
@@ -2570,9 +2493,9 @@ func (g *graph) replayWrites(site mir.Expr, eff *FunEffects, bound func(slot) Re
 //	    let g = fun[&local]() &Int { local }
 //	    g()             -- may point at what the captures point at, the slot of local: rejected
 //	}
-func (g *graph) reachClosureMake(e *mir.ClosureMake) Regions { //nolint:funlen // one literal, built in one linear pass
+func (g *graph) reachClosureMake(e *mir.ClosureMake) *Regions {
 	if len(e.Env.Fields) == 0 {
-		return Regions{g.funRegion(e.Fun): nil}
+		return g.just(g.funRegion(e.Fun), nil)
 	}
 	captured := "captured by a closure here"
 	if e.FString {
@@ -2582,7 +2505,7 @@ func (g *graph) reachClosureMake(e *mir.ClosureMake) Regions { //nolint:funlen /
 	for j := range each {
 		each[j] = each[j].step(e.Span(), captured)
 	}
-	var env Regions
+	var env *Regions
 	if e.Arena != nil {
 		env = g.allocate(e, e.Arena, e.Env.Type(), each)
 	} else {
@@ -2598,7 +2521,7 @@ func (g *graph) reachClosureMake(e *mir.ClosureMake) Regions { //nolint:funlen /
 		if made {
 			held, bounded = storage[0].scope, storage[0].bounded
 		}
-		for _, c := range each.all().sorted() {
+		for c := range each.all().each() {
 			if c.scope != nil && g.encloses(c.scope, g.cur) && g.encloses(held, c.scope) && c.scope != held {
 				held, bounded = c.scope, true
 			}
@@ -2608,12 +2531,12 @@ func (g *graph) reachClosureMake(e *mir.ClosureMake) Regions { //nolint:funlen /
 			g.slots[e] = storage
 		}
 		moved := storage[0].scope != held
-		env = Regions{}
+		env = g.none()
 		g.funs = true
 		for j, r := range storage {
 			r.scope, r.bounded, r.fstring, r.fun = held, bounded, e.FString, e.Fun
-			g.store(Regions{r: nil}, each.part(j), escMutation, e.Span(), "")
-			env[r] = &Hop{prev: nil, span: e.Span(), what: captured, inside: nil}
+			g.store(g.just(r, nil), each.part(j), escMutation, e.Span(), "")
+			env.put(r, &Hop{prev: nil, span: e.Span(), what: captured, inside: nil})
 		}
 		// What a capture points at is only known once every walk is done, so
 		// an earlier walk may have taken the struct to live longer than it
@@ -2628,28 +2551,22 @@ func (g *graph) reachClosureMake(e *mir.ClosureMake) Regions { //nolint:funlen /
 		//	    keep = fun[r]() Int { r.* }
 		//	}
 		if moved {
-			g.everyRegion(func(q *Region) {
+			g.changed = true
+			for _, q := range g.all {
 				for _, r := range storage {
 					if !g.outlives(r, q) {
-						delete(q.reach, r)
+						q.reach.remove(r)
 					}
 				}
-			})
+			}
 		}
 	}
 	args := make([]Reach, len(e.Fun.Params))
 	args[0] = Reach{env}
 	h := g.handOver(e, e.Fun, args)
-	names := map[slot]Regions{}
-	bound := func(s slot) Regions {
-		if _, done := names[s]; !done {
-			names[s] = g.named(e, h, s)
-		}
-		return names[s]
-	}
-	g.replayWrites(e, h.callee.effects, bound)
-	for _, target := range sortedSlots(h.callee.effects.Lumps) {
-		g.lump(bound(target))
+	g.replayWrites(h)
+	for x := range h.callee.effects.Lumps.each() {
+		g.lump(g.bound(h, x))
 	}
 	return env
 }
@@ -2682,7 +2599,7 @@ func (g *graph) reachCallIndirect(e *mir.CallIndirect) Reach {
 	ft := base.Cast[types.FunType](e.Callee.Type().Kind)
 	var out Reach
 	var called []*mir.Fun
-	for _, r := range callee.sorted() {
+	for r := range callee.each() {
 		f := r.fun
 		if f == nil || slices.Contains(called, f) || !arrives(f, ft) {
 			continue
@@ -2692,17 +2609,17 @@ func (g *graph) reachCallIndirect(e *mir.CallIndirect) Reach {
 			out = out.union(g.call(e, f, args[1:], exprs[1:]))
 			continue
 		}
-		env := Regions{}
-		for x, hop := range callee {
+		env := g.none()
+		for x := range callee.each() {
 			if x.fun == f {
-				env[x] = hop
+				env.put(x, callee.hop(x))
 			}
 		}
 		args[0] = Reach{env}
 		out = out.union(g.call(e, f, args, exprs))
 	}
-	if _, foreign := callee[g.unknown]; foreign && carries(e.Type()) {
-		out = out.union(Reach{Regions{g.unknown: nil}})
+	if callee.has(g.unknown) && carries(e.Type()) {
+		out = out.union(Reach{g.just(g.unknown, nil)})
 	}
 	if ft.NoescapeReturn && carries(e.Type()) {
 		confined := g.confine(e, out.all(), ft.NostoreReturn)
@@ -2765,9 +2682,9 @@ func arrives(f *mir.Fun, as types.FunType) bool {
 //	fun relay(dst nostore &mut Box, src &Int) void { set_plain(dst, src) }
 func (g *graph) checkFlows() {
 	f := g.fun
-	for _, slots := range g.effects.Returns {
-		for _, src := range sortedSlots(slots) {
-			p := g.param(src)
+	for _, part := range g.effects.Returns {
+		for _, src := range part.bySlot() {
+			p := g.param(src.at)
 			if p >= 0 && f.IsNoescape(p) {
 				g.reportAt(
 					f.Params[p].Origin.Span,
@@ -2780,9 +2697,9 @@ func (g *graph) checkFlows() {
 			}
 		}
 	}
-	for _, target := range sortedSlots(g.effects.Writes) {
-		for _, src := range sortedSlots(g.effects.Writes[target]) {
-			from, into := g.param(src), g.param(target)
+	for _, w := range g.effects.Writes {
+		for _, src := range w.val.bySlot() {
+			from, into := g.param(src.at), g.param(w.into.at)
 			if from < 0 || from == into {
 				continue
 			}
@@ -2803,10 +2720,10 @@ func (g *graph) checkFlows() {
 			// another place of it. Only the store that let it in is reported.
 			//
 			//	l.push(r)      -- a later push copies `r` into the grown list
-			way := unfold(g.effects.Writes[target][src])
-			if slices.ContainsFunc(sortedSlots(g.effects.Writes), func(other slot) bool {
-				before := unfold(g.effects.Writes[other][src])
-				return g.param(other) == into && 0 < len(before) && len(before) < len(way) &&
+			way := unfold(w.val.hop(src))
+			if slices.ContainsFunc(g.effects.Writes, func(other write) bool {
+				before := unfold(other.val.hop(src))
+				return g.param(other.into.at) == into && 0 < len(before) && len(before) < len(way) &&
 					slices.Equal(before, way[:len(before)])
 			}) {
 				continue
@@ -2821,7 +2738,7 @@ func (g *graph) checkFlows() {
 			// the argument handed to that function. A store into a place
 			// without a name adds no step at all, so it can only be reported
 			// at the parameter.
-			steps := g.effects.Writes[target][src]
+			steps := w.val.hop(src)
 			span := f.Params[into].Origin.Span
 			for last := steps; last != nil; last = last.prev {
 				if last.what != "" {
@@ -3034,20 +2951,20 @@ const (
 // An anchored region reports at its borrow. An unanchored one (an arena, a
 // closure env, an arm) reports at the site, and only when no anchored region
 // dies there too: that borrow already says where the storage lives.
-func (g *graph) escapes(val Regions, dies func(*Region) bool, channel string, site base.Span) {
+func (g *graph) escapes(val *Regions, dies func(*Region) bool, channel string, site base.Span) {
 	anchored := false
-	for _, x := range val.sorted() {
+	for x := range val.each() {
 		if dies(x) && x.anchor != nil {
 			anchored = true
-			g.escape(x, val[x], channel, site)
+			g.escape(x, val.hop(x), channel, site)
 		}
 	}
 	if anchored {
 		return
 	}
-	for _, x := range val.sorted() {
+	for x := range val.each() {
 		if dies(x) {
-			g.escape(x, val[x], channel, site)
+			g.escape(x, val.hop(x), channel, site)
 			return
 		}
 	}
@@ -3108,9 +3025,9 @@ func (g *graph) escapeSeen(r *Region, hop *Hop, channel string, site base.Span, 
 		return
 	}
 	for _, capture := range r.whole {
-		for _, c := range capture.reach.sorted() {
+		for c := range capture.reach.each() {
 			if c.scope != nil && g.encloses(r.scope, c.scope) {
-				g.escapeSeen(c, spliceHops(capture.reach[c], hop), channel, site, seen)
+				g.escapeSeen(c, spliceHops(capture.reach.hop(c), hop), channel, site, seen)
 			}
 		}
 	}

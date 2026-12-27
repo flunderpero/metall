@@ -6640,6 +6640,35 @@ fun main() void {
 ```error
 ```
 
+**a value that a recursive function stores into a `nostore` arena is reported once**
+
+```metall module
+struct Box {
+    r &Int
+}
+
+fun deep(n Int, r &Int, @a nostore Arena) &mut Box {
+    if n == 0 {
+        return @a.new(Box(r))
+    }
+    deep(n - 1, r, @a)
+}
+
+fun main() void {
+    let long = 1
+    let @a = Arena()
+    _ = deep(3, &long, @a)
+}
+```
+
+```error
+test.met:7:16: what came in through parameter "r" cannot be stored into nostore parameter "@a"
+        if n == 0 {
+            return @a.new(Box(r))
+                   ^^^^^^^^^^^^^^
+        }
+```
+
 ## `nostore` results
 
 `nostore` on a result binds the caller, as `noescape` on a result does. The
@@ -8677,6 +8706,178 @@ test.met:16:17: a value from outside the object cannot be stored through a nosto
             else v: v.value = &two
                     ^^^^^^^^^^^^^^
         }
+```
+
+**a value read out of another object is an error also when the function that reads it is declared last**
+
+The verdict does not depend on the order of the declarations.
+
+```metall module
+let zero = 0
+
+struct Holder {
+    value &Int
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+fun main() void {
+    let one = 1
+    mut a = Holder(&one)
+    mut b = Holder(&zero)
+    view(&mut a).value = open(&mut b).value
+}
+
+fun open(h &mut Holder) noescape &mut Holder {
+    h
+}
+```
+
+```error
+test.met:15:5: a value from outside the object cannot be stored through a nostore result
+        mut b = Holder(&zero)
+        view(&mut a).value = open(&mut b).value
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**an object may grow through a function that is declared last**
+
+`grow` allocates through the result of `view`, so the memory is the object's own.
+
+```metall module
+fun main() void {
+    let @a = Arena()
+    let one = 1
+    mut h = Holder(&one, @a.new(Item(&one)), @a)
+    let v = view(&mut h)
+    v.item = grow(v)
+}
+
+fun grow(h &mut Holder) noescape nostore &mut Item {
+    h.@a.new(Item(h.value))
+}
+
+fun view(h &mut Holder) noescape nostore &mut Holder {
+    h
+}
+
+struct Holder {
+    value &Int
+    item &mut Item
+    @a Arena
+}
+
+struct Item {
+    r &Int
+}
+```
+
+```error
+```
+
+**a store through the result of a fun value is judged for all functions the value may be**
+
+`get` may be `get_first` or `get_second`. The object is what either of them
+hands back, and one of the two holds `c.second.other`. `choose` is declared
+last, and that changes nothing.
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+struct Cell {
+    first &mut Holder
+    second &mut Holder
+}
+
+fun get_first(c &Cell) noescape nostore &mut Holder {
+    c.first
+}
+
+fun get_second(c &Cell) noescape nostore &mut Holder {
+    c.second
+}
+
+fun set(get fun(&Cell) noescape nostore &mut Holder, c &Cell) void {
+    get(c).value = c.second.other
+}
+
+fun main() void {
+    let one = 1
+    let two = 2
+    mut h1 = Holder(&one, &one)
+    mut h2 = Holder(&two, &two)
+    let cell = Cell(&mut h1, &mut h2)
+    mut get = get_first
+    get = choose()
+    set(get, &cell)
+}
+
+fun choose() sync fun(&Cell) noescape nostore &mut Holder {
+    get_second
+}
+```
+
+```error
+```
+
+**a store through the result of a fun value is judged for all functions the value may be, in functions that call each other**
+
+`choose` and `work` call each other, so neither is known when the other is
+looked at first.
+
+```metall module
+struct Holder {
+    value &Int
+    other &Int
+}
+
+struct Cell {
+    first &mut Holder
+    second &mut Holder
+}
+
+fun get_first(c &Cell) noescape nostore &mut Holder {
+    c.first
+}
+
+fun get_second(c &Cell) noescape nostore &mut Holder {
+    c.second
+}
+
+fun set(get fun(&Cell) noescape nostore &mut Holder, c &Cell) void {
+    get(c).value = c.second.other
+}
+
+fun choose(n Int) sync fun(&Cell) noescape nostore &mut Holder {
+    if n > 0 {
+        work(n - 1)
+    }
+    get_second
+}
+
+fun work(n Int) void {
+    let one = 1
+    let two = 2
+    mut h1 = Holder(&one, &one)
+    mut h2 = Holder(&two, &two)
+    let cell = Cell(&mut h1, &mut h2)
+    mut get = get_first
+    get = choose(n)
+    set(get, &cell)
+}
+
+fun main() void {
+    work(1)
+}
+```
+
+```error
 ```
 
 ## `noescape` results
