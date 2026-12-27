@@ -7,61 +7,65 @@ fun main() void {
     let suite = test.Suite.new("iter", @local)
     suite.test("happy path", fun() !void {
         let @local = Arena()
-        let sut = iter.pipe("h.e.l.l.o.".iter())
-            .filter(fun(a) { a != '.' })
-            .map(fun(a) { a.to_u32() - 32 })
-            .map(fun(a) { Rune.from_u32_lossy(a) })
-        -- Remember: sut and its internal iterator is _copied_ each time
-        --           so we can consume it multiple times.
-        -- collect()
-        try test.eq(['H', 'E', 'L', 'L', 'O'][..], sut.collect(16, @local))
+        -- filter(), map() and collect()
+        try test.eq(
+            ['H', 'E', 'L', 'L', 'O'][..],
+            iter.pipe("h.e.l.l.o.".iter())
+                .filter(fun(a) { a != '.' })
+                .map(fun(a) { a.to_u32() - 32 })
+                .map(fun(a) { Rune.from_u32_lossy(a) })
+                .collect(16, @local))
+        -- A pipeline can be used only once, so each check below builds a new one
+        -- from a copy of `hello`.
+        let hello = "H.E.L.L.O.".iter()
+        let no_dot = fun(a Rune) Bool { a != '.' }
         -- collect_list()
         let list = List<Rune>.from_slice(['H', 'E', 'L', 'L', 'O'][..], @local)
-        try test.eq(list, sut.collect_list(16, @local))
+        try test.eq(list, iter.pipe(hello).filter(no_dot).collect_list(16, @local))
         -- chain()
         try test.eq(
             ['H', 'E', 'L', 'L', 'O', '!', '1'][..],
-            sut
+            iter.pipe(hello).filter(no_dot)
                 .chain("!1".iter())
                 .collect(16, @local))
         -- take()
         try test.eq(
             ['H', 'E'][..],
-            sut
+            iter.pipe(hello).filter(no_dot)
                 .take(2)
                 .collect(16, @local))
         -- take_while()
         try test.eq(['H', 'E', 'L', 'L'][..],
-            sut
+            iter.pipe(hello).filter(no_dot)
                 .take_while(fun(a) { a != 'O' })
                 .collect(16, @local))
         -- skip_while()
         try test.eq(['O'][..],
-            sut
+            iter.pipe(hello).filter(no_dot)
                 .skip_while(fun(a) { a != 'O' })
                 .collect(16, @local))
         try test.eq(['H', 'E', 'L', 'L', 'O'][..],
-            sut
+            iter.pipe(hello).filter(no_dot)
                 .skip_while(fun(a) { a == 'z' })
                 .collect(16, @local))
-        try test.eq(0, sut.skip_while(fun(a) { a.is_upper() }).count())
+        try test.eq(0, iter.pipe(hello).filter(no_dot).skip_while(fun(a) { a.is_upper() }).count())
         -- fold()
         try test.eq(
             'H'.to_u32() + 'E'.to_u32() + 'L'.to_u32() + 'L'.to_u32() + 'O'.to_u32(),
-            sut.fold(U32(0), fun(res, a) { res + a.to_u32() }))
+            iter.pipe(hello).filter(no_dot).fold(U32(0), fun(res, a) { res + a.to_u32() }))
         -- count()
-        try test.eq(5, sut.count())
+        try test.eq(5, iter.pipe(hello).filter(no_dot).count())
         -- all()
-        try test.eq(true, sut.all(fun(a) { a.is_upper() }))
-        try test.eq(false, sut.all(fun(a) { a.is_lower() }))
+        try test.eq(true, iter.pipe(hello).filter(no_dot).all(fun(a) { a.is_upper() }))
+        try test.eq(false, iter.pipe(hello).filter(no_dot).all(fun(a) { a.is_lower() }))
         -- any()
-        try test.eq(true, sut.any(fun(a) { a.is_upper() }))
-        try test.eq(false, sut.any(fun(a) { a.is_lower() }))
+        try test.eq(true, iter.pipe(hello).filter(no_dot).any(fun(a) { a.is_upper() }))
+        try test.eq(false, iter.pipe(hello).filter(no_dot).any(fun(a) { a.is_lower() }))
         -- find()
-        try test.eq(Option('O'), sut.find(fun(a) { a == 'O' }))
-        try test.eq(Option<Rune>(None()), sut.find(fun(a) { a == 'z' }))
+        try test.eq(Option('O'), iter.pipe(hello).filter(no_dot).find(fun(a) { a == 'O' }))
+        try test.eq(Option<Rune>(None()), iter.pipe(hello).filter(no_dot).find(fun(a) { a == 'z' }))
         -- iter()
-        mut it = sut.iter()
+        mut it = iter.pipe(hello).filter(no_dot).iter()
         try test.eq(Option('H'), it.next())
         try test.eq(Option('E'), it.next())
         try test.eq(Option('L'), it.next())
@@ -71,11 +75,11 @@ fun main() void {
     })
     suite.test("collect with a capacity that is too small", fun() !void {
         let @local = Arena()
-        let sut = iter.pipe([1, 2, 3, 4, 5][..].iter())
-        try test.eq([1, 2, 3, 4, 5][..], sut.collect(0, @local))
-        try test.eq([1, 2, 3, 4, 5][..], sut.collect(1, @local))
-        try test.eq([1, 2, 3, 4, 5][..], sut.collect(4, @local))
-        try test.eq([1, 2, 3, 4, 5][..], sut.collect(5, @local))
+        let numbers = [1, 2, 3, 4, 5][..].iter()
+        try test.eq([1, 2, 3, 4, 5][..], iter.pipe(numbers).collect(0, @local))
+        try test.eq([1, 2, 3, 4, 5][..], iter.pipe(numbers).collect(1, @local))
+        try test.eq([1, 2, 3, 4, 5][..], iter.pipe(numbers).collect(4, @local))
+        try test.eq([1, 2, 3, 4, 5][..], iter.pipe(numbers).collect(5, @local))
         let many = iter.pipe(0..1000).collect(3, @local)
         try test.eq(1000, many.len)
         for x, i in many {
@@ -84,9 +88,9 @@ fun main() void {
     })
     suite.test("collect nothing", fun() !void {
         let @local = Arena()
-        let sut = iter.pipe([1, 2, 3][..].iter()).filter(fun(x) { x > 3 })
-        try test.eq(0, sut.collect(0, @local).len)
-        try test.eq(0, sut.collect(8, @local).len)
+        let numbers = [1, 2, 3][..].iter()
+        try test.eq(0, iter.pipe(numbers).filter(fun(x) { x > 3 }).collect(0, @local).len)
+        try test.eq(0, iter.pipe(numbers).filter(fun(x) { x > 3 }).collect(8, @local).len)
     })
     suite.test("count", fun() !void {
         try test.eq(5, iter.count("hello".iter()))

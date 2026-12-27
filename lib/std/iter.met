@@ -8,18 +8,25 @@
 
     ## Pipelines
 
-    Sometimes things are easier expressed with iterator pipelines. A loop
-    is a statement and runs once, where it stands. A pipeline is a value:
-    name it, pass it around, and consume it more than once. Each consumer
-    drives its own copy of the pipeline.
+    Sometimes things are easier expressed with iterator pipelines:
+
+        iter.pipe("Hello".iter())
+            .filter(fun(a) { a.is_lower() })
+            .map(fun(a) { a.to_u32() })
+            .collect(8, @a)                  -- [101, 108, 108, 111]
+
+    You can give a pipeline a name and pass it around, but you can use it only
+    once. Every method uses it up:
 
         let lower = iter.pipe("Hello".iter()).filter(fun(a) { a.is_lower() })
+        lower.count()                        -- 4
+        lower.count()                        -- error: `lower` was moved
 
-        lower.count()                                    -- 4
-        lower.any(fun(a) { a == 'o' })                   -- true
-        lower.map(fun(a) { a.to_u32() }).collect(8, @a)  -- [101, 108, 108, 111]
+    Pass a reference if you want to go on with the iterator afterwards:
 
-    Written as loops, that is three loops, each repeating the filter.
+        mut numbers = 0..5
+        iter.pipe(&mut numbers).take(2).collect(2, @a)     -- [0, 1]
+        numbers.next()                                     -- 2
 
     ## Convenience Functions
 
@@ -55,7 +62,7 @@ pub fun IterToPipeIter.next(it &mut IterToPipeIter) PipeIterVal<A> {
     }
 }
 
-struct PipeIterToIter<A, In PipeIter<A>> {
+nocopy struct PipeIterToIter<A, In PipeIter<A>> {
     src In 
 }
 
@@ -176,8 +183,10 @@ pub fun SkipWhileIter.next(t &mut SkipWhileIter) PipeIterVal<A> {
 
 
 --- Iterator pipeline with adaptors that shape the iteration stream, e.g. `map()`, `filter()`, and
-    consumers that end the iteration, e.g. `count()`, `find()`, `fold()`, `collect()`. ---
-pub struct Pipeline<A, I PipeIter<A>> {
+    consumers that end the iteration, e.g. `count()`, `find()`, `fold()`, `collect()`.
+
+    A pipeline can be used only once, because not every iterator can start over. ---
+pub nocopy struct Pipeline<A, I PipeIter<A>> {
     it I
 }
 
