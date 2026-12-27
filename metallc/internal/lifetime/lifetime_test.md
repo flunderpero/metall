@@ -5626,6 +5626,42 @@ test.met:11:23: reference escaping its allocation scope (via mutation of outer v
                 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 ```
 
+**a shape method used as a value cannot return a reference into an argument it takes by value**
+
+`view` takes a `Foo`, so a call of it copies `t`. `Foo.view` returns a reference
+into that copy, and the copy is gone when `view` returns. The direct call
+`t.view()` borrows `t` itself and is fine.
+
+```metall module
+shape View {
+    fun View.view(v View) &Int
+}
+
+struct Foo { n Int }
+
+fun Foo.view(f &Foo) &Int { &f.n }
+
+fun direct<T View>(t T) Int { t.view().* }
+
+fun by_value<T View>(t T) Int {
+    let view = T.view
+    view(t).*
+}
+
+fun main() void {
+    _ = direct(Foo(4))
+    _ = by_value(Foo(4))
+}
+```
+
+```error
+test.met:12:16: reference escaping its allocation scope (via block result)
+    fun by_value<T View>(t T) Int {
+        let view = T.view
+                   ^^^^^^
+        view(t).*
+```
+
 **a shape method taking `&mut self` need not store its argument into self**
 
 `Foo.do` reads `x.len` and writes an `Int`, so the block-local slice `a[..]`

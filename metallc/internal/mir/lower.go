@@ -1269,8 +1269,8 @@ func (lw *mirLowerer) lowerExprInner(e hir.Expr) Expr { //nolint:funlen // one c
 			// A member reference through a value (`f.get`) is the unbound
 			// fun value, so the receiver is not evaluated.
 			if fun, isFun := member.Decl.(*hir.Fun); isFun {
-				if resolved, _ := lw.resolveShapeTarget(e, fun.Name.Name); resolved != nil {
-					fun = resolved
+				if resolved, typeArgs := lw.resolveShapeTarget(e, fun.Name.Name); resolved != nil {
+					return lw.lowerShapeFunValue(resolved, typeArgs, e)
 				}
 				return lw.lowerFunValue(fun, e)
 			}
@@ -2538,6 +2538,65 @@ func (lw *mirLowerer) lowerFunValue(d *hir.Fun, e hir.Expr) Expr {
 	return &FunValue{newNode(lw.lookupType(e), e.Origin()), target}
 }
 
+// lowerShapeFunValue lowers a method that is named through a shape and used as a
+// value. d is the method that the current instance reaches.
+//
+// Whoever calls the value passes what the contract says, and the method may take
+// a parameter by reference where the contract has a plain value. A direct call
+// borrows its argument then. The value cannot do that, so it is a function that
+// has the signature of the contract and makes the direct call:
+//
+//	fun Show.show(s Show) Int      -- the contract
+//	fun Foo.show(f &Foo) Int       -- the method
+//	let g = T.show                 -- fun(f Foo) Int { Foo.show(&f) }
+func (lw *mirLowerer) lowerShapeFunValue(d *hir.Fun, typeArgs []*types.Type, e *hir.FieldAccess) Expr {
+	origin := e.Origin()
+	contract := base.Cast[types.FunType](lw.lookupType(e).Kind)
+	target, sig := lw.funOf[d], lw.buildSig(d)
+	if len(typeArgs) > 0 {
+		target = lw.lowerInstance(d, typeArgs, origin).fun
+		m := make(map[*types.Type]*types.Type, len(typeArgs))
+		for i, p := range lw.info.FunTypeParams[d] {
+			m[p] = typeArgs[i]
+		}
+		sig = base.Cast[types.FunType](lw.reg.Substitute(lw.info.Funs[d], m).Kind)
+	}
+	if slices.Equal(contract.Params, sig.Params) {
+		return &FunValue{newNode(lw.lookupType(e), origin), target}
+	}
+	// The name shows up in error traces: `test.Foo.show as Show.show`.
+	promised := base.Cast[*hir.Fun](lw.info.FieldMembers[e].Decl)
+	name := fmt.Sprintf("%s as %s.%s", target.Name, promised.Owner.Name, promised.Name.Name)
+	f := &Fun{
+		Name: lw.buildUniqueName(name), Params: nil, Return: contract.Return, Locals: nil, Body: nil,
+		Main: false, Runtime: false, Extern: false, Variadic: nil, Closure: false,
+		Noescape: contract.NoescapeParams, Nostore: contract.NostoreParams, NoescapeReturn: contract.NoescapeReturn,
+		NostoreReturn: contract.NostoreReturn,
+		TailReturn:    TailReturn{Origin: origin, Propagates: true},
+		Origin:        origin, MoveUses: nil,
+	}
+	call := &Call{node: newNode(contract.Return, origin), Fun: target, Args: nil}
+	f.Body = &Block{node: newNode(contract.Return, origin), Exprs: []Expr{call}, Scope: true}
+	for i, paramT := range contract.Params {
+		local := &Local{Index: i, Name: d.Params[i].Name.Name, Type: paramT, Origin: origin, DeclaredIn: nil}
+		f.Params = append(f.Params, local)
+		f.Locals = append(f.Locals, local)
+		place := &LocalPlace{newNode(paramT, origin), local}
+		ref, takesRef := sig.Params[i].Kind.(types.RefType)
+		_, isRef := paramT.Kind.(types.RefType)
+		switch {
+		case !takesRef:
+			call.Args = append(call.Args, &Load{newNode(paramT, origin), place})
+		case !isRef:
+			call.Args = append(call.Args, &AddrOf{newNode(sig.Params[i], origin), place, ref.Mut})
+		default:
+			call.Args = append(call.Args, lw.loadInnerRef(&Load{newNode(paramT, origin), place}, ref))
+		}
+	}
+	lw.emit(f)
+	return &FunValue{newNode(lw.lookupType(e), origin), f}
+}
+
 // resolveShapeTarget resolves a member named through a type parameter's shape
 // constraint to the current instance's concrete declaration: the param
 // substitutes to the concrete type, whose member table holds the method the
@@ -2899,22 +2958,28 @@ func (lw *mirLowerer) lowerArg(arg hir.Expr, param *types.Type) Expr {
 	if !isRef {
 		return lw.lowerExpr(arg)
 	}
-	if argRef, argIsRef := lw.lookupType(arg).Kind.(types.RefType); argIsRef {
-		value := lw.lowerExpr(arg)
-		_, argIsNested := argRef.Elem.Kind.(types.RefType)
-		_, paramIsNested := ref.Elem.Kind.(types.RefType)
-		if argIsNested && !paramIsNested {
-			// The body of a generic function passes a `&T` where the shape asks
-			// for one. That is a `&&Foo` when T is a `&Foo`, and the methods of
-			// `Foo` take the `&Foo` inside.
-			inner := newNode(argRef.Elem, arg.Origin())
-			return &Load{inner, &DerefPlace{inner, value}}
-		}
-		return value
+	if _, argIsRef := lw.lookupType(arg).Kind.(types.RefType); argIsRef {
+		return lw.loadInnerRef(lw.lowerExpr(arg), ref)
 	}
 	var stores []Expr
 	place := lw.lowerPlace(arg, &stores)
 	return wrapStores(stores, &AddrOf{newNode(param, arg.Origin()), place, ref.Mut})
+}
+
+// loadInnerRef makes the reference value fit the parameter type param.
+//
+// The body of a generic function passes a `&T` where the shape asks for one.
+// That is a `&&Foo` when T is a `&Foo`, and the methods of `Foo` take the `&Foo`
+// inside. Every other reference fits as it is.
+func (lw *mirLowerer) loadInnerRef(value Expr, param types.RefType) Expr {
+	inner := base.Cast[types.RefType](value.Type().Kind).Elem
+	_, isNested := inner.Kind.(types.RefType)
+	_, takesNested := param.Elem.Kind.(types.RefType)
+	if !isNested || takesNested {
+		return value
+	}
+	n := newNode(inner, value.Origin())
+	return &Load{n, &DerefPlace{n, value}}
 }
 
 // lowerInstance interns the monomorphic instance of one (generic fun, type-arg

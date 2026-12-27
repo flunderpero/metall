@@ -4109,6 +4109,81 @@ fun main() void {
 Telecaster
 ```
 
+**shape method as a value borrows its argument when the method takes a reference**
+
+The shape promises a function that takes a `Foo`, and `Foo.show` takes a `&Foo`.
+The value `T.show` takes a `Foo` and calls the method with a reference to it.
+
+```metall
+shape Show {
+    fun Show.show(s Show) Int
+}
+struct Foo { n Int }
+fun Foo.show(f &Foo) Int { f.n }
+fun call<T Show>(t T) Int {
+    let show = T.show
+    show(t)
+}
+fun main() void {
+    DebugIntern.print_int(call(Foo(7)))
+}
+```
+
+```output
+7
+```
+
+**an error from a shape method used as a value shows where the value was made**
+
+`T.check` is a function that borrows its argument for `Foo.check`. The trace has
+a line for it, which points at `T.check`.
+
+```metall
+shape Check {
+    fun Check.check(c Check) !Int
+}
+struct Foo { n Int }
+enum FooErr Err = bad
+fun Foo.check(f &Foo) !Int { FooErr.bad }
+fun call<T Check>(t T) !Int {
+    let check = T.check
+    check(t)
+}
+fun main() !void {
+    _ = try call(Foo(5))
+}
+```
+
+```panic
+failed: test.FooErr.bad
+error trace:
+  test.met:6:30 in test.Foo.check
+  test.met:8:17 in test.Foo.check as Check.check
+  test.met:9:5 in test.call<Foo>
+  test.met:12:9 in test.main
+```
+
+**shape method of a generic type as a value**
+
+```metall
+shape Show {
+    fun Show.show(s Show) Int
+}
+struct Box<T> { value T  n Int }
+fun Box.show(b Box) Int { b.n }
+fun call<T Show>(t T) Int {
+    let show = T.show
+    show(t)
+}
+fun main() void {
+    DebugIntern.print_int(call(Box<Str>("a", 3)))
+}
+```
+
+```output
+3
+```
+
 **receiver-less shape method through a type parameter**
 
 The shape `HasZero` requires a `zero()` that takes no receiver, so `T.zero()`
