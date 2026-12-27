@@ -16,6 +16,20 @@ pub fun Trickle.read(t &mut Trickle, buf []mut U8) ![]mut U8 {
     buf[0..m]
 }
 
+--- A reader that fails instead of waiting for more data. ---
+struct Flushed {
+    data []U8
+}
+
+pub fun Flushed.read(f &mut Flushed, buf []mut U8) ![]mut U8 {
+    if f.data.len == 0 {
+        return io.IOErr.would_block
+    }
+    let n = buf.set(f.data)
+    f.data = f.data[n..]
+    buf[0..n]
+}
+
 --- Read from `r` until it ends, at most `step` bytes per call, and return what arrived in `out`. ---
 fun read_to_end<R io.Reader<U8>>(r &mut R, out []mut U8, step Int) ![]U8 {
     mut n = 0
@@ -120,6 +134,10 @@ pub fun main() void {
         mut out = [32 of U8(0)]
         let stream = [U8(0xCB), 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0xC8, 0x40, 0x90]
         try test.err(deflate.decompress(stream[..], out[..]), deflate.DecompressErr.malformed)
+        -- A zero bit is the code of 'a' here. Reading zero bits after the end
+        -- would never stop.
+        let zero_is_a_code = [U8(0x04), 0xC1, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x90, 0xAD, 0xFA, 0x3F, 0x22, 0x00, 0x02]
+        try test.err(deflate.decompress(zero_is_a_code[..], out[..]), deflate.DecompressErr.malformed)
     })
     errors_suite.test("bytes after the last block", fun() {
         mut out = [32 of U8(0)]
@@ -222,8 +240,7 @@ pub fun main() void {
     -- The stream is followed by 16 bytes, and `unused_input()` together
     -- with what is left in `src` must give back exactly those 16. With the
     -- input arriving 3 bytes at a time, the decompressor has already read
-    -- some of them when the stream ends, and they came from two different
-    -- reads from `src`, which `unused_input()` must put back together.
+    -- some of them when the stream ends.
     decompressor_suite.test("unused_input() gives bytes after the stream", fun() {
         let @local = Arena()
         let stream = [
@@ -240,6 +257,54 @@ pub fun main() void {
         try test.eq(b"0123456789abcdef", rest[0..n + tail.len])
         try test.ok(n > 0 and tail.len > 0, "split between unused_input() and src")
     })
+    -- Each piece ends with the empty block that Z_SYNC_FLUSH of C zlib writes.
+    -- The next one may come much later, so reading ahead would hold back
+    -- data that has arrived. The first two pieces use the fixed codes, and
+    -- the third has codes of its own.
+    decompressor_suite.test("a flushed piece comes out before the next one arrives", fun() {
+        let @local = Arena()
+        let hello = [U8(0xCA), 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x00, 0x00, 0xFF, 0xFF]
+        let one_byte = [U8(0xAA), 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF]
+        let own_codes = [U8(0x04), 0xC1, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x90, 0xAD, 0xFA, 0x3F, 0x22, 0x00, 0x02, 0x08, 0x80, 0x00, 0x20, 0x00, 0x00, 0xD0, 0x00, 0x00, 0x00, 0xFF, 0xFF]
+        let end = [U8(0x03), 0x00]
+        mut src = Flushed(hello[..])
+        mut d = deflate.Decompressor<Flushed>.new(&mut src, @local)
+        mut out = [100 of U8(0)]
+        try test.eq(b"hello", try d.read(out[..]))
+        src.data = one_byte[..]
+        try test.eq(b"x", try d.read(out[..]))
+        src.data = own_codes[..]
+        try test.eq(b"aaaaaaaabaaaaaaaabaaaaaaaaaabaaaaaaaaaaaabaaaaaaaaaaaaaaaaaaaaab", try d.read(out[..]))
+        src.data = end[..]
+        try test.eq(b"", try d.read(out[..]))
+    })
+    decompressor_suite.test("part of a stored block comes out before the rest arrives", fun() {
+        let @local = Arena()
+        let first = [U8(0x01), 0x05, 0x00, 0xFA, 0xFF, 0x68, 0x65]
+        mut src = Flushed(first[..])
+        mut d = deflate.Decompressor<Flushed>.new(&mut src, @local)
+        mut out = [16 of U8(0)]
+        try test.eq(b"he", try d.read(out[..]))
+        src.data = b"llo"
+        try test.eq(b"llo", try d.read(out[..]))
+        try test.eq(b"", try d.read(out[..]))
+    })
+    decompressor_suite.test("reset() reads the next stream, also before the end of the last one", fun() {
+        let @local = Arena()
+        let two = [
+            U8(0xCB), 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0xC8, 0x40, 0x90, 0x00,
+            0xCB, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00,
+        ]
+        mut src = Trickle(two[..], 100)
+        mut d = deflate.Decompressor<Trickle>.new(&mut src, @local)
+        mut out = [32 of U8(0)]
+        try test.eq(b"hello hello hello", try read_to_end(&mut d, out[..], 32))
+        d.reset(d.unused_input())
+        try test.eq(b"he", try d.read(out[0..2]))
+        src.data = two[10..]
+        d.reset(b"")
+        try test.eq(b"hello", try read_to_end(&mut d, out[..], 32))
+    })
     decompressor_suite.test("cut off", fun() {
         let @local = Arena()
         let stream = [U8(0xCB), 0x48, 0xCD, 0xC9, 0xC9, 0x57, 0xC8, 0x40, 0x90]
@@ -247,6 +312,22 @@ pub fun main() void {
         mut d = deflate.Decompressor<Trickle>.new(&mut src, @local)
         mut got = [32 of U8(0)]
         try test.err(read_to_end(&mut d,got[..], 32), deflate.DecompressErr.malformed)
+    })
+    decompressor_suite.test("a cut stream gives the data before the cut and then an error", fun() {
+        let @local = Arena()
+        mut out = [100 of U8(0)]
+        -- A zero bit is the code of 'a' here. Reading zero bits after the end
+        -- would invent data without end.
+        let in_codes = [U8(0x04), 0xC1, 0x01, 0x01, 0x00, 0x00, 0x00, 0x80, 0x90, 0xAD, 0xFA, 0x3F, 0x22, 0x00, 0x02]
+        mut src = Trickle(in_codes[..], 100)
+        mut d = deflate.Decompressor<Trickle>.new(&mut src, @local)
+        try test.eq(b"aaaaaaaabaaaaa", try d.read(out[..]))
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "in the codes")
+        let in_header = [U8(0x00), 0x05, 0x00, 0xFA, 0xFF, 0x68, 0x65, 0x6C, 0x6C, 0x6F, 0x01, 0x05]
+        src.data = in_header[..]
+        d.reset(b"")
+        try test.eq(b"hello", try d.read(out[..]))
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "in the header of the second block")
     })
     decompressor_suite.test("unused_input() before the end of the stream panics", fun() {
         try test.panics(fun() !void {

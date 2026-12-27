@@ -159,23 +159,20 @@ enum Step U8 = header | stored | codes | done
 
 --- The state of a Deflate decoder.
 
-    It pulls input from `src` whenever `bits` runs low, so it never has to
-    wait for input in the middle of a header or a code. It only stops when
-    `out` is full, and then only between two symbols, which leaves the
-    places in `Step` to go on from. ---
+    It pulls input from `src` itself, but only if the next code or number
+    needs more bits than it has. It stops when `out` is full or when the
+    input runs dry, and then only at one of the places in `Step`, so it can
+    go on from there. ---
 struct Decoder<R io.Reader<U8>> {
     src &mut R
     inbuf []mut U8
     -- The input from `src`. `input[pos..]` is not in `bits` yet.
     input []U8
     pos Int
-    -- The next `count` input bits. The bits above `count` may already hold
-    -- the input that follows, see `refill()`.
+    -- The next `count` input bits. The bits above `count` are zero or
+    -- already hold the input that follows, see `inflate()`.
     bits U64
     count Int
-    -- Zero bytes added to `bits` after the input ended, see `refill()`.
-    padding Int
-    src_done Bool
     step Step
     last Bool
     stored_left Int
@@ -183,49 +180,50 @@ struct Decoder<R io.Reader<U8>> {
     dist Huffman
 }
 
---- Fill `bits` with at least 56 bits.
+--- Add the next byte of the input to `bits`.
 
-    Past the end of the input it adds zero bytes and counts them in
-    `padding`, so decoding never has to check for the end. A stream that
-    used any of them is cut off, and is rejected once it ends. ---
-fun Decoder.refill(f &mut Decoder) !void {
-    if f.pos + 8 <= f.input.len {
-        -- Add 8 bytes at once and count only the whole bytes that fit. The
-        -- others land above `count`, and they are the very bits the next
-        -- refill adds again, so adding them twice changes nothing.
-        f.bits = f.bits | (load_u64(f.input, f.pos) << f.count.to_u64_wrapping())
-        let n = (63 - f.count) >> 3
-        f.pos += n
-        f.count += n * 8
-        return void
-    }
-    -- Anything more here, even a call, makes `refill()` too big to be
-    -- inlined into the decoding loops, which costs a quarter of the speed.
-    for f.count <= 56 {
-        if f.pos == f.input.len and not f.src_done {
-            let got = try f.src.read(f.inbuf)
-            if got.len == 0 {
-                f.src_done = true
-            } else {
-                f.input = got
-                f.pos = 0
-            }
-            continue
+    Read from `src` if no input is left, which can wait for a long time. So
+    call this only if the next code or number needs more than `count` bits.
+
+    Return `DecompressErr.malformed` if the input has ended. ---
+fun Decoder.add_byte(f &mut Decoder) !void {
+    if f.pos == f.input.len {
+        f.input = try f.src.read(f.inbuf)
+        f.pos = 0
+        if f.input.len == 0 {
+            return DecompressErr.malformed
         }
-        if f.pos < f.input.len {
-            f.bits = f.bits | (f.input[f.pos].to_u64() << f.count.to_u64_wrapping())
-            f.pos += 1
-        } else {
-            f.padding += 1
-        }
-        f.count += 8
     }
+    f.bits = f.bits | (f.input[f.pos].to_u64() << f.count.to_u64_wrapping())
+    f.pos += 1
+    f.count += 8
+}
+
+--- Return how many bits the next literal, match or end symbol takes.
+
+    If `bits` ends before the symbol does, the result is only known to be
+    larger than `count`. ---
+fun Decoder.symbol_len(f &Decoder) Int {
+    let e = f.litlen.decode(f.bits)
+    let length_sym = (e >> 4) - 257
+    if e < 0 or length_sym >= 29 {
+        return max_code_len
+    }
+    if length_sym < 0 {
+        return e & 15
+    }
+    let len = (e & 15) + length_extra[length_sym].to_int()
+    let de = f.dist.decode(f.bits >> len.to_u64_wrapping())
+    if de < 0 or (de >> 4) >= 30 {
+        return len + max_code_len
+    }
+    len + (de & 15) + dist_extra[de >> 4].to_int()
 }
 
 --- Take the next `n` bits, at most 32, as a number. ---
 fun Decoder.take(f &mut Decoder, n Int) !Int {
-    if f.count < n {
-        try f.refill()
+    for f.count < n {
+        try f.add_byte()
     }
     let v = f.bits & ((U64(1) << n.to_u64_wrapping()) - 1)
     f.bits = f.bits >> n.to_u64_wrapping()
@@ -237,8 +235,9 @@ fun Decoder.take(f &mut Decoder, n Int) !Int {
 
     The output before `start` is the history matches refer to. With
     `stop_early` it returns as soon as fewer than `max_match` bytes are
-    left in `out`, so the caller can make room and call it again. Without
-    it, running out of room is an error. ---
+    left in `out`, so the caller can make room and call it again. It also
+    returns what it has before it reads from `src`. Without it, running out
+    of room is an error. ---
 fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !Int {
     mut o = start
     for {
@@ -247,13 +246,13 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
             return o
         case f.step == Step.header:
             if f.last {
-                -- Only the rest of the last byte may be padding: a stream
-                -- that read any of the zero bytes after the input is cut off.
-                if f.count / 8 < f.padding {
-                    return DecompressErr.malformed
-                }
                 f.step = Step.done
                 continue
+            }
+            -- A header can take several reads from `src`, so return what is
+            -- there before it.
+            if stop_early and o > start {
+                return o
             }
             let header = try f.take(3)
             f.last = (header & 1) == 1
@@ -301,8 +300,8 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                 mut lens = [316 of U8(0)]
                 mut k = 0
                 for k < total {
-                    if f.count < max_code_len {
-                        try f.refill()
+                    for f.count < cl.decode(f.bits) & 15 {
+                        try f.add_byte()
                     }
                     let e = cl.decode(f.bits)
                     if e < 0 {
@@ -367,9 +366,6 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                 -- The block starts on a whole byte, so `bits` holds whole
                 -- bytes: those come first, then the input.
                 if f.count >= 8 {
-                    if f.count / 8 <= f.padding {
-                        return DecompressErr.malformed
-                    }
                     out[o] = f.bits.to_u8_wrapping()
                     f.bits = f.bits >> 8
                     f.count -= 8
@@ -377,20 +373,14 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                     f.stored_left -= 1
                     continue
                 }
-                -- `bits` may still hold bits of bytes that are copied
-                -- straight from the input now, see `refill()`.
+                -- The bits above `count` may still hold bytes that are
+                -- copied straight from the input now.
                 f.bits = 0
                 if f.pos == f.input.len {
-                    if f.src_done {
-                        return DecompressErr.malformed
+                    if stop_early and o > start {
+                        return o
                     }
-                    let got = try f.src.read(f.inbuf)
-                    if got.len == 0 {
-                        f.src_done = true
-                    } else {
-                        f.input = got
-                        f.pos = 0
-                    }
+                    try f.add_byte()
                     continue
                 }
                 mut n = f.stored_left
@@ -407,10 +397,11 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
             }
             f.step = Step.header
         else:
-            -- The codes of a block, until its end symbol. At the start of a
-            -- symbol `bits` holds at least 48 bits, enough for a length
-            -- code (15), its extra bits (5), a distance code (15) and its
-            -- extra bits (13), so a match needs no refill in between.
+            -- The codes of a block, until its end symbol. A symbol has at
+            -- most 48 bits: a length code (15), its extra bits (5), a
+            -- distance code (15) and its extra bits (13). `bits` holds all
+            -- of them at the start of a symbol, so nothing in between has
+            -- to check for the end of the input.
             --
             -- `bits` and `count` live in locals here. As fields of `f` they
             -- would go back to memory around every byte written to `out`,
@@ -423,10 +414,26 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                     paused = true
                     break
                 }
-                if count < 48 {
+                when {
+                case count >= 48:
+                case f.pos + 8 <= f.input.len:
+                    -- Add 8 bytes at once and count only the whole bytes
+                    -- that fit. The others land above `count`, and they are
+                    -- the very bits the next refill adds again, so adding
+                    -- them twice changes nothing.
+                    bits = bits | (load_u64(f.input, f.pos) << count.to_u64_wrapping())
+                    let n = (63 - count) >> 3
+                    f.pos += n
+                    count += n * 8
+                else:
                     f.bits = bits
                     f.count = count
-                    try f.refill()
+                    for f.count < 48 and (f.pos < f.input.len or f.count < f.symbol_len()) {
+                        if stop_early and f.pos == f.input.len and o > start {
+                            return o
+                        }
+                        try f.add_byte()
+                    }
                     bits = f.bits
                     count = f.count
                 }
@@ -525,7 +532,7 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
 }
 
 fun Decoder.new(src &mut R, inbuf []mut U8, input []U8) Decoder<R> {
-    Decoder(src, inbuf, input, 0, 0, 0, 0, false, Step.header, false, 0, Huffman.new(), Huffman.new())
+    Decoder(src, inbuf, input, 0, 0, 0, Step.header, false, 0, Huffman.new(), Huffman.new())
 }
 
 --- Decompress `data` into `out` and return the slice of `out` that holds the result.
@@ -547,7 +554,7 @@ pub fun decompress(data []U8, out []mut U8) ![]U8 {
     mut f = Decoder<NoInput>.new(&mut none, out[0..0], data)
     let len = try f.inflate(out, 0, false)
     -- The rest of the last byte is padding, and nothing may follow it.
-    if f.count / 8 - f.padding != 0 or f.pos != data.len {
+    if f.count >= 8 or f.pos != data.len {
         return DecompressErr.malformed
     }
     out[0..len]
@@ -556,8 +563,6 @@ pub fun decompress(data []U8, out []mut U8) ![]U8 {
 --- Decompresses a Deflate stream read from an `io.Reader<U8>`. ---
 pub nocopy struct Decompressor<R io.Reader<U8>> {
     f Decoder<R>
-    -- `f.inbuf` and 8 bytes more, see `unused_input()`.
-    input_space []mut U8
     -- The decompressed data. The part before `read_pos` has been read, but
     -- its last `window_size` bytes stay for matches to refer to.
     out []mut U8
@@ -569,10 +574,8 @@ pub nocopy struct Decompressor<R io.Reader<U8>> {
 
     Its buffers, 112 KiB, come from `@a`. ---
 pub fun Decompressor.new(src &mut R, @a Arena) Decompressor<R> {
-    let input_space = @a.slice.<U8>(16384 + 8, 0)
-    let inbuf = input_space[0..16384]
-    let f = Decoder<R>.new(src, inbuf, inbuf[0..0])
-    Decompressor(f, input_space, @a.slice.<U8>(3 * window_size, 0), 0, 0)
+    let f = Decoder<R>.new(src, @a.slice.<U8>(16384, 0), b"")
+    Decompressor(f, @a.slice.<U8>(3 * window_size, 0), 0, 0)
 }
 
 --- Read up to `buf.len` decompressed bytes into `buf` and return the part of `buf` that holds them.
@@ -603,36 +606,24 @@ pub fun Decompressor.read(d &mut Decompressor, buf []mut U8) ![]mut U8 {
 
     The rest of the input is still in `src`. Panic if `read()` has not
     reported the end of the stream yet. ---
-pub fun Decompressor.unused_input(d &mut Decompressor) []U8 {
+pub fun Decompressor.unused_input(d &Decompressor) []U8 {
     if d.f.step != Step.done {
         panic("deflate: the stream has not ended yet")
     }
-    -- The whole bytes in `bits` are input after the stream, and the bits
-    -- below them are the padding of the stream's last byte.
-    let in_bits = d.f.count / 8 - d.f.padding
-    if in_bits <= d.f.pos {
-        return d.f.input[d.f.pos - in_bits..]
-    }
-    -- Some of them came from an earlier read from `src`, which the last
-    -- read overwrote. Put all of them back in front of the rest of the
-    -- input, which is what the 8 bytes more in `input_space` are for. The
-    -- rest moves up and overlaps itself, so it is copied from the end.
-    let rest = d.f.input.len - d.f.pos
-    mut k = rest
-    for k > 0 {
-        k -= 1
-        d.input_space[in_bits + k] = d.f.input[d.f.pos + k]
-    }
-    let whole_bytes = d.f.bits >> (d.f.count % 8).to_u64_wrapping()
-    for j in 0..in_bits {
-        d.input_space[j] = (whole_bytes >> (8 * j).to_u64_wrapping()).to_u8_wrapping()
-    }
-    d.f.input = d.input_space[0..in_bits + rest]
-    d.f.pos = 0
-    d.f.bits = 0
-    d.f.count = 0
-    d.f.padding = 0
-    d.f.input
+    -- The whole bytes in `bits` follow the stream. They are all from the last
+    -- read, because `src` is only read for a code or a number that needs all
+    -- the bits from before.
+    d.f.input[d.f.pos - d.f.count / 8..]
+}
+
+--- Start over with a new stream, which begins with `input` and goes on in `src`.
+
+    The buffers are used again. To read several streams in a row, pass what
+    `unused_input()` returned. ---
+pub fun Decompressor.reset(d &mut Decompressor, input []U8) void {
+    d.f = Decoder<R>.new(d.f.src, d.f.inbuf, input)
+    d.read_pos = 0
+    d.end = 0
 }
 
 -- The LZ77 match search, with the parameters of zlib's default level.
