@@ -1,0 +1,586 @@
+use std.base64
+use std.der
+use std.nistec
+use std.test
+use std.x509
+
+use std.x509.Certificate
+use std.x509.Roots
+use std.x509.SignatureAlgorithm
+use std.x509.X509Err
+
+-- The certificates at the end of the file were made by a Go program. They are
+-- valid in 2026 if their name does not say otherwise. `crypto/x509` of Go 1.27.5
+-- gave the same verdict on every chain, except where a comment says that it is
+-- less strict.
+
+--- This is 2026-06-01 00:00:00 UTC. ---
+let now = 1_780_272_000
+
+fun decode(text Str, @a Arena) []mut U8 {
+    let encoded = text.as_bytes()
+    let out = @a.slice.<U8>(encoded.len, 0)
+    let bytes = try base64.std.decode(encoded, out) else { panic("not base64") }
+    out[..bytes.len]
+}
+
+fun parse(text Str, @a Arena) !Certificate {
+    let bytes = decode(text, @a)
+    Certificate.parse(bytes)
+}
+
+fun verify(root_text Str, chain_texts []Str, host Str = "example.com", at Int = now) !void {
+    let @local = Arena()
+    mut roots = Roots.new(@local)
+    let root_bytes = decode(root_text, @local)
+    try roots.add_der(root_bytes)
+    let leaf = try parse(chain_texts[0], @local)
+    let chain = @local.slice.<Certificate>(chain_texts.len, leaf)
+    for text, i in chain_texts {
+        chain[i] = try parse(text, @local)
+    }
+    x509.verify_server(chain, host.as_bytes(), &roots, at)
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("x509", @local)
+    suite.test("happy path", fun() {
+        let @local = Arena()
+        mut roots = Roots.new(@local)
+        let pem = f"-----BEGIN CERTIFICATE-----\n{root}\n-----END CERTIFICATE-----\n".build(@local)
+        let added = try roots.add_pem(pem.as_bytes())
+        try test.eq(1, added)
+        let server = try parse(leaf_of_i, @local)
+        let issuer = try parse(ica, @local)
+        try x509.verify_server([server, issuer][..], b"example.com", &roots, now)
+    })
+
+    suite.test("the server is named by a DNS name in the certificate", fun() {
+        try verify(root, [leaf_names][..], "example.com")
+        try verify(root, [leaf_names][..], "example.com.")
+        try verify(root, [leaf_names][..], "EXAMPLE.com")
+        try verify(root, [leaf_names][..], "mixed.example.com")
+        try verify(root, [leaf_names][..], "under_score.example.com")
+        try verify(root, [leaf_names][..], "b.a.example.com")
+        try verify(root, [leaf_names][..], "B.A.example.com")
+        try verify(root, [leaf_odd_names][..], "example.com")
+    })
+    suite.test("another host is refused", fun() {
+        try test.err(verify(root, [leaf_names][..], "www.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "xample.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_common_name][..], "example.com"), X509Err.wrong_host, "the common name does not count")
+    })
+    suite.test("a host that is no valid name is refused", fun() {
+        try test.err(verify(root, [leaf_names][..], ""), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "."), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "example.com.."), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], ".a.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "-b.a.example.com"), X509Err.wrong_host)
+        -- Go is less strict, since the certificate has this very name.
+        try test.err(verify(root, [leaf_names][..], "*.a.example.com"), X509Err.wrong_host)
+    })
+    suite.test("a wildcard stands for exactly one whole label at the start", fun() {
+        try test.err(verify(root, [leaf_names][..], "a.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "c.b.a.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "foo.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "x.y.example.com"), X509Err.wrong_host)
+        -- The certificate has "*.com". Go is less strict and takes it.
+        try test.err(verify(root, [leaf_names][..], "foo.com"), X509Err.wrong_host)
+    })
+    suite.test("a name with a dot at the end or a NUL never matches", fun() {
+        try test.err(verify(root, [leaf_odd_names][..], "dot.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_odd_names][..], "dot.example.com."), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_odd_names][..], "nul.example.com"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_odd_names][..], "nul.example.com\x00.evil.com"), X509Err.wrong_host)
+    })
+    suite.test("an IP address only matches an entry for IP addresses", fun() {
+        try verify(root, [leaf_names][..], "192.0.2.1")
+        try verify(root, [leaf_names][..], "2001:db8::1")
+        try verify(root, [leaf_names][..], "2001:DB8:0:0:0:0:0:1")
+        try test.err(verify(root, [leaf_names][..], "192.0.2.2"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "2001:db8::2"), X509Err.wrong_host)
+        try test.err(verify(root, [leaf_names][..], "192.0.2.9"), X509Err.wrong_host, "it is there as a DNS name")
+    })
+    suite.test("an entry of another kind never matches", fun() {
+        try test.err(verify(root, [leaf_odd_names][..], "mail.example.com"), X509Err.wrong_host, "it is there as an email address")
+        try test.err(verify(root, [leaf_odd_names][..], "192.0.2.7"), X509Err.wrong_host, "it is there as an OID")
+    })
+    suite.test("a host name has up to 253 bytes and no empty label", fun() {
+        try test.ok(x509.is_host_name(b"a-1.example.com"))
+        try test.not_ok(x509.is_host_name(b""))
+        try test.not_ok(x509.is_host_name(b"example.com."))
+        try test.not_ok(x509.is_host_name(b"a..example.com"))
+        let name = [254 of U8('a')]
+        try test.ok(x509.is_host_name(name[..253]))
+        try test.not_ok(x509.is_host_name(name[..]))
+    })
+    suite.test("only letters are compared without their case", fun() {
+        try test.ok(x509.eq_ignore_case(b"Example.COM", b"eXAMPLE.com"))
+        try test.not_ok(x509.eq_ignore_case(b"example.com", b"example.org"))
+        try test.not_ok(x509.eq_ignore_case(b"example.com", b"example.co"))
+        -- These bytes differ only in the bit that sets the case of a letter.
+        try test.not_ok(x509.eq_ignore_case(b"a\rb", b"a-b"))
+        try test.not_ok(x509.eq_ignore_case(b"a-b", b"a\rb"))
+        try test.not_ok(x509.eq_ignore_case(b"\x10", b"0"))
+        try test.not_ok(x509.eq_ignore_case(b"\x7f", b"_"))
+    })
+
+    suite.test("a certificate is valid from the first to the last second", fun() {
+        -- These are 2026-01-01 and 2027-01-01, 00:00:00 UTC.
+        try test.err(verify(root, [leaf][..], "example.com", 1_767_225_599), X509Err.not_yet_valid)
+        try verify(root, [leaf][..], "example.com", 1_767_225_600)
+        try verify(root, [leaf][..], "example.com", 1_798_761_600)
+        try test.err(verify(root, [leaf][..], "example.com", 1_798_761_601), X509Err.expired)
+    })
+    suite.test("an issuer or a root that has expired is refused", fun() {
+        try test.err(verify(root, [leaf_of_i, ica_expired][..]), X509Err.expired)
+        try test.err(verify(expired_root, [leaf][..]), X509Err.expired)
+    })
+
+    suite.test("the usage of the server certificate must allow a TLS server", fun() {
+        try verify(root, [leaf_server_and_client][..])
+        try test.err(verify(root, [leaf_client][..]), X509Err.wrong_usage)
+        -- Go is less strict on these two.
+        try test.err(verify(root, [leaf_any_usage][..]), X509Err.wrong_usage)
+        try test.err(verify(root, [leaf_only_encipherment][..]), X509Err.wrong_usage)
+    })
+    suite.test("a critical extension that is unknown is refused", fun() {
+        try verify(root, [leaf_unknown][..])
+        try test.err(verify(root, [leaf_unknown_critical][..]), X509Err.unsupported_critical_extension)
+        try test.err(verify(root, [leaf_of_i, ica_unknown_critical][..]), X509Err.unsupported_critical_extension)
+        try test.err(verify(root, [leaf_policy_constraints][..]), X509Err.unsupported_critical_extension)
+    })
+
+    suite.test("a server certificate that is a root itself is accepted", fun() {
+        try verify(leaf, [leaf][..])
+        try test.err(verify(leaf, [leaf][..], "example.org"), X509Err.wrong_host)
+        try test.err(verify(leaf, [leaf][..], "example.com", 1_798_761_601), X509Err.expired)
+    })
+    suite.test("a chain without a path to a root is refused", fun() {
+        let @local = Arena()
+        let roots = Roots.new(@local)
+        let server = try parse(leaf, @local)
+        try test.err(x509.verify_server([server][..0], b"example.com", &roots, now), X509Err.no_certificate)
+        try test.err(x509.verify_server([server][..], b"example.com", &roots, now), X509Err.unknown_issuer)
+        try test.err(verify(root, [leaf_of_i][..]), X509Err.unknown_issuer)
+        try test.err(verify(ica_other_key, [leaf_of_i][..]), X509Err.wrong_signature)
+        try test.err(verify(root, [leaf_of_i, ica_loop, jca_loop][..]), X509Err.unknown_issuer)
+    })
+    suite.test("a signature that was changed is refused", fun() {
+        let @local = Arena()
+        mut roots = Roots.new(@local)
+        try roots.add_der(decode(root, @local))
+        let bytes = decode(leaf, @local)
+        bytes[bytes.len - 1] = bytes[bytes.len - 1] ^ 1
+        let server = try Certificate.parse(bytes)
+        try test.err(x509.verify_server([server][..], b"example.com", &roots, now), X509Err.wrong_signature)
+    })
+    suite.test("another candidate for the issuer is tried if one is not good", fun() {
+        try verify(root, [leaf_of_i, ica_other_key, ica_expired, ica][..])
+        try test.err(verify(root, [leaf_of_i, ica_other_key, ica_expired][..]), X509Err.expired)
+        -- A wrong signature only says that the candidate is another CA with the same
+        -- name. So the other error is returned, wherever its candidate stands.
+        try test.err(verify(root, [leaf_of_i, ica_expired, ica_other_key][..]), X509Err.expired)
+    })
+    suite.test("the search ends after 100 signatures", fun() {
+        let @local = Arena()
+        mut roots = Roots.new(@local)
+        try roots.add_der(decode(root, @local))
+        let other = try parse(ica_other_key, @local)
+        mut chain = [101 of other]
+        chain[0] = try parse(leaf_of_i, @local)
+        chain[99] = try parse(ica, @local)
+        -- 98 wrong candidates, the right one and the root make 100.
+        try x509.verify_server(chain[..], b"example.com", &roots, now)
+        chain[99] = other
+        chain[100] = try parse(ica, @local)
+        try test.err(x509.verify_server(chain[..], b"example.com", &roots, now), X509Err.search_limit_reached)
+        -- The limit is the error even if a candidate before it had another one. A caller
+        -- must see that the search has not looked at every candidate.
+        mut long_chain = [103 of other]
+        long_chain[0] = try parse(leaf_of_i, @local)
+        long_chain[1] = try parse(ica_expired, @local)
+        try test.err(x509.verify_server(long_chain[..], b"example.com", &roots, now), X509Err.search_limit_reached)
+    })
+    suite.test("the search ends after a number of name comparisons", fun() {
+        let @local = Arena()
+        let roots = Roots.new(@local)
+        let server = try parse(leaf, @local)
+        let issuer = try parse(ica_excludes_other, @local)
+        mut search = x509.Search([server][..], &roots, now, [7 of server], X509Err.unknown_issuer, 100, 1)
+        try search.check_names(&server, &issuer)
+        try test.err(search.check_names(&server, &issuer), X509Err.search_limit_reached)
+    })
+
+    suite.test("an issuer must be a CA and allowed to sign certificates", fun() {
+        try verify(root, [leaf_of_i, ica][..])
+        try test.err(verify(root, [leaf_of_i, ica_not_ca][..]), X509Err.issuer_is_not_ca)
+        try test.err(verify(root, [leaf_of_i, ica_without_constraints][..]), X509Err.issuer_is_not_ca)
+        try test.err(verify(root, [leaf_of_i, ica_cannot_sign][..]), X509Err.issuer_is_not_ca)
+        try test.err(verify(root_not_ca, [leaf][..]), X509Err.issuer_is_not_ca)
+        try test.err(verify(root_cannot_sign, [leaf][..]), X509Err.issuer_is_not_ca)
+        -- Go is less strict on an issuer without a name.
+        try test.err(verify(root_no_subject, [leaf_of_nobody][..]), X509Err.issuer_is_not_ca)
+    })
+    suite.test("an issuer with a list of usages must have the one for TLS servers", fun() {
+        try verify(root, [leaf_of_i, ica_server][..])
+        try test.err(verify(root, [leaf_of_i, ica_client][..]), X509Err.wrong_usage)
+    })
+    suite.test("the path length of an issuer limits the certificates below it", fun() {
+        try verify(root, [leaf_of_i, ica_path_len_0][..])
+        try verify(root, [leaf_of_2, chain_2, chain_1_path_len_1][..])
+        try test.err(verify(root, [leaf_of_2, chain_2, chain_1_path_len_0][..]), X509Err.path_too_long)
+    })
+    suite.test("up to 6 certificates can be between the server and the root", fun() {
+        try verify(root, [leaf_of_6, chain_1, chain_2, chain_3, chain_4, chain_5, chain_6][..])
+        -- Go is less strict and has no limit.
+        try test.err(
+            verify(root, [leaf_of_7, chain_1, chain_2, chain_3, chain_4, chain_5, chain_6, chain_7][..]),
+            X509Err.path_too_long)
+    })
+
+    suite.test("name constraints for domains", fun() {
+        try verify(root, [leaf_of_i, ica_permits_example][..])
+        try test.err(verify(root, [leaf_of_i, ica_permits_other][..]), X509Err.name_not_allowed)
+        try test.err(verify(root, [leaf_of_i, ica_permits_subdomains][..]), X509Err.name_not_allowed)
+        try test.err(verify(root, [leaf_of_i, ica_excludes_example][..]), X509Err.name_not_allowed)
+        try verify(root, [leaf_of_i, ica_excludes_other][..])
+        try verify(root, [leaf_of_i, ica_excludes_one_host][..])
+        try test.err(verify(root_permits_other, [leaf][..]), X509Err.name_not_allowed)
+        try test.err(verify(root_permits_other, [leaf_of_i, ica][..]), X509Err.name_not_allowed)
+    })
+    suite.test("name constraints for domains and a wildcard", fun() {
+        try verify(root, [leaf_of_i_wildcard, ica_permits_example][..], "b.example.com")
+        try verify(root, [leaf_of_i_wildcard, ica_permits_subdomains][..], "b.example.com")
+        -- "a.example.com" is excluded, and the wildcard covers it.
+        try test.err(verify(root, [leaf_of_i_wildcard, ica_excludes_one_host][..], "b.example.com"), X509Err.name_not_allowed)
+    })
+    suite.test("a domain starts at a dot", fun() {
+        try test.ok(x509.is_in_domain(b"example.com", b"example.com", false))
+        try test.ok(x509.is_in_domain(b"A.Example.com", b"example.COM", false))
+        try test.not_ok(x509.is_in_domain(b"badexample.com", b"example.com", false))
+        try test.not_ok(x509.is_in_domain(b"com", b"example.com", false))
+        try test.ok(x509.is_in_domain(b"a.example.com", b".example.com", false))
+        try test.not_ok(x509.is_in_domain(b"example.com", b".example.com", false))
+        try test.ok(x509.is_in_domain(b"example.com", b"", false))
+        try test.ok(x509.is_in_domain(b"*.example.com", b"example.com", false))
+        try test.not_ok(x509.is_in_domain(b"*.example.com", b"a.example.com", false))
+    })
+    suite.test("a malformed name is excluded and never permitted", fun() {
+        try test.ok(x509.is_in_domain(b"a..example.com", b"other.com", true))
+        try test.not_ok(x509.is_in_domain(b"a..example.com", b"example.com", false))
+    })
+    suite.test("name constraints for networks", fun() {
+        try verify(root, [leaf_of_i_ip, ica_permits_network][..], "192.0.2.1")
+        try test.err(verify(root, [leaf_of_i_ip, ica_excludes_network][..], "192.0.2.1"), X509Err.name_not_allowed)
+        try test.ok(x509.is_in_network(b"\xc0\x00\x02\xff", b"\xc0\x00\x02\x00\xff\xff\xff\x00"))
+        try test.not_ok(x509.is_in_network(b"\xc0\x00\x03\x01", b"\xc0\x00\x02\x00\xff\xff\xff\x00"))
+        try test.not_ok(x509.is_in_network(b"\xc0\x00\x02\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", b"\xc0\x00\x02\x00\xff\xff\xff\x00"))
+    })
+    suite.test("a constraint does not touch names of another kind", fun() {
+        try verify(root, [leaf_of_i, ica_permits_network][..])
+        try verify(root, [leaf_of_i_ip, ica_permits_example][..], "192.0.2.1")
+        try verify(root, [leaf_of_i, ica_permits_email][..])
+    })
+    suite.test("name constraints of a kind that is not supported", fun() {
+        try test.err(verify(root, [leaf_of_i, ica_permits_directory][..]), X509Err.unsupported_critical_extension)
+        -- These also have a constraint for domains, which counts in any case.
+        try verify(root, [leaf_of_i, ica_permits_example_not_critical][..])
+        try test.err(verify(root, [leaf_of_i, ica_permits_other_not_critical][..]), X509Err.name_not_allowed)
+        -- Go compares email addresses and is less strict.
+        try test.err(verify(root, [leaf_of_i_email, ica_permits_email][..]), X509Err.name_not_allowed)
+        try verify(root, [leaf_of_i_email, ica_permits_example][..])
+    })
+
+    suite.test("keys and signatures of every supported kind", fun() {
+        let @local = Arena()
+        try check_own_signature(rsa_pkcs1_sha256, SignatureAlgorithm.rsa_pkcs1_sha256)
+        try check_own_signature(rsa_pkcs1_sha384, SignatureAlgorithm.rsa_pkcs1_sha384)
+        try check_own_signature(rsa_pkcs1_sha512, SignatureAlgorithm.rsa_pkcs1_sha512)
+        try check_own_signature(rsa_without_null, SignatureAlgorithm.rsa_pkcs1_sha256)
+        try check_own_signature(rsa_pss_sha256, SignatureAlgorithm.rsa_pss_sha256)
+        try check_own_signature(rsa_pss_sha384, SignatureAlgorithm.rsa_pss_sha384)
+        try check_own_signature(rsa_pss_sha512, SignatureAlgorithm.rsa_pss_sha512)
+        try check_own_signature(p256_sha256, SignatureAlgorithm.ecdsa_sha256)
+        try check_own_signature(p256_sha384, SignatureAlgorithm.ecdsa_sha384)
+        try check_own_signature(p256_sha512, SignatureAlgorithm.ecdsa_sha512)
+        try check_own_signature(p384_sha256, SignatureAlgorithm.ecdsa_sha256)
+        try check_own_signature(p384_sha384, SignatureAlgorithm.ecdsa_sha384)
+        try check_own_signature(p384_sha512, SignatureAlgorithm.ecdsa_sha512)
+        try check_own_signature(ed25519_sha512, SignatureAlgorithm.ed25519)
+    })
+    suite.test("an RSA key must have 2048 to 4096 bits", fun() {
+        try test.ok(try is_rsa_key(rsa_key_2048))
+        try test.ok(try is_rsa_key(rsa_key_4096))
+        -- The size counts in whole bytes.
+        try test.ok(try is_rsa_key(rsa_key_2047))
+        try test.not_ok(try is_rsa_key(rsa_key_2040))
+        try test.not_ok(try is_rsa_key(rsa_key_4104))
+        try test.not_ok(try is_rsa_key(rsa_key_2048_long_exponent))
+    })
+    suite.test("an algorithm for another kind of key is refused", fun() {
+        let @local = Arena()
+        let rsa = try parse(rsa_pss_sha256, @local)
+        let p256 = try parse(p256_sha256, @local)
+        try test.err(rsa.public_key.verify(SignatureAlgorithm.ecdsa_sha256, rsa.signed, rsa.signature), X509Err.wrong_algorithm)
+        try test.err(p256.public_key.verify(SignatureAlgorithm.rsa_pss_sha256, p256.signed, p256.signature), X509Err.wrong_algorithm)
+        try test.err(p256.public_key.verify(SignatureAlgorithm.ed25519, p256.signed, p256.signature), X509Err.wrong_algorithm)
+        -- The kind of key fits, but the padding or the hash does not.
+        try test.err(rsa.public_key.verify(SignatureAlgorithm.rsa_pkcs1_sha256, rsa.signed, rsa.signature), X509Err.wrong_signature)
+        try test.err(p256.public_key.verify(SignatureAlgorithm.ecdsa_sha384, p256.signed, p256.signature), X509Err.wrong_signature)
+    })
+    suite.test("a certificate whose key is not a point on its curve is refused", fun() {
+        let @local = Arena()
+        -- The key is a BIT STRING with 04 and the two coordinates.
+        let with_p256 = decode(p256_sha256, @local)
+        let p256_point = try with_p256.lfind(b"\x03\x42\x00\x04") else { panic("not found") }
+        with_p256[p256_point.end + 63] ^= 1
+        try test.err(Certificate.parse(with_p256), nistec.EcErr.invalid_point)
+        let with_p384 = decode(p384_sha384, @local)
+        let p384_point = try with_p384.lfind(b"\x03\x62\x00\x04") else { panic("not found") }
+        with_p384[p384_point.end + 95] ^= 1
+        try test.err(Certificate.parse(with_p384), nistec.EcErr.invalid_point)
+    })
+    suite.test("keys and signatures that are not supported can be parsed only", fun() {
+        let @local = Arena()
+        let sha1 = try parse(p256_sha1, @local)
+        try test.ok(sha1.signature_algorithm.is_none())
+        let p521 = try parse(p521_sha512, @local)
+        try test.err(p521.public_key.verify(SignatureAlgorithm.ecdsa_sha512, p521.signed, p521.signature), X509Err.unsupported_algorithm)
+        try test.err(verify(p521_sha512, [p521_sha512][..]), X509Err.unsupported_algorithm)
+        try test.err(verify(root_p256, [leaf_sha1][..]), X509Err.unsupported_algorithm)
+    })
+
+    suite.test("a certificate with malformed fields is refused", fun() {
+        let @local = Arena()
+        let bytes = decode(leaf, @local)
+        let is_ok = Certificate.parse(bytes).is_ok()
+        try test.ok(is_ok)
+        try test.err(Certificate.parse(b""), der.DERErr.truncated)
+        try test.err(Certificate.parse(bytes[..bytes.len - 1]), der.DERErr.truncated)
+        let longer = @local.slice.<U8>(bytes.len + 1, 0)
+        _ = longer.set(bytes)
+        try test.err(Certificate.parse(longer), der.DERErr.trailing_data)
+
+        -- This is the version and the serial number.
+        let version = try bytes.lfind(b"\xa0\x03\x02\x01\x02\x02\x01\x01") else { panic("not found") }
+        bytes[version.start + 4] = 1
+        try test.err(Certificate.parse(bytes), X509Err.unsupported_version)
+        bytes[version.start + 4] = 2
+        bytes[version.start + 7] = 0xFF
+        try test.err(Certificate.parse(bytes), der.DERErr.malformed_integer)
+        bytes[version.start + 7] = 1
+        -- This is Ed25519 as the algorithm of the signature.
+        let algorithm = try bytes.rfind(b"\x30\x05\x06\x03\x2b\x65\x70") else { panic("not found") }
+        bytes[algorithm.end - 1] = 0x71
+        try test.err(Certificate.parse(bytes), X509Err.contradictory_algorithms)
+    })
+    suite.test("a certificate with version 1 can only be a root", fun() {
+        try verify(root_v1, [leaf][..])
+        try test.err(verify(root, [leaf_of_i, ica_v1][..]), X509Err.issuer_is_not_ca)
+        try test.err(verify(root_v1, [root_v1][..]), X509Err.wrong_host)
+    })
+    suite.test("a certificate with malformed extensions is refused", fun() {
+        try test.err(verify(root, [leaf_duplicate_extension][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_unknown_twice][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_not_ascii][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_bad_ip][..]), X509Err.malformed_extension)
+        -- This is 192.0.2.1 written as IPv6.
+        try test.err(verify(root, [leaf_mapped_ip][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_without_names][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_bad_mask][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_excludes_short_network][..]), X509Err.malformed_extension)
+        -- This is 192.0.2.0/24 written as IPv6.
+        try test.err(verify(root, [leaf_of_i, ica_excludes_mapped_network][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_empty_constraints][..]), X509Err.malformed_extension)
+        -- Go is less strict on these.
+        try test.err(verify(root, [leaf_critical_false][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_path_len_256][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_constraint_with_minimum][..]), der.DERErr.trailing_data)
+        try test.err(verify(root, [leaf_no_subject][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_empty_subtrees][..]), X509Err.malformed_extension)
+        try test.err(verify(root, [leaf_of_i, ica_excludes_wildcard][..]), X509Err.malformed_extension)
+        try verify(root, [leaf_no_subject_critical][..])
+    })
+
+    -- Go is less strict and accepts all of them.
+    suite.test("data after the last field is refused", fun() {
+        try test.err(verify(root, [trailing_in_certificate][..]), der.DERErr.trailing_data)
+        try test.err(verify(root, [trailing_in_validity][..]), der.DERErr.trailing_data)
+        try test.err(verify(root, [trailing_after_extensions][..]), der.DERErr.trailing_data)
+        try test.err(verify(root, [trailing_in_extension][..]), der.DERErr.trailing_data)
+        try test.err(verify(root, [trailing_in_value][..]), der.DERErr.trailing_data)
+    })
+
+    suite.test("Roots.add_pem adds every certificate and skips the rest", fun() {
+        let @local = Arena()
+        mut roots = Roots.new(@local)
+        let root_bytes = root.as_bytes()
+        let line1 = unsafe root_bytes[..64].as_str()
+        let line2 = unsafe root_bytes[64..].as_str()
+        let pem = f"\
+            A line in front.\n\
+            -----BEGIN CERTIFICATE-----\r\n{line1}\r\n{line2}\r\n-----END CERTIFICATE-----\r\n\
+            -----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n\
+            -----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n\
+            -----BEGIN CERTIFICATE-----\nthe end is missing\n\
+            -----BEGIN CERTIFICATE-----\n{ica}\n-----END CERTIFICATE-----\n\
+            -----BEGIN TRUSTED CERTIFICATE-----\n{ica}\n-----END TRUSTED CERTIFICATE-----\n\
+            -----BEGIN CERTIFICATE-----\n{ica}\n".build(@local)
+        let added = try roots.add_pem(pem.as_bytes())
+        try test.eq(2, added)
+        try test.eq(2, roots.certificates.len)
+        try test.ok(roots.certificates.get(0).der.eq(decode(root, @local)))
+        try test.ok(roots.certificates.get(1).der.eq(decode(ica, @local)))
+    })
+    suite.test("Roots.add_pem without a certificate is an error", fun() {
+        let @local = Arena()
+        mut roots = Roots.new(@local)
+        try test.err(roots.add_pem(b""), X509Err.no_roots)
+        try test.err(roots.add_pem(b"-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n"), X509Err.no_roots)
+        try test.err(roots.add_pem(b"-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\n"), X509Err.no_roots)
+    })
+    suite.test("Roots.add_der refuses what is not a certificate", fun() {
+        let @local = Arena()
+        mut roots = Roots.new(@local)
+        try test.err(roots.add_der(b"\x30\x00"), der.DERErr.truncated)
+        try test.eq(0, roots.certificates.len)
+    })
+    #if not os.wasm
+    suite.test("Roots.system finds the roots of the system", fun() {
+        let @local = Arena()
+        let roots = try Roots.system(@local)
+        try test.gt_int(roots.certificates.len, 50)
+    })
+    #end
+    _ = suite.run()
+}
+
+fun is_rsa_key(text Str) !Bool {
+    let @local = Arena()
+    let bytes = decode(text, @local)
+    let key = try x509.PublicKey.parse(bytes)
+    match key {
+        case x509.RSAKey r: true
+        else: false
+    }
+}
+
+--- Check that a certificate was signed with its own key, and that another message was not. ---
+fun check_own_signature(text Str, expected SignatureAlgorithm) !void {
+    let @local = Arena()
+    let c = try parse(text, @local)
+    let algorithm = try c.signature_algorithm.or_err(X509Err.unsupported_algorithm)
+    try test.ok(algorithm == expected)
+    try c.public_key.verify(algorithm, c.signed, c.signature)
+    try test.err(c.public_key.verify(algorithm, c.der, c.signature), X509Err.wrong_signature)
+}
+
+let root = "MIHpMIGcoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFSMCowBQYDK2VwAyEAMTfWmZ2P9oJ9SHkYlNsecXTlo6tUwDmyVUS95uJhpC2jIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAUGAytlcANBAICbkemIP174S+ytigCJFOzg/g/Hxvpzumm9GErZd22M2BWBLQqOF5GxqsFtJMu/dVmVZsevtxG/alUQTjz1lgM="
+let expired_root = "MIHZMIGMoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjUwMTAxMDAwMDAwWhcNMjYwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFSMCowBQYDK2VwAyEAMTfWmZ2P9oJ9SHkYlNsecXTlo6tUwDmyVUS95uJhpC2jEzARMA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAd860pWIcy+8Ede30dlvYKh1OCbPn9HgEwy2qK1rWbRDrxAmEWhDKWBhzP3v38Io+5gddgTlrsLjGrCin3ZjsCA=="
+let root_v1 = "MIG+MHICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFSMCowBQYDK2VwAyEAMTfWmZ2P9oJ9SHkYlNsecXTlo6tUwDmyVUS95uJhpC0wBQYDK2VwA0EAOBMRsZlqmopPeYdAnEQTiF0tC3ckQrSOh+da1x2DjFEE342FUeRKfWsrrG9YKLsSuMFBn7yz9CYnTQWX2QL7Ag=="
+let root_not_ca = "MIHYMIGLoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFSMCowBQYDK2VwAyEAMTfWmZ2P9oJ9SHkYlNsecXTlo6tUwDmyVUS95uJhpC2jEjAQMA4GA1UdDwEB/wQEAwICBDAFBgMrZXADQQClntXvW6lumcysxY77WXgSpduPxA378Pr05yfjpZPC2F0lUzUuXgqzGF/hxg9LEdXz/ko3E2x2TfgGlpOJMoQK"
+let root_cannot_sign = "MIHpMIGcoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFSMCowBQYDK2VwAyEAMTfWmZ2P9oJ9SHkYlNsecXTlo6tUwDmyVUS95uJhpC2jIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgeAMAUGAytlcANBAL1H0l5iOnjhwegVrqvkO9VebS3ol+rT9uiQ6xQr5ZJShIhFilyXmQ/vt3lQCNm2raY0Y1SXS7oBZwBYPLM+5wY="
+let leaf_names = "MIIBbjCCASCgAwIBAgIBATAFBgMrZXAwDDEKMAgGA1UEAwwBUjAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAwxCjAIBgNVBAMMAUwwKjAFBgMrZXADIQBWTuICnE1t+M4JinW8PefGm2tzv5tyBO4RhEDhd6RgjaOBpjCBozCBoAYDVR0RBIGYMIGVggtleGFtcGxlLmNvbYIPKi5hLmV4YW1wbGUuY29tghFNaVhlZC5leGFtcGxlLmNvbYIFKi5jb22CDmYqLmV4YW1wbGUuY29tgg94LiouZXhhbXBsZS5jb22CCTE5Mi4wLjIuOYIXdW5kZXJfc2NvcmUuZXhhbXBsZS5jb22HBMAAAgGHECABDbgAAAAAAAAAAAAAAAEwBQYDK2VwA0EALH7ffiJ7jZHVxD73/e/47md3eHAK3H6a9y4ujvtGtPb18N4vMmsrJzJKOqna348/45AIuVwhMfZ6wIV63JX3Cw=="
+let leaf_odd_names = "MIIBJTCB2KADAgECAgEBMAUGAytlcDAMMQowCAYDVQQDDAFSMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBTDAqMAUGAytlcAMhAFZO4gKcTW34zgmKdbw958aba3O/m3IE7hGEQOF3pGCNo18wXTBbBgNVHREEVDBSghBkb3QuZXhhbXBsZS5jb20ughludWwuZXhhbXBsZS5jb20ALmV2aWwuY29tggtleGFtcGxlLmNvbYEQbWFpbC5leGFtcGxlLmNvbYgEwAACBzAFBgMrZXADQQA9lQiWeq3k0Zq0LIde1q72b0UUm6YSxlm9uhrJbovBPtJZi0YgzmFuGCujdx093nFIrnDJl9c3dC73q7fexbEO"
+let leaf_mapped_ip = "MIHyMIGloAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jLDAqMCgGA1UdEQQhMB+CC2V4YW1wbGUuY29thxAAAAAAAAAAAAAA///AAAIBMAUGAytlcANBAPq3Jzu1G80DbH2MeVH+HlxrZqgXysR0VmBNIcR7JYCFLHBuwdaRw3eXXniWXsKmVAXkNtp+qdoQ6GiHuhm7pAk="
+let leaf_bad_ip = "MIHnMIGaoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jITAfMB0GA1UdEQQWMBSCC2V4YW1wbGUuY29thwXAAAIBADAFBgMrZXADQQDkT/E4SbJfx5EWenvY5vrBudoNq+te/FHxhKo/Rt9eXGl5qo7MQexvt7UEatP7ngaCiJDBSTCgEKcJw2xJJAsA"
+let leaf_no_subject = "MIHUMIGHoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAAMCowBQYDK2VwAyEAFoIHdjmz7ntphsXc/uTWDdB9KmR5ztqx7pkYuvOIazqjGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAJDr1PKBEoKv6ARJ44RwFZCermhDYTKqMyisD6rwrwZ5mAied6FlfdGuHkwYifc2B8hquByAuXajka9AzQjZbA4="
+let leaf_no_subject_critical = "MIHXMIGKoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAAMCowBQYDK2VwAyEAFoIHdjmz7ntphsXc/uTWDdB9KmR5ztqx7pkYuvOIazqjHTAbMBkGA1UdEQEB/wQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAAEC4KWjahojyU0SE0sqDEktjjm2///f7dFdgDooht3FAQHMMCDyTHEMmTIi45olzgrrcWMJEzDOvGaAGCW5WAI="
+let leaf_critical_false = "MIHjMIGWoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jHTAbMBkGA1UdEQEBAAQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAJsYq6c6AVa4evkZlIMmJ0UKlK+c0DtHsJjftxt+CZ9Qw/jfUlGnmm+xenZcFhvbq1R8Y0ibRbd+Je6wxQsS1QI="
+let trailing_in_certificate = "MIHiMIGToAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAAjmdyfUZbicvOlJ7vIR0kLV0fUdfWIYnne2+SLh9iJCmfgcynRmq7Wy2fyofGqpCr/3Jie60HUanyK9N+gPFA4FAA=="
+let trailing_in_validity = "MIHiMIGVoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwIBcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWgUAMAwxCjAIBgNVBAMMAUwwKjAFBgMrZXADIQBWTuICnE1t+M4JinW8PefGm2tzv5tyBO4RhEDhd6RgjaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wBQYDK2VwA0EAzQN08rLhcI+2JlvwMTgFQi7hRcld8x41R5KkgW15Gj5UZ74CCfXHO5Oz5Eu6DG+peUWu46OB701Q0hA1Y2FeDQ=="
+let trailing_after_extensions = "MIHiMIGVoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tBQAwBQYDK2VwA0EAxn3bDA6iUPqQZlWAtJOAorXpQunA1QY1ECil/9WQvOCT1rHeq+fGdRPDec7ylDR0seqFmi6GSVV6nEd9365SAQ=="
+let trailing_in_extension = "MIHiMIGVoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jHDAaMBgGA1UdEQQPMA2CC2V4YW1wbGUuY29tBQAwBQYDK2VwA0EAav/rqdFXZm+4upB4Bkn7qZUxveh/NS1ZZumk5bAXn87xjDlyECIPFlKO2DDM6H9dkpZ0nhcprpq8OZ9ovtGyBw=="
+let trailing_in_value = "MIHiMIGVoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jHDAaMBgGA1UdEQQRMA2CC2V4YW1wbGUuY29tBQAwBQYDK2VwA0EAVBFI9QRU/BWtxqvEgDmWmfkguU38OrEyVJhOyITMZwL0SkvUZ/zXZXFf2nRyl4iBZG+A06o4mduq3c8aHUS8Dw=="
+let leaf_without_names = "MIHTMIGGoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jDTALMAkGA1UdEQQCMAAwBQYDK2VwA0EA6vVM/R2cFZ6r7vKFhcluGzoKnu6wN/27JE0YYj52EVKNRbuoZYTmEv30Rn75rfW4+fChipQu74SRBYX1b4+/Ag=="
+let rsa_key_2040 = "MA0GCSqGSIb3DQEBAQUAA4IBDgAwggEJAoIBAACAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAECAwEAAQ=="
+let rsa_key_2047 = "MA0GCSqGSIb3DQEBAQUAA4IBDgAwggEJAoIBAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAECAwEAAQ=="
+let rsa_key_2048 = "MA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAgMBAAE="
+let rsa_key_4096 = "MA0GCSqGSIb3DQEBAQUAA4ICDwAwggIKAoICAQCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQIDAQAB"
+let rsa_key_4104 = "MA0GCSqGSIb3DQEBAQUAA4ICEAAwggILAoICAgCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAECAwEAAQ=="
+let rsa_key_2048_long_exponent = "MA0GCSqGSIb3DQEBAQUAA4IBEQAwggEMAoIBAQCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAgUBAAAAAQ=="
+let root_no_subject = "MIHAMHSgAwIBAgIBATAFBgMrZXAwADAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAAwKjAFBgMrZXADIQAWggd2ObPue2mGxdz+5NYN0H0qZHnO2rHumRi684hrOqMTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQAzgHzSlKqkAE4dTyhvW9fhI5sGaP29LGYLmL+seX45UkzWAWjVozP54Nr4tDpyJJlcEX+bofJmFFXddiiRvL0L"
+let leaf_of_nobody = "MIHUMIGHoAMCAQICAQEwBQYDK2VwMAAwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAGqqjMSTrIFHNEcSnrt0/x7JnwtZrvZXJ//mxZcktkO1kNoBuvW/Rkj98SGxKPCz/yCbyuVMXaBb5VPagDKmgQc="
+let leaf_common_name = "MIHOMIGBoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAWMRQwEgYDVQQDDAtleGFtcGxlLmNvbTAqMAUGAytlcAMhAFXZxLQ5m2+Akgt8QJNX32E0dL9Ug+iX9szZNPupYnZvMAUGAytlcANBAEBCxZiKyYvrgaXCyiPjxot8zfreYdJx57eHxWaMTdOPoOmwCkFaM40EM0uwp1uKyP/2a+s5u2uodMAzmJMW/AQ="
+let leaf = "MIHgMIGToAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAAjmdyfUZbicvOlJ7vIR0kLV0fUdfWIYnne2+SLh9iJCmfgcynRmq7Wy2fyofGqpCr/3Jie60HUanyK9N+gPFA4="
+let leaf_server_and_client = "MIIBDzCBwqADAgECAgEBMAUGAytlcDAMMQowCAYDVQQDDAFSMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBTDAqMAUGAytlcAMhAFZO4gKcTW34zgmKdbw958aba3O/m3IE7hGEQOF3pGCNo0kwRzAWBgNVHREEDzANggtleGFtcGxlLmNvbTAdBgNVHSUEFjAUBggrBgEFBQcDAgYIKwYBBQUHAwEwDgYDVR0PAQH/BAQDAgeAMAUGAytlcANBAIjW9hqFwnxLGVkfYeMm2C19tZwpwz6kXQlz0PIU718Ril5HcOqEa44YX5rYV70dPqabAA0TUQVcCWS2qCl0gQs="
+let leaf_client = "MIH1MIGooAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jLzAtMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMBMGA1UdJQQMMAoGCCsGAQUFBwMCMAUGAytlcANBAM12xTuUIoMGzXEJMyyY1slOSB0d4d0fASq2LAQPcWZ+NzMADp6aWmdq8zvsgAEuI7OHgVFArFP/H0JyEmpGvg0="
+let leaf_any_usage = "MIHxMIGkoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jKzApMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMA8GA1UdJQQIMAYGBFUdJQAwBQYDK2VwA0EAPDVguAGAQsz4PEks2UhTPzVCz4yHwg/0phOfQik5tnaTCuZHTEiDHsqcXnvmwo0QFRPmE3cJkki5jT8WBKIxAQ=="
+let leaf_only_encipherment = "MIHwMIGjoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jKjAoMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMA4GA1UdDwEB/wQEAwIFIDAFBgMrZXADQQAcM0igjfRs7QAarLvgFp0nZu/NeFBRrV7uHmXbYMbOkg9ntREtjBpKmKmxw52+RI4/6l8w1DUyQUdYWkSTSjID"
+let leaf_unknown_critical = "MIHuMIGhoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jKDAmMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAwGA1UdYwEB/wQCBQAwBQYDK2VwA0EAWIdg8tN63zYkrCSB3zF0J6oC3HZ56+OC80r49zRxnoxwNVE7EeuY7GdsfgvhQG5r29EAKDWYLMM5U54XYj6eCQ=="
+let leaf_unknown = "MIHrMIGeoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jJTAjMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAkGA1UdYwQCBQAwBQYDK2VwA0EAYiQjamn/NLD8b6J7VUbRg6SUWpLxVX/Qaub9UedaEo6gZzfjkRU22qSEyasMODFOF7n/KUpblUnGqKgBMouCBA=="
+let leaf_policy_constraints = "MIHuMIGhoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jKDAmMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAwGA1UdJAQFMAOAAQAwBQYDK2VwA0EAlZajgmt4e1JeZpBx/Ptd2CRs4KuytB+i5WuBAgJTKqgqu8zbbmVClp3Hnvd0K/ehtvavnN6DFjCHPBWRXqEOAA=="
+let leaf_unknown_twice = "MIH2MIGpoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jMDAuMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAkGA1UdYwQCBQAwCQYDVR1jBAIFADAFBgMrZXADQQAB4uAhVe058Upk0r3RmW2i87D6S0mdi+KpaD6e+xl0pfhWMkzt3ZpSQSSQcCy2JN4/cu2gU0msviRQDQB5RxQN"
+let leaf_not_ascii = "MIHwMIGjoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jKjAoMCYGA1UdEQQfMB2CC2V4YW1wbGUuY29tgg7DpC5leGFtcGxlLmNvbTAFBgMrZXADQQDpWq/jUCsjwTB+Bhb76JusxZZmRDCCpnGX7lg+DgIjIJnMlGMCbYb7l4pBZOPTuWjkYRP47Mfj+YXJiZSVaPQB"
+let leaf_duplicate_extension = "MIH4MIGroAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jMjAwMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAETCyBPCEvTvaACCRcwi4YDkKq3ir528gVxhyuyrVj3TdkYnOBLxlLXM2M1qRK7cxSW/GV3BlxzwRuqi+3nhFw0="
+let ica = "MIHpMIGcoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAUGAytlcANBAKh/mnY21QV22YskbE6YH4SGZrQ4N+uzF2CDReWyFKHv1utSE8uvKvcIClKCXOQA6QMcHam+E1vNiviyP/4vbgI="
+let ica_expired = "MIHpMIGcoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjUwMTAxMDAwMDAwWhcNMjYwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAUGAytlcANBAEYWk2+8kH/40kGrGSrS2++4quQeH/Ec74vmhjQkb8wYM3g0R1eBXJ9FI5nJnXofVpce50qxE1uGO0XAsejH4go="
+let ica_not_ca = "MIHmMIGZoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajIDAeMAwGA1UdEwEB/wQCMAAwDgYDVR0PAQH/BAQDAgIEMAUGAytlcANBAN8gkr4E5YL8yZCOrt7ygFpdYnSoddQ+xeUxKgfGBPiHwLy0d5Ib+mRmDxuSqja/YEjPNXfqRfYjfvHCGGp85A0="
+let ica_without_constraints = "MIHYMIGLoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajEjAQMA4GA1UdDwEB/wQEAwICBDAFBgMrZXADQQCm2pawcq7M/sq76vtS+2pEKg1o+bu1JDeOd7iaWW1u9H34kNkb9AARRzrN1ylc/j3bZGvfc5Jopv77Uf8O7WcC"
+let ica_cannot_sign = "MIHpMIGcoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgGCMAUGAytlcANBAH9DgFfE462wwqHiRVGatgiGJ+7HAeHzqeehvkQJVBV7qB4RZhQEXAkohLwQggZvXJaCV3XDNn8/Bfg4IGjHpQQ="
+let ica_client = "MIHuMIGhoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajKDAmMA8GA1UdEwEB/wQFMAMBAf8wEwYDVR0lBAwwCgYIKwYBBQUHAwIwBQYDK2VwA0EADp0g7CLGvk1c8DnjBFz2spsLpudE14mGz0k+zigINmyqJbf1IoOetKFPVUyjYetklf5AEDkEZ5XH04vhCIimDQ=="
+let ica_server = "MIHuMIGhoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajKDAmMA8GA1UdEwEB/wQFMAMBAf8wEwYDVR0lBAwwCgYIKwYBBQUHAwEwBQYDK2VwA0EAKlnh09PMrDzd4SiDo3lKVKZs7uBmdarcDhfRuEdie4qy2Yq1RaAH+1AQfhaFuvJAD/yxON9XutmRhROhnk98BA=="
+let ica_path_len_0 = "MIHcMIGPoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajFjAUMBIGA1UdEwEB/wQIMAYBAf8CAQAwBQYDK2VwA0EAnooYvRaDZ6vMUXD+jAeVJrG125MIEvz6OV0voJRPK4WvUjLZHdZyPaI6CnW/iziTWTgxk52q8WWxRWyItb8mBw=="
+let ica_unknown_critical = "MIHnMIGaoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajITAfMA8GA1UdEwEB/wQFMAMBAf8wDAYDVR1jAQH/BAIFADAFBgMrZXADQQA/HhN2WX/rNNZ0KfeLpHA5Z7Yz7teBODG5eCuH7rpcuWA6AzOM1MyB8EPHSFW5Wq5f1pFcYr3ncRYgw80iotIA"
+let ica_other_key = "MIHpMIGcoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAKBZfd/M8zordIoWdAnHG1gBlPEHUyv/gM0nE6Porxe2jIzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgIEMAUGAytlcANBAL4DmPl6esdAeXR4/pderw7xuPvk8Fx1r/i5dJ6JsBHFR9NMQwDmq4D5ovt3aKKskIjVaRTcK3I8zrhI8HFtBgc="
+let ica_loop = "MIHZMIGMoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAUowHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajEzARMA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAhrU60M0Z0/JsSzftv/jADhHyQ7K3Goeu/IwTcIZMgAEbba5tsw0AJ5hGvxUJ60J0qIEXmdS2n+D67oktL/8MBw=="
+let jca_loop = "MIHZMIGMoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAUkwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFKMCowBQYDK2VwAyEA2kkyNknq9dC5mz9EnepzCrC7fE+qMILXgvupqui2BKGjEzARMA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAX7Eu53RgbYKXWtLPPOXoSEURhziIGkOg77UeaaP1VtTDawHeVRnuL80psAhCAQIO5bjmk8kzyEQbroxsxAPdDQ=="
+let leaf_of_i = "MIHgMIGToAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAUkwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAP1o7bAwkTH/yRPponaQUDA0CNuLWrkwNz87zVIbDU3fq2aZFukzvk6Skwt/A3CsJA6idsW2GRljHvmVeLz/egM="
+let leaf_of_i_ip = "MIHZMIGMoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAUkwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jEzARMA8GA1UdEQQIMAaHBMAAAgEwBQYDK2VwA0EAmKdTipQUGqlaU+34cUI52+BV2bUh1MRrk/l4L0NyFKHXOUU6gWVNcEJJqkSohpo1m9q2AX+o+fffaOxHeIFYCw=="
+let leaf_of_i_email = "MIHvMIGioAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAUkwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jKTAnMCUGA1UdEQQeMByCC2V4YW1wbGUuY29tgQ1hQGV4YW1wbGUuY29tMAUGAytlcANBAJqhnpbP/BRNVy8lXmC4iEyFvK3Q1IBHPIoGLTYqlab20+um7ijtQeB6BHF9fqoTJbUDIwmaVEEyqqO/oQcjvA0="
+let ica_permits_example = "MIH4MIGroAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajMjAwMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0eAQH/BBMwEaAPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBALWlyl5bLKrZkGoYRbmrlcH9dMSVQgaXbrNa+qOntb8dpBdEvB8kzGTM/mCU/lqSGQEdoa/Mzr/GlUwbfOIDeAM="
+let ica_permits_other = "MIH2MIGpoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajMDAuMA8GA1UdEwEB/wQFMAMBAf8wGwYDVR0eAQH/BBEwD6ANMAuCCW90aGVyLmNvbTAFBgMrZXADQQCukeBihkG1314+IumF1V8mt8Dusw+QjQbF9j2GyUqmgN/m7hI/IBAIR5f7OFwo0hlTQQAPLex51E/j9VVuVXsG"
+let ica_excludes_example = "MIH9MIGwoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajNzA1MA8GA1UdEwEB/wQFMAMBAf8wIgYDVR0eAQH/BBgwFqEUMAuCCW90aGVyLmNvbTAFggNjb20wBQYDK2VwA0EAQyl6DoQKr/axOXnN2iSoz5Grv5vAWMCX97tGRltJCzDXDDpaNaM4qbeSHWwUQhcMbGa3V2DW1z9etFOe6loCDQ=="
+let ica_excludes_other = "MIH2MIGpoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajMDAuMA8GA1UdEwEB/wQFMAMBAf8wGwYDVR0eAQH/BBEwD6ENMAuCCW90aGVyLmNvbTAFBgMrZXADQQDHj93tcvViEj9KnYUkeLF0/QcfAJ5chOZZ3RXv3TcBF1VoGgKsxV+FEgyRAX5Z834cDq9/IE1vAYi3AnwxEq0N"
+let ica_permits_network = "MIH1MIGooAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajLzAtMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0eAQH/BBAwDqAMMAqHCMAAAgD///8AMAUGAytlcANBAKCCh5X2yJLtEhOa923OMzdXjODl+Nz/n2MkiCJ+ayT0FbIuxF77/jrxk91vqC23X4zhpJrUr5GXWFhqkX7lGwM="
+let ica_excludes_network = "MIH1MIGooAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajLzAtMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0eAQH/BBAwDqEMMAqHCMAAAgD///8AMAUGAytlcANBAMou7KhcF62V30bM56tneA5u6r2BlwJ7rE3TPVyyn4nwoT/HXxGI1UogKh10d4ezFxx/gnIRwZ2tmeO538QdBQ8="
+let ica_permits_email = "MIH4MIGroAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajMjAwMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0eAQH/BBMwEaAPMA2BC2V4YW1wbGUuY29tMAUGAytlcANBAK9rpC9MjmfvcvjlyoK3Ts9wY3f5+rILVrPXiIp0aW2SAreKcy7k1kXrGCQ+qxEqPwu7un01eubLyBuEaeH3Awc="
+let ica_permits_directory = "MIH7MIGuoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajNTAzMA8GA1UdEwEB/wQFMAMBAf8wIAYDVR0eAQH/BBYwFKASMBCkDjAMMQowCAYDVQQDDAFMMAUGAytlcANBAD8DTQlXbmLrdprjy9eGoDWwZMzXjFsJ2+vgnGTeuhu1/NNpkfFvaCqIp7GV2pwgcuPLiz8C/GT+WkW7/FkxHwE="
+let ica_permits_example_not_critical = "MIIBBzCBuqADAgECAgEBMAUGAytlcDAMMQowCAYDVQQDDAFSMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBSTAqMAUGAytlcAMhAI3Qa/npc9KJ+62/H2bwjwI9OAyNiIP6Z6nthtRy3VcWo0EwPzAPBgNVHRMBAf8EBTADAQH/MCwGA1UdHgQlMCOgITANggtleGFtcGxlLmNvbTAQpA4wDDEKMAgGA1UEAwwBTDAFBgMrZXADQQCsOxkrS0KUt23knuD1aeAQf/WQ7lOi8EzdmW9tYc6g7pTS8nAma7Rzfjm1eavTMEDP9Q+kp71QLuh87VBC0E4G"
+let ica_permits_other_not_critical = "MIIBBTCBuKADAgECAgEBMAUGAytlcDAMMQowCAYDVQQDDAFSMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBSTAqMAUGAytlcAMhAI3Qa/npc9KJ+62/H2bwjwI9OAyNiIP6Z6nthtRy3VcWoz8wPTAPBgNVHRMBAf8EBTADAQH/MCoGA1UdHgQjMCGgHzALgglvdGhlci5jb20wEKQOMAwxCjAIBgNVBAMMAUwwBQYDK2VwA0EAa5/2g+3U0kHk5dABBDqQcGlXa+ldCqV/KRjq9cvfVaRw4BauDxGDzgpY0EWdzciAbS0kDPH1CO6yZMUIrWbJBQ=="
+let ica_excludes_mapped_network = "MIIBDTCBwKADAgECAgEBMAUGAytlcDAMMQowCAYDVQQDDAFSMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBSTAqMAUGAytlcAMhAI3Qa/npc9KJ+62/H2bwjwI9OAyNiIP6Z6nthtRy3VcWo0cwRTAPBgNVHRMBAf8EBTADAQH/MDIGA1UdHgEB/wQoMCahJDAihyAAAAAAAAAAAAAA///AAAIA////////////////////ADAFBgMrZXADQQBJbyonR01LG/XT1Jw6WQuvFJrW8OOnDeQkHbCOf3n6L22fhBXJHGvZOU9C8cfmrT2geY7e2oraXR8LYm0wZi8N"
+let ica_v1 = "MIG+MHICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxYwBQYDK2VwA0EA7ZO9xXBOQNrs/kYKDzMSP90kP/gSy6tjZ4Al6pD/BrRapABbTY0uT3uJvUCYMywD0yi3ykuC/+fz6pkEqBdoDw=="
+let ica_bad_mask = "MIH1MIGooAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajLzAtMA8GA1UdEwEB/wQFMAMBAf8wGgYDVR0eAQH/BBAwDqAMMAqHCMAAAgD/AP8AMAUGAytlcANBANi6Dyg+UAbvpg26NbzqY7+1HM9bqlu1qH7o5N6dJzoyjEVWlVVZ9k86v6QC1W72QwczpSAp30OBa0xywbqmxwA="
+let ica_excludes_short_network = "MIHzMIGmoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajLTArMA8GA1UdEwEB/wQFMAMBAf8wGAYDVR0eAQH/BA4wDKEKMAiHBsAAAv///zAFBgMrZXADQQDNopd5EhU9pyhM4fmbmzTMMusWtKG4h1pihBrNkHuzr/GXeVgRSlcHorDOs3VaPOEuwcZYnopCZsLfgqYWizkJ"
+let ica_excludes_wildcard = "MIH6MIGtoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajNDAyMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0eAQH/BBUwE6ERMA+CDSouZXhhbXBsZS5jb20wBQYDK2VwA0EAaF77Y4I5XbCC8d4tbLgMNh+u00NPhxi6IoR2uZ/rRMd/79+DFuB/k6Vah1xpLXhl4hAxbJ1GqOtOVB3r8KRoAA=="
+let ica_empty_subtrees = "MIH4MIGroAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajMjAwMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0eAQH/BBMwEaAAoQ0wC4IJb3RoZXIuY29tMAUGAytlcANBAEB83cUxDk0kK4mox8XMu4KpnT6UYeBB7X6G+MtH490ViYNNw8TgeVW7kShGK9CWuRvXOdPK/Fzkt7uNlaTx3gs="
+let ica_empty_constraints = "MIHnMIGaoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajITAfMA8GA1UdEwEB/wQFMAMBAf8wDAYDVR0eAQH/BAIwADAFBgMrZXADQQAe0+xS6G+GuTqwk8lF8mKEH4vp0Noi8P1unvZkMsF0Z7BVrcHNF0ykJs1K+wgwJ7xmPdplqWwpi0J3nGZXb3UI"
+let ica_constraint_with_minimum = "MIH7MIGuoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajNTAzMA8GA1UdEwEB/wQFMAMBAf8wIAYDVR0eAQH/BBYwFKASMBCCC2V4YW1wbGUuY29tgAEAMAUGAytlcANBALCoA9/6/YJSpJCbHLF9UltKvuNJqkY2rm/zssXBfwpwk+KCfv1aRhx9kMKUcfjt/LmxCX6PStpjqLvypmkAbA8="
+let ica_permits_subdomains = "MIH5MIGsoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajMzAxMA8GA1UdEwEB/wQFMAMBAf8wHgYDVR0eAQH/BBQwEqAQMA6CDC5leGFtcGxlLmNvbTAFBgMrZXADQQCxOKP3hzF/MBT7uY8hmasmU8g+Et3GWRG/1C5LQTQizf7bcvKU6bVQIJSwMTindJo+Y7QHXG2vX6H6JPi+l6kJ"
+let ica_excludes_one_host = "MIH6MIGtoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajNDAyMA8GA1UdEwEB/wQFMAMBAf8wHwYDVR0eAQH/BBUwE6ERMA+CDWEuZXhhbXBsZS5jb20wBQYDK2VwA0EAcJV/g3pBDNOCdusu2/bsDqeb7xNRsjNZ0M4D9ORntz275lEuwE9E8nVhY6utiiJpyfE36iKYoXijSzQB+3a7Bg=="
+let ica_path_len_256 = "MIHdMIGQoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFJMCowBQYDK2VwAyEAjdBr+elz0on7rb8fZvCPAj04DI2Ig/pnqe2G1HLdVxajFzAVMBMGA1UdEwEB/wQJMAcBAf8CAgEAMAUGAytlcANBAF+anLLGJGjPfHGMIPDb1CBerGJecJ666FhRbJGDKW2m3ulAPnfjKcNLWiH+kPnOf/il5JqDUCAufmoCLHhtTgc="
+let leaf_of_i_wildcard = "MIHiMIGVoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAUkwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFMMCowBQYDK2VwAyEAVk7iApxNbfjOCYp1vD3nxptrc7+bcgTuEYRA4XekYI2jHDAaMBgGA1UdEQQRMA+CDSouZXhhbXBsZS5jb20wBQYDK2VwA0EAxATjhinGxByDd/3kZ08NbjD1dvWRSHhywMm9jOBWeemr63noKqJOzerssRlq99MO0Rq+lsVvZAMrynSYgaLnCQ=="
+let root_permits_other = "MIH2MIGpoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFSMCowBQYDK2VwAyEAMTfWmZ2P9oJ9SHkYlNsecXTlo6tUwDmyVUS95uJhpC2jMDAuMA8GA1UdEwEB/wQFMAMBAf8wGwYDVR0eAQH/BBEwD6ANMAuCCW90aGVyLmNvbTAFBgMrZXADQQCjAW6+eMAA0UgAq15QcMFtsexTsboPGFrQP8VVZEAU61bW2m6IT3kyYLwKPiNyOFRTUnQHbLYZGZRyICgty+sM"
+let chain_1 = "MIHaMIGNoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjANMQswCQYDVQQDDAJDMTAqMAUGAytlcAMhADIQ9PAbU+wvVOZGZ0Ydgl468LX5iXxQE8ckm7QRkcGLoxMwETAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAJSHwXlQv0DkBr1DZSPru7sLPBMnqaTjgPve+3QQLfz6FP6gnlHOsZTC+GD5tbrUtKuw4TzH4rkBJTsGh97dtw0="
+let chain_2 = "MIHbMIGOoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkMxMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDTELMAkGA1UEAwwCQzIwKjAFBgMrZXADIQDzXHKzuz88Dv5aFTriaksiIpnt0/L/Owml1IVyvBe7D6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBAouTYzeBqRL2JuLwtSyFAzM7FnBYroASBpteBcJtfQdINW9ciZN/AQSO9qx8TCcsDQrRDZAM3JE3Bs2hTXn0G"
+let chain_3 = "MIHbMIGOoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkMyMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDTELMAkGA1UEAwwCQzMwKjAFBgMrZXADIQAvZt4HqhbtZhz9/ApMhHbPLFkI2hyW63lAR+PgMaig7qMTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQCAjtWRxjfvS1o13KnXq2L3GveV9tvsX8Imcr1fGnpcLhbndJUfxeuY61dJ/J+EtQwB89vmR82fz7aTAMOGfZwE"
+let chain_4 = "MIHbMIGOoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkMzMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDTELMAkGA1UEAwwCQzQwKjAFBgMrZXADIQAL1BMTi+4RPWhDdYOuifrJfXloMxha3OQjsyU5VrcFcqMTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQCKpXKja2E08ooGHrWd67YYAL3e3X5UI2uD0T6SXE2/STxamSZaLnC0N0nL/8fk5XdVHNBNmfsAJcrN0qR2usUH"
+let chain_5 = "MIHbMIGOoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkM0MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDTELMAkGA1UEAwwCQzUwKjAFBgMrZXADIQDyJydHZiH3QoLHuA6nt1ntwqLjvg4kpJqHNVXLv//ye6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQDGmNyk1gks2idaNu6aXpXgYxXam2lkcW6vytXpWUyX0TdV7Fp3lnv1K8zugBSgzv8hHSqLLbS3oCbvpfEjIesB"
+let chain_6 = "MIHbMIGOoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkM1MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDTELMAkGA1UEAwwCQzYwKjAFBgMrZXADIQAcmaLpMIMZ8SYxwhY4v5HS5c3doYr5ZROO4/BilVHVC6MTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQBDyntwWJdfMx7bM9V6PvITPs2m7pdqmkKvWyPeQ2jy5O5ufWEg4rdlCjK5aWnnZWaWKHgTP1U47IMfVnTYw3oC"
+let chain_7 = "MIHbMIGOoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkM2MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDTELMAkGA1UEAwwCQzcwKjAFBgMrZXADIQCNEF2F0aIs4HaJka7ZXVj+Sn8l9fIfXZJUCqP3vV58wKMTMBEwDwYDVR0TAQH/BAUwAwEB/zAFBgMrZXADQQD8XOwWftmtJklyf1c0Nhz32F7rmAQQFs5b7gfce3PPXNftFWfGu0nsd7Hw9APc0r8Sgj7ya7ebuY3NpB6tVO8G"
+let chain_1_path_len_0 = "MIHdMIGQoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjANMQswCQYDVQQDDAJDMTAqMAUGAytlcAMhADIQ9PAbU+wvVOZGZ0Ydgl468LX5iXxQE8ckm7QRkcGLoxYwFDASBgNVHRMBAf8ECDAGAQH/AgEAMAUGAytlcANBANUGZTIjTLh1NFo9AF9S/z9w0FHklqkye6V0/h8VtrZpP4MHupv2Bfax1IRICZWXciHXlOpCdhJIRHBzzs1GXg8="
+let chain_1_path_len_1 = "MIHdMIGQoAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVIwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjANMQswCQYDVQQDDAJDMTAqMAUGAytlcAMhADIQ9PAbU+wvVOZGZ0Ydgl468LX5iXxQE8ckm7QRkcGLoxYwFDASBgNVHRMBAf8ECDAGAQH/AgEBMAUGAytlcANBAOo9/27i/vJKlSxBGxZ75kAJ0JTuVkOqNjgC/TZUc9Js/k1cOZqDoR06JeIR4j/q1evlNvr2Qw1B2ZhmfAE2MwQ="
+let leaf_of_2 = "MIHhMIGUoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkMyMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBTDAqMAUGAytlcAMhAFZO4gKcTW34zgmKdbw958aba3O/m3IE7hGEQOF3pGCNoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAFBgMrZXADQQCqAiCgIZVTUsC6/THebbux/el36jQun9554hOJG/rTnci/vZQ8CV5EMruxt62A1QRJ6fQf6xqHtrdticXJyE0G"
+let leaf_of_6 = "MIHhMIGUoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkM2MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBTDAqMAUGAytlcAMhAFZO4gKcTW34zgmKdbw958aba3O/m3IE7hGEQOF3pGCNoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAFBgMrZXADQQD5MZcQ8I0OuquZ/mqpvdV2mjqbyYziJ51AX6N4r/LkCrUqkfQ2zPCL+ENw8UoV/9sBK1E/qEg5xnndoTrzz90H"
+let leaf_of_7 = "MIHhMIGUoAMCAQICAQEwBQYDK2VwMA0xCzAJBgNVBAMMAkM3MB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBTDAqMAUGAytlcAMhAFZO4gKcTW34zgmKdbw958aba3O/m3IE7hGEQOF3pGCNoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAFBgMrZXADQQCiF9l/GEWhYw295K5JsZLq1LT7z0ruc0buIOurw04DBUY3eMNGZcecP9YLko9NSpMg2g/Q6yEHhHINpMrsLEYN"
+let rsa_pkcs1_sha256 = "MIICrTCCAZWgAwIBAgIBATANBgkqhkiG9w0BAQsFADAMMQowCAYDVQQDDAFTMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBUzCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAOV9hrsvo2zDdZR8RJYt/ZkKk/mPc87hHEWbT03WvFP1trpJS5fRr9awJk0fs2jBUjOprVxyUi7oiv1N0iTaOewhxLIkGhRSq4qMXieUnBzJNwMQ6/aK32Rnd2uACruIiV6oBf1Y+CH6uMA+5nLcV99lGGzJwSeSatDCsPu/Aq7j4IShzgBKCRejdQbLnBUiOoucoj/bNme9gyZvHkmukESevX2WYlmcuo36SKPPPhTA0tIqheI13OpDF1+fS+aMzAmqbobCNCtvbFhj9POPZE2xVSximYTXSkBVtWRrEG1faab36Wa9rgMvxxAyo490Z1rjoJKQknrlms1BFQGGbtkCAwEAAaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wDQYJKoZIhvcNAQELBQADggEBAKq4MlSNOxyu6OzoOVmLCMvD7ALfwsEV2oUE5RzdFET2wGc6cIRnfOPkB0aaX6Fb1rVUXk/fbk4J489HRYVZgVb3LkCJTQE6jARaqkGJ1QS5+leL8RdOZpmqXUugzZFhnkoVh2lCAtWlENFC1d0UhgYFdBEGAOIO5UScMPHSigWHK5xhNK7FmLa+TC8Gk3C2VJsB+G7QJ7C6s4Cd38+9gIf3vq1w+3pC25fXQGiJQefwhqs4jCXrSOkhhAhfpAhOrrZk0fxyxT4NChGBLb8Aasi7Gfpxcc2TUJPUPcZ0MKoTN7EJUWCCz1tzRpIGAcBaeWtQIj4DarhMOKGxuKeOunI="
+let rsa_pss_sha256 = "MIIDFTCCAcmgAwIBAgIBATBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAQUAoRwwGgYJKoZIhvcNAQEIMA0GCWCGSAFlAwQCAQUAogMCASAwDDEKMAgGA1UEAwwBUzAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAwxCjAIBgNVBAMMAVMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDlfYa7L6Nsw3WUfESWLf2ZCpP5j3PO4RxFm09N1rxT9ba6SUuX0a/WsCZNH7NowVIzqa1cclIu6Ir9TdIk2jnsIcSyJBoUUquKjF4nlJwcyTcDEOv2it9kZ3drgAq7iIleqAX9WPgh+rjAPuZy3FffZRhsycEnkmrQwrD7vwKu4+CEoc4ASgkXo3UGy5wVIjqLnKI/2zZnvYMmbx5JrpBEnr19lmJZnLqN+kijzz4UwNLSKoXiNdzqQxdfn0vmjMwJqm6GwjQrb2xYY/Tzj2RNsVUsYpmE10pAVbVkaxBtX2mm9+lmva4DL8cQMqOPdGda46CSkJJ65ZrNQRUBhm7ZAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAIBBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIBBQCiAwIBIAOCAQEA28azPMxQY6LyMzkI34wWCu9kfh5z4gs7BAYu/pDrBo8/itxjpCeojb4O7NxIrzFhAPbsMBaGSJ4vAgKSNBCa6spt9JW/nyyZcirl+3+GnUnPfYyzzk3+O1W9JwI5o0X/gjmZjo8Y95p2SxxzveBiLuUNb3hW/f4GKtZbiT6KLoWEZS2JPkCriXtRdPAOUcqbh7f/6bFHKnkWWOq0xSS1fFYIme1ys4HTBRm9FVPibbXJtZGYTbab/LvfZ/kC4mrfUL33rplNGIZvtFUuNqWUDSWsB9DFyVTSjsbT/t/2+rpCkOKIpKegzw5ve/EqLjxxAtWGgLpi7rIDLmcE5hqDCw=="
+let p256_sha256 = "MIIBITCBx6ADAgECAgEBMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExxaiPRst/HRWRU63IRIgnJzoTbh8/umzHW2UjpsqZFd0MvbnXOJ+uIq8N5Cv2t/talrzLbpgoAIR6uWr+c2WAaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wCgYIKoZIzj0EAwIDSQAwRgIhAID1QkwFNviNXRDIpLEyiQDXJgI9HQNlxR8/mbVcwCjWAiEAxPX16a79Taj8S0W91G8bG4hnv421DMqy2yMKJqCtXBY="
+let p384_sha256 = "MIIBXTCB5KADAgECAgEBMAoGCCqGSM49BAMCMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEyx+RGj2v863P7g5G2/heLJyZOfJhqPkI/1g8V1kmMMOQLAdjUdp/zT2HU4i43FQ3yVznYnbEdKSkJ7DOVF79xiRSFvmrslfmjA9AhsjnBJu7uuAlbCqe+hDpSjBbHKfXoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAKBggqhkjOPQQDAgNoADBlAjAn3wL5YlxtXzlAu8ieynMyjyVNWw4EYkhQ5X3oD2BdiF+eyyXlxlDjOZJClT357AwCMQCqCSIXWEaOsS+VQSHqotRObGyrudKXIv8a8CK+evTI/+KLi6TrCjiH+/Gi/BaazyQ="
+let rsa_pkcs1_sha384 = "MIICrTCCAZWgAwIBAgIBATANBgkqhkiG9w0BAQwFADAMMQowCAYDVQQDDAFTMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBUzCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAOV9hrsvo2zDdZR8RJYt/ZkKk/mPc87hHEWbT03WvFP1trpJS5fRr9awJk0fs2jBUjOprVxyUi7oiv1N0iTaOewhxLIkGhRSq4qMXieUnBzJNwMQ6/aK32Rnd2uACruIiV6oBf1Y+CH6uMA+5nLcV99lGGzJwSeSatDCsPu/Aq7j4IShzgBKCRejdQbLnBUiOoucoj/bNme9gyZvHkmukESevX2WYlmcuo36SKPPPhTA0tIqheI13OpDF1+fS+aMzAmqbobCNCtvbFhj9POPZE2xVSximYTXSkBVtWRrEG1faab36Wa9rgMvxxAyo490Z1rjoJKQknrlms1BFQGGbtkCAwEAAaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wDQYJKoZIhvcNAQEMBQADggEBABrDeFyKwZ0caoA+xpRhKIVz4YAdAaYOp12Mk6zqJPNts8O6PRYhO5SslLlw0+lT2kNftAeYNiKAZjHzUkNgw51bEyHLl+EoMswufWnxTYo2RPkw1McU2hRAka82NUS4gvXmaykKTeeWqfHkkrZRYEGR1lhXIEWfGhvoh+CqUGvDOuHaZNpkA1h7BGw12PBss+wBnDWopvG62/1oZd8mgdPO68jcxMQ7iQxEyGUFMCZFVM2S/DSG4B0AZwcG505MWG0h8PnBaTWcYwwShXTRsLTOZNB03aIbsP3jEXGHxzzlJUMV2kwSWoPqQlpwqYK4bMj1ZmNG/X053zhuuPmp+v8="
+let rsa_pss_sha384 = "MIIDFTCCAcmgAwIBAgIBATBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAgUAoRwwGgYJKoZIhvcNAQEIMA0GCWCGSAFlAwQCAgUAogMCATAwDDEKMAgGA1UEAwwBUzAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAwxCjAIBgNVBAMMAVMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDlfYa7L6Nsw3WUfESWLf2ZCpP5j3PO4RxFm09N1rxT9ba6SUuX0a/WsCZNH7NowVIzqa1cclIu6Ir9TdIk2jnsIcSyJBoUUquKjF4nlJwcyTcDEOv2it9kZ3drgAq7iIleqAX9WPgh+rjAPuZy3FffZRhsycEnkmrQwrD7vwKu4+CEoc4ASgkXo3UGy5wVIjqLnKI/2zZnvYMmbx5JrpBEnr19lmJZnLqN+kijzz4UwNLSKoXiNdzqQxdfn0vmjMwJqm6GwjQrb2xYY/Tzj2RNsVUsYpmE10pAVbVkaxBtX2mm9+lmva4DL8cQMqOPdGda46CSkJJ65ZrNQRUBhm7ZAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAICBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAICBQCiAwIBMAOCAQEA1FutGOCxgWhxsrrEl29+v7Jduz4b6jkRCn++SFCfjNbOqRstBAN7ASu9M1RW3e3Su9IhZv6Qw2sC1K4sWxyB32mA9J9SI3kB9sF/LyN2fKFa+6E8T/ztq2jBCMn9ljbAH5OzHKOY/IRy9G7PzpS140Vgjaj1ujaEIrDYFS7mwXggClrxrBEZAn5RI60oye6HXzgKftnTntyh99eI3gxTX9s5QlHguR5hDsjSGF1+MhcPzcIS6fhx5OK/teQX91TV3Q4nyjrBWqQSgfPTipyAOAsyEYAKiiwuOZxqihAwGtIOtLTVcsgLMomZaEFrMENzKeunezF1VC4GdnKElarwBw=="
+let p256_sha384 = "MIIBITCBx6ADAgECAgEBMAoGCCqGSM49BAMDMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExxaiPRst/HRWRU63IRIgnJzoTbh8/umzHW2UjpsqZFd0MvbnXOJ+uIq8N5Cv2t/talrzLbpgoAIR6uWr+c2WAaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wCgYIKoZIzj0EAwMDSQAwRgIhAKg7c/qK5cRTMLuoMr3V1+/eCKDoGk81c3PJ30ftYhbGAiEAmKjtzaPxMl0pioxSfKNX7fclEJHAaC26KDU0BL89VEI="
+let p384_sha384 = "MIIBXTCB5KADAgECAgEBMAoGCCqGSM49BAMDMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEyx+RGj2v863P7g5G2/heLJyZOfJhqPkI/1g8V1kmMMOQLAdjUdp/zT2HU4i43FQ3yVznYnbEdKSkJ7DOVF79xiRSFvmrslfmjA9AhsjnBJu7uuAlbCqe+hDpSjBbHKfXoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAKBggqhkjOPQQDAwNoADBlAjAyAdsWugIn0jKqdKcVz2O6dO3D3Acn8VIEpKDsJtD26tYEAZBt2i+qUp+Fr1sVtSsCMQDvmh093G9a5ivcs+zxgDqR4z2pNlf729wSXB+nJ66ZkME7MNKGOCEy8OdqYDnAr2Y="
+let rsa_pkcs1_sha512 = "MIICrTCCAZWgAwIBAgIBATANBgkqhkiG9w0BAQ0FADAMMQowCAYDVQQDDAFTMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBUzCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAOV9hrsvo2zDdZR8RJYt/ZkKk/mPc87hHEWbT03WvFP1trpJS5fRr9awJk0fs2jBUjOprVxyUi7oiv1N0iTaOewhxLIkGhRSq4qMXieUnBzJNwMQ6/aK32Rnd2uACruIiV6oBf1Y+CH6uMA+5nLcV99lGGzJwSeSatDCsPu/Aq7j4IShzgBKCRejdQbLnBUiOoucoj/bNme9gyZvHkmukESevX2WYlmcuo36SKPPPhTA0tIqheI13OpDF1+fS+aMzAmqbobCNCtvbFhj9POPZE2xVSximYTXSkBVtWRrEG1faab36Wa9rgMvxxAyo490Z1rjoJKQknrlms1BFQGGbtkCAwEAAaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wDQYJKoZIhvcNAQENBQADggEBAGpoIFBkKLP9wM8+2EJ410UiKFAa/qaGrrARq69iikmRW9c8iVpPu4EIl8NRa+1Ab2krwds5b/8Lb4MVkyRgHfG3RVc/64hhhTW/bmhuE/rCacRlTQ/1ssrS/8jqvV3QwI2jQRVFaBSSz99DR92xExq79KZDz71ryXydOB1aOMbX9iCDWFkJTzsRmokgvw+ny098+Sx8+JrsW1aPLijX0DqGMtn2v+DiNixTuikVaZkmAthHRqB6aiAG62ucbgVtgw6tt+DG+aqYF1iSNRQKFLu5VbbyUXoSuZ5np1sg44x758nSEUtKnRx4c8R+5rKrDhygNv9WdbaaL96dkcva1CY="
+let rsa_pss_sha512 = "MIIDFTCCAcmgAwIBAgIBATBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAwUAoRwwGgYJKoZIhvcNAQEIMA0GCWCGSAFlAwQCAwUAogMCAUAwDDEKMAgGA1UEAwwBUzAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAwxCjAIBgNVBAMMAVMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDlfYa7L6Nsw3WUfESWLf2ZCpP5j3PO4RxFm09N1rxT9ba6SUuX0a/WsCZNH7NowVIzqa1cclIu6Ir9TdIk2jnsIcSyJBoUUquKjF4nlJwcyTcDEOv2it9kZ3drgAq7iIleqAX9WPgh+rjAPuZy3FffZRhsycEnkmrQwrD7vwKu4+CEoc4ASgkXo3UGy5wVIjqLnKI/2zZnvYMmbx5JrpBEnr19lmJZnLqN+kijzz4UwNLSKoXiNdzqQxdfn0vmjMwJqm6GwjQrb2xYY/Tzj2RNsVUsYpmE10pAVbVkaxBtX2mm9+lmva4DL8cQMqOPdGda46CSkJJ65ZrNQRUBhm7ZAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMEEGCSqGSIb3DQEBCjA0oA8wDQYJYIZIAWUDBAIDBQChHDAaBgkqhkiG9w0BAQgwDQYJYIZIAWUDBAIDBQCiAwIBQAOCAQEANXD9KdtMV331CNbK8qwNP0beAZe+Gd8j4Y/27h7tnIwI7cvwtX/LJEqtyPUWJcrPbYc91RARLTiIsj4kIOoUheQwzZNNFArrMNwL3jHa+3+8bAKNpyri8AM2QCI1s78jd930Yvo6Q1UQq2f632+nkIiNNi3vI7hdaSbIPXCfMQBrt/m30JmrU0sxLUpd/OkpM+IUSGGBFvaDpCuXdxUPuFKkmim02uYM1ZWB3CqZMscSMgvf6IJqIaHdWNA0tAynz1mnzhz1a28/4sQ2VZ+l7mxHRdZiFzANBe7/h5XB9HCWZ9VK9iCwsZ8q7Wkn/AYMr9NHQ9Z54b1q4JYjFDXu6g=="
+let p256_sha512 = "MIIBHzCBx6ADAgECAgEBMAoGCCqGSM49BAMEMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExxaiPRst/HRWRU63IRIgnJzoTbh8/umzHW2UjpsqZFd0MvbnXOJ+uIq8N5Cv2t/talrzLbpgoAIR6uWr+c2WAaMaMBgwFgYDVR0RBA8wDYILZXhhbXBsZS5jb20wCgYIKoZIzj0EAwQDRwAwRAIgOs+K5rGcBxmNxYhE3/qLCUvAo9BCN3sSO23+fvtH8TgCIGyiwNiQbU4Z048JmLoyWoCysLnmZNl3MXHMfUzUBDmF"
+let p384_sha512 = "MIIBXTCB5KADAgECAgEBMAoGCCqGSM49BAMEMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAEyx+RGj2v863P7g5G2/heLJyZOfJhqPkI/1g8V1kmMMOQLAdjUdp/zT2HU4i43FQ3yVznYnbEdKSkJ7DOVF79xiRSFvmrslfmjA9AhsjnBJu7uuAlbCqe+hDpSjBbHKfXoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAKBggqhkjOPQQDBANoADBlAjBrpLI75x1cY8PZzlhAFQFzPpdI/fJVjkIBJw6yacSDefDKwac5quCiqfxEXo3lepYCMQC46RLABctRbRzH1+amivwg6195fgZRhmeSqu7kU52acm6/njYnrqJWf7dhG92qSd4="
+let rsa_without_null = "MIICqTCCAZOgAwIBAgIBATALBgkqhkiG9w0BAQswDDEKMAgGA1UEAwwBUzAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAwxCjAIBgNVBAMMAVMwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDlfYa7L6Nsw3WUfESWLf2ZCpP5j3PO4RxFm09N1rxT9ba6SUuX0a/WsCZNH7NowVIzqa1cclIu6Ir9TdIk2jnsIcSyJBoUUquKjF4nlJwcyTcDEOv2it9kZ3drgAq7iIleqAX9WPgh+rjAPuZy3FffZRhsycEnkmrQwrD7vwKu4+CEoc4ASgkXo3UGy5wVIjqLnKI/2zZnvYMmbx5JrpBEnr19lmJZnLqN+kijzz4UwNLSKoXiNdzqQxdfn0vmjMwJqm6GwjQrb2xYY/Tzj2RNsVUsYpmE10pAVbVkaxBtX2mm9+lmva4DL8cQMqOPdGda46CSkJJ65ZrNQRUBhm7ZAgMBAAGjGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAsGCSqGSIb3DQEBCwOCAQEAYs6ZbDJFMWwtd1baGIAWWuLcZvX3nZhWeXsROoiJw2yLLvCUDU09YDSotU3YAG8HhgnvUJ+juO3U4YODuECRFPICzCstdDasuAr8Q/TCByELSa0L9nnzETyTh7V8kMvbnTAjCYWCyxps0ZUPzT3fNAC1XNtcgs9eiGDFGCym8LDk0eKEd6GYyvCkxmC36dOh3IHqqO/a/9hyVIhMH1AUr89ZbewSdFnyzd2cr35+2z2Keb0f1CUUtrp3W1eHG6O+jNX01cS++gOoywzq5ZXW4pWdM9r3sun6SeBguXTHoqRSpZx3/YaHrbkWsemNsaTHkY+P5CRFXSjPzhOavT8tkQ=="
+let p256_sha1 = "MIIBHTCBxqADAgECAgEBMAkGByqGSM49BAEwDDEKMAgGA1UEAwwBUzAeFw0yNjAxMDEwMDAwMDBaFw0yNzAxMDEwMDAwMDBaMAwxCjAIBgNVBAMMAVMwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATHFqI9Gy38dFZFTrchEiCcnOhNuHz+6bMdbZSOmypkV3Qy9udc4n64irw3kK/a3+1qWvMtumCgAhHq5av5zZYBoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAJBgcqhkjOPQQBA0cAMEQCIHhhaouhH2barb59Pi9HyGbtTXFhKoh0nVuBYeVLVHivAiBYx4CXUMrtrbMOwOVFxc900JCc+6vTOROVzhvHGlZ4OA=="
+let p521_sha512 = "MIIBqTCCAQqgAwIBAgIBATAKBggqhkjOPQQDBDAMMQowCAYDVQQDDAFTMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBUzCBmzAQBgcqhkjOPQIBBgUrgQQAIwOBhgAEAY4Vx3SuDDC8D/lfTxE4eOsC6nGNvAOzErnohT5JNEQSTwg6OYqoc+Phg9i+xTXhol6ySfpzF6VZBa5AO1XbLne8AQjjU8n6EQd2UMCvidqRGhQ8Vpu/0c7UeoY5TyyKX+t8HkT7jr3/lLCyM424O3XVoVFz/xX0DNKOoOkDIAeDDfsioxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAKBggqhkjOPQQDBAOBjAAwgYgCQgGEKlHHZjn/+3wkdUygq8HPH4OZ/PXSj8YXgOuHGuSayHMzsk+KLxmp/YNOGHZOh0cVpkg0jR5uib4FZfDmosRUnwJCAb2UREEEs5E62btc2pRb2Fonwv12Z/HpFBOFOS4U5MhbWGANa0yhGU0kXZDCQekQ44JULDGsGdvCCqTAN3TFafi1"
+let ed25519_sha512 = "MIHgMIGToAMCAQICAQEwBQYDK2VwMAwxCjAIBgNVBAMMAVMwHhcNMjYwMTAxMDAwMDAwWhcNMjcwMTAxMDAwMDAwWjAMMQowCAYDVQQDDAFTMCowBQYDK2VwAyEABGj4CQikOsFUX4a0UB7LEWjIRccKmQHFoS84Vt/lgrajGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMAUGAytlcANBAAfKKZhIf/Bwr5vFcUQCVB8NCqrdWqccsYEcRNTKn4E+v+HwCJbODNxR/1V3bYpMMY3X12zaenpaLFZkjoR+rg4="
+let root_p256 = "MIIBCDCBu6ADAgECAgEBMAUGAytlcDAMMQowCAYDVQQDDAFTMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBUzBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMcWoj0bLfx0VkVOtyESIJyc6E24fP7psx1tlI6bKmRXdDL251zifriKvDeQr9rf7Wpa8y26YKACEerlq/nNlgGjEzARMA8GA1UdEwEB/wQFMAMBAf8wBQYDK2VwA0EAcevfrGEkxM9cJzYsdTxJvs/6srTzCQqVDKoCGNi296etITHRC8E3/ZcVIKnYLbVWFbPwWJCHkfK/IjAGbMsVAg=="
+let leaf_sha1 = "MIHvMIGXoAMCAQICAQEwCQYHKoZIzj0EATAMMQowCAYDVQQDDAFTMB4XDTI2MDEwMTAwMDAwMFoXDTI3MDEwMTAwMDAwMFowDDEKMAgGA1UEAwwBTDAqMAUGAytlcAMhAFZO4gKcTW34zgmKdbw958aba3O/m3IE7hGEQOF3pGCNoxowGDAWBgNVHREEDzANggtleGFtcGxlLmNvbTAJBgcqhkjOPQQBA0gAMEUCIQCjrsktwmhLdxE9nKhPwX3eYNEM9ZH0VyPk/gq20rtwhgIgcrmxuEQeud6yIiU28baCCA/SsAv8sPxSC/exvunYflY="

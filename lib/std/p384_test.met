@@ -1,5 +1,6 @@
 use std.test
 use std.p384
+use std.nistec
 use std.hex
 use std.crypto
 
@@ -120,6 +121,18 @@ fun main() void {
             "11187331c279962d93d604243fd592cb9d0a926f422e47187521287e7156c5c4\
             d603135569b9e9d09cf5d4a270f59746",
             hex.encode_str(gri.as_bytes(), @local))
+    })
+
+    suite.test("check_public_key", fun[rfc6979_public]() {
+        try p384.check_public_key(rfc6979_public[..])
+        mut off_curve = rfc6979_public
+        off_curve[96] = off_curve[96] ^ 1
+        try test.err(p384.check_public_key(off_curve[..]), nistec.EcErr.invalid_point)
+        mut compressed = rfc6979_public
+        compressed[0] = 2
+        try test.err(p384.check_public_key(compressed[0..49]), nistec.EcErr.invalid_point)
+        try test.err(p384.check_public_key(rfc6979_public[0..96]), nistec.EcErr.invalid_point)
+        try test.err(p384.check_public_key(b""), nistec.EcErr.invalid_point)
     })
 
     -- A digest shorter than the order is used whole. A SHA-256 signature

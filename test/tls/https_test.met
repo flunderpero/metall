@@ -1,0 +1,418 @@
+--- # HTTPS
+
+    These tests send requests with `https` from `http.Client` to a server on
+    this machine. The server is `server.met`, which has a TLS of its own. ---
+#if not os.wasm
+use local.server
+use std.crypto.Key
+use std.hex
+use std.http
+use std.io
+use std.mem
+use std.net
+use std.test
+use std.thread
+use std.time
+use std.tls
+use std.x509
+
+-- A Go program has made the certificates and the key. They are valid until
+-- 2120.
+let root_pem = bm"
+    -----BEGIN CERTIFICATE-----
+    MIIBaDCCAQ+gAwIBAgIBATAKBggqhkjOPQQDAjAbMRkwFwYDVQQDExBNZXRhbGwg
+    VGVzdCBSb290MCAXDTIwMDEwMTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAbMRkw
+    FwYDVQQDExBNZXRhbGwgVGVzdCBSb290MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcD
+    QgAENyjfD8Uk6k9Bw/Rl+DZI0TgnAUCMV9w/kPdMdyuR7rzkz9W1Cl85YJgvnwgF
+    IfwO52QUxDzpoiGWizNtbpH88qNCMEAwDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB
+    /wQFMAMBAf8wHQYDVR0OBBYEFGeeypBvNAetw5Dfxe0HGUugg4u8MAoGCCqGSM49
+    BAMCA0cAMEQCIARiVBEIchSWmZPl1q/ZT1mLZDPw3tXXhf+egtY6AqZoAiAN/n6v
+    XagDYdZ7U1jm3ummwRIML01pGhvY7kopFLWjjA==
+    -----END CERTIFICATE-----
+    "
+-- This root did not sign the certificate of the server.
+let other_root_pem = bm"
+    -----BEGIN CERTIFICATE-----
+    MIIBazCCARGgAwIBAgIBATAKBggqhkjOPQQDAjAcMRowGAYDVQQDExFNZXRhbGwg
+    T3RoZXIgUm9vdDAgFw0yMDAxMDEwMDAwMDBaGA8yMTIwMDEwMTAwMDAwMFowHDEa
+    MBgGA1UEAxMRTWV0YWxsIE90aGVyIFJvb3QwWTATBgcqhkjOPQIBBggqhkjOPQMB
+    BwNCAATLBA0cA3H/O1hJHGvmoZJAdov7PyeeQPBYN6f7qeoQefAv+CuteLjDk9RV
+    gXoBUfJamvZW1I2gOUuinqDb6bvRo0IwQDAOBgNVHQ8BAf8EBAMCAgQwDwYDVR0T
+    AQH/BAUwAwEB/zAdBgNVHQ4EFgQUzpXWLafnwRN8dYZX+pm1uWJ6570wCgYIKoZI
+    zj0EAwIDSAAwRQIgE6cPMO7euWzgWpOoIdDyYTrQvmjovIsIPf1RzwiGduQCIQDu
+    1DZeRCLpDBN7taA+U/jFNWwbMDMcOXWys7675i00LQ==
+    -----END CERTIFICATE-----
+    "
+-- The certificate is for the name `localhost` only.
+let certificate_hex = b"308201873082012da003020102020102300a06082a8648ce3d040302301b31193017060355040313104d6574616c6c205465737420526f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a301d311b3019060355040313124d6574616c6c2054657374205365727665723059301306072a8648ce3d020106082a8648ce3d03010703420004eb373c44cb3df569be5124f0544e01613f8c2ff160f2503a0934a9f88acb61e38ffb2a418c1e2c476ce6eb018b1376ffeb21e05d8327ce5950c7e7737b1c2011a35e305c300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301f0603551d23041830168014679eca906f3407adc390dfc5ed07194ba0838bbc30140603551d11040d300b82096c6f63616c686f7374300a06082a8648ce3d040302034800304502202e5cb803af0c922ec97ae68bc6134f1f79c5d5d513bd1f4623aa17eba17233c2022100d2107b05e34943aab08da20e56a6cb50066bcbbec9301146c3be82524baf1857"
+let key_hex = b"8631ab7fb90f92b53e77cb7f7aa968f3358a19583c35f8d12d6b7d2ba3532955"
+
+--- What the server does next. Any other bytes are the reply to one request. ---
+let close = b"<close>"
+let cut = b"<cut>"
+let refused = b"<refused>"
+
+--- What the thread of a `TestServer` works with. The test only looks at `log`
+    after the thread has ended. ---
+unsafe sync struct ServerState {
+    listener &mut net.Listener
+    steps [][]U8
+    log &mut io.Buffer<U8, mem.ArenaGrower<U8>>
+}
+
+--- A server that goes through its steps.
+
+    A reply answers the next request, whatever was asked. `close` ends the
+    connection with close_notify and `cut` ends it without. `refused` waits for
+    a client that breaks off the handshake and closes the connection. ---
+struct TestServer {
+    port U16
+    state ServerState
+    thread thread.Thread<!void>
+}
+
+fun TestServer.start(steps [][]U8, @a Arena) !TestServer {
+    let listener = @a.new(try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0)))
+    let grower = @a.new(mem.ArenaGrower<U8>.new(16 * 1024 * 1024, 2.0, @a, None()))
+    let log = @a.new(io.Buffer.new(@a.slice(1024, U8(0)), grower))
+    let state = ServerState(listener, steps, log)
+    let t = try thread.spawn(@a, @a.closure(fun[state]() !void { serve(state) }))
+    TestServer((try listener.local_address()).port, state, t)
+}
+
+fun serve(state ServerState) !void {
+    let certificate = try hex.decode_arr.<395>(certificate_hex)
+    let key = try hex.decode_arr.<32>(key_hex)
+    let identity = server.Identity(certificate[..], Key<32>.new(key[..]))
+    mut i = 0
+    for i < state.steps.len {
+        let @local = Arena()
+        mut socket = try state.listener.accept()
+        defer { _ = socket.close() }
+        try socket.set_read_timeout(time.second.times(5))
+        try state.log.write(b"[connect]")
+        mut stream = try server.ServerStream.accept(&mut socket, &identity, @local) else {
+            -- This is an error if the client leaves the connection open. The
+            -- client may close it before it has read everything, and the system
+            -- then resets the connection.
+            match io.read_all(&mut socket, 1024, @local) {
+                case Err e:
+                    if e != net.NetErr.connection_reset {
+                        return e
+                    }
+                else:
+            }
+            try state.log.write(b"[refused]")
+            i += 1
+            continue
+        }
+        -- Many servers send tickets here, so a client meets them in front of
+        -- the first response.
+        try stream.write_ticket()
+        mut grower = mem.ArenaGrower<U8>.new(1024 * 1024, 2.0, @local, None())
+        mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+        mut fields = [16 of http.Header(b"", b"")]
+        for i < state.steps.len and state.steps[i] != close and state.steps[i] != cut {
+            let head = try http.read_head(&mut stream, &mut buf, 64 * 1024) else e {
+                -- The stream ends like this only after an alert of the client.
+                if e == http.ParseErr.closed {
+                    try state.log.write(b"[closed]")
+                }
+                break
+            }
+            let req = try http.RequestHead.parse(head, fields[..])
+            mut body = http.BodyReader.new(&mut stream, &mut buf, req.body_len)
+            try state.log.write(head)
+            try state.log.write(try io.read_all(&mut body, -1, @local))
+            try stream.write(state.steps[i])
+            i += 1
+            buf.compact()
+        }
+        if i < state.steps.len {
+            if state.steps[i] == close {
+                try stream.close_notify()
+            }
+            i += 1
+        }
+    }
+}
+
+fun TestServer.url(s TestServer, path Str, @a Arena) []U8 {
+    f"https://localhost:{s.port}{path}".build(@a).as_bytes()
+}
+
+--- Wait until all steps are done and return what the server has received, with
+    `[connect]` in front of the requests of each connection. `[closed]` stands
+    where the client has ended a connection with an alert, like the
+    close_notify of `close()`. ---
+fun TestServer.received(s TestServer, @a Arena) ![]U8 {
+    try try s.thread.join()
+    try s.state.listener.close()
+    s.state.log.as_slice().copy(@a)
+}
+
+fun roots(pem []U8, @a Arena) !&x509.Roots {
+    let r = @a.new(x509.Roots.new(@a))
+    _ = try r.add_pem(pem)
+    r
+}
+#end
+
+fun main() !void {
+    #if not os.wasm
+    let @local = Arena()
+    let host = [http.Header(b"Host", b"x")][..]
+    let suite = test.Suite.new("https", @local)
+
+    suite.test("happy path", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let resp = try sut.get(server.url("/a?b=c", @local))
+        try test.eq(200, resp.status)
+        try test.eq(b"hello", try io.read_all(resp.body, -1, @local))
+        try test.eq(f"[connect]GET /a?b=c HTTP/1.1\r\nHost: localhost:{server.port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+    })
+    suite.test("a body that was read to its end keeps the connection", fun[host]() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let first = try sut.get(server.url("/1", @local), host)
+        try test.eq(b"hello", try io.read_all(first.body, -1, @local))
+        let second = try sut.get(server.url("/2", @local), host)
+        try test.eq(b"hello", try io.read_all(second.body, -1, @local))
+        _ = try sut.get(server.url("/3", @local), host)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+    })
+    suite.test("a certificate from an unknown root is refused before the request is sent", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([refused][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(other_root_pem, @local)
+        try test.err(sut.get(server.url("/", @local)), x509.X509Err.unknown_issuer)
+        try test.eq(b"[connect][refused]", try server.received(@local))
+    })
+    suite.test("a certificate for another host is refused before the request is sent", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([refused][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let by_address = f"https://127.0.0.1:{server.port}/".build(@local).as_bytes()
+        try test.err(sut.get(by_address), x509.X509Err.wrong_host)
+        try test.eq(b"[connect][refused]", try server.received(@local))
+    })
+    suite.test("a client can be used again after a refused certificate", fun[host]() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([refused, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let by_address = f"https://127.0.0.1:{server.port}/".build(@local).as_bytes()
+        try test.err(sut.get(by_address), x509.X509Err.wrong_host)
+        let resp = try sut.get(server.url("/", @local), host)
+        try test.eq(200, resp.status)
+        try test.eq(b"[connect][refused][connect]GET / HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+    })
+    suite.test("a client can be closed twice and used again", fun[host]() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, cut, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let url = server.url("/", @local)
+        try test.eq(200, (try sut.get(url, host)).status)
+        sut.close()
+        sut.close()
+        try test.eq(200, (try sut.get(url, host)).status)
+        let head = "[connect]GET / HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n"
+        try test.eq(f"{head}{head}".build(@local).as_bytes(), try server.received(@local))
+    })
+    suite.test("a request after the server has gone away is an error", fun[host]() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let url = server.url("/", @local)
+        try test.eq(200, (try sut.get(url, host)).status)
+        _ = try server.received(@local)
+        try test.err(sut.get(url, host), net.NetErr.connection_refused)
+    })
+    suite.test("other roots count from the next connection", fun[host]() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, cut, refused][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        let url = server.url("/", @local)
+        sut.roots = try roots(root_pem, @local)
+        try test.eq(200, (try sut.get(url, host)).status)
+        sut.close()
+        sut.roots = try roots(other_root_pem, @local)
+        try test.err(sut.get(url, host), x509.X509Err.unknown_issuer)
+        _ = try server.received(@local)
+    })
+    suite.test("the roots of the system are used if the caller sets none", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([refused][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        try test.ok(sut.roots.is_none())
+        try test.err(sut.get(server.url("/", @local)), x509.X509Err.unknown_issuer)
+        try test.ok(sut.roots.is_some(), "they are kept")
+        _ = try server.received(@local)
+    })
+    suite.test("a body that ends with the connection is whole only after close_notify", fun() !void {
+        let @local = Arena()
+        let server = try TestServer.start([b"HTTP/1.1 200 OK\r\n\r\nto the end", close, b"HTTP/1.1 200 OK\r\n\r\nto the", cut][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let whole = try sut.get(server.url("/", @local))
+        try test.eq(b"to the end", try io.read_all(whole.body, -1, @local))
+        -- Anybody on the way can end a TCP connection. Without close_notify
+        -- the body may have been longer.
+        let truncated = try sut.get(server.url("/", @local))
+        try test.err(io.read_all(truncated.body, -1, @local), tls.TLSErr.truncated)
+        _ = try server.received(@local)
+    })
+    suite.test("a get on a kept connection that dies is sent again", fun[host]() !void {
+        -- The interim response shows that the client was still reading when
+        -- the connection died.
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+        let server = try TestServer.start([ok, interim, close, ok, interim, cut, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        _ = try sut.get(server.url("/1", @local), host)
+        let after_close = try sut.get(server.url("/2", @local), host)
+        try test.eq(200, after_close.status)
+        let after_cut = try sut.get(server.url("/3", @local), host)
+        try test.eq(200, after_cut.status)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+    })
+    suite.test("a post on a kept connection that dies is an error and is not sent again", fun[host]() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+        let server = try TestServer.start([ok, interim, cut][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        _ = try sut.get(server.url("/1", @local), host)
+        try test.err(sut.post(server.url("/2", @local), b"pay", host), tls.TLSErr.truncated)
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nPOST /2 HTTP/1.1\r\nContent-Length: 3\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\npay", try server.received(@local))
+    })
+    suite.test("a second response in the same record is not the reply to the next request", fun[host]() !void {
+        -- The client reads the first body by its length, so the second response
+        -- stays inside the TLS client. Neither the buffer of the HTTP client
+        -- nor the socket shows it.
+        let @local = Arena()
+        let start = b"HTTP/1.1 200 OK\r\nContent-Length: 8000\r\n\r\n"
+        let unasked = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nunasked"
+        mut both = @local.slice(start.len + 8000 + unasked.len, U8('r'))
+        _ = both[0..start.len].set(start)
+        _ = both[start.len + 8000..].set(unasked)
+        let both_view []U8 = both
+        -- The server waits for a second request on the first connection. It
+        -- passes over that step when the client closes the connection.
+        let passed_over = b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\npassed over"
+        let asked = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nasked"
+        let server = try TestServer.start([both_view, passed_over, asked][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let first = try sut.get(server.url("/1", @local), host)
+        try test.eq(8000, (try io.read_all(first.body, -1, @local)).len)
+        let second = try sut.get(server.url("/2", @local), host)
+        try test.eq(b"asked", try io.read_all(second.body, -1, @local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[closed][connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+    })
+    suite.test("large bodies pass in both directions", fun() !void {
+        let @local = Arena()
+        let len = 1000000
+        let start = b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n"
+        mut reply = @local.slice(start.len + len, U8('r'))
+        _ = reply[0..start.len].set(start)
+        let reply_view []U8 = reply
+        let server = try TestServer.start([reply_view][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let body = @local.slice(len, U8('q'))
+        let resp = try sut.put(server.url("/", @local), body)
+        let got = try io.read_all(resp.body, -1, @local)
+        try test.eq(len, got.len)
+        try test.ok(got.eq(reply[start.len..]))
+        let received = try server.received(@local)
+        try test.ok(received[received.len - len..].eq(body))
+    })
+    suite.test("a response that comes before the whole request is sent is returned", fun() !void {
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        let state = ServerState(&mut listener, [0 of b""][..], @local.new(io.Buffer.new(@local.slice(0, U8(0)), @local.new(mem.ArenaGrower<U8>.new(0, 2.0, @local, None())))))
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
+            let @local = Arena()
+            let certificate = try hex.decode_arr.<395>(certificate_hex)
+            let key = try hex.decode_arr.<32>(key_hex)
+            let identity = server.Identity(certificate[..], Key<32>.new(key[..]))
+            mut socket = try state.listener.accept()
+            mut stream = try server.ServerStream.accept(&mut socket, &identity, @local)
+            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
+            try stream.write(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\n\r\n")
+            try stream.close_notify()
+            try socket.close()
+        }))
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        let body = @local.slice(20000000, U8('q'))
+        let resp = try sut.put(f"https://localhost:{port}/".build(@local).as_bytes(), body)
+        try test.eq(413, resp.status)
+        try try t.join()
+    })
+    suite.test("a request with https never uses a kept connection without TLS", fun() !void {
+        -- Both requests go to the same host and port. Only the scheme differs.
+        let @local = Arena()
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let port = (try listener.local_address()).port
+        let state = ServerState(&mut listener, [0 of b""][..], @local.new(io.Buffer.new(@local.slice(0, U8(0)), @local.new(mem.ArenaGrower<U8>.new(0, 2.0, @local, None())))))
+        let t = try thread.spawn(@local, @local.closure(fun[state]() !U8 {
+            let @local = Arena()
+            mut plain = try state.listener.accept()
+            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
+            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            _ = try http.read_head(&mut plain, &mut buf, 64 * 1024)
+            try plain.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            mut second = try state.listener.accept()
+            let first_byte = try second.read(@local.slice(1, U8(0)))
+            try second.close()
+            try plain.close()
+            first_byte[0]
+        }))
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        sut.roots = try roots(root_pem, @local)
+        _ = try sut.get(f"http://localhost:{port}/".build(@local).as_bytes())
+        try test.ok(sut.get(f"https://localhost:{port}/".build(@local).as_bytes()).is_err())
+        try test.eq(U8(22), try try t.join(), "a handshake record of TLS")
+    })
+    _ = suite.run()
+    #end
+}

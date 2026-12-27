@@ -161,6 +161,18 @@ fun main() void {
         try test.err(p256.shared_secret(&key, x_is_p[..]), nistec.EcErr.invalid_point)
     })
 
+    suite.test("check_public_key", fun[rfc6979_public]() {
+        try p256.check_public_key(rfc6979_public[..])
+        mut off_curve = rfc6979_public
+        off_curve[64] = off_curve[64] ^ 1
+        try test.err(p256.check_public_key(off_curve[..]), nistec.EcErr.invalid_point)
+        mut compressed = rfc6979_public
+        compressed[0] = 2
+        try test.err(p256.check_public_key(compressed[0..33]), nistec.EcErr.invalid_point)
+        try test.err(p256.check_public_key(rfc6979_public[0..64]), nistec.EcErr.invalid_point)
+        try test.err(p256.check_public_key(b""), nistec.EcErr.invalid_point)
+    })
+
     -- A digest longer than the order is cut to its leftmost 32 bytes. The
     -- signature over SHA-512 of "sample" is from RFC 6979 appendix A.2.5.
     suite.test("a digest longer than the order", fun[rfc6979_public]() {

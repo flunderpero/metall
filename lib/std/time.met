@@ -33,6 +33,14 @@ pub fun Instant.elapsed(t Instant) Duration {
     Duration(Instant.new().nsec - t.nsec)
 }
 
+--- Return the seconds since 1970-01-01 UTC, as the clock of the system has them.
+
+    The clock can be set, so a later call can return a smaller number. ---
+pub fun unix_timestamp() Int {
+    mut ts = TimeSpec(0, 0)
+    call_clock_gettime(&mut ts, clock_id_realtime)
+    ts.sec
+}
 
 --- Represent the elapsed time as an Int. 
 

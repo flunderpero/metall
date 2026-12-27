@@ -1,0 +1,146 @@
+use std.der
+use std.der.DERErr
+use std.der.Reader
+use std.test
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("der", @local)
+    suite.test("happy path", fun() {
+        -- SEQUENCE { INTEGER 5, BOOLEAN TRUE }
+        mut r = Reader.new(b"\x30\x06\x02\x01\x05\x01\x01\xff")
+        mut fields = try r.read_sequence()
+        try r.finish()
+        try test.ok(fields.next_is(der.integer))
+        try test.ok((try fields.read_unsigned()).eq(b"\x05"))
+        try test.ok(try fields.read_boolean())
+        try test.ok(fields.is_empty())
+        try fields.finish()
+    })
+
+    suite.test("read_any returns the element and moves on", fun() {
+        mut r = Reader.new(b"\x04\x02ab\x05\x00")
+        let first = try r.read_any()
+        try test.eq(der.octet_string, first.tag)
+        try test.ok(first.contents.eq(b"ab"))
+        try test.ok(first.encoding.eq(b"\x04\x02ab"))
+        let second = try r.read_any()
+        try test.eq(U8(0x05), second.tag)
+        try test.ok(second.contents.eq(b""))
+        try test.err(r.read_any(), DERErr.truncated)
+    })
+    suite.test("an element that is cut off is refused", fun() {
+        try test.err(Reader.new(b"").read_any(), DERErr.truncated)
+        try test.err(Reader.new(b"\x04").read_any(), DERErr.truncated)
+        try test.err(Reader.new(b"\x04\x01").read_any(), DERErr.truncated)
+        try test.err(Reader.new(b"\x04\x03ab").read_any(), DERErr.truncated)
+        try test.err(Reader.new(b"\x04\x81").read_any(), DERErr.truncated)
+        try test.err(Reader.new(b"\x04\x82\x01").read_any(), DERErr.truncated)
+        try test.err(Reader.new(b"\x04\x84\xff\xff\xff\xff").read_any(), DERErr.truncated)
+    })
+    suite.test("a length must be in its shortest form", fun() {
+        let bytes = [259 of U8('a')]
+        mut data = bytes
+        _ = data[..].set(b"\x04\x7f")
+        try test.eq(127, (try Reader.new(data[..129]).read_any()).contents.len)
+        _ = data[..].set(b"\x04\x81\x80")
+        try test.eq(128, (try Reader.new(data[..131]).read_any()).contents.len)
+        _ = data[..].set(b"\x04\x81\x7f")
+        try test.err(Reader.new(data[..130]).read_any(), DERErr.malformed_length)
+        _ = data[..].set(b"\x04\x81\xff")
+        try test.eq(255, (try Reader.new(data[..258]).read_any()).contents.len)
+        _ = data[..].set(b"\x04\x82\x00\xff")
+        try test.err(Reader.new(data[..]).read_any(), DERErr.malformed_length)
+    })
+    suite.test("a length of 256 takes two bytes", fun() {
+        mut data = [260 of U8('a')]
+        _ = data[..].set(b"\x04\x82\x01\x00")
+        try test.eq(256, (try Reader.new(data[..]).read_any()).contents.len)
+    })
+    suite.test("a length that is unknown or takes more than 4 bytes is refused", fun() {
+        try test.err(Reader.new(b"\x30\x80\x00\x00").read_any(), DERErr.malformed_length)
+        try test.err(Reader.new(b"\x04\x85\x01\x00\x00\x00\x00").read_any(), DERErr.malformed_length)
+        try test.err(Reader.new(b"\x04\xff").read_any(), DERErr.malformed_length)
+    })
+    suite.test("a tag number above 30 is refused", fun() {
+        try test.err(Reader.new(b"\x1f\x1f\x00").read_any(), DERErr.unexpected_tag)
+        try test.err(Reader.new(b"\xbf\x81\x00\x00").read_any(), DERErr.unexpected_tag)
+    })
+
+    suite.test("read refuses another tag", fun() {
+        mut r = Reader.new(b"\x04\x01a")
+        try test.not_ok(r.next_is(der.integer))
+        try test.err(r.read(der.integer), DERErr.unexpected_tag)
+        mut empty = Reader.new(b"")
+        try test.not_ok(empty.next_is(der.integer))
+        try test.err(empty.read(der.integer), DERErr.truncated)
+    })
+    suite.test("finish refuses more data", fun() {
+        try Reader.new(b"").finish()
+        try test.err(Reader.new(b"\x00").finish(), DERErr.trailing_data)
+    })
+
+    suite.test("a boolean is 0x00 or 0xFF", fun() {
+        try test.not_ok(try Reader.new(b"\x01\x01\x00").read_boolean())
+        try test.ok(try Reader.new(b"\x01\x01\xff").read_boolean())
+        try test.err(Reader.new(b"\x01\x01\x01").read_boolean(), DERErr.malformed_boolean)
+        try test.err(Reader.new(b"\x01\x00").read_boolean(), DERErr.malformed_boolean)
+        try test.err(Reader.new(b"\x01\x02\xff\xff").read_boolean(), DERErr.malformed_boolean)
+    })
+
+    suite.test("an integer must be in its shortest form and not negative", fun() {
+        try test.ok((try Reader.new(b"\x02\x01\x00").read_unsigned()).eq(b"\x00"))
+        try test.ok((try Reader.new(b"\x02\x01\x7f").read_unsigned()).eq(b"\x7f"))
+        try test.ok((try Reader.new(b"\x02\x02\x00\x80").read_unsigned()).eq(b"\x00\x80"))
+        try test.err(Reader.new(b"\x02\x00").read_unsigned(), DERErr.malformed_integer)
+        try test.err(Reader.new(b"\x02\x01\x80").read_unsigned(), DERErr.malformed_integer)
+        try test.err(Reader.new(b"\x02\x02\x00\x7f").read_unsigned(), DERErr.malformed_integer)
+    })
+
+    suite.test("a bit string says how many bits are unused", fun() {
+        try test.ok((try Reader.new(b"\x03\x03\x00ab").read_bit_string(0)).eq(b"ab"))
+        try test.ok((try Reader.new(b"\x03\x01\x00").read_bit_string(0)).eq(b""))
+        try test.ok((try Reader.new(b"\x03\x02\x07\x80").read_bit_string(7)).eq(b"\x80"))
+        try test.err(Reader.new(b"\x03\x02\x07\x80").read_bit_string(0), DERErr.malformed_bit_string)
+        try test.err(Reader.new(b"\x03\x02\x07\xc0").read_bit_string(7), DERErr.malformed_bit_string, "an unused bit is set")
+        try test.err(Reader.new(b"\x03\x02\x08\x00").read_bit_string(7), DERErr.malformed_bit_string)
+        try test.err(Reader.new(b"\x03\x01\x01").read_bit_string(7), DERErr.malformed_bit_string)
+        try test.err(Reader.new(b"\x03\x00").read_bit_string(7), DERErr.malformed_bit_string)
+    })
+
+    -- `date -u -j -f %Y%m%d%H%M%S <time> +%s` of macOS gave the expected numbers.
+    suite.test("a time with a year of 2 or 4 digits", fun() {
+        try test.eq(0, try Reader.new(b"\x17\x0d700101000000Z").read_time())
+        try test.eq(-631152000, try Reader.new(b"\x17\x0d500101000000Z").read_time())
+        try test.eq(2524607999, try Reader.new(b"\x17\x0d491231235959Z").read_time())
+        try test.eq(951827696, try Reader.new(b"\x17\x0d000229123456Z").read_time())
+        try test.eq(951868800, try Reader.new(b"\x17\x0d000301000000Z").read_time())
+        try test.eq(1709210096, try Reader.new(b"\x18\x0f20240229123456Z").read_time())
+        try test.eq(4107542400, try Reader.new(b"\x18\x0f21000301000000Z").read_time())
+        try test.eq(253402300799, try Reader.new(b"\x18\x0f99991231235959Z").read_time())
+    })
+    suite.test("a time that does not exist is refused", fun() {
+        try test.err(Reader.new(b"\x17\x0d260001000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d261301000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260100000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260132000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260431000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260229000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x18\x0f21000229000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260101240000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260101006000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260101000060Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x18\x0f00000101000000Z").read_time(), DERErr.malformed_time)
+    })
+    suite.test("a time in another form is refused", fun() {
+        try test.err(Reader.new(b"\x17\x0b2601010000Z").read_time(), DERErr.malformed_time, "no seconds")
+        try test.err(Reader.new(b"\x17\x0f2601010000+0100").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d260101000000z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d26010100000 Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x18\x1120260101000000.5Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x18\x0d260101000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x00").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x04\x0d260101000000Z").read_time(), DERErr.unexpected_tag)
+    })
+    _ = suite.run()
+}

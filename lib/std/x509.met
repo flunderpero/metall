@@ -1,0 +1,877 @@
+--- # X.509 certificates
+
+    Check the certificates that a TLS server sends (RFC 5280):
+
+        let roots = try x509.Roots.system(@a)
+        let leaf = try x509.Certificate.parse(der)
+        try x509.verify_server([leaf][..], b"example.com", &roots, time.unix_timestamp())
+
+    Revocation is not checked, so a certificate that its issuer has withdrawn is
+    accepted until it expires. Go does not check it either. rustls and curl with
+    OpenSSL only do so when they are told to.
+
+    Keys are RSA with 2048 to 4096 bits, P-256, P-384 and Ed25519. Signatures
+    use SHA-256, SHA-384 or SHA-512. A certificate with another key or signature
+    can be parsed, but nothing can be verified with it. ---
+
+use std.base64
+use std.der
+use std.ed25519
+use std.enums
+#if not os.wasm
+use std.fs
+use std.io
+#end
+use std.list.List
+use std.net
+use std.p256
+use std.p384
+use std.rsa
+use std.sha
+
+--- These are the errors of this module, in addition to the ones of `std.der`. ---
+pub enum X509Err Err =
+    | unsupported_version(description = "the version of the certificate is neither 1 nor 3")
+    | malformed_extension(description = "an extension is malformed or occurs twice")
+    | contradictory_algorithms(description = "the certificate names two different signature algorithms")
+    | unsupported_algorithm(description = "the key or the signature algorithm is not supported")
+    | wrong_algorithm(description = "the key cannot make signatures with this algorithm")
+    | wrong_signature(description = "the signature was not made with the key, or the data was changed")
+    | no_certificate(description = "the server sent no certificate")
+    | not_yet_valid(description = "a certificate is not valid yet")
+    | expired(description = "a certificate has expired")
+    | unsupported_critical_extension(description = "a certificate has a critical extension that is not supported")
+    | wrong_usage(description = "a certificate must not be used for a TLS server")
+    | wrong_host(description = "the certificate is for another host")
+    | unknown_issuer(description = "no path leads from the certificate to a root")
+    | issuer_is_not_ca(description = "the issuer of a certificate must not issue certificates")
+    | path_too_long(description = "there are too many certificates between the server and the root")
+    | name_not_allowed(description = "an issuer must not issue certificates for this name")
+    | search_limit_reached(description = "the search for a path to a root took too many steps")
+    | no_roots(description = "there is no root certificate")
+    | malformed_keychain(description = "the file is not a keychain")
+
+enum Scheme U8 = rsa_pkcs1 = 1 | rsa_pss = 2 | ecdsa = 3 | ed25519 = 4
+
+--- This is a way to make a signature.
+
+    The salt of a PSS signature is as long as the hash, and MGF1 uses the same
+    hash. `identifier` is the contents of the `AlgorithmIdentifier`. ---
+pub enum SignatureAlgorithm(scheme Scheme, hash rsa.Hash, identifier []U8) U8 =
+    | rsa_pkcs1_sha256(Scheme.rsa_pkcs1, rsa.Hash.sha256, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0b\x05\x00") = 1
+    | rsa_pkcs1_sha384(Scheme.rsa_pkcs1, rsa.Hash.sha384, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0c\x05\x00") = 2
+    | rsa_pkcs1_sha512(Scheme.rsa_pkcs1, rsa.Hash.sha512, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d\x05\x00") = 3
+    | rsa_pss_sha256(Scheme.rsa_pss, rsa.Hash.sha256, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x01\x05\x00\xa2\x03\x02\x01\x20") = 4
+    | rsa_pss_sha384(Scheme.rsa_pss, rsa.Hash.sha384, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x02\x05\x00\xa2\x03\x02\x01\x30") = 5
+    | rsa_pss_sha512(Scheme.rsa_pss, rsa.Hash.sha512, b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a\x30\x34\xa0\x0f\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\xa1\x1c\x30\x1a\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08\x30\x0d\x06\x09\x60\x86\x48\x01\x65\x03\x04\x02\x03\x05\x00\xa2\x03\x02\x01\x40") = 6
+    | ecdsa_sha256(Scheme.ecdsa, rsa.Hash.sha256, b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x02") = 7
+    | ecdsa_sha384(Scheme.ecdsa, rsa.Hash.sha384, b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x03") = 8
+    | ecdsa_sha512(Scheme.ecdsa, rsa.Hash.sha512, b"\x06\x08\x2a\x86\x48\xce\x3d\x04\x03\x04") = 9
+    | ed25519(Scheme.ed25519, rsa.Hash.sha512, b"\x06\x03\x2b\x65\x70") = 10
+
+pub struct RSAKey {
+    --- This is the modulus as a big-endian number. ---
+    pub n []U8
+    pub e U32
+}
+
+pub struct P256Key {
+    --- This is the uncompressed point. ---
+    pub point []U8
+}
+
+pub struct P384Key {
+    --- This is the uncompressed point. ---
+    pub point []U8
+}
+
+pub struct Ed25519Key {
+    pub bytes []U8
+}
+
+--- This stands for a key that this module cannot use. ---
+pub struct UnsupportedKey {}
+
+pub union PublicKey = RSAKey | P256Key | P384Key | Ed25519Key | UnsupportedKey
+
+--- Check that `signature` was made over `message` with the private key of `k`.
+
+    Return `X509Err.wrong_signature` if it was not. Return
+    `X509Err.wrong_algorithm` if `algorithm` is for another kind of key, and
+    `X509Err.unsupported_algorithm` if the key is not supported. Return
+    `rsa.RsaErr.invalid_public_key` if the modulus or the exponent of an RSA
+    key is not valid. ---
+pub fun PublicKey.verify(k PublicKey, algorithm SignatureAlgorithm, message []U8, signature []U8) !void {
+    let expected_scheme = match k {
+        case RSAKey r: if algorithm.scheme == Scheme.rsa_pss { Scheme.rsa_pss } else { Scheme.rsa_pkcs1 }
+        case P256Key p: Scheme.ecdsa
+        case P384Key p: Scheme.ecdsa
+        case Ed25519Key e: Scheme.ed25519
+        case UnsupportedKey u: return X509Err.unsupported_algorithm
+    }
+    if algorithm.scheme != expected_scheme {
+        return X509Err.wrong_algorithm
+    }
+    mut digest_buf = [64 of U8(0)]
+    let digest_len = match algorithm.hash {
+        case rsa.Hash.sha256: digest_buf[..].set(sha.sha256(message).as_bytes())
+        case rsa.Hash.sha384: digest_buf[..].set(sha.sha384(message).as_bytes())
+        case rsa.Hash.sha512: digest_buf[..].set(sha.sha512(message).as_bytes())
+    }
+    let digest = digest_buf[..digest_len]
+    let is_valid = match k {
+        case RSAKey r:
+            let key = try rsa.PublicKey.new(r.n, r.e)
+            if algorithm.scheme == Scheme.rsa_pss {
+                key.verify_pss(algorithm.hash, digest, signature)
+            } else {
+                key.verify_pkcs1v15(algorithm.hash, digest, signature)
+            }
+        case P256Key p: p256.verify(p.point, digest, signature)
+        case P384Key p: p384.verify(p.point, digest, signature)
+        case Ed25519Key e: ed25519.verify(e.bytes, message, signature)
+        case UnsupportedKey u: false
+    }
+    if not is_valid {
+        return X509Err.wrong_signature
+    }
+}
+
+-- These are the contents of the `AlgorithmIdentifier` of a key.
+let rsa_encryption = b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x01\x05\x00"
+let ec_p256 = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x08\x2a\x86\x48\xce\x3d\x03\x01\x07"
+let ec_p384 = b"\x06\x07\x2a\x86\x48\xce\x3d\x02\x01\x06\x05\x2b\x81\x04\x00\x22"
+
+--- Return the key in the contents of a `SubjectPublicKeyInfo`. ---
+fun PublicKey.parse(info []U8) !PublicKey {
+    mut r = der.Reader.new(info)
+    let algorithm = try r.read(der.sequence)
+    let key = try r.read_bit_string(0)
+    try r.finish()
+    -- Refuse a point that is not on its curve already here. Go and BoringSSL
+    -- agree. webpki and Zig are less strict. They only notice it when they
+    -- check a signature, and then call the signature wrong.
+    when {
+    case algorithm.eq(ec_p256) and key.len == 65:
+        try p256.check_public_key(key)
+        PublicKey(P256Key(key))
+    case algorithm.eq(ec_p384) and key.len == 97:
+        try p384.check_public_key(key)
+        PublicKey(P384Key(key))
+    case algorithm.eq(SignatureAlgorithm.ed25519.identifier) and key.len == 32: PublicKey(Ed25519Key(key))
+    case algorithm.eq(rsa_encryption):
+        mut outer = der.Reader.new(key)
+        mut numbers = try outer.read_sequence()
+        try outer.finish()
+        let n = (try numbers.read_unsigned()).ltrim(b"\x00")
+        let e = (try numbers.read_unsigned()).ltrim(b"\x00")
+        try numbers.finish()
+        -- Refuse less than 2048 bits, but count whole bytes. webpki agrees. Go is
+        -- less strict and takes 1024 bits.
+        if n.len < 256 or n.len > 512 or e.len > 4 {
+            return PublicKey(UnsupportedKey())
+        }
+        mut exponent = U32(0)
+        for byte in e {
+            exponent = (exponent << 8) | byte.to_u32()
+        }
+        PublicKey(RSAKey(n, exponent))
+    else: PublicKey(UnsupportedKey())
+    }
+}
+
+--- This is a parsed certificate.
+
+    Its slices are parts of the DER encoding that it was parsed from. ---
+pub struct Certificate {
+    --- This is the whole certificate. ---
+    pub der []U8
+    pub public_key PublicKey
+    --- This is the part of the certificate that the issuer has signed. ---
+    signed []U8
+    signature []U8
+    --- This is empty if the algorithm is not supported. ---
+    signature_algorithm ?SignatureAlgorithm
+    issuer []U8
+    subject []U8
+    not_before Int
+    not_after Int
+    public_key_info []U8
+    --- These are the names that the certificate is for, as a list of `GeneralName`. ---
+    names []U8
+    --- The certificates below may only have names in these domains and networks. ---
+    permitted []U8
+    --- The certificates below must not have names in these domains and networks. ---
+    excluded []U8
+    is_ca Bool
+    --- At most this many certificates may be between this one and the one of the server. This is 255 if there is no limit. ---
+    max_path_len Int
+    can_sign Bool
+    can_sign_certificates Bool
+    is_for_servers Bool
+    has_unsupported_extension Bool
+    is_version_1 Bool
+}
+
+-- These are the tags of the names in a certificate (`GeneralName`).
+let name_email = U8(0x81)
+let name_dns = U8(0x82)
+let name_uri = U8(0x86)
+let name_ip = U8(0x87)
+
+-- An IPv6 address that starts like this stands for an IPv4 address. Refuse it in
+-- a certificate, because it would get past a constraint for IPv4. Go agrees.
+let mapped_ipv4 = b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+
+--- Return the certificate with the DER encoding `der`.
+
+    Return a `der.DERErr` if the data is not DER or an element is not the one
+    that must be there. Return `X509Err.unsupported_version`,
+    `X509Err.malformed_extension` or `X509Err.contradictory_algorithms` if the
+    values do not make a certificate. Return `nistec.EcErr.invalid_point` if
+    its key for P-256 or P-384 is not a point on the curve.
+
+    Names and extensions that this module does not use are not looked into. ---
+pub fun Certificate.parse(der_bytes []U8) !Certificate {
+    mut outer = der.Reader.new(der_bytes)
+    mut certificate = try outer.read_sequence()
+    try outer.finish()
+    let signed = try certificate.read_any()
+    let algorithm = try certificate.read(der.sequence)
+    let signature = try certificate.read_bit_string(0)
+    try certificate.finish()
+
+    mut fields = try der.Reader.new(signed.encoding).read_sequence()
+    -- Version 3 has the number 2. Version 1 has no such field and no extensions,
+    -- so it cannot say that it is for a server or a CA. It is only good for a
+    -- root. Refuse version 2. webpki agrees. Go is less strict.
+    let is_version_1 = not fields.next_is(0xA0)
+    if not is_version_1 and not (try fields.read(0xA0)).eq(b"\x02\x01\x02") {
+        return X509Err.unsupported_version
+    }
+    -- This is the serial number. Accept 0 and more than the 20 bytes of RFC 5280,
+    -- since there are roots with such a number. Go and webpki agree. Refuse a
+    -- negative number. Go agrees, and webpki is less strict.
+    _ = try fields.read_unsigned()
+    let signed_algorithm = try fields.read(der.sequence)
+    if not signed_algorithm.eq(algorithm) {
+        return X509Err.contradictory_algorithms
+    }
+    let issuer = try fields.read(der.sequence)
+    mut validity = try fields.read_sequence()
+    let not_before = try validity.read_time()
+    let not_after = try validity.read_time()
+    try validity.finish()
+    let subject = try fields.read(der.sequence)
+    let public_key_info = try fields.read(der.sequence)
+    let public_key = try PublicKey.parse(public_key_info)
+    mut signature_algorithm = Option<SignatureAlgorithm>(None())
+    for a in enums.variants.<SignatureAlgorithm>() {
+        -- RFC 4055, 5 has NULL at the end for RSA, but everybody must accept
+        -- that it is missing.
+        let without_null = a.identifier[..a.identifier.len - 2]
+        if algorithm.eq(a.identifier) or (a.scheme == Scheme.rsa_pkcs1 and algorithm.eq(without_null)) {
+            signature_algorithm = Option<SignatureAlgorithm>(a)
+        }
+    }
+    mut c = Certificate(
+        der_bytes, public_key, signed.encoding, signature, signature_algorithm,
+        issuer, subject, not_before, not_after, public_key_info,
+        b"", b"", b"", false, 255, true, true, true, false, is_version_1)
+    if is_version_1 or fields.is_empty() {
+        try fields.finish()
+        return c
+    }
+    -- Refuse the unique identifiers of the issuer and the subject, which can be
+    -- here. webpki agrees. Go is less strict and skips them.
+    let explicit = try fields.read(0xA3)
+    try fields.finish()
+    mut list = der.Reader.new(explicit)
+    mut extensions = try list.read_sequence()
+    try list.finish()
+    for not extensions.is_empty() {
+        mut extension = try extensions.read_sequence()
+        let oid = try extension.read(der.oid)
+        -- Refuse a false that is spelled out. BoringSSL agrees. Go and webpki are
+        -- less strict.
+        let is_critical = extension.next_is(der.boolean)
+        if is_critical and not try extension.read_boolean() {
+            return X509Err.malformed_extension
+        }
+        let contents = try extension.read(der.octet_string)
+        try extension.finish()
+        -- The extensions of RFC 5280 are 2.5.29 and one more number.
+        let id = if oid.len == 3 and oid.starts_with(b"\x55\x1d") { oid[2].to_int() } else { 0 }
+        -- Refuse an extension that is there twice, as RFC 5280, 4.2 demands. Go
+        -- and BoringSSL agree. webpki only does this for extensions it knows.
+        mut others = extensions
+        for not others.is_empty() {
+            mut other = try others.read_sequence()
+            let other_oid = try other.read(der.oid)
+            if other_oid.eq(oid) {
+                return X509Err.malformed_extension
+            }
+        }
+        mut value = der.Reader.new(contents)
+        when id {
+        case 15: -- keyUsage
+            let usage = try value.read_bit_string(7)
+            c.can_sign = usage.len > 0 and usage[0] & 0x80 != 0
+            c.can_sign_certificates = usage.len > 0 and usage[0] & 0x04 != 0
+        case 17: -- subjectAltName
+            c.names = try value.read(der.sequence)
+            -- An empty subject means that only this extension names the server.
+            -- Refuse it if it is not critical then, as RFC 5280, 4.2.1.6
+            -- demands. BoringSSL agrees. Go is less strict.
+            if c.names.len == 0 or (subject.len == 0 and not is_critical) {
+                return X509Err.malformed_extension
+            }
+            mut names = der.Reader.new(c.names)
+            for not names.is_empty() {
+                let name = try names.read_any()
+                let b = name.contents
+                let is_ip = b.len == 4 or (b.len == 16 and not b.starts_with(mapped_ipv4))
+                if name.tag == name_ip and not is_ip {
+                    return X509Err.malformed_extension
+                }
+                -- These names are ASCII. Go and BoringSSL agree. webpki is less
+                -- strict.
+                let is_text = name.tag == name_email or name.tag == name_dns or name.tag == name_uri
+                for byte in b {
+                    if is_text and byte > 0x7F {
+                        return X509Err.malformed_extension
+                    }
+                }
+            }
+        case 19: -- basicConstraints
+            mut constraints = try value.read_sequence()
+            -- Accept a false that is spelled out here, since many certificates
+            -- have it. Go, BoringSSL and webpki agree.
+            c.is_ca = constraints.next_is(der.boolean) and try constraints.read_boolean()
+            if constraints.next_is(der.integer) {
+                let len = try constraints.read_unsigned()
+                -- Refuse more than 255. BoringSSL and webpki agree. Go does not.
+                if len.len > 2 or (len.len == 2 and len[0] != 0) {
+                    return X509Err.malformed_extension
+                }
+                c.max_path_len = len[len.len - 1].to_int()
+            }
+            try constraints.finish()
+        case 30: -- nameConstraints
+            mut constraints = try value.read_sequence()
+            c.permitted = try c.read_subtrees(&mut constraints, 0xA0, is_critical)
+            c.excluded = try c.read_subtrees(&mut constraints, 0xA1, is_critical)
+            try constraints.finish()
+            if c.permitted.len == 0 and c.excluded.len == 0 {
+                return X509Err.malformed_extension
+            }
+        case 37: -- extKeyUsage
+            -- Only look for serverAuth, not for anyExtendedKeyUsage. webpki and
+            -- OpenSSL agree. Go and BoringSSL are less strict and take both.
+            mut usages = try value.read_sequence()
+            c.is_for_servers = false
+            for not usages.is_empty() {
+                let usage = try usages.read(der.oid)
+                c.is_for_servers = c.is_for_servers or usage.eq(b"\x2b\x06\x01\x05\x05\x07\x03\x01")
+            }
+        else:
+            -- policyConstraints (36) can demand a certificate policy. It must be
+            -- critical, so do not ignore one that is not.
+            if is_critical or id == 36 {
+                c.has_unsupported_extension = true
+            }
+            value.rest = b""
+        }
+        try value.finish()
+    }
+    c
+}
+
+--- Take a list of domains and networks from name constraints and return it, or return nothing if it is missing.
+
+    Email addresses and URIs are left to `Search.check_names()`. Any other kind
+    of name makes the certificate unusable if the extension is critical, and is
+    ignored otherwise. Go and BoringSSL agree. ---
+fun Certificate.read_subtrees(c &mut Certificate, constraints &mut der.Reader, tag U8, is_critical Bool) ![]U8 {
+    if not constraints.next_is(tag) {
+        return b""
+    }
+    let subtrees = try constraints.read(tag)
+    if subtrees.len == 0 {
+        return X509Err.malformed_extension
+    }
+    mut r = der.Reader.new(subtrees)
+    for not r.is_empty() {
+        mut subtree = try r.read_sequence()
+        let base = try subtree.read_any()
+        -- RFC 5280, 4.2.1.10 does not allow a minimum or a maximum here.
+        try subtree.finish()
+        let b = base.contents
+        when base.tag {
+        case name_dns:
+            -- A dot in front stands for the names below the domain only. Go,
+            -- BoringSSL and webpki agree, although RFC 5280 does not have it.
+            let domain = if b.starts_with(b".") { b[1..] } else { b }
+            if b.len > 0 and not is_host_name(domain) {
+                return X509Err.malformed_extension
+            }
+        case name_ip:
+            if b.len != 8 and (b.len != 32 or b.starts_with(mapped_ipv4)) {
+                return X509Err.malformed_extension
+            }
+            -- The mask must be a row of ones and then a row of zeros.
+            mut is_host_part = false
+            for byte in b[b.len / 2..] {
+                for i in 0..8 {
+                    let is_set = (byte >> (7 - i).to_u8_wrapping()) & 1 == 1
+                    if is_set and is_host_part {
+                        return X509Err.malformed_extension
+                    }
+                    is_host_part = not is_set
+                }
+            }
+        case name_email or name_uri:
+        else: c.has_unsupported_extension = c.has_unsupported_extension or is_critical
+        }
+    }
+    subtrees
+}
+
+--- Return whether `name` consists of labels of letters, digits, `-` and `_` with single dots between them.
+
+    A label must not start with `-`. An underscore is not allowed in a host
+    name, but it is in use. Go and webpki agree on that. ---
+fun is_host_name(name []U8) Bool {
+    -- Refuse more than the 253 bytes that DNS allows. webpki agrees. Go is less
+    -- strict. A longer name would make every comparison in `Search` slow.
+    if name.len > 253 {
+        return false
+    }
+    mut at_start = true
+    for c in name {
+        if not c.is_alpha() and not c.is_digit() and c != '_' and (at_start or (c != '-' and c != '.')) {
+            return false
+        }
+        at_start = c == '.'
+    }
+    not at_start
+}
+
+--- Return `name` without its first label, so ".example.com" for "www.example.com". ---
+fun parent_domain(name []U8) []U8 {
+    match name.lfind(b".") {
+        case None: b""
+        else dot: name[dot.start..]
+    }
+}
+
+fun eq_ignore_case(a []U8, b []U8) Bool {
+    if a.len != b.len {
+        return false
+    }
+    for c, i in a {
+        let is_same_letter = c.is_alpha() and c | 0x20 == b[i] | 0x20
+        if c != b[i] and not is_same_letter {
+            return false
+        }
+    }
+    true
+}
+
+--- Check that the certificate can be used at the time `now` by a TLS server or by an issuer above it. ---
+fun Certificate.check_usable(c &Certificate, now Int) !void {
+    when {
+    case c.has_unsupported_extension: return X509Err.unsupported_critical_extension
+    case now < c.not_before: return X509Err.not_yet_valid
+    case now > c.not_after: return X509Err.expired
+    -- An issuer with a list of usages only issues certificates for these. Go,
+    -- webpki and BoringSSL agree, although RFC 5280 does not say so.
+    case not c.is_for_servers: return X509Err.wrong_usage
+    else:
+    }
+}
+
+--- Check that the certificate is for `host`, a DNS name or an IP address.
+
+    Only the subjectAltName extension counts, never the common name of the
+    subject. An IP address only matches an entry for IP addresses. ---
+fun Certificate.check_host(c &Certificate, host []U8) !void {
+    let ip = net.IP.parse(unsafe host.as_str())
+    let name = if host.ends_with(b".") { host[..host.len - 1] } else { host }
+    if ip.is_err() and not is_host_name(name) {
+        return X509Err.wrong_host
+    }
+    let parent = parent_domain(name)
+    mut names = der.Reader.new(c.names)
+    for not names.is_empty() {
+        let entry = try names.read_any()
+        let b = entry.contents
+        let is_match = match ip {
+            case Err e:
+                -- A wildcard is the whole first label and stands for exactly one
+                -- label. Refuse a wildcard with a single label behind it, like
+                -- "*.com". webpki and OpenSSL agree. Go is less strict.
+                let is_wildcard = b.starts_with(b"*.") and b[2..].contains(b".")
+                let is_equal = if is_wildcard { eq_ignore_case(b[1..], parent) } else { eq_ignore_case(b, name) }
+                entry.tag == name_dns and is_equal
+            else address:
+                let is_equal = match address {
+                    case net.IP4 v4: b.eq(v4.bytes[..])
+                    case net.IP6 v6: b.eq(v6.bytes[..])
+                }
+                entry.tag == name_ip and is_equal
+        }
+        if is_match {
+            return void
+        }
+    }
+    X509Err.wrong_host
+}
+
+--- Return whether `name` is in `domain`.
+
+    A wildcard covers many names. It counts as part of an excluded domain if one
+    of the names is, and as part of a permitted one only if all of them are. Go,
+    BoringSSL and webpki agree. A malformed name counts as part of an excluded
+    domain and never as part of a permitted one. Go and webpki agree. ---
+fun is_in_domain(name []U8, domain []U8, is_excluded Bool) Bool {
+    let is_wildcard = name.starts_with(b"*.")
+    let without_wildcard = if is_wildcard { name[2..] } else { name }
+    if not is_host_name(without_wildcard) {
+        return is_excluded
+    }
+    let covers_domain = is_wildcard and eq_ignore_case(name[1..], parent_domain(domain))
+    if domain.len == 0 or (is_excluded and covers_domain) {
+        return true
+    }
+    if domain.len > name.len {
+        return false
+    }
+    let start = name.len - domain.len
+    let is_at_label = start == 0 or domain[0] == '.' or name[start - 1] == '.'
+    is_at_label and eq_ignore_case(name[start..], domain)
+}
+
+--- Return whether `ip` is in `network`, which is an address followed by its mask. ---
+fun is_in_network(ip []U8, network []U8) Bool {
+    if network.len != 2 * ip.len {
+        return false
+    }
+    for byte, i in ip {
+        if (byte ^ network[i]) & network[ip.len + i] != 0 {
+            return false
+        }
+    }
+    true
+}
+
+--- This is a set of root certificates, the ones that are trusted. ---
+pub nocopy struct Roots {
+    pub certificates &mut List<Certificate>
+    @a Arena
+}
+
+--- Return an empty set. The certificates that are added to it are kept in `@a`. ---
+pub fun Roots.new(@a Arena) Roots {
+    Roots(List<Certificate>.new(16, @a), @a)
+}
+
+--- Add the certificate with the DER encoding `der`.
+
+    Return the errors of `Certificate.parse()`. ---
+pub fun Roots.add_der(r &mut Roots, der_bytes []U8) !void {
+    let c = try Certificate.parse(der_bytes.copy(r.@a))
+    r.certificates.push(c)
+}
+
+--- Add the certificates of a PEM file and return how many were added.
+
+    Text between the certificates is skipped, and so is a certificate that
+    cannot be parsed. Go does the same, because one bad file in the store of a
+    system would otherwise break every connection. Return `X509Err.no_roots` if
+    nothing was added. ---
+pub fun Roots.add_pem(r &mut Roots, pem []U8) !Int {
+    let begin = b"-----BEGIN CERTIFICATE-----"
+    let end = b"-----END CERTIFICATE-----"
+    let old_len = r.certificates.len
+    mut rest = pem
+    for {
+        let stop = try rest.lfind(end) else { break }
+        let before = rest[..stop.start]
+        rest = rest[stop.end..]
+        let start = try before.rfind(begin) else { continue }
+        let @local = Arena()
+        let text = @local.slice.<U8>(before.len - start.end, 0)
+        mut len = 0
+        for c in before[start.end..] {
+            if c != '\n' and c != '\r' and c != ' ' and c != '\t' {
+                text[len] = c
+                len += 1
+            }
+        }
+        let der_bytes = try base64.std.decode(text[..len], text) else { continue }
+        _ = r.add_der(der_bytes)
+    }
+    let added = r.certificates.len - old_len
+    if added == 0 {
+        return X509Err.no_roots
+    }
+    added
+}
+
+#if os.linux
+-- These are the files that Go tries, for Debian, Red Hat, SUSE, OpenELEC and
+-- Alpine.
+let system_files = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/tls/cacert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+]
+
+--- Return the root certificates that the system trusts.
+
+    They come from the bundle that the system keeps in `/etc`. Return
+    `X509Err.no_roots` if there is none, or if it holds no certificate. ---
+pub fun Roots.system(@a Arena) !Roots {
+    mut roots = Roots.new(@a)
+    for file in system_files {
+        let @local = Arena()
+        let path = fs.Path.from_str(file)
+        let pem = try fs.read_file(path, @local) else e {
+            if e == io.IOErr.not_found {
+                continue
+            }
+            return e
+        }
+        _ = try roots.add_pem(pem)
+        return roots
+    }
+    X509Err.no_roots
+}
+#end
+
+#if os.darwin
+--- Return the root certificates that Apple ships with the system.
+
+    Roots that Apple only uses for its own software are left out. A root that a
+    user or an administrator has added is not in there either, because
+    only the Security framework knows whether it is trusted. Add such a root
+    with `add_pem()`. ---
+pub fun Roots.system(@a Arena) !Roots {
+    let @local = Arena()
+    let path = fs.Path.from_str("/System/Library/Keychains/SystemRootCertificates.keychain")
+    let data = try fs.read_file(path, @local)
+    mut roots = Roots.new(@a)
+    -- The file holds tables, and a table holds records. An offset counts from the
+    -- start of what it is in.
+    let schema = try read_be32(data, 12)
+    let table_count = try read_be32(data, schema + 4)
+    for t in 0..table_count {
+        let table = schema + try read_be32(data, schema + 8 + 4 * t)
+        -- This is the type of the records that are X.509 certificates.
+        if (try read_be32(data, table + 4)) != 0x8000_1000 {
+            continue
+        }
+        let slot_count = try read_be32(data, table + 24)
+        for i in 0..slot_count {
+            let offset = try read_be32(data, table + 28 + 4 * i)
+            -- The slot of a deleted record is 0 or an odd number.
+            if offset == 0 or offset & 1 == 1 {
+                continue
+            }
+            let record = table + offset
+            let len = try read_be32(data, record + 16)
+            let start = record + 60
+            if start + len > data.len {
+                return X509Err.malformed_keychain
+            }
+            let der_bytes = data[start..start + len]
+            -- Skip the roots for signed code and the like. macOS does not trust
+            -- them for a TLS server either.
+            if der_bytes.contains(b"Apple Platform ") and not der_bytes.contains(b"Apple Platform TLS ") {
+                continue
+            }
+            -- Skip a root that cannot be parsed, as `add_pem()` does.
+            _ = roots.add_der(der_bytes)
+        }
+    }
+    if roots.certificates.len == 0 {
+        return X509Err.no_roots
+    }
+    roots
+}
+
+fun read_be32(data []U8, at Int) !Int {
+    if at + 4 > data.len {
+        return X509Err.malformed_keychain
+    }
+    mut n = 0
+    for byte in data[at..at + 4] {
+        n = n * 256 + byte.to_int()
+    }
+    n
+}
+#end
+
+--- This is the search for a path from the certificate of a server to a root. ---
+nocopy struct Search {
+    chain []Certificate
+    roots &Roots
+    now Int
+    --- The path starts with the certificate of the server and does not include the root.
+
+        Up to 6 certificates can be between the two. webpki has the same limit. Go has none. ---
+    path [7]Certificate
+    --- This is the error of the search if it finds no path. ---
+    failure Err
+    --- Every candidate for an issuer costs one signature, so this ends the search among many of them. Go and webpki stop after 100 as well. ---
+    signatures_left Int
+    --- Every name is compared with every constraint. webpki has the same limit, and BoringSSL a larger one. ---
+    comparisons_left Int
+}
+
+--- Check that `chain` leads from the certificate of a server to a root, and that the server is `host`.
+
+    The first certificate of `chain` is the one of the server. The others are
+    candidates for the path to a root, in any order. `host` is a DNS name or an
+    IP address, the latter without brackets. `now` is in seconds since
+    1970-01-01 UTC.
+
+    If there are several paths, one good path is enough. If there is none, the
+    error says what is wrong with the first candidate for an issuer.
+    `X509Err.wrong_signature` and `X509Err.unknown_issuer` are returned only
+    if no candidate has another error. Without any candidate the error is
+    `X509Err.unknown_issuer`. ---
+pub fun verify_server(chain []Certificate, host []U8, roots &Roots, now Int) !void {
+    if chain.len == 0 {
+        return X509Err.no_certificate
+    }
+    let leaf = chain[0]
+    try leaf.check_usable(now)
+    -- A TLS 1.3 server has to sign with its key, so refuse a keyUsage without
+    -- digitalSignature. The TLS client of BoringSSL agrees. Go is less strict.
+    if not leaf.can_sign {
+        return X509Err.wrong_usage
+    }
+    match leaf.public_key {
+        case UnsupportedKey u: return X509Err.unsupported_algorithm
+        else:
+    }
+    try leaf.check_host(host)
+    -- Accept a certificate that is a root itself, so that a self-signed one can be
+    -- trusted. Go agrees.
+    for root in roots.certificates.iter() {
+        if root.der.eq(leaf.der) {
+            return void
+        }
+    }
+    mut s = Search(chain, roots, now, [7 of leaf], X509Err.unknown_issuer, 100, 250_000)
+    s.find_issuer(1)
+}
+
+--- Find a way from the last certificate of the path to a root. The path has `len` certificates. ---
+fun Search.find_issuer(s &mut Search, len Int) !void {
+    let issuer_name = s.path[len - 1].issuer
+    let root_count = s.roots.certificates.len
+    for i in 0..root_count + s.chain.len {
+        let is_root = i < root_count
+        let candidate = if is_root { s.roots.certificates.get(i) } else { s.chain[i - root_count] }
+        if not candidate.subject.eq(issuer_name) {
+            continue
+        }
+        match s.try_issuer(candidate, is_root, len) {
+            case Err e:
+                if e == X509Err.search_limit_reached {
+                    return e
+                }
+                -- These two only say that the candidate is another CA with the
+                -- same name, so prefer any other error.
+                if s.failure == X509Err.unknown_issuer or s.failure == X509Err.wrong_signature {
+                    s.failure = e
+                }
+            else: return void
+        }
+    }
+    s.failure
+}
+
+--- Check that `issuer` has issued the last certificate of the path, and find a way from there to a root. ---
+fun Search.try_issuer(s &mut Search, issuer Certificate, is_root Bool, len Int) !void {
+    -- Do not go in circles. RFC 4158, 5.2 names these three fields, and Go
+    -- compares them too.
+    for c in s.path[..len] {
+        if c.subject.eq(issuer.subject) and c.public_key_info.eq(issuer.public_key_info) and c.names.eq(issuer.names) {
+            return X509Err.unknown_issuer
+        }
+    }
+    if len == s.path.len and not is_root {
+        return X509Err.path_too_long
+    }
+    try issuer.check_usable(s.now)
+    -- Refuse a CA without a name, as RFC 5280, 4.1.2.6 demands. Go is less strict.
+    -- Accept a root of version 1. Go, webpki and OpenSSL agree.
+    let is_ca = issuer.is_ca or (is_root and issuer.is_version_1)
+    if not is_ca or not issuer.can_sign_certificates or issuer.subject.len == 0 {
+        return X509Err.issuer_is_not_ca
+    }
+    -- Count an issuer that has issued a certificate for itself as well. Go and
+    -- webpki agree. RFC 5280 and BoringSSL are less strict.
+    if len - 1 > issuer.max_path_len {
+        return X509Err.path_too_long
+    }
+    if s.signatures_left == 0 {
+        return X509Err.search_limit_reached
+    }
+    s.signatures_left -= 1
+    let child = s.path[len - 1]
+    let algorithm = try child.signature_algorithm.or_err(X509Err.unsupported_algorithm)
+    try issuer.public_key.verify(algorithm, child.signed, child.signature)
+    for c in s.path[..len] {
+        try s.check_names(&c, &issuer)
+    }
+    if is_root {
+        return void
+    }
+    s.path[len] = issuer
+    s.find_issuer(len + 1)
+}
+
+--- Check the names of `c` against the name constraints of `issuer`.
+
+    Email addresses and URIs are not compared. A certificate with such a name is
+    refused if there is a constraint for that kind of name. webpki agrees. ---
+fun Search.check_names(s &mut Search, c &Certificate, issuer &Certificate) !void {
+    mut names = der.Reader.new(c.names)
+    for not names.is_empty() {
+        let name = try names.read_any()
+        for subtrees, i in [issuer.excluded, issuer.permitted] {
+            let is_excluded = i == 0
+            mut has_constraint = false
+            mut is_inside = false
+            mut r = der.Reader.new(subtrees)
+            for not r.is_empty() {
+                if s.comparisons_left == 0 {
+                    return X509Err.search_limit_reached
+                }
+                s.comparisons_left -= 1
+                mut subtree = try r.read_sequence()
+                let base = try subtree.read_any()
+                if base.tag != name.tag {
+                    continue
+                }
+                has_constraint = true
+                is_inside = is_inside or when name.tag {
+                    case name_dns: is_in_domain(name.contents, base.contents, is_excluded)
+                    case name_ip: is_in_network(name.contents, base.contents)
+                    else: is_excluded
+                }
+            }
+            if has_constraint and is_inside == is_excluded {
+                return X509Err.name_not_allowed
+            }
+        }
+    }
+}

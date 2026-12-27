@@ -29,6 +29,16 @@ pub fun public_key(private_key &Key<32>) ![65]U8 {
     out
 }
 
+--- Check that `public_key` is an uncompressed point on the curve.
+
+    Fail with `nistec.EcErr.invalid_point` if it is not. Use this to tell a
+    malformed key from a wrong signature, because `verify()` returns `false`
+    for both. ---
+pub fun check_public_key(public_key []U8) !void {
+    let c = nistec.Curve<4>.new(p, n, b, gx, gy)
+    _ = try c.decode(public_key)
+}
+
 --- Return the ECDH secret shared between `private_key` and the owner of `peer_public_key`, which is the x-coordinate of the shared point.
 
     Fail with `nistec.EcErr.invalid_point` when `peer_public_key` is not

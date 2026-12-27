@@ -12,6 +12,10 @@
         let resp = try client.get(b"http://example.com/")
         let body = try io.read_all(resp.body, 1024 * 1024, @local)
 
+    A URL with `https` uses TLS, see `std.tls`. The client checks the
+    certificate of the server against the roots of the system, or against
+    `Client.roots`.
+
     A server reads the requests of a connection one after another.
     `read_head()` reads the head of a message into an `io.Buffer`,
     `RequestHead.parse()` splits it into its parts, and `BodyReader` reads the
@@ -53,7 +57,9 @@ use std.mem
 use std.net
 use std.scanner.Scanner
 use std.time
+use std.tls
 use std.url
+use std.x509
 
 --- The longest head of a request in bytes, unless a call sets its own limit.
 
@@ -89,6 +95,9 @@ let max_trailers_len = 16 * 1024
     This is Go's rule since CVE-2023-39326. It stops a body that sends long
     lines in front of tiny chunks. ---
 let max_chunk_overhead = 16 * 1024
+
+--- What a client offers with ALPN. ---
+let client_protocols = [b"http/1.1"][..]
 
 --- What is wrong with a message.
 
@@ -1041,9 +1050,7 @@ pub enum ClientErr Err =
 
         A host in brackets that is not an IPv6 address is refused too. ---
     | invalid_url
-    --- The scheme is not `http`.
-
-        TLS is not supported yet. ---
+    --- The scheme is neither `http` nor `https`. ---
     | unsupported_scheme
     --- The method is not a token, or it is `CONNECT`. ---
     | invalid_method
@@ -1057,8 +1064,29 @@ pub enum ClientErr Err =
 --- What a client allocates with its first connection and then uses again for
     every other one. ---
 struct ClientConn {
-    stream &mut net.Stream
+    stream &mut ClientStream
     body &mut ResponseBody
+}
+
+--- The bytes of a connection, which go through TLS for `https`. ---
+nocopy struct ClientStream {
+    socket &mut net.Stream
+    --- `None` for `http`. ---
+    secure ?&mut tls.Client<net.Stream>
+}
+
+pub fun ClientStream.read(s &mut ClientStream, buf []mut U8) ![]mut U8 {
+    match s.secure {
+        case None: s.socket.read(buf)
+        else secure: secure.read(buf)
+    }
+}
+
+pub fun ClientStream.write(s &mut ClientStream, data []U8) !void {
+    match s.secure {
+        case None: s.socket.write(data)
+        else secure: secure.write(data)
+    }
 }
 
 --- An HTTP client that sends one request at a time.
@@ -1073,12 +1101,16 @@ pub nocopy struct Client {
     host []mut U8
     host_len Int
     port U16
+    --- `None` until the first request with `https`.
+
+        It has large buffers, so it is used again for every other one. ---
+    secure ?&mut tls.Client<net.Stream>
     buf &mut io.Buffer<U8, mem.ArenaGrower<U8>>
     fields []mut Header
     --- `None` until the first response in gzip.
 
         It has 113 KiB of buffers, so it is used again for every other one. ---
-    unzip ?&mut gzip.Decompressor<BodyReader<net.Stream, mem.ArenaGrower<U8>>>
+    unzip ?&mut gzip.Decompressor<BodyReader<ClientStream, mem.ArenaGrower<U8>>>
     --- Whether the response so far allows another request on the connection. ---
     keep_alive Bool
     max_head_len Int
@@ -1091,6 +1123,13 @@ pub nocopy struct Client {
         decides that. The lookup of a host name waits as long as the OS lets
         it. A request can take longer in total if the server keeps sending. ---
     pub timeout ?time.Duration
+    --- The root certificates that a server with `https` is checked against.
+
+        If this is `None`, the first request with `https` loads the roots of
+        the system with `x509.Roots.system()` and keeps them. Set it to trust
+        other roots, like the one of a private authority. A change counts for
+        new connections and not for one that is already open. ---
+    pub roots ?&x509.Roots
 }
 
 --- A response and its body.
@@ -1122,9 +1161,9 @@ pub struct Response {
 --- Reads the body of a response, and decompresses it if the client has asked
     for gzip. ---
 pub nocopy struct ResponseBody {
-    raw &mut BodyReader<net.Stream, mem.ArenaGrower<U8>>
+    raw &mut BodyReader<ClientStream, mem.ArenaGrower<U8>>
     --- `None` if the body is not decompressed. ---
-    unzip ?&mut gzip.Decompressor<BodyReader<net.Stream, mem.ArenaGrower<U8>>>
+    unzip ?&mut gzip.Decompressor<BodyReader<ClientStream, mem.ArenaGrower<U8>>>
 }
 
 --- Read up to `buf.len` bytes of the body into `buf` and return the part of
@@ -1145,14 +1184,15 @@ pub fun ResponseBody.read(rb &mut ResponseBody, buf []mut U8) ![]mut U8 {
 
     Its memory comes from `@a` and is used again for every request. It starts
     with 8 KiB and grows only if a response has a head longer than 4 KiB, up
-    to `max_head_len`. The first response in gzip adds 113 KiB. The body of a
-    response is never kept. ---
+    to `max_head_len`. The first response in gzip adds 113 KiB. The first
+    request with `https` adds 97 KiB and the roots of the system. The body of
+    a response is never kept. ---
 pub fun Client.new(@a Arena, max_head_len Int = default_max_response_head_len) Client {
     let grower = @a.new(mem.ArenaGrower<U8>.new(max_head_len, 2.0, @a, None()))
     let buf = @a.new(io.Buffer.new(unsafe @a.slice_uninit.<U8>(cmp.min(4096, max_head_len)), grower))
     let fields = @a.slice(max_headers, Header(b"", b""))
     let host = unsafe @a.slice_uninit.<U8>(url.max_host_len + 2)
-    Client(@a, None(), host, 0, 0, buf, fields, None(), false, max_head_len, time.second.times(30))
+    Client(@a, None(), host, 0, 0, None(), buf, fields, None(), false, max_head_len, time.second.times(30), None())
 }
 
 --- Close the connection.
@@ -1162,7 +1202,17 @@ pub fun Client.close(c &mut Client) void {
     c.keep_alive = false
     match c.conn {
         case None:
-        else conn: _ = conn.stream.close()
+        else conn:
+            match conn.stream.secure {
+                case None:
+                else secure:
+                    -- Wait at most 5 seconds for a server that does not read.
+                    -- Go agrees.
+                    _ = conn.stream.socket.set_write_timeout(time.second.times(5))
+                    _ = secure.close()
+                    conn.stream.secure = None()
+            }
+            _ = conn.stream.socket.close()
     }
 }
 
@@ -1208,9 +1258,11 @@ pub fun Client.patch(
 --- Send a request with any method and return the response.
 
     The client writes Host and Content-Length unless `headers` has them. A
-    Content-Length in `headers` must be the length of `body`. The client sends
-    no User-Agent unless `headers` has one. libcurl and reqwest agree. Go,
-    requests and Java send their own name by default.
+    Content-Length in `headers` must be the length of `body`.
+
+    The client sends `User-Agent: Metall-http-client/0.1` unless `headers` has
+    a User-Agent. With an empty one in `headers` it sends none. Some servers
+    refuse a request without a User-Agent.
 
     The client asks for gzip with `Accept-Encoding: gzip`. If the response
     comes in gzip, its body is decompressed while it is read, and
@@ -1242,7 +1294,8 @@ pub fun Client.patch(
 
     For the others, like `POST`, it returns the error, because the server may
     have done the work already. The error is `ParseErr.closed`,
-    `net.NetErr.connection_reset` or `net.NetErr.broken_pipe`. ---
+    `net.NetErr.connection_reset`, `net.NetErr.broken_pipe` or, with `https`,
+    `tls.TLSErr.truncated`. ---
 pub fun Client.request(
     c &mut Client, method []U8, url_ []U8, body []U8,
     headers []Header = [0 of Header(b"", b"")][..]) !Response {
@@ -1251,7 +1304,8 @@ pub fun Client.request(
     let @local = Arena()
     let u = try url.URL.parse(url_)
     let scheme = try u.scheme else { return ClientErr.invalid_url }
-    if not eq_ignore_case(scheme, b"http") {
+    let is_https = eq_ignore_case(scheme, b"https")
+    if not is_https and not eq_ignore_case(scheme, b"http") {
         return ClientErr.unsupported_scheme
     }
     -- Refuse a URL with a user name. RFC 9110, 4.2.4 tells a recipient to
@@ -1267,7 +1321,8 @@ pub fun Client.request(
     if u.host.starts_with(b"[v") or u.host.starts_with(b"[V") {
         return ClientErr.invalid_url
     }
-    let port = u.port.or_default(80)
+    let default_port U16 = if is_https { 443 } else { 80 }
+    let port = u.port.or_default(default_port)
 
     -- Ask for gzip unless the caller has an Accept-Encoding of its own. Go,
     -- requests, Node.js and Zig agree. curl and .NET only ask for it if the
@@ -1281,7 +1336,7 @@ pub fun Client.request(
 
     mut grower = mem.ArenaGrower<U8>.new(Int.max_value, 2.0, @local, None())
     mut head = io.Buffer.new(unsafe @local.slice_uninit.<U8>(256), &mut grower)
-    try write_request_head(&mut head, method, u, body.len, given, ask_gzip)
+    try write_request_head(&mut head, method, u, default_port, body.len, given, ask_gzip)
     -- The arguments may point into the response before, and reading the new
     -- response writes over it. The method is still needed then, and so is
     -- the host if the request goes out again on a new connection.
@@ -1296,12 +1351,13 @@ pub fun Client.request(
     let repeatable = method == b"GET" or method == b"HEAD" or method == b"PUT" or method == b"DELETE" or
         method == b"OPTIONS" or method == b"TRACE"
     let same_host = port == c.port and eq_ignore_case(host, c.host[0..c.host_len])
-    let reuse = c.keep_alive and same_host and c.prepare_reuse()
+    let reuse = c.keep_alive and same_host and c.prepare_reuse(is_https)
     if reuse {
         let result = c.exchange(method_copy, head.peek(), body, wants_close, ask_gzip)
         let is_stale = match result {
             case Err e:
-                e == ParseErr.closed or e == net.NetErr.connection_reset or e == net.NetErr.broken_pipe
+                e == ParseErr.closed or e == net.NetErr.connection_reset or e == net.NetErr.broken_pipe or
+                    e == tls.TLSErr.truncated
             else: false
         }
         -- Use a kept connection for every method. Go, curl, urllib3,
@@ -1313,14 +1369,21 @@ pub fun Client.request(
         }
     }
     c.close()
-    try c.connect(host, port)
+    try c.connect(host, port, is_https) else e {
+        -- The connection is open if only the handshake has failed.
+        c.close()
+        return e
+    }
     c.exchange(method_copy, head.peek(), body, wants_close, ask_gzip)
 }
 
 --- Return whether the connection can carry another request, and set its
     timeouts for that request. ---
-fun Client.prepare_reuse(c &mut Client) Bool {
+fun Client.prepare_reuse(c &mut Client, is_https Bool) Bool {
     let conn = try c.conn else { return false }
+    if conn.stream.secure.is_some() != is_https {
+        return false
+    }
     -- Do not reuse a connection whose body was not read to its end. Reading
     -- the rest here could hold up the next request. curl and requests agree.
     -- hyper and Go try to keep the connection. hyper makes one read that does
@@ -1333,19 +1396,26 @@ fun Client.prepare_reuse(c &mut Client) Bool {
     if c.buf.peek().len > 0 {
         return false
     }
+    match conn.stream.secure {
+        case None:
+        else secure:
+            if secure.has_pending() {
+                return false
+            }
+    }
     -- macOS refuses to set a timeout once the server has reset the
     -- connection. So this happens before the first write, while every method
     -- can still go out on a new connection.
-    try conn.stream.set_read_timeout(c.timeout) else { return false }
-    try conn.stream.set_write_timeout(c.timeout) else { return false }
+    try conn.stream.socket.set_read_timeout(c.timeout) else { return false }
+    try conn.stream.socket.set_write_timeout(c.timeout) else { return false }
     -- Bytes that came later still wait in the socket. They belong to no
     -- request either. A connection that the server has closed shows up here
     -- too, because its end can be read.
-    let readable = try conn.stream.is_readable() else { return false }
+    let readable = try conn.stream.socket.is_readable() else { return false }
     not readable
 }
 
-fun Client.connect(c &mut Client, host []U8, port U16) !void {
+fun Client.connect(c &mut Client, host []U8, port U16, is_https Bool) !void {
     let @local = Arena()
     -- A URL writes an IPv6 address in brackets. The lookup takes it without
     -- them.
@@ -1370,15 +1440,41 @@ fun Client.connect(c &mut Client, host []U8, port U16) !void {
             last_err = e
             continue
         }
-        match c.conn {
+        let conn = match c.conn {
             case None:
-                let place = c.@a.new(stream)
+                let place = c.@a.new(ClientStream(c.@a.new(stream), None()))
                 let raw = c.@a.new(BodyReader.new(place, c.buf, 0))
-                c.conn = ClientConn(place, c.@a.new(ResponseBody(raw, None())))
-            else conn: conn.stream.* = stream
+                ClientConn(place, c.@a.new(ResponseBody(raw, None())))
+            else conn:
+                conn.stream.socket.* = stream
+                conn
         }
+        c.conn = conn
         c.host_len = c.host.set(host)
         c.port = port
+        if is_https {
+            let roots = match c.roots {
+                case None: c.@a.new(try x509.Roots.system(c.@a))
+                else roots: roots
+            }
+            c.roots = roots
+            let secure = match c.secure {
+                case None:
+                    let client = c.@a.new(tls.Client.new(conn.stream.socket, roots, c.@a))
+                    -- curl also offers `http/1.1` when it does not speak
+                    -- HTTP/2. Go offers nothing then.
+                    client.protocols = client_protocols
+                    client
+                else client: client
+            }
+            c.secure = secure
+            secure.roots = roots
+            -- Do not try the next address after a failed handshake. Go agrees.
+            -- The server has answered, and the other addresses of a host
+            -- normally lead to the same one.
+            try secure.handshake(name)
+            conn.stream.secure = secure
+        }
         return void
     }
     -- The lookup returns at least one address, so the loop has left an error.
@@ -1473,7 +1569,7 @@ fun Client.read_response(c &mut Client, method []U8, close_after Bool, asked_gzi
 }
 
 fun write_request_head<W io.Writer<U8>>(
-    w &mut W, method []U8, u url.URL, body_len Int, headers Headers, ask_gzip Bool) !void {
+    w &mut W, method []U8, u url.URL, default_port U16, body_len Int, headers Headers, ask_gzip Bool) !void {
     let @local = Arena()
     if method.len == 0 or method == b"CONNECT" {
         return ClientErr.invalid_method
@@ -1503,7 +1599,7 @@ fun write_request_head<W io.Writer<U8>>(
         match u.port {
             case None:
             else p:
-                if p != 80 {
+                if p != default_port {
                     try w.write(f":{p}".build(@local).as_bytes())
                 }
         }
@@ -1535,10 +1631,20 @@ fun write_request_head<W io.Writer<U8>>(
                 return ClientErr.invalid_header
             }
         }
+        -- An empty User-Agent turns the default off. Go and curl agree.
+        if h.value.len == 0 and eq_ignore_case(h.name, b"user-agent") {
+            continue
+        }
         try w.write(h.name)
         try w.write(b": ")
         try w.write(h.value)
         try w.write(b"\r\n")
+    }
+    -- Send a User-Agent by default, because some servers refuse a request
+    -- without one. Go, Zig, urllib and the `fetch()` of Node.js agree. libcurl
+    -- and reqwest leave it to the caller.
+    if not headers.has(b"user-agent") {
+        try w.write(b"User-Agent: Metall-http-client/0.1\r\n")
     }
     if ask_gzip {
         try w.write(b"Accept-Encoding: gzip\r\n")

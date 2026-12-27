@@ -1,0 +1,343 @@
+--- # A TLS server for tests
+
+    This is the server side of TLS 1.3 (RFC 8446), as small as the tests need
+    it. It knows one key exchange (P-384), one cipher suite
+    (TLS_CHACHA20_POLY1305_SHA256) and one kind of certificate (ECDSA with
+    P-256).
+
+    It shares no code with `std.tls`. The two sides derive the same keys only
+    if both follow the RFC. It checks little of what the client sends, so never
+    use it for anything but a test. ---
+use std.chacha20poly1305.ChaCha20Poly1305
+use std.crypto.Key
+use std.cmp
+use std.hkdf
+use std.hmac
+use std.net
+use std.p256
+use std.p384
+use std.rand
+use std.sha
+
+pub enum ServerErr Err =
+    | connection_ended
+    | unexpected_record
+    | no_p384_key_share
+    | bad_finished
+
+let type_change_cipher_spec = U8(20)
+let type_alert = U8(21)
+let type_handshake = U8(22)
+let type_application_data = U8(23)
+
+--- The certificate of a server as DER, and its private key. ---
+pub nocopy struct Identity {
+    pub certificate []U8
+    pub key Key<32>
+}
+
+--- The keys of one direction. ---
+nocopy struct Keys {
+    cipher ChaCha20Poly1305
+    iv Key<12>
+    seq Int
+}
+
+fun Keys.new(secret &Key<32>) Keys {
+    let key = expand_label.<32>(secret, b"key", b"")
+    Keys(ChaCha20Poly1305.new(&key), expand_label.<12>(secret, b"iv", b""), 0)
+}
+
+--- Return the nonce of the next record (RFC 8446, 5.3). ---
+fun Keys.next_nonce(k &mut Keys) [12]U8 {
+    mut nonce = [12 of U8(0)]
+    _ = nonce[..].set(k.iv.as_bytes())
+    for i in 0..8 {
+        nonce[11 - i] = nonce[11 - i] ^ (k.seq >> (8 * i)).to_u8_wrapping()
+    }
+    k.seq += 1
+    nonce
+}
+
+--- HKDF-Expand-Label of RFC 8446, 7.1. ---
+fun expand_label<n Int>(secret &Key<32>, label []U8, context []U8) Key<n> {
+    let size = n
+    mut info = [128 of U8(0)]
+    info[1] = size.to_u8_wrapping()
+    info[2] = (6 + label.len).to_u8_wrapping()
+    mut len = 3
+    len += info[len..].set(b"tls13 ")
+    len += info[len..].set(label)
+    info[len] = context.len.to_u8_wrapping()
+    len += 1
+    len += info[len..].set(context)
+    hkdf.expand.<n, 32, sha.SHA256>(secret, info[0..len])
+}
+
+--- A connection after its handshake. ---
+pub nocopy struct ServerStream {
+    socket &mut net.Stream
+    --- Room for one record. ---
+    buf []mut U8
+    --- The part of `buf` that was decrypted and not read yet. ---
+    unread []U8
+    read_keys Keys
+    write_keys Keys
+    ended Bool
+}
+
+--- Do the handshake with the client behind `socket`. ---
+pub fun ServerStream.accept(socket &mut net.Stream, identity &Identity, @a Arena) !ServerStream {
+    let buf = @a.slice(5 + 16384 + 256, U8(0))
+    mut transcript = sha.SHA256.new()
+
+    let hello = try read_record(socket, buf)
+    if hello.type != type_handshake {
+        return ServerErr.unexpected_record
+    }
+    transcript.update(hello.payload)
+    -- The hello starts with 4 bytes of header, 2 of version and 32 of
+    -- randomness. The session id, the cipher suites and the compression
+    -- methods follow, each behind its length.
+    let session_id_len = hello.payload[38].to_int()
+    let session_id = hello.payload[39..39 + session_id_len]
+    mut pos = 39 + session_id_len
+    pos += 2 + be16(hello.payload[pos..])
+    pos += 1 + hello.payload[pos].to_int()
+    let client_share = try find_p384_share(hello.payload[pos + 2..])
+
+    mut random = rand.system()
+    let private_key = random.key.<48>()
+    let server_share = try p384.public_key(&private_key)
+    let shared = try p384.shared_secret(&private_key, client_share)
+
+    mut server_random = [32 of U8(0)]
+    random.sfill(server_random[..])
+    mut out = [256 of U8(0)]
+    _ = out[..].set(b"\x02\x00\x00\x00\x03\x03")
+    mut len = 6
+    len += out[len..].set(server_random[..])
+    out[len] = session_id_len.to_u8_wrapping()
+    len += 1
+    len += out[len..].set(session_id)
+    -- The cipher suite, no compression, 111 bytes of extensions: the version
+    -- 1.3, and a key share for P-384.
+    len += out[len..].set(b"\x13\x03\x00\x00\x6f\x00\x2b\x00\x02\x03\x04\x00\x33\x00\x65\x00\x18\x00\x61")
+    len += out[len..].set(server_share[..])
+    out[3] = (len - 4).to_u8_wrapping()
+    transcript.update(out[0..len])
+    try write_plain_record(socket, type_handshake, out[0..len])
+    try write_plain_record(socket, type_change_cipher_spec, b"\x01")
+
+    -- The key schedule of RFC 8446, 7.1, without a pre-shared key.
+    let zero = Key<32>.new([32 of U8(0)][..])
+    let empty_hash = sha.sha256(b"")
+    let early_secret = hkdf.extract(sha.SHA256.new, zero.as_secret(), zero.as_secret())
+    let early_derived = expand_label.<32>(&early_secret, b"derived", empty_hash.as_bytes())
+    let handshake_secret = hkdf.extract(sha.SHA256.new, early_derived.as_secret(), shared.as_secret())
+    let hello_hash = transcript.digest()
+    let client_secret = expand_label.<32>(&handshake_secret, b"c hs traffic", hello_hash.as_bytes())
+    let server_secret = expand_label.<32>(&handshake_secret, b"s hs traffic", hello_hash.as_bytes())
+    let handshake_derived = expand_label.<32>(&handshake_secret, b"derived", empty_hash.as_bytes())
+    let master_secret = hkdf.extract(sha.SHA256.new, handshake_derived.as_secret(), zero.as_secret())
+
+    mut write_keys = Keys.new(&server_secret)
+    -- EncryptedExtensions without any extension.
+    let extensions = b"\x08\x00\x00\x02\x00\x00"
+    transcript.update(extensions)
+    try write_record(socket, &mut write_keys, type_handshake, extensions)
+
+    let cert_len = identity.certificate.len
+    let certificate = @a.slice(13 + cert_len, U8(0))
+    certificate[0] = 11
+    put_be24(certificate[1..], 9 + cert_len)
+    put_be24(certificate[5..], 5 + cert_len)
+    put_be24(certificate[8..], cert_len)
+    _ = certificate[11..].set(identity.certificate)
+    transcript.update(certificate)
+    try write_record(socket, &mut write_keys, type_handshake, certificate)
+
+    -- 64 spaces, 33 bytes of text with a zero byte behind them, and the hash
+    -- (RFC 8446, 4.4.3).
+    mut signed = [130 of U8(' ')]
+    _ = signed[64..].set(b"TLS 1.3, server CertificateVerify\x00")
+    let certificate_hash = transcript.digest()
+    _ = signed[98..].set(certificate_hash.as_bytes())
+    let digest = sha.sha256(signed[..])
+    mut signature_buf = [72 of U8(0)]
+    let signature = try p256.sign(&identity.key, digest.as_bytes(), signature_buf[..])
+    mut verify = [80 of U8(0)]
+    _ = verify[..].set(b"\x0f\x00\x00\x00\x04\x03\x00\x00")
+    verify[3] = (4 + signature.len).to_u8_wrapping()
+    verify[7] = signature.len.to_u8_wrapping()
+    _ = verify[8..].set(signature)
+    transcript.update(verify[0..8 + signature.len])
+    try write_record(socket, &mut write_keys, type_handshake, verify[0..8 + signature.len])
+
+    let server_finished_key = expand_label.<32>(&server_secret, b"finished", b"")
+    let verify_hash = transcript.digest()
+    let server_mac = hmac.hmac(sha.SHA256.new, server_finished_key.as_secret(), verify_hash.as_bytes())
+    mut finished = [36 of U8(0)]
+    _ = finished[..].set(b"\x14\x00\x00\x20")
+    _ = finished[4..].set(server_mac.as_bytes())
+    transcript.update(finished[..])
+    try write_record(socket, &mut write_keys, type_handshake, finished[..])
+
+    let finished_hash = transcript.digest()
+    let client_app_secret = expand_label.<32>(&master_secret, b"c ap traffic", finished_hash.as_bytes())
+    let server_app_secret = expand_label.<32>(&master_secret, b"s ap traffic", finished_hash.as_bytes())
+
+    mut read_keys = Keys.new(&client_secret)
+    let client_finished = try read_encrypted_record(socket, &mut read_keys, buf)
+    let client_finished_key = expand_label.<32>(&client_secret, b"finished", b"")
+    let client_mac = hmac.hmac(sha.SHA256.new, client_finished_key.as_secret(), finished_hash.as_bytes())
+    if client_finished.type != type_handshake or client_finished.payload.len != 36 or
+        client_finished.payload[4..] != client_mac.as_bytes() {
+        return ServerErr.bad_finished
+    }
+    ServerStream(socket, buf, b"", Keys.new(&client_app_secret), Keys.new(&server_app_secret), false)
+}
+
+--- Implementation of `io.Reader`.
+
+    An empty result means that the client has sent close_notify. ---
+pub fun ServerStream.read(s &mut ServerStream, buf []mut U8) ![]mut U8 {
+    for s.unread.len == 0 and not s.ended {
+        let record = try read_encrypted_record(s.socket, &mut s.read_keys, s.buf)
+        when record.type {
+            case 23: s.unread = record.payload
+            case 21: s.ended = true
+            else: return ServerErr.unexpected_record
+        }
+    }
+    let n = cmp.min(buf.len, s.unread.len)
+    _ = buf.set(s.unread[0..n])
+    s.unread = s.unread[n..]
+    buf[0..n]
+}
+
+--- Implementation of `io.Writer`. ---
+pub fun ServerStream.write(s &mut ServerStream, data []U8) !void {
+    mut left = data
+    for left.len > 0 {
+        let n = cmp.min(left.len, 16384)
+        try write_record(s.socket, &mut s.write_keys, type_application_data, left[0..n])
+        left = left[n..]
+    }
+}
+
+--- Send close_notify. ---
+pub fun ServerStream.close_notify(s &mut ServerStream) !void {
+    write_record(s.socket, &mut s.write_keys, type_alert, b"\x01\x00")
+}
+
+--- Send a NewSessionTicket, which a client may ignore. ---
+pub fun ServerStream.write_ticket(s &mut ServerStream) !void {
+    write_record(s.socket, &mut s.write_keys, type_handshake, b"\x04\x00\x00\x0f\x00\x00\x0e\x10\x00\x00\x00\x00\x00\x00\x02\x61\x62\x00\x00")
+}
+
+struct Record {
+    type U8
+    payload []mut U8
+}
+
+fun read_record(socket &mut net.Stream, buf []mut U8) !Record {
+    try read_full(socket, buf[0..5])
+    let len = be16(buf[3..])
+    try read_full(socket, buf[5..5 + len])
+    Record(buf[0], buf[5..5 + len])
+}
+
+--- Read the next record that is not a ChangeCipherSpec and decrypt it. ---
+fun read_encrypted_record(socket &mut net.Stream, keys &mut Keys, buf []mut U8) !Record {
+    for {
+        let record = try read_record(socket, buf)
+        if record.type == type_change_cipher_spec {
+            continue
+        }
+        if record.type != type_application_data {
+            return ServerErr.unexpected_record
+        }
+        let nonce = keys.next_nonce()
+        let plaintext = try keys.cipher.decrypt(nonce, buf[0..5], record.payload, record.payload)
+        mut end = plaintext.len
+        for end > 0 and plaintext[end - 1] == 0 {
+            end -= 1
+        }
+        if end == 0 {
+            return ServerErr.unexpected_record
+        }
+        return Record(plaintext[end - 1], record.payload[0..end - 1])
+    }
+    panic("unreachable")
+}
+
+fun write_plain_record(socket &mut net.Stream, type U8, payload []U8) !void {
+    let @local = Arena()
+    let record = @local.slice(5 + payload.len, U8(0))
+    record[0] = type
+    record[1] = 3
+    record[2] = 3
+    record[3] = (payload.len >> 8).to_u8_wrapping()
+    record[4] = payload.len.to_u8_wrapping()
+    _ = record[5..].set(payload)
+    socket.write(record)
+}
+
+fun write_record(socket &mut net.Stream, keys &mut Keys, type U8, payload []U8) !void {
+    let @local = Arena()
+    let len = payload.len + 1 + 16
+    let record = @local.slice(5 + len, U8(0))
+    record[0] = type_application_data
+    record[1] = 3
+    record[2] = 3
+    record[3] = (len >> 8).to_u8_wrapping()
+    record[4] = len.to_u8_wrapping()
+    _ = record[5..].set(payload)
+    record[5 + payload.len] = type
+    let nonce = keys.next_nonce()
+    _ = keys.cipher.encrypt(nonce, record[0..5], record[5..5 + payload.len + 1], record[5..])
+    socket.write(record)
+}
+
+fun read_full(socket &mut net.Stream, buf []mut U8) !void {
+    mut pos = 0
+    for pos < buf.len {
+        let read = try socket.read(buf[pos..])
+        if read.len == 0 {
+            return ServerErr.connection_ended
+        }
+        pos += read.len
+    }
+}
+
+--- Return the public key for P-384 out of the extensions of a ClientHello. ---
+fun find_p384_share(extensions []U8) ![]U8 {
+    mut rest = extensions
+    for rest.len >= 4 {
+        let type = be16(rest)
+        let len = be16(rest[2..])
+        if type == 51 {
+            mut shares = rest[6..4 + len]
+            for shares.len >= 4 {
+                let share_len = be16(shares[2..])
+                if be16(shares) == 0x0018 {
+                    return shares[4..4 + share_len]
+                }
+                shares = shares[4 + share_len..]
+            }
+        }
+        rest = rest[4 + len..]
+    }
+    ServerErr.no_p384_key_share
+}
+
+fun be16(b []U8) Int {
+    (b[0].to_int() << 8) | b[1].to_int()
+}
+
+fun put_be24(b []mut U8, value Int) void {
+    b[0] = (value >> 16).to_u8_wrapping()
+    b[1] = (value >> 8).to_u8_wrapping()
+    b[2] = value.to_u8_wrapping()
+}

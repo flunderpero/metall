@@ -1,0 +1,1228 @@
+--- # TLS 1.3 client
+
+    Encrypt a connection and check who the server is (RFC 8446). A `Client` runs over any
+    `Transport`, for example a `net.Stream`.
+
+        let roots = try x509.Roots.system(@a)
+        mut stream = try net.Stream.connect(address)
+        mut client = tls.Client.new(&mut stream, &roots, @a)
+        try client.handshake(b"example.com")
+        try client.write(request)
+        let response = try client.read(buf)
+        try client.close()
+
+    ## The handshake
+
+    Both sides first send a hello. The two hellos agree on a cipher suite and on a shared
+    secret. Neither side sends the secret itself. Each sends a public key, which is called
+    a key share, and computes the secret from its own private key and the key share of the
+    other side. All keys come from that secret and from the transcript, which is a hash of
+    all messages so far.
+
+    From here on everything is encrypted, but the client does not know yet who the server
+    is. So the server sends its certificate, and then a signature over the transcript.
+    Only the owner of the certificate can make that signature. Both sides end with a MAC
+    over the transcript, the Finished message. It shows that nobody has changed a message
+    on the way.
+
+        Client                                       Server
+        ClientHello            ==>
+                               <==              ServerHello
+                                        EncryptedExtensions
+                                                Certificate
+                                          CertificateVerify
+                                                   Finished
+        Finished               ==>
+        data                   <=>                     data
+
+    A server that cannot use any of the key shares asks for another one with a
+    HelloRetryRequest. Then both hellos are sent once more.
+
+    ## Limits
+
+    The client speaks TLS 1.3 and no older version. It does not resume sessions, and it
+    has no certificate of its own. ---
+use std.aesgcm.AesGcm
+use std.chacha20poly1305.ChaCha20Poly1305
+use std.cmp
+use std.crypto.Key
+use std.crypto.Secret
+use std.der
+use std.enums
+use std.hkdf
+use std.list.List
+use std.mem
+use std.mlkem.DecapsulationKey768
+use std.net
+use std.nistec
+use std.p256
+use std.p384
+use std.rand
+use std.rsa
+use std.sha
+use std.time
+use std.x25519
+use std.x509
+use std.x509.SignatureAlgorithm
+
+--- These are the errors that the client itself finds.
+
+    The `code` of a variant is the number of the alert that the client sends to the
+    server because of it (RFC 8446, 6.2). A variant without a code sends no alert. ---
+pub enum TLSErr Err =
+    | not_connected(description = "handshake() has not succeeded yet")
+    | closed(description = "close() was called")
+    | invalid_host(description = "the host name is empty or longer than 255 bytes")
+    --- The connection has ended without the alert close_notify. Data may be missing. ---
+    | truncated(description = "the connection has ended without close_notify")
+    | unexpected_message(10, "the server has sent a message that is not allowed at this point")
+    | not_a_record(10, "the server has sent something that is not TLS")
+    | too_many_idle_records(10, "the server has sent too many records without data")
+    | bad_record_mac(20, "a record was changed on the way")
+    | record_overflow(22, "a record is too long")
+    | downgrade(47, "the server uses an older version, although it speaks TLS 1.3")
+    | invalid_server_hello(47, "the ServerHello does not fit the ClientHello")
+    | invalid_retry(47, "the HelloRetryRequest does not fit the ClientHello")
+    | invalid_key_share(47, "the key share of the server is not valid")
+    | invalid_key_update(47, "a KeyUpdate has an unknown value")
+    | repeated_extension(47, "a message has an extension twice")
+    | unrequested_protocol(47, "the server has chosen a protocol that was not offered")
+    | unsupported_signature(47, "the signature of the server has a scheme that was not offered")
+    | malformed(50, "a message is malformed")
+    | no_certificate(50, "the server has sent no certificate")
+    | bad_signature(51, "the server does not have the key of its certificate")
+    | bad_finished(51, "a message of the handshake was changed on the way")
+    | unsupported_version(70, "the server does not speak TLS 1.3")
+    | message_too_long(80, "a message is longer than the client supports")
+    | missing_extension(109, "a message lacks an extension")
+    | unrequested_extension(110, "the server has sent an extension that was not asked for")
+
+--- The server has ended the connection with one of these alerts.
+
+    The `code` of a variant is the number of the alert (RFC 8446, 6). ---
+pub enum AlertErr Err =
+    | close_notify(0, "the server has closed the connection during the handshake")
+    | unexpected_message(10, "the server did not expect a message")
+    | bad_record_mac(20, "the server could not decrypt a record")
+    | record_overflow(22, "the server has received a record that is too long")
+    | handshake_failure(40, "the server supports nothing that was offered, or no TLS 1.3")
+    | bad_certificate(42, "the certificate of the client is corrupt")
+    | unsupported_certificate(43, "the certificate of the client has an unsupported type")
+    | certificate_revoked(44, "the certificate of the client was revoked")
+    | certificate_expired(45, "the certificate of the client has expired")
+    | certificate_unknown(46, "the server does not accept the certificate of the client")
+    | illegal_parameter(47, "the server has received a wrong value")
+    | unknown_ca(48, "the server does not know the issuer of the client certificate")
+    | access_denied(49, "the server denies access")
+    | decode_error(50, "the server could not decode a message")
+    | decrypt_error(51, "the server has found a wrong signature or MAC")
+    | protocol_version(70, "the server does not speak TLS 1.3")
+    | insufficient_security(71, "the server demands stronger algorithms")
+    | internal_error(80, "the server has failed")
+    | inappropriate_fallback(86, "the server refuses a retry with an older version")
+    | missing_extension(109, "the server misses an extension")
+    | unsupported_extension(110, "the server has received a forbidden extension")
+    | unrecognized_name(112, "the server does not know the host name")
+    | bad_certificate_status_response(113, "the server refuses an OCSP response")
+    | unknown_psk_identity(115, "the server does not know the pre-shared key")
+    | certificate_required(116, "the server demands a certificate from the client")
+    | no_application_protocol(120, "the server supports none of the offered protocols")
+    | unknown(description = "the server has sent an alert with an unknown number")
+
+--- What a TLS connection runs over, like a `net.Stream`. ---
+pub shape Transport {
+    --- See `io.Reader<U8>`. ---
+    pub fun Transport.read(t &mut Transport, buf []mut U8) ![]mut U8
+    --- See `io.Writer<U8>`. ---
+    pub fun Transport.write(t &mut Transport, data []U8) !void
+}
+
+let record_change_cipher_spec = 20
+let record_alert = 21
+let record_handshake = 22
+let record_data = 23
+
+let message_client_hello = U8(1)
+let message_server_hello = U8(2)
+let message_new_session_ticket = U8(4)
+let message_encrypted_extensions = U8(8)
+let message_certificate = U8(11)
+let message_certificate_request = U8(13)
+let message_certificate_verify = U8(15)
+let message_finished = U8(20)
+let message_key_update = U8(24)
+let message_message_hash = U8(254)
+
+let extension_server_name = 0
+let extension_supported_groups = 10
+let extension_signature_algorithms = 13
+let extension_alpn = 16
+let extension_supported_versions = 43
+let extension_cookie = 44
+let extension_key_share = 51
+
+let group_p256 = 0x0017
+let group_p384 = 0x0018
+let group_x25519 = 0x001D
+let group_x25519mlkem768 = 0x11EC
+
+--- One record holds up to this many bytes of content (RFC 8446, 5.1). ---
+let max_content_len = 16384
+
+--- This is the length of the longest record with its header (RFC 8446, 5.2). ---
+let max_record_len = 5 + max_content_len + 256
+
+--- Accept up to this many bytes of messages from the server during the handshake.
+
+    rustls has the same limit for each message. BoringSSL and OpenSSL are less strict and
+    take 100 KiB of certificates, and Go takes 256 KiB. ---
+let max_messages_len = 65536
+
+--- Accept up to this many records and messages in a row that bring no data.
+
+    Go has the same limit. BoringSSL and rustls count each kind on its own and accept
+    from 2 to 32. ---
+let max_idle_records = 16
+
+--- Change the key for writing after this many records.
+
+    AES-GCM is safe for 2^24.5 records under one key (RFC 8446, 5.5). ChaCha20-Poly1305
+    needs no such limit, but a new key costs little. ---
+let max_records_per_key = U64(1) << 24
+
+--- A ServerHello with this random value is a HelloRetryRequest (RFC 8446, 4.1.3). ---
+let retry_random = [
+    U8(0xCF), 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
+    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C]
+
+--- This is the client side of a TLS 1.3 connection.
+
+    Reading and writing fail independently. After a failed `write()`, `read()` still
+    returns what the server has sent. Only an alert from the server or a violation of the
+    protocol ends both. An error is final for its direction, so every later call returns
+    it again. ---
+pub nocopy struct Client<T Transport> {
+    stream &mut T
+    --- The next `handshake()` checks the server against these root certificates. ---
+    pub roots &x509.Roots
+    --- These are the application protocols to offer (ALPN), like `http/1.1`.
+
+        The best one comes first. Each name must have 1 to 255 bytes. ---
+    pub protocols [][]U8
+    chosen_protocol ?[]U8
+    in_handshake Bool
+    --- The server has sent close_notify. ---
+    is_ended Bool
+    --- This is the error that has ended reading. ---
+    can_read !void
+    --- This is the error that has ended writing. ---
+    can_write !void
+    in_keys Keys
+    out_keys Keys
+    --- The received records are in `in_buf[in_start..in_end]`. ---
+    in_buf []mut U8
+    in_start Int
+    in_end Int
+    --- This is the part of `in_buf` with data that `read()` has not returned yet. ---
+    data []U8
+    --- The handshake messages are in `messages[messages_start..messages_end]`. ---
+    messages []mut U8
+    messages_start Int
+    messages_end Int
+    idle_records Int
+    --- The records to send are in `out_buf[..out_len]`. ---
+    out_buf []mut U8
+    out_len Int
+    --- The server wants the client to change its key too. ---
+    key_update_due Bool
+}
+
+--- Return a client that is not connected yet.
+
+    Its buffers, 97 KiB, come from `@a` and are used again for every connection. ---
+pub fun Client.new(stream &mut T, roots &x509.Roots, @a Arena) Client<T> {
+    let in_buf = unsafe @a.slice_uninit.<U8>(max_record_len)
+    let messages = unsafe @a.slice_uninit.<U8>(max_messages_len)
+    let out_buf = unsafe @a.slice_uninit.<U8>(max_record_len)
+    let protocols = @a.slice.<[]U8>(0, b"")
+    let err = TLSErr.not_connected
+    Client(
+        stream, roots, protocols, None(), false, false, err, err, Keys.none(), Keys.none(),
+        in_buf, 0, 0, b"", messages, 0, 0, 0, out_buf, 0, false)
+}
+
+--- Do the handshake with the server `host` on a fresh connection in `stream`.
+
+    `host` is a DNS name, or an IP address as text without brackets. Call this function
+    again after a new connection was put into `stream`.
+
+    Return a `TLSErr` if the server violates the protocol, an `AlertErr` if the server
+    ends the connection, or the error of `stream`. Return an `x509.X509Err`, a
+    `der.DERErr`, an `rsa.RsaErr` or a `nistec.EcErr` if the certificate of the server is
+    not valid for `host`. ---
+pub fun Client.handshake(c &mut Client, host []U8) !void {
+    mem.wipe_after(fun[c, host]() !void {
+        mut system = rand.system()
+        mut random = system.key.<240>()
+        -- A number that starts like this can be too large for a private key of P-256.
+        for random.as_bytes()[160..164] == b"\xFF\xFF\xFF\xFF" {
+            random = system.key.<240>()
+        }
+        c.handshake_with(host, &random, time.unix_timestamp())
+    })
+}
+
+--- Read up to `buf.len` bytes into `buf` and return the part of `buf` that holds them.
+
+    An empty result means that the server has sent everything and closed the connection.
+
+    Return `TLSErr.truncated` if the connection ends without the alert close_notify.
+    Somebody on the way may have cut it. An error of `stream` is returned as it is. After
+    `net.NetErr.would_block`, `read()` can be called again. ---
+pub fun Client.read(c &mut Client, buf []mut U8) ![]mut U8 {
+    if c.data.len == 0 and buf.len > 0 {
+        try c.can_read
+        try c.read_data() else e {
+            -- A timeout is not final. Go agrees. A record that is not complete yet stays
+            -- in `in_buf`.
+            if e != net.NetErr.would_block {
+                c.fail(e)
+            }
+            return e
+        }
+    }
+    let n = buf.set(c.data)
+    c.data = c.data[n..]
+    buf[..n]
+}
+
+--- Write all of `data`.
+
+    Up to 16 KiB make one record and one write to `stream`. An error of `stream` is
+    returned as it is. ---
+pub fun Client.write(c &mut Client, data []U8) !void {
+    try c.can_write
+    try c.send(record_data, data) else e {
+        c.can_write = e
+        return e
+    }
+}
+
+--- Tell the server that no more data comes.
+
+    This does not close `stream`, and `read()` still works. ---
+pub fun Client.close(c &mut Client) !void {
+    try c.can_write
+    c.can_write = TLSErr.closed
+    c.send(record_alert, [U8(1), 0][..])
+}
+
+--- Return the application protocol that the server has chosen (ALPN). ---
+pub fun Client.protocol(c &Client) ?[]U8 {
+    c.chosen_protocol
+}
+
+--- Return whether the client holds received bytes that `read()` has not returned yet.
+
+    They can still be encrypted, so they are not necessarily data. ---
+pub fun Client.has_pending(c &Client) Bool {
+    c.data.len > 0 or c.in_end > c.in_start or c.messages_end > c.messages_start
+}
+
+--- Do the handshake with these random bytes, at `now` in seconds since 1970. ---
+fun Client.handshake_with(c &mut Client, host []U8, random &Key<240>, now Int) !void {
+    c.* = Client(
+        c.stream, c.roots, c.protocols, None(), true, false, void, void, Keys.none(), Keys.none(),
+        c.in_buf, 0, 0, b"", c.messages, 0, 0, 0, c.out_buf, 0, false)
+    try c.walk_handshake(host, random, now) else e {
+        c.fail(e)
+        return e
+    }
+    c.in_handshake = false
+    c.idle_records = 0
+}
+
+--- Send and receive the messages of the handshake in the order of RFC 8446, figure 1. ---
+fun Client.walk_handshake(c &mut Client, host []U8, random &Key<240>, now Int) !void {
+    let @local = Arena()
+
+    -- The name in server_name has no dot at the end (RFC 6066, 3).
+    let name = host.rtrim(b".")
+    if name.len == 0 or name.len > 255 {
+        return TLSErr.invalid_host
+    }
+    let ip = net.IP.parse(unsafe host.as_str())
+    let is_ip = ip.is_ok()
+    mut protocols_len = 0
+    for protocol in c.protocols {
+        if protocol.len == 0 or protocol.len > 255 {
+            panic("the name of a protocol must have 1 to 255 bytes")
+        }
+        protocols_len += 1 + protocol.len
+    }
+
+    let bytes = random.as_bytes()
+    let client_random = bytes[0..32]
+    let session_id = bytes[32..64]
+    let mlkem_seed = Key<64>.new(bytes[64..128])
+    let mlkem_key = DecapsulationKey768.new(&mlkem_seed)
+    let x25519_key = Key<32>.new(bytes[128..160])
+    let p256_key = Key<32>.new(bytes[160..192])
+    let p384_key = Key<48>.new(bytes[192..240])
+
+    -- A HelloRetryRequest fills these.
+    mut retry_suite ?Suite = None()
+    mut retry_group = 0
+    mut cookie = b""
+    mut transcript_start = b""
+
+    -- The loop ends with a ServerHello and leaves these behind.
+    mut hello = b""
+    mut server_hello = b""
+    mut suite = Suite.chacha20_poly1305_sha256
+    mut key_share ?[]U8 = None()
+
+    for {
+        if protocols_len + cookie.len > 60000 {
+            return TLSErr.message_too_long
+        }
+        mut b = Builder(unsafe @local.slice_uninit.<U8>(4096 + protocols_len + cookie.len), 0)
+        -- The three lengths that are 0 here are filled in at the end.
+        b.bytes([message_client_hello, 0, 0, 0, 0x03, 0x03][..])
+        b.bytes(client_random)
+        b.bytes([U8(32)][..])
+        b.bytes(session_id)
+        -- Prefer ChaCha20-Poly1305. It is four times faster than our AES-GCM, which does
+        -- not use the AES instructions of the CPU. Go agrees for a CPU without them.
+        b.numbers([6, 0x1303, 0x1301, 0x1302][..])
+        -- There is no compression.
+        b.bytes([U8(1), 0][..])
+        b.numbers([0][..])
+        let extensions_start = b.len
+        if not is_ip {
+            b.numbers([extension_server_name, name.len + 5, name.len + 3][..])
+            b.bytes([U8(0)][..])
+            b.numbers([name.len][..])
+            b.bytes(name)
+        }
+        -- Prefer P-384 to X25519 and P-256. Go and rustls agree. BoringSSL has P-384 last.
+        b.numbers([
+            extension_supported_groups, 10, 8,
+            group_x25519mlkem768, group_p384, group_x25519, group_p256][..])
+        -- This is the order of Go. 0x0401, 0x0501 and 0x0601 are PKCS #1 v1.5, which only
+        -- certificates may use (RFC 8446, 4.2.3).
+        b.numbers([
+            extension_signature_algorithms, 20, 18,
+            0x0804, 0x0403, 0x0807, 0x0805, 0x0806, 0x0401, 0x0501, 0x0601, 0x0503][..])
+        b.numbers([extension_supported_versions, 3][..])
+        b.bytes([U8(2), 0x03, 0x04][..])
+        if protocols_len > 0 {
+            b.numbers([extension_alpn, protocols_len + 2, protocols_len][..])
+            for protocol in c.protocols {
+                b.bytes([protocol.len.to_u8_wrapping()][..])
+                b.bytes(protocol)
+            }
+        }
+        if cookie.len > 0 {
+            b.numbers([extension_cookie, cookie.len + 2, cookie.len][..])
+            b.bytes(cookie)
+        }
+        b.numbers([extension_key_share, 0, 0][..])
+        let shares_start = b.len
+        when retry_group {
+        case group_x25519:
+            let share = x25519.public_key(&x25519_key)
+            b.numbers([group_x25519, 32][..])
+            b.bytes(share[..])
+        case group_p256:
+            let share = try p256.public_key(&p256_key)
+            b.numbers([group_p256, 65][..])
+            b.bytes(share[..])
+        else:
+            -- Send one key share that protects against a quantum computer, and one for a
+            -- server without ML-KEM. Go, rustls and BoringSSL agree.
+            let mlkem_share = mlkem_key.encapsulation_key().bytes()
+            let x25519_share = x25519.public_key(&x25519_key)
+            let p384_share = try p384.public_key(&p384_key)
+            b.numbers([group_x25519mlkem768, 1184 + 32][..])
+            b.bytes(mlkem_share[..])
+            b.bytes(x25519_share[..])
+            b.numbers([group_p384, 97][..])
+            b.bytes(p384_share[..])
+        }
+        b.put(shares_start - 4, b.len - shares_start + 2)
+        b.put(shares_start - 2, b.len - shares_start)
+        b.put(extensions_start - 2, b.len - extensions_start)
+        b.put(2, b.len - 4)
+        hello = b.buf[..b.len]
+        try c.send(record_handshake, hello)
+
+        server_hello = try c.read_message([message_server_hello][..])
+        mut f = Fields(server_hello[4..])
+        let legacy_version = try f.int(2)
+        let server_random = try f.take(32)
+        let echoed_session_id = try f.vector(1)
+        let suite_id = try f.int(2)
+        let compression = try f.int(1)
+        mut found = [3 of Option<[]U8>(None())]
+        -- A server with an older version can leave out the extensions.
+        let has_others = f.rest.len > 0 and
+            try f.extensions([extension_supported_versions, extension_key_share, extension_cookie][..], found[..])
+        try f.end()
+        let is_retry = server_random == retry_random[..]
+        let version = try found[0] else {
+            -- A server that speaks TLS 1.3 marks its random value if it uses an older
+            -- version. The client has not offered one, so somebody has changed the hello.
+            if server_random[24..31] == b"DOWNGRD" and server_random[31] <= 1 {
+                return TLSErr.downgrade
+            }
+            return TLSErr.unsupported_version
+        }
+        -- Refuse an extension that the client has not asked for, as RFC 8446, 4.2 demands.
+        -- BoringSSL and rustls agree. Go is less strict and ignores one that it does not know.
+        if has_others or (found[2].is_some() and not is_retry) {
+            return TLSErr.unrequested_extension
+        }
+        let chosen_suite = enums.from_tag.<Suite>(suite_id.to_u16_wrapping())
+        suite = try chosen_suite else { return TLSErr.invalid_server_hello }
+        if version != b"\x03\x04" or legacy_version != 0x0303 or compression != 0 or
+            echoed_session_id != session_id or suite != retry_suite.or_default(suite) {
+            return TLSErr.invalid_server_hello
+        }
+        -- The keys change after a ServerHello, and a message must not cross that
+        -- (RFC 8446, 5.1). After a HelloRetryRequest the server must wait.
+        if c.messages_end > c.messages_start {
+            return TLSErr.unexpected_message
+        }
+        key_share = found[1]
+        if not is_retry {
+            break
+        }
+
+        if retry_suite.is_some() {
+            return TLSErr.unexpected_message
+        }
+        retry_suite = suite
+        match key_share {
+            case None:
+            else content:
+                f = Fields(content)
+                retry_group = try f.int(2)
+                try f.end()
+                if retry_group != group_x25519 and retry_group != group_p256 {
+                    return TLSErr.invalid_retry
+                }
+        }
+        match found[2] {
+            case None:
+                -- The new hello must differ from the first one.
+                if retry_group == 0 {
+                    return TLSErr.invalid_retry
+                }
+            else content:
+                f = Fields(content)
+                cookie = try f.vector(2)
+                try f.end()
+                if cookie.len == 0 {
+                    return TLSErr.malformed
+                }
+        }
+        -- In the transcript a hash takes the place of the first hello (RFC 8446, 4.4.1).
+        mut first = Hash.new(suite)
+        first.update(hello)
+        let digest = first.digest()
+        transcript_start = [message_message_hash, 0, 0, suite.hash_len.to_u8_wrapping()][..].concat(
+            [digest.as_bytes(), server_hello][..], @local)
+        c.seal(record_change_cipher_spec, [U8(1)][..])
+    }
+
+    let content = try key_share else { return TLSErr.missing_extension }
+    mut f = Fields(content)
+    let group = try f.int(2)
+    let server_share = try f.vector(2)
+    try f.end()
+    let is_first = retry_group == 0
+    mut shared_secret = Secret<64>.new()
+    when {
+    case group == group_x25519mlkem768 and is_first and server_share.len == 1088 + 32:
+        let mlkem_secret = try mlkem_key.decapsulate(server_share[..1088])
+        try shared_secret.write(mlkem_secret.as_bytes())
+        mut point = [32 of U8(0)]
+        _ = point[..].set(server_share[1088..])
+        let secret = try x25519.shared_secret(&x25519_key, point) else { return TLSErr.invalid_key_share }
+        try shared_secret.write(secret.as_bytes())
+    case group == group_x25519 and retry_group == group and server_share.len == 32:
+        mut point = [32 of U8(0)]
+        _ = point[..].set(server_share)
+        let secret = try x25519.shared_secret(&x25519_key, point) else { return TLSErr.invalid_key_share }
+        try shared_secret.write(secret.as_bytes())
+    case group == group_p384 and is_first:
+        let secret = try p384.shared_secret(&p384_key, server_share) else { return TLSErr.invalid_key_share }
+        try shared_secret.write(secret.as_bytes())
+    case group == group_p256 and retry_group == group:
+        let secret = try p256.shared_secret(&p256_key, server_share) else { return TLSErr.invalid_key_share }
+        try shared_secret.write(secret.as_bytes())
+    else: return TLSErr.invalid_key_share
+    }
+
+    -- This is the key schedule of RFC 8446, 7.1. Zeros take the place of a pre-shared key.
+    mut transcript = Hash.new(suite)
+    let no_salt = Secret<48>.new()
+    mut zeros = Secret<64>.new()
+    try zeros.write([48 of U8(0)][..suite.hash_len])
+    let early_secret = suite.extract(&no_salt, &zeros)
+    let handshake_salt = suite.derive_secret(&early_secret, b"derived", &transcript)
+    let handshake_secret = suite.extract(&handshake_salt, &shared_secret)
+    let master_salt = suite.derive_secret(&handshake_secret, b"derived", &transcript)
+    let master_secret = suite.extract(&master_salt, &zeros)
+    transcript.update(transcript_start)
+    transcript.update(hello)
+    transcript.update(server_hello)
+    let client_secret = suite.derive_secret(&handshake_secret, b"c hs traffic", &transcript)
+    let server_secret = suite.derive_secret(&handshake_secret, b"s hs traffic", &transcript)
+    -- Send one ChangeCipherSpec, which means nothing. Some middleboxes only let a connection
+    -- pass that looks like TLS 1.2 (RFC 8446, D.4).
+    if retry_suite.is_none() {
+        c.seal(record_change_cipher_spec, [U8(1)][..])
+    }
+    c.in_keys = Keys.new(suite, &server_secret)
+    c.out_keys = Keys.new(suite, &client_secret)
+
+    let encrypted_extensions = try c.read_message([message_encrypted_extensions][..])
+    transcript.update(encrypted_extensions)
+    f = Fields(encrypted_extensions[4..])
+    mut found = [3 of Option<[]U8>(None())]
+    let has_others = try f.extensions(
+        [extension_supported_groups, extension_server_name, extension_alpn][..], found[..])
+    try f.end()
+    if has_others or (found[1].is_some() and is_ip) or (found[2].is_some() and protocols_len == 0) {
+        return TLSErr.unrequested_extension
+    }
+    if found[1].or_default(b"").len > 0 {
+        return TLSErr.malformed
+    }
+    match found[2] {
+        case None:
+        else alpn:
+            f = Fields(alpn)
+            mut list = Fields(try f.vector(2))
+            try f.end()
+            let chosen = try list.vector(1)
+            try list.end()
+            for protocol in c.protocols {
+                if protocol == chosen {
+                    c.chosen_protocol = protocol
+                }
+            }
+            if c.chosen_protocol.is_none() {
+                return TLSErr.unrequested_protocol
+            }
+    }
+
+    mut message = try c.read_message([message_certificate, message_certificate_request][..])
+    let wants_certificate = message[0] == message_certificate_request
+    if wants_certificate {
+        transcript.update(message)
+        f = Fields(message[4..])
+        let context = try f.vector(1)
+        mut algorithms = [1 of Option<[]U8>(None())]
+        _ = try f.extensions([extension_signature_algorithms][..], algorithms[..])
+        try f.end()
+        if context.len > 0 {
+            return TLSErr.malformed
+        }
+        if algorithms[0].is_none() {
+            return TLSErr.missing_extension
+        }
+        message = try c.read_message([message_certificate][..])
+    }
+
+    transcript.update(message)
+    f = Fields(message[4..])
+    let context = try f.vector(1)
+    mut entries = Fields(try f.vector(3))
+    try f.end()
+    if context.len > 0 {
+        return TLSErr.malformed
+    }
+    let list = List<x509.Certificate>.new(4, @local)
+    for entries.rest.len > 0 {
+        let der = try entries.vector(3)
+        let extensions = try entries.vector(2)
+        if extensions.len > 0 {
+            return TLSErr.unrequested_extension
+        }
+        -- Skip a certificate that cannot be parsed, unless it is the one of the server.
+        -- webpki agrees. Go is stricter, but it can parse more of them.
+        let certificate = try x509.Certificate.parse(der) else e {
+            if list.len == 0 {
+                return e
+            }
+            continue
+        }
+        list.push(certificate)
+    }
+    let chain = list.to_slice(@local)
+    if chain.len == 0 {
+        return TLSErr.no_certificate
+    }
+    try x509.verify_server(chain, host, c.roots, now)
+
+    let certificate_verify = try c.read_message([message_certificate_verify][..])
+    f = Fields(certificate_verify[4..])
+    let scheme = try f.int(2)
+    let signature = try f.vector(2)
+    try f.end()
+    -- Unlike in a certificate, the scheme also fixes the curve of an ECDSA key.
+    let server_key = chain[0].public_key
+    let algorithm = match server_key {
+        case x509.RSAKey if scheme == 0x0804: SignatureAlgorithm.rsa_pss_sha256
+        case x509.RSAKey if scheme == 0x0805: SignatureAlgorithm.rsa_pss_sha384
+        case x509.RSAKey if scheme == 0x0806: SignatureAlgorithm.rsa_pss_sha512
+        case x509.P256Key if scheme == 0x0403: SignatureAlgorithm.ecdsa_sha256
+        case x509.P384Key if scheme == 0x0503: SignatureAlgorithm.ecdsa_sha384
+        case x509.Ed25519Key if scheme == 0x0807: SignatureAlgorithm.ed25519
+        else: return TLSErr.unsupported_signature
+    }
+    let verify_digest = transcript.digest()
+    let signed = [64 of U8(' ')][..].concat(
+        [b"TLS 1.3, server CertificateVerify\x00", verify_digest.as_bytes()][..], @local)
+    try server_key.verify(algorithm, signed, signature) else e {
+        -- Any other error says that the key itself is not valid.
+        if e == x509.X509Err.wrong_signature {
+            return TLSErr.bad_signature
+        }
+        return e
+    }
+    transcript.update(certificate_verify)
+
+    let server_mac = suite.finished_mac(&server_secret, &transcript)
+    let finished = try c.read_message([message_finished][..])
+    -- The length is not secret, and `given_mac` has no room for more.
+    if finished.len != 4 + suite.hash_len {
+        return TLSErr.bad_finished
+    }
+    mut given_mac = Secret<48>.new()
+    try given_mac.write(finished[4..])
+    if not server_mac.eq(&given_mac) {
+        return TLSErr.bad_finished
+    }
+    transcript.update(finished)
+    if c.messages_end > c.messages_start {
+        return TLSErr.unexpected_message
+    }
+    let client_data_secret = suite.derive_secret(&master_secret, b"c ap traffic", &transcript)
+    let server_data_secret = suite.derive_secret(&master_secret, b"s ap traffic", &transcript)
+    c.in_keys = Keys.new(suite, &server_data_secret)
+
+    if wants_certificate {
+        let no_certificate = [message_certificate, 0, 0, 4, 0, 0, 0, 0]
+        c.seal(record_handshake, no_certificate[..])
+        transcript.update(no_certificate[..])
+    }
+    let client_mac = suite.finished_mac(&client_secret, &transcript)
+    let client_finished = [message_finished, 0, 0, suite.hash_len.to_u8_wrapping()][..].concat(
+        [client_mac.as_bytes()][..], @local)
+    try c.send(record_handshake, client_finished)
+    c.out_keys = Keys.new(suite, &client_data_secret)
+}
+
+--- Return the next message with its header.
+
+    Return `TLSErr.unexpected_message` if its type is not in `allowed`. ---
+fun Client.read_message(c &mut Client, allowed []U8) ![]U8 {
+    for c.messages_end - c.messages_start < 4 {
+        try c.read_record()
+    }
+    let start = c.messages_start
+    if not allowed.contains(c.messages[start..start + 1]) {
+        return TLSErr.unexpected_message
+    }
+    mut f = Fields(c.messages[start + 1..start + 4])
+    let len = 4 + try f.int(3)
+    if len > c.messages.len - start {
+        return TLSErr.message_too_long
+    }
+    for c.messages_end - start < len {
+        try c.read_record()
+    }
+    c.messages_start += len
+    c.messages[start..start + len]
+}
+
+--- Read until there is data or the server has ended the connection. ---
+fun Client.read_data(c &mut Client) !void {
+    for c.data.len == 0 and not c.is_ended {
+        c.messages_end = c.messages.set(c.messages[c.messages_start..c.messages_end])
+        c.messages_start = 0
+        if c.messages_end == 0 {
+            try c.read_record()
+            continue
+        }
+        let message = try c.read_message([message_new_session_ticket, message_key_update][..])
+        c.idle_records += 1
+        mut f = Fields(message[4..])
+        if message[0] == message_new_session_ticket {
+            -- Only the form matters, because the client does not resume sessions.
+            _ = try f.take(8)
+            _ = try f.vector(1)
+            let ticket = try f.vector(2)
+            mut none = [0 of Option<[]U8>(None())]
+            _ = try f.extensions([0 of 0][..], none[..])
+            try f.end()
+            if ticket.len == 0 {
+                return TLSErr.malformed
+            }
+            continue
+        }
+        let request = try f.int(1)
+        try f.end()
+        if request > 1 {
+            return TLSErr.invalid_key_update
+        }
+        if c.messages_end > c.messages_start {
+            return TLSErr.unexpected_message
+        }
+        c.in_keys.update()
+        -- Answer before the next data. Many requests get one answer (RFC 8446, 4.6.3).
+        c.key_update_due = c.key_update_due or request == 1
+    }
+}
+
+--- Read one record and put its content into `data` or `messages`. ---
+fun Client.read_record(c &mut Client) !void {
+    if c.idle_records > max_idle_records {
+        return TLSErr.too_many_idle_records
+    }
+    try c.fill(5)
+    let kind = c.in_buf[c.in_start].to_int()
+    let len = (c.in_buf[c.in_start + 3].to_int() << 8) + c.in_buf[c.in_start + 4].to_int()
+    let version = c.in_buf[c.in_start + 1..c.in_start + 3]
+    let is_encrypted = c.in_keys.are_set() and kind != record_change_cipher_spec
+    -- Check the last byte of the version only if the record is encrypted (RFC 8446, 5.1
+    -- and 5.2). Go and BoringSSL are stricter and check it after the ServerHello.
+    if kind < record_change_cipher_spec or kind > record_data or version[0] != 3 or
+        (is_encrypted and version[1] != 3) {
+        return TLSErr.not_a_record
+    }
+    if is_encrypted != (kind == record_data) {
+        return TLSErr.unexpected_message
+    }
+    let max_len = if is_encrypted { max_content_len + 256 } else { max_content_len }
+    if len > max_len {
+        return TLSErr.record_overflow
+    }
+    try c.fill(5 + len)
+    let record = c.in_buf[c.in_start..c.in_start + 5 + len]
+    c.in_start += 5 + len
+    -- No other record may come between the parts of a message (RFC 8446, 5.1).
+    let is_split = c.messages_end > c.messages_start
+    if kind == record_change_cipher_spec {
+        -- Drop it only during the handshake, and only with this content (RFC 8446, 5).
+        if not c.in_handshake or record[5..] != b"\x01" or is_split {
+            return TLSErr.unexpected_message
+        }
+        c.idle_records += 1
+        return void
+    }
+
+    mut content []U8 = record[5..]
+    mut content_kind = kind
+    if is_encrypted {
+        let plaintext = try c.in_keys.decrypt(record[..5], record[5..])
+        if plaintext.len > max_content_len + 1 {
+            return TLSErr.record_overflow
+        }
+        -- The last byte that is not zero is the type. The zeros are padding.
+        let inner = plaintext.rtrim([U8(0)][..])
+        if inner.len == 0 {
+            return TLSErr.unexpected_message
+        }
+        content = inner[..inner.len - 1]
+        content_kind = inner[inner.len - 1].to_int()
+    }
+
+    if is_split and content_kind != record_handshake {
+        return TLSErr.unexpected_message
+    }
+    if content.len == 0 and content_kind != record_data {
+        return TLSErr.unexpected_message
+    }
+    when content_kind {
+    case record_alert:
+        if content.len != 2 {
+            return TLSErr.malformed
+        }
+        let code = content[1].to_int()
+        when {
+        case code == 0 and not c.in_handshake: c.is_ended = true
+        -- user_canceled only announces a close_notify (RFC 8446, 6.1).
+        case code == 90: c.idle_records += 1
+        else:
+            for alert in enums.variants.<AlertErr>() {
+                if alert.code.or_default(-1) == code {
+                    return alert
+                }
+            }
+            return AlertErr.unknown
+        }
+    case record_handshake:
+        if content.len > c.messages.len - c.messages_end {
+            return TLSErr.message_too_long
+        }
+        c.messages_end += c.messages[c.messages_end..].set(content)
+    case record_data if not c.in_handshake:
+        c.idle_records = if content.len == 0 { c.idle_records + 1 } else { 0 }
+        c.data = content
+    else: return TLSErr.unexpected_message
+    }
+}
+
+--- Read until `in_buf` holds the next `n` bytes. ---
+fun Client.fill(c &mut Client, n Int) !void {
+    if c.in_end - c.in_start >= n {
+        return void
+    }
+    c.in_end = c.in_buf.set(c.in_buf[c.in_start..c.in_end])
+    c.in_start = 0
+    for c.in_end < n {
+        let got = try c.stream.read(c.in_buf[c.in_end..])
+        -- Refuse an end without close_notify, also between two records. rustls and
+        -- OpenSSL 3 agree. Go is less strict and accepts it between two records.
+        if got.len == 0 {
+            return TLSErr.truncated
+        }
+        c.in_end += got.len
+    }
+}
+
+--- Send `content` in as many records as it needs, together with what is in `out_buf`. ---
+fun Client.send(c &mut Client, kind Int, content []U8) !void {
+    mut rest = content
+    for rest.len > 0 {
+        if c.key_update_due or c.out_keys.records == max_records_per_key {
+            c.key_update_due = false
+            c.seal(record_handshake, [message_key_update, 0, 0, 1, 0][..])
+            c.out_keys.update()
+        }
+        let n = cmp.min(rest.len, max_content_len)
+        c.seal(kind, rest[..n])
+        rest = rest[n..]
+        let records = c.out_buf[..c.out_len]
+        c.out_len = 0
+        try c.stream.write(records)
+    }
+}
+
+--- Append a record to `out_buf`, encrypted if there is a key. ---
+fun Client.seal(c &mut Client, kind Int, content []U8) void {
+    let record = c.out_buf[c.out_len..]
+    let is_encrypted = c.out_keys.are_set()
+    -- An encrypted record has its type and a tag of 16 bytes behind the content.
+    let len = if is_encrypted { content.len + 1 + 16 } else { content.len }
+    record[0] = (if is_encrypted { record_data } else { kind }).to_u8_wrapping()
+    record[1] = 3
+    -- The first hello says TLS 1.0, for servers that refuse anything else (RFC 8446, 5.1).
+    -- Go, BoringSSL and rustls agree.
+    record[2] = if is_encrypted or c.in_end > 0 { 3 } else { 1 }
+    record[3] = (len >> 8).to_u8_wrapping()
+    record[4] = len.to_u8_wrapping()
+    _ = record[5..].set(content)
+    if is_encrypted {
+        record[5 + content.len] = kind.to_u8_wrapping()
+        c.out_keys.encrypt(record[..5], record[5..5 + len])
+    }
+    c.out_len += 5 + len
+}
+
+--- End reading with the error `e`.
+
+    An error of `stream` leaves writing as it is. Every other error ends the connection,
+    and so does every error during the handshake. The server gets an alert if `e` has one
+    (RFC 8446, 6.2). ---
+fun Client.fail(c &mut Client, e Err) void {
+    c.can_read = e
+    let alert ?Int = match e {
+        case TLSErr t: t.code
+        case x509.X509Err.unsupported_algorithm: 43
+        case x509.X509Err.expired or x509.X509Err.not_yet_valid: 45
+        case x509.X509Err.unknown_issuer: 48
+        case x509.X509Err or der.DERErr or rsa.RsaErr or nistec.EcErr.invalid_point: 42
+        else: None()
+    }
+    let ends_writing = match e {
+        case AlertErr: true
+        else: c.in_handshake or alert.is_some()
+    }
+    if not ends_writing or c.can_write.is_err() {
+        return void
+    }
+    c.can_write = e
+    match alert {
+        case None:
+        -- The caller gets `e`, no matter whether the server gets the alert.
+        else code: _ = c.send(record_alert, [U8(2), code.to_u8_wrapping()][..])
+    }
+}
+
+--- These are the cipher suites of RFC 8446, B.4. ---
+enum Suite(hash_len Int, key_len Int) U16 =
+    | aes_128_gcm_sha256(32, 16) = 0x1301
+    | aes_256_gcm_sha384(48, 32) = 0x1302
+    | chacha20_poly1305_sha256(32, 32) = 0x1303
+
+--- Do HKDF-Extract with the hash of the suite (RFC 5869, 2.2). ---
+fun Suite.extract(s Suite, salt &Secret<48>, input &Secret<64>) Secret<48> {
+    mut out = Secret<48>.new()
+    if s.hash_len == 48 {
+        let key = hkdf.extract(sha.SHA384.new, salt, input)
+        _ = out.write(key.as_bytes())
+    } else {
+        let key = hkdf.extract(sha.SHA256.new, salt, input)
+        _ = out.write(key.as_bytes())
+    }
+    out
+}
+
+--- Do HKDF-Expand-Label (RFC 8446, 7.1). The result is not longer than the hash. ---
+fun Suite.expand_label(s Suite, secret &Secret<48>, label []U8, context []U8, len Int) Secret<48> {
+    mut buf = [80 of U8(0)]
+    mut b = Builder(buf[..], 0)
+    b.numbers([len][..])
+    b.bytes([(6 + label.len).to_u8_wrapping()][..])
+    b.bytes(b"tls13 ")
+    b.bytes(label)
+    b.bytes([context.len.to_u8_wrapping()][..])
+    b.bytes(context)
+    let info = b.buf[..b.len]
+    mut out = Secret<48>.new()
+    if s.hash_len == 48 {
+        let key = Key<48>.new(secret.as_bytes())
+        let block = hkdf.expand.<48, 48, sha.SHA384>(&key, info)
+        _ = out.write(block.as_bytes()[..len])
+    } else {
+        let key = Key<32>.new(secret.as_bytes())
+        let block = hkdf.expand.<32, 32, sha.SHA256>(&key, info)
+        _ = out.write(block.as_bytes()[..len])
+    }
+    out
+}
+
+--- Do Derive-Secret (RFC 8446, 7.1). ---
+fun Suite.derive_secret(s Suite, secret &Secret<48>, label []U8, transcript &Hash) Secret<48> {
+    let digest = transcript.digest()
+    s.expand_label(secret, label, digest.as_bytes(), s.hash_len)
+}
+
+--- Return the MAC of a Finished message (RFC 8446, 4.4.4). ---
+fun Suite.finished_mac(s Suite, secret &Secret<48>, transcript &Hash) Secret<48> {
+    let key = s.expand_label(secret, b"finished", b"", s.hash_len)
+    let digest = transcript.digest()
+    -- The MAC is an HMAC, and HKDF-Extract is nothing else.
+    s.extract(&key, &digest)
+}
+
+--- This is the hash of a cipher suite. ---
+union Hash = sha.SHA256 | sha.SHA384
+
+fun Hash.new(suite Suite) Hash {
+    if suite.hash_len == 48 { Hash(sha.SHA384.new()) } else { Hash(sha.SHA256.new()) }
+}
+
+fun Hash.update(h &mut Hash, data []U8) void {
+    match h {
+        case sha.SHA256 &mut s: s.update(data)
+        case sha.SHA384 &mut s: s.update(data)
+    }
+}
+
+--- Return the hash of everything so far.
+
+    It is not secret. A `Secret` can hold both lengths. ---
+fun Hash.digest(h &Hash) Secret<64> {
+    mut out = Secret<64>.new()
+    match h {
+        case sha.SHA256 &s:
+            let digest = s.digest()
+            _ = out.write(digest.as_bytes())
+        case sha.SHA384 &s:
+            let digest = s.digest()
+            _ = out.write(digest.as_bytes())
+    }
+    out
+}
+
+union Cipher = AesGcm<16> | AesGcm<32> | ChaCha20Poly1305 | None
+
+--- These are the keys of one direction. ---
+nocopy struct Keys {
+    suite Suite
+    secret Secret<48>
+    cipher Cipher
+    iv Secret<48>
+    --- This counts the records under the current key.
+
+        It cannot wrap. Writing changes the key long before, and nobody can send 2^64
+        records. ---
+    records U64
+}
+
+--- Return the keys for a direction that is not encrypted yet. ---
+fun Keys.none() Keys {
+    Keys(Suite.chacha20_poly1305_sha256, Secret<48>.new(), Cipher(None()), Secret<48>.new(), 0)
+}
+
+fun Keys.are_set(k &Keys) Bool {
+    match &k.cipher {
+        case None: false
+        else: true
+    }
+}
+
+fun Keys.new(suite Suite, secret &Secret<48>) Keys {
+    let key = suite.expand_label(secret, b"key", b"", suite.key_len)
+    let cipher = match suite {
+        case Suite.aes_128_gcm_sha256:
+            let k = Key<16>.new(key.as_bytes())
+            Cipher(AesGcm<16>.new(&k))
+        case Suite.aes_256_gcm_sha384:
+            let k = Key<32>.new(key.as_bytes())
+            Cipher(AesGcm<32>.new(&k))
+        case Suite.chacha20_poly1305_sha256:
+            let k = Key<32>.new(key.as_bytes())
+            Cipher(ChaCha20Poly1305.new(&k))
+    }
+    mut keys = Keys(suite, Secret<48>.new(), cipher, suite.expand_label(secret, b"iv", b"", 12), 0)
+    _ = keys.secret.write(secret.as_bytes())
+    keys
+}
+
+--- Replace the keys by the next ones (RFC 8446, 7.2). ---
+fun Keys.update(k &mut Keys) void {
+    mem.wipe_after(fun[k]() void {
+        let next = k.suite.expand_label(&k.secret, b"traffic upd", b"", k.suite.hash_len)
+        k.* = Keys.new(k.suite, &next)
+    })
+}
+
+--- Return the nonce of the next record (RFC 8446, 5.3). ---
+fun Keys.next_nonce(k &mut Keys) [12]U8 {
+    mut nonce = [12 of U8(0)]
+    _ = nonce[..].set(k.iv.as_bytes())
+    for i in 0..8 {
+        nonce[4 + i] = nonce[4 + i] ^ (k.records >> (56 - 8 * i).to_u64_wrapping()).to_u8_wrapping()
+    }
+    k.records += 1
+    nonce
+}
+
+--- Encrypt `buf` in place. The last 16 bytes are room for the tag. ---
+fun Keys.encrypt(k &mut Keys, header []U8, buf []mut U8) void {
+    let nonce = k.next_nonce()
+    let plaintext = buf[..buf.len - 16]
+    _ = match &k.cipher {
+        case AesGcm<16> &a: a.encrypt(nonce, header, plaintext, buf)
+        case AesGcm<32> &a: a.encrypt(nonce, header, plaintext, buf)
+        case ChaCha20Poly1305 &a: a.encrypt(nonce, header, plaintext, buf)
+        case None: panic("unreachable")
+    }
+}
+
+--- Decrypt `buf` in place. ---
+fun Keys.decrypt(k &mut Keys, header []U8, buf []mut U8) ![]U8 {
+    let nonce = k.next_nonce()
+    let plaintext = match &k.cipher {
+        case AesGcm<16> &a: a.decrypt(nonce, header, buf, buf)
+        case AesGcm<32> &a: a.decrypt(nonce, header, buf, buf)
+        case ChaCha20Poly1305 &a: a.decrypt(nonce, header, buf, buf)
+        case None: panic("unreachable")
+    }
+    try plaintext else { return TLSErr.bad_record_mac }
+}
+
+--- Reads the fields of a message from the server.
+
+    Every function returns `TLSErr.malformed` if the message ends too early. ---
+struct Fields {
+    rest []U8
+}
+
+fun Fields.take(f &mut Fields, n Int) ![]U8 {
+    if n > f.rest.len {
+        return TLSErr.malformed
+    }
+    let bytes = f.rest[..n]
+    f.rest = f.rest[n..]
+    bytes
+}
+
+--- Take a number of `size` bytes. ---
+fun Fields.int(f &mut Fields, size Int) !Int {
+    mut n = 0
+    for byte in try f.take(size) {
+        n = (n << 8) | byte.to_int()
+    }
+    n
+}
+
+--- Take a length of `size` bytes and then as many bytes as it says. ---
+fun Fields.vector(f &mut Fields, size Int) ![]U8 {
+    let len = try f.int(size)
+    f.take(len)
+}
+
+--- Take a list of extensions and put the contents of the `wanted` ones into `found`.
+
+    Return whether there are others. Return `TLSErr.repeated_extension` if a wanted one
+    comes twice. ---
+fun Fields.extensions(f &mut Fields, wanted []Int, found []mut ?[]U8) !Bool {
+    mut list = Fields(try f.vector(2))
+    mut has_others = false
+    for list.rest.len > 0 {
+        let extension = try list.int(2)
+        let content = try list.vector(2)
+        mut is_wanted = false
+        for w, i in wanted {
+            if w == extension {
+                if found[i].is_some() {
+                    return TLSErr.repeated_extension
+                }
+                found[i] = content
+                is_wanted = true
+            }
+        }
+        has_others = has_others or not is_wanted
+    }
+    has_others
+}
+
+--- Return `TLSErr.malformed` if something is left. ---
+fun Fields.end(f &Fields) !void {
+    if f.rest.len > 0 {
+        return TLSErr.malformed
+    }
+}
+
+--- Writes the fields of a message into `buf`. ---
+struct Builder {
+    buf []mut U8
+    len Int
+}
+
+fun Builder.bytes(b &mut Builder, data []U8) void {
+    b.len += b.buf[b.len..].set(data)
+}
+
+--- Append each number as two bytes. ---
+fun Builder.numbers(b &mut Builder, numbers []Int) void {
+    for n in numbers {
+        b.put(b.len, n)
+        b.len += 2
+    }
+}
+
+--- Write `n` as two bytes at `start`. ---
+fun Builder.put(b &mut Builder, start Int, n Int) void {
+    b.buf[start] = (n >> 8).to_u8_wrapping()
+    b.buf[start + 1] = n.to_u8_wrapping()
+}

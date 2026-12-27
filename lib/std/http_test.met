@@ -2098,7 +2098,7 @@ fun main() !void {
         try test.eq(Option(b"text/plain"), resp.headers.get(b"content-type"))
         try test.eq(Option(5), resp.content_length)
         try test.eq(b"hello", try io.read_all(resp.body, -1, @local))
-        try test.eq(f"[connect]GET /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+        try test.eq(f"[connect]GET /a?b=c HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
     })
     client_suite.test("post, put and patch send their body with its length", fun() !void {
         let @local = Arena()
@@ -2112,7 +2112,7 @@ fun main() !void {
         _ = try sut.put(server.url("/3", @local), b"", host)
         _ = try sut.patch(server.url("/4", @local), b"four", host)
         _ = try sut.post(server.url("/5", @local), b"", host)
-        try test.eq(b"[connect]POST /1 HTTP/1.1\r\nContent-Length: 3\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nonePUT /2 HTTP/1.1\r\nContent-Length: 5\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nthreePUT /3 HTTP/1.1\r\nContent-Length: 0\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nPATCH /4 HTTP/1.1\r\nContent-Length: 4\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nfourPOST /5 HTTP/1.1\r\nContent-Length: 0\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]POST /1 HTTP/1.1\r\nContent-Length: 3\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nonePUT /2 HTTP/1.1\r\nContent-Length: 5\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nthreePUT /3 HTTP/1.1\r\nContent-Length: 0\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nPATCH /4 HTTP/1.1\r\nContent-Length: 4\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nfourPOST /5 HTTP/1.1\r\nContent-Length: 0\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("head, delete and request send no body", fun() !void {
         let @local = Arena()
@@ -2124,7 +2124,7 @@ fun main() !void {
         _ = try sut.head(server.url("/1", @local), host)
         _ = try sut.delete(server.url("/2", @local), host)
         _ = try sut.request(b"OPTIONS", server.url("/3", @local), b"", host)
-        try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\n\r\nDELETE /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nOPTIONS /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\n\r\nDELETE /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nOPTIONS /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("the target is the path and the query of the URL", fun() !void {
         let @local = Arena()
@@ -2136,7 +2136,7 @@ fun main() !void {
         _ = try sut.get(server.url("", @local), host)
         _ = try sut.get(server.url("?a=b", @local), host)
         _ = try sut.get(server.url("/%2F/../a?b#c", @local), host)
-        try test.eq(b"[connect]GET / HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /?a=b HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /%2F/../a?b HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local), "a fragment is never sent")
+        try test.eq(b"[connect]GET / HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /?a=b HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /%2F/../a?b HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local), "a fragment is never sent")
     })
     client_suite.test("bytes that browsers send without an escape go out as they are", fun() !void {
         let @local = Arena()
@@ -2147,7 +2147,7 @@ fun main() !void {
         -- A link from a page can hold these bytes, and escaping them here
         -- would ask the server for another URL.
         _ = try sut.get(server.url("/a[1]|b?ids[]=1&q=a|b\\^`", @local), host)
-        try test.eq(b"[connect]GET /a[1]|b?ids[]=1&q=a|b\\^` HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /a[1]|b?ids[]=1&q=a|b\\^` HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("the host can be a name", fun() !void {
         let @local = Arena()
@@ -2157,7 +2157,7 @@ fun main() !void {
         -- `localhost` can also be ::1, where the server does not listen. The
         -- client then has to try the next address.
         _ = try sut.get(f"http://localhost:{server.port}/".build(@local).as_bytes())
-        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: localhost:{server.port}\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: localhost:{server.port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
     })
     client_suite.test("the host can be an IPv6 address", fun() !void {
         let @local = Arena()
@@ -2165,7 +2165,7 @@ fun main() !void {
         mut sut = http.Client.new(@local)
         defer { sut.close() }
         _ = try sut.get(f"http://[::1]:{server.port}/".build(@local).as_bytes())
-        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: [::1]:{server.port}\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: [::1]:{server.port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
     })
     client_suite.test("a status like 404 or a redirect is a response and not an error", fun() !void {
         let @local = Arena()
@@ -2195,7 +2195,7 @@ fun main() !void {
         let second = try sut.get(location, [http.Header(b"X-Token", token)][..])
         try test.eq(200, second.status)
         _ = try server.received(@local)
-        try test.eq(f"[connect]GET /next HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nX-Token: secret\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try target.received(@local))
+        try test.eq(f"[connect]GET /next HTTP/1.1\r\nHost: 127.0.0.1:{target.port}\r\nX-Token: secret\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try target.received(@local))
     })
     client_suite.test("a URL from the response before stays valid when the connection dies after an interim response", fun() !void {
         -- The interim response is written over the URL. The client then has to
@@ -2212,7 +2212,7 @@ fun main() !void {
         let location = try first.headers.get(b"location").or_err(test.AssertErr.not_found)
         let second = try sut.get(location)
         try test.eq(b"ok", try io.read_all(second.body, -1, @local))
-        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\n\r\nGET /next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
+        try test.eq(f"[connect]GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /next HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n".build(@local).as_bytes(), try server.received(@local))
     })
     client_suite.test("a chunked body and one that ends with the connection", fun() !void {
         let @local = Arena()
@@ -2276,7 +2276,7 @@ fun main() !void {
         let chunked = try sut.get(server.url("/2", @local), host)
         try test.eq(b"hello", try io.read_all(chunked.body, -1, @local))
         _ = try sut.get(server.url("/3", @local), host)
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("a chunked body that was read only up to its last data gives a new connection", fun() !void {
         -- The end of the body comes after the data, and only another read
@@ -2291,7 +2291,7 @@ fun main() !void {
         try test.eq(b"o", try resp.body.read(one))
         try test.eq(b"k", try resp.body.read(one))
         _ = try sut.get(server.url("/2", @local), host)
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("an unread body gives a new connection and is never the next response", fun() !void {
         let @local = Arena()
@@ -2303,7 +2303,7 @@ fun main() !void {
         let resp = try sut.get(server.url("/2", @local), host)
         try test.eq(200, resp.status, "the body is not a response")
         try test.eq(b"ok", try io.read_all(resp.body, -1, @local))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("bytes after the response are never the next response", fun() !void {
         -- Whoever gets a server to send a second response would otherwise
@@ -2317,7 +2317,7 @@ fun main() !void {
         try test.eq(b"ok", try io.read_all(first.body, -1, @local))
         let second = try sut.get(server.url("/2", @local), host)
         try test.eq(b"good", try io.read_all(second.body, -1, @local))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("bytes after a response that has no body are never the next response", fun() !void {
         -- A broken server may send a body here anyway. Whoever controls that
@@ -2342,7 +2342,7 @@ fun main() !void {
         let fourth = try sut.get(server.url("/4", @local), host)
         try test.eq(200, fourth.status)
         try test.eq(b"good", try io.read_all(fourth.body, -1, @local))
-        try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("bytes that still wait in the socket are never the next response", fun() !void {
         -- The head is as long as the buffer of a new client, 4096 bytes. So
@@ -2362,7 +2362,7 @@ fun main() !void {
         try test.eq(b"ok", try io.read_all(first.body, -1, @local))
         let second = try sut.get(server.url("/2", @local), host)
         try test.eq(b"good", try io.read_all(second.body, -1, @local))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("a response that ends the connection gives a new one", fun() !void {
         let @local = Arena()
@@ -2373,7 +2373,7 @@ fun main() !void {
         _ = try sut.get(server.url("/1", @local), host)
         _ = try sut.get(server.url("/2", @local), host)
         _ = try sut.get(server.url("/3", @local), host)
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("a request with Connection: close gives a new connection", fun() !void {
         let @local = Arena()
@@ -2383,7 +2383,7 @@ fun main() !void {
         defer { sut.close() }
         _ = try sut.get(server.url("/1", @local), [http.Header(b"Host", b"x"), http.Header(b"Connection", b"close")][..])
         _ = try sut.get(server.url("/2", @local), [http.Header(b"Host", b"x")][..])
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("post and patch use a connection that was kept open", fun() !void {
         let @local = Arena()
@@ -2395,7 +2395,7 @@ fun main() !void {
         _ = try sut.get(server.url("/1", @local), host)
         _ = try sut.post(server.url("/2", @local), b"a", host)
         _ = try sut.patch(server.url("/3", @local), b"b", host)
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nPOST /2 HTTP/1.1\r\nContent-Length: 1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\naPATCH /3 HTTP/1.1\r\nContent-Length: 1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nb", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nPOST /2 HTTP/1.1\r\nContent-Length: 1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\naPATCH /3 HTTP/1.1\r\nContent-Length: 1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nb", try server.received(@local))
     })
     client_suite.test("a post on a kept connection that dies is an error and is not sent again", fun() !void {
         -- The server may have done the work already, so only the caller can
@@ -2522,8 +2522,8 @@ fun main() !void {
         _ = try sut.get(b.url("/2", @local), host)
         _ = try sut.get(a.url("/3", @local), host)
         _ = try sut.get(f"http://localhost:{a.port}/4".build(@local).as_bytes(), host)
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try a.received(@local))
-        try test.eq(b"[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try b.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try a.received(@local))
+        try test.eq(b"[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try b.received(@local))
     })
     client_suite.test("a connection is not used again after an error", fun() !void {
         let @local = Arena()
@@ -2535,7 +2535,7 @@ fun main() !void {
         _ = try sut.get(server.url("/1", @local), host)
         try test.err(sut.get(server.url("/2", @local), host), http.ParseErr.malformed)
         _ = try sut.get(server.url("/3", @local), host)
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("a connection that died while it was idle is replaced", fun() !void {
         -- The first response promises to keep the connection, but the server
@@ -2548,7 +2548,7 @@ fun main() !void {
         _ = try sut.get(server.url("/1", @local), host)
         let resp = try sut.put(server.url("/2", @local), b"data", host)
         try test.eq(b"ok", try io.read_all(resp.body, -1, @local))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]PUT /2 HTTP/1.1\r\nContent-Length: 4\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\ndata", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]PUT /2 HTTP/1.1\r\nContent-Length: 4\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\ndata", try server.received(@local))
     })
     client_suite.test("a new connection that ends without a response is an error", fun() !void {
         let @local = Arena()
@@ -2695,7 +2695,7 @@ fun main() !void {
         try test.err(sut.get(b"http:@127.0.0.1/"), http.ClientErr.invalid_url, "no slashes")
         try test.err(sut.get(b"http:///127.0.0.1/"), http.ClientErr.invalid_url, "an empty authority")
         try test.err(sut.get(b"http://user:pw@127.0.0.1/"), http.ClientErr.invalid_url, "userinfo")
-        try test.err(sut.get(b"https://127.0.0.1/"), http.ClientErr.unsupported_scheme)
+        try test.err(sut.get(b"ftp://127.0.0.1/"), http.ClientErr.unsupported_scheme)
         try test.err(sut.get(b"file:///etc/passwd"), http.ClientErr.unsupported_scheme)
         try test.err(sut.get(b"http://127.0.0.1/a b"), url.ParseErr.invalid_path)
         try test.err(sut.get(b"http://127.0.0.1/ HTTP/1.1\r\nX: y"), url.ParseErr.invalid_path, "a header in the URL")
@@ -2719,6 +2719,25 @@ fun main() !void {
         try test.err(sut.get(b"http://%EF%BD%8Cocalhost:1/"), net.NetErr.host_not_found, "a fullwidth l")
         try test.err(sut.get(b"http://127%E3%80%820%E3%80%820%E3%80%821:1/"), net.NetErr.host_not_found, "ideographic full stops")
         try test.err(sut.get(b"http://%6c%6f%63%61%6c%68%6f%73%74:1/"), url.ParseErr.invalid_host, "escaped ASCII letters")
+    })
+    client_suite.test("the Host header names the port unless it is the default one of the scheme", fun() !void {
+        let no_headers = http.Headers([0 of http.Header(b"", b"")][..])
+        mut out = [100 of U8(0)]
+
+        let plain = try url.URL.parse(b"http://a.example:80/")
+        mut w = io.SliceWriter.new(out[..])
+        try http.write_request_head(&mut w, b"GET", plain, 80, 0, no_headers, false)
+        try test.eq(b"GET / HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Metall-http-client/0.1\r\n\r\n", w.result())
+
+        let secure = try url.URL.parse(b"https://a.example:443/")
+        w = io.SliceWriter.new(out[..])
+        try http.write_request_head(&mut w, b"GET", secure, 443, 0, no_headers, false)
+        try test.eq(b"GET / HTTP/1.1\r\nHost: a.example\r\nUser-Agent: Metall-http-client/0.1\r\n\r\n", w.result())
+
+        let secure_on_80 = try url.URL.parse(b"https://a.example:80/")
+        w = io.SliceWriter.new(out[..])
+        try http.write_request_head(&mut w, b"GET", secure_on_80, 443, 0, no_headers, false)
+        try test.eq(b"GET / HTTP/1.1\r\nHost: a.example:80\r\nUser-Agent: Metall-http-client/0.1\r\n\r\n", w.result())
     })
     client_suite.test("a header cannot smuggle in another one", fun() !void {
         let @local = Arena()
@@ -2751,7 +2770,7 @@ fun main() !void {
         defer { sut.close() }
         _ = try sut.post(server.url("/1", @local), b"abc", [http.Header(b"Host", b"x"), http.Header(b"content-length", b"3")][..])
         _ = try sut.get(server.url("/2", @local), [http.Header(b"Host", b"x"), http.Header(b"Content-Length", b"0")][..])
-        try test.eq(b"[connect]POST /1 HTTP/1.1\r\nHost: x\r\ncontent-length: 3\r\nAccept-Encoding: gzip\r\n\r\nabcGET /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]POST /1 HTTP/1.1\r\nHost: x\r\ncontent-length: 3\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nabcGET /2 HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("a method that is not a token or CONNECT is an error", fun() !void {
         let @local = Arena()
@@ -2794,7 +2813,7 @@ fun main() !void {
         try test.eq(b" world", try io.read_all(third.body, -1, @local))
         let fourth = try sut.get(server.url("/4", @local), host)
         try test.eq(b"hello", try io.read_all(fourth.body, -1, @local))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /4 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\nGET /4 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("a body in gzip that was not read gives a new connection and leaves nothing behind", fun() !void {
         let @local = Arena()
@@ -2806,7 +2825,7 @@ fun main() !void {
         _ = try sut.get(server.url("/1", @local), host)
         let resp = try sut.get(server.url("/2", @local), host)
         try test.eq(b" world", try io.read_all(resp.body, -1, @local))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("with an Accept-Encoding or a Range from the caller the response stays as it was sent", fun() !void {
         let @local = Arena()
@@ -2821,7 +2840,18 @@ fun main() !void {
         let second = try sut.get(server.url("/2", @local), [http.Header(b"Host", b"x"), http.Header(b"Range", b"bytes=0-24")][..])
         try test.eq(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00", try io.read_all(second.body, -1, @local))
         try test.eq(Option(b"gzip"), second.headers.get(b"content-encoding"))
-        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\naccept-encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nRange: bytes=0-24\r\n\r\n", try server.received(@local))
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\naccept-encoding: gzip\r\nUser-Agent: Metall-http-client/0.1\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nRange: bytes=0-24\r\nUser-Agent: Metall-http-client/0.1\r\n\r\n", try server.received(@local))
+    })
+    client_suite.test("a User-Agent from the caller replaces the default and an empty one turns it off", fun() !void {
+        let @local = Arena()
+        let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+        let server = try TestServer.start([ok, ok, ok][..], @local)
+        mut sut = http.Client.new(@local)
+        defer { sut.close() }
+        _ = try sut.get(server.url("/1", @local), [http.Header(b"Host", b"x"), http.Header(b"user-agent", b"backup/2")][..])
+        _ = try sut.get(server.url("/2", @local), [http.Header(b"Host", b"x"), http.Header(b"user-agent", b"")][..])
+        _ = try sut.get(server.url("/3", @local), [http.Header(b"Host", b"x"), http.Header(b"X-Empty", b"")][..])
+        try test.eq(b"[connect]GET /1 HTTP/1.1\r\nHost: x\r\nuser-agent: backup/2\r\nAccept-Encoding: gzip\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\nAccept-Encoding: gzip\r\n\r\nGET /3 HTTP/1.1\r\nHost: x\r\nX-Empty: \r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local), "only an empty User-Agent is left out")
     })
     client_suite.test("a body in another encoding stays as it was sent", fun() !void {
         let @local = Arena()

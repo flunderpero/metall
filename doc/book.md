@@ -1642,7 +1642,10 @@ The standard library has these building blocks:
 - Random numbers: `rand`
 
 The other crypto modules, such as `aes` and `bigmod`, are the parts that
-these are built from. TLS itself is not in the library yet.
+these are built from.
+
+`tls` is a client for TLS 1.3, and `x509` checks the certificate of the
+server. `http.Client` uses both for a URL with `https`.
 
 #### Keys, Secrets And Digests
 
@@ -1781,6 +1784,9 @@ An AI model reviewed these modules. No cryptographer has audited them.
   `mlkem`, `nistec`, `p256`, `p384`, `poly1305`, `rand`, `rsa`, `sha`,
   `sha3` and `x25519`.
 
+The same model reviewed `der`, `tls`, `x509` and the part of `http.Client`
+that uses them on 2026-12-27, in Claude Code 2.1.358 with effort `xhigh`.
+
 Most of the reviewed modules were also written with an AI model. So this
 review is not an independent audit.
 
@@ -1799,6 +1805,9 @@ two tests behind:
 - Constant time is checked on Linux only, for arm64 and x86-64. X25519,
   Ed25519, ML-KEM and ChaCha20-Poly1305 are checked at opt `fast` only.
 - `mem.wipe_after()` does not wipe yet.
+- `tls` is a client for TLS 1.3 only. A server that only speaks TLS 1.2
+  cannot be reached.
+- `x509` does not check whether a certificate was revoked.
 - The modules do not offer every variant of an algorithm. ML-KEM comes as
   ML-KEM-768 only, and RSA keys cannot be generated.
 

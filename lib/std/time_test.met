@@ -12,6 +12,12 @@ fun main() void {
         -- We can still overshoot by quite a lot.
         try test.lt_int(sut.elapsed().to(time.millisecond), 75)
     })
+    suite.test("unix_timestamp counts in seconds", fun() !void {
+        let sut = time.unix_timestamp()
+        -- These are 2026-01-01 and 2100-01-01.
+        try test.gt_int(sut, 1_767_225_600)
+        try test.lt_int(sut, 4_102_444_800)
+    })
     suite.test("Duration.fmt", fun() !void {
         let @local = Arena()
         let fmt = fun[@local](d time.Duration) Str {

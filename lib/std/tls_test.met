@@ -1,0 +1,1001 @@
+use std.base64
+use std.cmp
+use std.crypto.Key
+use std.crypto.Secret
+use std.der.DERErr
+use std.enums
+use std.hex
+use std.net.NetErr
+use std.nistec
+use std.p256
+use std.p384
+use std.rsa
+use std.sha
+use std.test
+use std.tls
+use std.tls.AlertErr
+use std.tls.Builder
+use std.tls.Client
+use std.tls.Hash
+use std.tls.Keys
+use std.tls.Suite
+use std.tls.TLSErr
+use std.x25519
+use std.x509
+
+-- The recordings at the end of the file are connections of `new_client()` to OpenSSL 4.1.1,
+-- GnuTLS 3.8 and Go 1.27.5. The client sent the same bytes then as in these tests.
+
+--- This is the time of the recordings, 2026-12-27. ---
+let now = 1_798_366_021
+
+--- A connection to a server that has sent `input` and then ended it. ---
+struct Wire {
+    input []U8
+    --- `read()` returns up to this many bytes. ---
+    step Int
+    --- `read()` returns this error after all of `input`. ---
+    read_err ?Err
+    write_err ?Err
+    sent Builder
+}
+
+pub fun Wire.read(w &mut Wire, buf []mut U8) ![]mut U8 {
+    match w.read_err {
+        case None:
+        else e: if w.input.len == 0 { return e }
+    }
+    let n = buf.set(w.input[..cmp.min(w.input.len, w.step)])
+    w.input = w.input[n..]
+    buf[..n]
+}
+
+pub fun Wire.write(w &mut Wire, data []U8) !void {
+    match w.write_err {
+        case None: w.sent.bytes(data)
+        else e: return e
+    }
+}
+
+fun Wire.all_sent(w &Wire) []mut U8 {
+    w.sent.buf[..w.sent.len]
+}
+
+fun decode(text Str, @a Arena) []mut U8 {
+    let encoded = text.as_bytes()
+    let out = @a.slice.<U8>(encoded.len, 0)
+    let bytes = try base64.std.decode(encoded, out) else { panic("not base64") }
+    out[..bytes.len]
+}
+
+--- Return a client of a server that has sent `input`. It offers h2 and http/1.1. ---
+fun new_client(input []U8, @a Arena) Client<Wire> {
+    let roots = @a.new(x509.Roots.new(@a))
+    let der = decode(root, @a)
+    try roots.add_der(der) else { panic("bad root") }
+    let wire = @a.new(Wire(input, 100_000, None(), None(), Builder(@a.slice.<U8>(100_000, 0), 0)))
+    mut client = Client.new(wire, roots, @a)
+    let protocols = @a.slice.<[]U8>(2, b"h2")
+    protocols[1] = b"http/1.1"
+    client.protocols = protocols
+    client
+}
+
+--- Do the handshake with the random bytes 0 to 239. ---
+fun handshake(client &mut Client<Wire>, host []U8 = b"example.com") !void {
+    mut random = [240 of U8(0)]
+    for i in 0..240 {
+        random[i] = i.to_u8_wrapping()
+    }
+    let key = Key<240>.new(random[..])
+    client.handshake_with(host, &key, now)
+}
+
+--- Do the handshake and read until the end. ---
+fun handshake_and_read(client &mut Client<Wire>, host []U8 = b"example.com") !void {
+    try handshake(client, host)
+    mut buf = [1000 of U8(0)]
+    for {
+        let got = try client.read(buf[..])
+        if got.len == 0 {
+            return void
+        }
+    }
+}
+
+--- Return what the client sends if the server has sent `input`. ---
+fun sent_by_client(input []U8, host []U8, @a Arena) []U8 {
+    mut client = new_client(input, @a)
+    _ = handshake(&mut client, host)
+    client.stream.all_sent()
+}
+
+--- Repeat a recorded connection and check that the client sends the same bytes again.
+
+    The client sends a line, reads the answer and closes the connection. ---
+fun expect_replay(recording Str, protocol []U8, answer []U8, sent_sha256 Str) !void {
+    for step in [1, 100_000] {
+        let @local = Arena()
+        let input = decode(recording, @local)
+        mut client = new_client(input, @local)
+        client.stream.step = step
+        try handshake(&mut client)
+        try test.eq(protocol, client.protocol().or_default(b""))
+        try client.write(b"hello\n")
+        mut buf = [100 of U8(0)]
+        try test.eq(answer, try client.read(buf[..]))
+        try client.close()
+        try test.eq(b"", try client.read(buf[..]))
+        let digest = sha.sha256(client.stream.all_sent())
+        try test.eq(sent_sha256, hex.encode_str(digest.as_bytes(), @local))
+    }
+}
+
+--- A server that says whatever a test wants it to say.
+
+    It uses P-384 and TLS_AES_256_GCM_SHA384. ---
+nocopy struct Server {
+    host []U8
+    out Builder
+    transcript Hash
+    keys Keys
+}
+
+fun Server.new(@a Arena) Server {
+    let out = Builder(@a.slice.<U8>(100_000, 0), 0)
+    Server(b"example.com", out, Hash.new(Suite.aes_256_gcm_sha384), Keys.none())
+}
+
+--- Send one record. It is encrypted if there are keys, with `padding` zeros. ---
+fun Server.record(s &mut Server, kind Int, content []U8, padding Int = 0) void {
+    if not s.keys.are_set() {
+        s.out.bytes([kind.to_u8_wrapping(), 3, 3][..])
+        s.out.numbers([content.len][..])
+        s.out.bytes(content)
+        return void
+    }
+    let start = s.out.len
+    s.out.bytes([U8(23), 3, 3][..])
+    s.out.numbers([content.len + 1 + padding + 16][..])
+    s.out.bytes(content)
+    s.out.bytes([kind.to_u8_wrapping()][..])
+    for i in 0..padding + 16 {
+        s.out.bytes([U8(0)][..])
+    }
+    s.keys.encrypt(s.out.buf[start..start + 5], s.out.buf[start + 5..s.out.len])
+}
+
+--- Send one message in one record. `more` follows in the same record. ---
+fun Server.message(s &mut Server, kind U8, body []U8, more []U8 = b"") void {
+    let @local = Arena()
+    let header = [kind, 0, (body.len >> 8).to_u8_wrapping(), body.len.to_u8_wrapping()]
+    let message = header[..].concat([body][..], @local)
+    s.transcript.update(message)
+    s.record(tls.record_handshake, message.concat([more][..], @local))
+}
+
+--- Take the keys that the client computes from the messages so far.
+
+    The recordings show that these are the right ones. ---
+fun Server.take_keys(s &mut Server) void {
+    let @local = Arena()
+    mut client = new_client(s.out.buf[..s.out.len], @local)
+    _ = handshake(&mut client, s.host)
+    s.keys = Keys.new(Suite.aes_256_gcm_sha384, &client.in_keys.secret)
+}
+
+let server_random = [32 of U8(7)]
+
+--- This is the extension supported_versions with TLS 1.3. ---
+let tls13 = b"\x00\x2b\x00\x02\x03\x04"
+
+--- Return the body of a ServerHello for the hello of the client. ---
+fun server_hello(extensions []U8, suite []U8, random []U8, @a Arena) []U8 {
+    mut b = Builder(@a.slice.<U8>(2000, 0), 0)
+    b.bytes(b"\x03\x03")
+    b.bytes(random)
+    b.bytes(b"\x20\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f")
+    b.bytes(b"\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\x3e\x3f")
+    b.bytes(suite)
+    b.bytes(b"\x00")
+    b.numbers([extensions.len][..])
+    b.bytes(extensions)
+    b.buf[..b.len]
+}
+
+--- Send a good ServerHello and change the keys. ---
+fun Server.start(s &mut Server) !void {
+    let @local = Arena()
+    let hello = sent_by_client(b"", s.host, @local)
+    s.transcript.update(hello[5..])
+    let private_key = Key<48>.new([48 of U8(9)][..])
+    let share = try p384.public_key(&private_key)
+    let extensions = tls13.concat([b"\x00\x33\x00\x65\x00\x18\x00\x61", share[..]][..], @local)
+    s.message(tls.message_server_hello, server_hello(extensions, b"\x13\x02", server_random[..], @local))
+    s.take_keys()
+}
+
+--- Send a good signature that claims to have this `scheme`. ---
+fun Server.certificate_verify(s &mut Server, scheme []U8 = b"\x04\x03") !void {
+    let @local = Arena()
+    let digest = s.transcript.digest()
+    let signed = [64 of U8(' ')][..].concat(
+        [b"TLS 1.3, server CertificateVerify\x00", digest.as_bytes()][..], @local)
+    let hash = sha.sha256(signed)
+    let key_bytes = try hex.decode_arr.<32>(leaf_key.as_bytes())
+    let private_key = Key<32>.new(key_bytes[..])
+    mut buf = [72 of U8(0)]
+    let signature = try p256.sign(&private_key, hash.as_bytes(), buf[..])
+    let body = scheme.concat([[U8(0), signature.len.to_u8_wrapping()][..], signature][..], @local)
+    s.message(tls.message_certificate_verify, body)
+}
+
+--- Send a good Finished message and change the keys. ---
+fun Server.finish(s &mut Server, more []U8 = b"") void {
+    let mac = Suite.aes_256_gcm_sha384.finished_mac(&s.keys.secret, &s.transcript)
+    s.message(tls.message_finished, mac.as_bytes(), more)
+    s.take_keys()
+}
+
+--- Return a server that has sent all messages of the handshake up to `last`.
+
+    The numbers of the messages go up in the order of the handshake. ---
+fun server_after(last U8, @a Arena) !Server {
+    mut s = Server.new(@a)
+    if last >= tls.message_server_hello { try s.start() }
+    if last >= tls.message_encrypted_extensions { s.message(tls.message_encrypted_extensions, b"\x00\x00") }
+    if last >= tls.message_certificate { s.message(tls.message_certificate, decode(certificate, @a)) }
+    if last >= tls.message_certificate_verify { try s.certificate_verify() }
+    if last >= tls.message_finished { s.finish() }
+    s
+}
+
+--- Return a client that is connected to `s`. ---
+fun connect(s &Server, @a Arena, step Int = 100_000) !Client<Wire> {
+    mut client = new_client(s.out.buf[..s.out.len], @a)
+    client.stream.step = step
+    try handshake(&mut client)
+    client.stream.sent.len = 0
+    client
+}
+
+--- Check that `want` ends the connection to `s`, and that the client sends the alert `code`. ---
+fun expect_err(s &Server, want Err, code Int) !void {
+    let @local = Arena()
+    mut client = new_client(s.out.buf[..s.out.len], @local)
+    try test.err(handshake_and_read(&mut client, s.host), want)
+    mut buf = [10 of U8(0)]
+    try test.err(client.read(buf[..]), want, "read() returns the error again")
+    try test.err(client.write(b"x"), want, "write() returns the error again")
+    let sent = client.stream.all_sent()
+    let alert = [U8(2), code.to_u8_wrapping(), tls.record_alert.to_u8_wrapping()]
+    if not client.out_keys.are_set() {
+        try test.eq(b"\x15\x03\x03\x00\x02", sent[sent.len - 7..sent.len - 2])
+        try test.eq(alert[..2], sent[sent.len - 2..])
+        return void
+    }
+    -- The alert is the last record of the client.
+    client.out_keys.records -= 1
+    try test.eq(alert[..], try client.out_keys.decrypt(sent[sent.len - 24..sent.len - 19], sent[sent.len - 19..]))
+}
+
+--- Check that a connected client sends the alert `code` when `e` ends reading. ---
+fun expect_alert(e Err, code Int) !void {
+    let @local = Arena()
+    let s = try server_after(tls.message_finished, @local)
+    mut client = try connect(&s, @local)
+    client.fail(e)
+    let sent = client.stream.all_sent()
+    let alert = [U8(2), code.to_u8_wrapping(), tls.record_alert.to_u8_wrapping()]
+    client.out_keys.records -= 1
+    try test.eq(alert[..], try client.out_keys.decrypt(sent[..5], sent[5..]))
+}
+
+--- Check the error for a message after the messages up to `after`. ---
+fun expect_message_err(after U8, kind U8, body []U8, want Err, code Int) !void {
+    let @local = Arena()
+    mut s = try server_after(after, @local)
+    s.message(kind, body)
+    expect_err(&s, want, code)
+}
+
+--- Check the error for a record after the messages up to `after`. ---
+fun expect_record_err(after U8, kind Int, content []U8, want Err, code Int, padding Int = 0) !void {
+    let @local = Arena()
+    mut s = try server_after(after, @local)
+    s.record(kind, content, padding)
+    expect_err(&s, want, code)
+}
+
+--- Check the error for these bytes after the messages up to `after`. ---
+fun expect_bytes_err(after U8, bytes []U8, want Err, code Int) !void {
+    let @local = Arena()
+    mut s = try server_after(after, @local)
+    s.out.bytes(bytes)
+    expect_err(&s, want, code)
+}
+
+--- Check the error for a ServerHello with the version and these extensions. ---
+fun expect_hello_err(extensions []U8, want Err, code Int, random []U8 = server_random[..]) !void {
+    let @local = Arena()
+    let all = tls13.concat([extensions][..], @local)
+    let body = server_hello(all, b"\x13\x02", random, @local)
+    expect_message_err(0, tls.message_server_hello, body, want, code)
+}
+
+--- Check the error for this key share in the ServerHello. ---
+fun expect_share_err(group Int, share []U8) !void {
+    let @local = Arena()
+    mut b = Builder(@local.slice.<U8>(2000, 0), 0)
+    b.numbers([tls.extension_key_share, share.len + 4, group, share.len][..])
+    b.bytes(share)
+    expect_hello_err(b.buf[..b.len], TLSErr.invalid_key_share, 47)
+}
+
+fun secret<n Int>(text Str) Secret<n> {
+    mut buf = [64 of U8(0)]
+    let bytes = try hex.decode(text.as_bytes(), buf[..]) else { panic("not hex") }
+    mut s = Secret<n>.new()
+    try s.write(bytes) else { panic("too long") }
+    s
+}
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("tls", @local)
+
+    suite.test("happy path", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_finished, @local)
+        s.record(tls.record_data, b"hello")
+        s.record(tls.record_alert, b"\x01\x00")
+        mut client = new_client(s.out.buf[..s.out.len], @local)
+        try handshake(&mut client)
+        try client.write(b"world")
+        mut buf = [100 of U8(0)]
+        try test.eq(b"hello", try client.read(buf[..]))
+        try test.eq(b"", try client.read(buf[..]))
+        try client.close()
+    })
+    suite.test("the key schedule and the records have the bytes of RFC 8448, 3", fun() !void {
+        let @local = Arena()
+        let suite = Suite.aes_128_gcm_sha256
+        let salt = secret.<48>("6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba")
+        let shared = secret.<64>("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
+        let extracted = suite.extract(&salt, &shared)
+        let want_extracted = secret.<48>("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+        try test.ok(extracted.eq(&want_extracted), "extract")
+        let hash = try hex.decode_arr.<32>("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8".as_bytes())
+        let derived = suite.expand_label(&extracted, b"s hs traffic", hash[..], 32)
+        let want_derived = secret.<48>("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+        try test.ok(derived.eq(&want_derived), "expand_label")
+
+        let received = "17030300\
+            432e937e11ef4ac740e538ad36005fc4a46932fc3225d05f82aa1b36e30efaf97d90e6dffc602dcb501a59a8fcc49c4bf2e5\
+            f0a21c0047c2abf332540dd032e167c2955d"
+        let sent = "17030300\
+            43a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a62\
+            92a2977014bd1e3deae63aeebb21694915e4"
+        let input = try hex.decode_arr.<72>(received.as_bytes())
+        mut client = new_client(input[..], @local)
+        client.can_read = void
+        client.can_write = void
+        let in_secret = secret.<48>("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+        let out_secret = secret.<48>("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+        client.in_keys = Keys.new(suite, &in_secret)
+        client.out_keys = Keys.new(suite, &out_secret)
+        -- The first record of the server is a ticket.
+        client.in_keys.records = 1
+        mut buf = [100 of U8(0)]
+        let data = try client.read(buf[..])
+        try test.eq("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f3031",
+            hex.encode_str(data, @local))
+        try client.write(data)
+        try test.eq(sent, hex.encode_str(client.stream.all_sent(), @local))
+    })
+    suite.test("the recorded connections work, and the client sends the same bytes again", fun() !void {
+        -- X25519MLKEM768, ChaCha20-Poly1305, ECDSA with P-256, ALPN
+        try expect_replay(
+            openssl_mlkem, b"http/1.1", b"olleh\n", "2a88d2a1dd4624f1cbc515c09f08b843c42d21c99fd10d4ecb9e3a38628be110")
+        -- P-384, AES-128-GCM, RSA-PSS with SHA-256
+        try expect_replay(
+            gnutls_p384, b"", b"hello\n", "9b3d35350bdef72087072641dd79b4246290651b125ba1e5e297b480103d8339")
+        -- HelloRetryRequest for X25519, Ed25519, CertificateRequest, ALPN
+        try expect_replay(
+            go_x25519, b"h2", b"hello\n", "7d2abaeeed81fbcf88d6a9cc32bafb711dda046f58a196ab678f57fdc175c4e0")
+        -- RSA-PSS with SHA-384 and with SHA-512
+        try expect_replay(
+            openssl_pss_sha384, b"", b"olleh\n", "c506f4905516bde3e093eb869aa733e296eb840e4966b38161a44648bd5a3e92")
+        try expect_replay(
+            openssl_pss_sha512, b"", b"olleh\n", "133e8a04fcbffebb0c73808a7cdfdfe87d48485e8375dd7b29188a413d6b2153")
+    })
+    suite.test("a recorded connection: HelloRetryRequest for P-256, AES-256-GCM, ECDSA P-384, KeyUpdate", fun() !void {
+        let @local = Arena()
+        let input = decode(openssl_p256, @local)
+        mut client = new_client(input, @local)
+        try handshake(&mut client)
+        -- The server changes its key before the second and the third line. The first time it
+        -- wants the client to do the same. The client sends each line back.
+        mut buf = [100 of U8(0)]
+        for line in [b"one\n", b"two\n", b"three\n"] {
+            try test.eq(line, try client.read(buf[..]))
+            try client.write(line)
+        }
+        try test.err(client.read(buf[..]), TLSErr.truncated)
+        let digest = sha.sha256(client.stream.all_sent())
+        try test.eq(
+            "efc90eff603bc3ddb5b955e984dd31c16460da7c5213afe146a577cabd6e5582", hex.encode_str(digest.as_bytes(), @local))
+    })
+    suite.test("a changed byte in any record ends the connection with an error", fun() !void {
+        let @local = Arena()
+        let recording = decode(gnutls_p384, @local)
+        mut start = 0
+        for start < recording.len {
+            let len = (recording[start + 3].to_int() << 8) + recording[start + 4].to_int()
+            let input = recording.copy(@local)
+            input[start + 5 + len / 2] = input[start + 5 + len / 2] ^ 1
+            mut client = new_client(input, @local)
+            let result = handshake_and_read(&mut client)
+            try test.ok(result.is_err(), f"the record at {start}".build(@local))
+            start += 5 + len
+        }
+    })
+    suite.test("server_name has the host name without the dot at the end, and no IP address", fun() !void {
+        let @local = Arena()
+        let name = b"\x00\x00\x00\x10\x00\x0e\x00\x00\x0bexample.com"
+        try test.ok(sent_by_client(b"", b"example.com", @local).contains(name))
+        try test.ok(sent_by_client(b"", b"example.com.", @local).contains(name))
+        try test.not_ok(sent_by_client(b"", b"127.0.0.1", @local).contains(b"127.0.0.1"))
+        try test.not_ok(sent_by_client(b"", b"::1", @local).contains(b"::1"))
+        -- An empty or too long name is refused before anything is sent.
+        let long = [256 of U8('a')]
+        mut client = new_client(b"", @local)
+        try test.err(client.handshake(b""), TLSErr.invalid_host)
+        try test.err(client.handshake(b"."), TLSErr.invalid_host)
+        try test.err(client.handshake(long[..]), TLSErr.invalid_host)
+        try test.eq(0, client.stream.sent.len)
+    })
+    suite.test("a protocol name that is empty or too long is a panic", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let protocols = [b""]
+            mut client = new_client(b"", @local)
+            client.protocols = protocols[..]
+            try client.handshake(b"example.com")
+        }, "the name of a protocol must have 1 to 255 bytes")
+    })
+    suite.test("a client is not connected before a handshake has succeeded", fun() !void {
+        let @local = Arena()
+        mut client = new_client(b"\x15\x03\x03\x00\x02\x02\x28", @local)
+        mut buf = [10 of U8(0)]
+        try test.err(client.read(buf[..]), TLSErr.not_connected)
+        try test.err(client.write(b"x"), TLSErr.not_connected)
+        try test.err(client.close(), TLSErr.not_connected)
+        try test.err(handshake(&mut client), AlertErr.handshake_failure)
+        try test.err(client.write(b"x"), AlertErr.handshake_failure)
+        -- The next handshake is on a new connection.
+        let s = try server_after(tls.message_finished, @local)
+        client.stream.input = s.out.buf[..s.out.len]
+        try handshake(&mut client)
+        try client.write(b"x")
+    })
+    suite.test("an error of the connection is returned as it is, and no alert is sent", fun() !void {
+        let @local = Arena()
+        mut client = new_client(b"\x16\x03\x03", @local)
+        client.stream.read_err = NetErr.connection_reset
+        try test.err(handshake(&mut client), NetErr.connection_reset)
+        -- There are no keys yet, so the data would go out as it is.
+        try test.err(client.write(b"x"), NetErr.connection_reset)
+        let hello = sent_by_client(b"\x15\x03\x03\x00\x02\x02\x28", b"example.com", @local)
+        try test.ok(hello == client.stream.all_sent())
+    })
+    suite.test("a server with an older version or a ServerHello that does not fit is refused", fun() !void {
+        let @local = Arena()
+        let random = server_random[..]
+        let without_extensions = b"\x03\x03".concat([random, b"\x00\xc0\x2f\x00"][..], @local)
+        try expect_message_err(0, tls.message_server_hello, without_extensions, TLSErr.unsupported_version, 70)
+        let tls12 = server_hello(b"\xff\x01\x00\x01\x00", b"\xc0\x2f", random, @local)
+        try expect_message_err(0, tls.message_server_hello, tls12, TLSErr.unsupported_version, 70)
+        let marked = random[..24].concat([b"DOWNGRD\x01"][..], @local)
+        let downgrade = server_hello(b"", b"\xc0\x2f", marked, @local)
+        try expect_message_err(0, tls.message_server_hello, downgrade, TLSErr.downgrade, 47)
+
+        let hello = server_hello(tls13, b"\x13\x02", random, @local)
+        let suite = server_hello(tls13, b"\x13\x04", random, @local)
+        let version = server_hello(b"\x00\x2b\x00\x02\x03\x05", b"\x13\x02", random, @local)
+        let old_version = b"\x03\x02".concat([hello[2..]][..], @local)
+        let session_id = hello[..40].concat([b"\x00", hello[41..]][..], @local)
+        let compression = hello[..69].concat([b"\x01", hello[70..]][..], @local)
+        for body in [suite, version, old_version, session_id, compression] {
+            try expect_message_err(0, tls.message_server_hello, body, TLSErr.invalid_server_hello, 47)
+        }
+        let too_long = hello.concat([b"\x00"][..], @local)
+        try expect_message_err(0, tls.message_server_hello, hello[..34], TLSErr.malformed, 50)
+        try expect_message_err(0, tls.message_server_hello, too_long, TLSErr.malformed, 50)
+        try expect_hello_err(b"\xaa\xaa\x00\x00", TLSErr.unrequested_extension, 110)
+        -- Only a HelloRetryRequest has a cookie.
+        try expect_hello_err(b"\x00\x2c\x00\x03\x00\x01a", TLSErr.unrequested_extension, 110)
+        try expect_hello_err(tls13, TLSErr.repeated_extension, 47)
+        try expect_hello_err(b"\x00\x33\x00\x09\x00", TLSErr.malformed, 50)
+        -- There is no key share.
+        try expect_hello_err(b"", TLSErr.missing_extension, 109)
+    })
+    suite.test("a key share that does not fit is refused", fun() !void {
+        let zeros = [1120 of U8(0)]
+        -- The client has offered P-256 and X25519, but has sent no key share for them. These
+        -- are good key shares, so only the group is wrong.
+        let private_key = Key<32>.new([32 of U8(9)][..])
+        let p256_share = try p256.public_key(&private_key)
+        let x25519_share = x25519.public_key(&private_key)
+        try expect_share_err(tls.group_p256, p256_share[..])
+        try expect_share_err(tls.group_x25519, x25519_share[..])
+        -- This is not a point on the curve.
+        try expect_share_err(tls.group_p384, zeros[..97])
+        try expect_share_err(tls.group_x25519mlkem768, zeros[..1119])
+        -- The shared secret of X25519 would be zero (RFC 8446, 7.4.2).
+        try expect_share_err(tls.group_x25519mlkem768, zeros[..])
+    })
+    suite.test("a HelloRetryRequest that does not fit is refused", fun() !void {
+        let retry = tls.retry_random[..]
+        -- The second hello would be the same as the first one.
+        try expect_hello_err(b"", TLSErr.invalid_retry, 47, retry)
+        -- The client has already sent a key share for P-384.
+        try expect_hello_err(b"\x00\x33\x00\x02\x00\x18", TLSErr.invalid_retry, 47, retry)
+        try expect_hello_err(b"\x00\x33\x00\x03\x00\x17\x00", TLSErr.malformed, 50, retry)
+        try expect_hello_err(b"\x00\x2c\x00\x02\x00\x00", TLSErr.malformed, 50, retry)
+    })
+    suite.test("after a HelloRetryRequest the client sends the cookie back and accepts no second one", fun() !void {
+        let @local = Arena()
+        mut s = Server.new(@local)
+        let extensions = tls13.concat([b"\x00\x2c\x00\x05\x00\x03abc\x00\x33\x00\x02\x00\x17"][..], @local)
+        let retry = server_hello(extensions, b"\x13\x02", tls.retry_random[..], @local)
+        s.message(tls.message_server_hello, retry)
+        let first = sent_by_client(b"", b"example.com", @local)
+        let both = sent_by_client(s.out.buf[..s.out.len], b"example.com", @local)
+        -- A ChangeCipherSpec is in front of the second hello.
+        try test.eq(b"\x14\x03\x03\x00\x01\x01\x16\x03\x03", both[first.len..first.len + 9])
+        let second = both[first.len + 6..]
+        try test.ok(second.contains(b"\x00\x2c\x00\x05\x00\x03abc"))
+        try test.ok(second.contains(b"\x00\x33\x00\x47\x00\x45\x00\x17\x00\x41\x04"), "one key share for P-256")
+        s.message(tls.message_server_hello, retry)
+        try expect_err(&s, TLSErr.unexpected_message, 10)
+        -- The server must keep the cipher suite of its HelloRetryRequest.
+        s = Server.new(@local)
+        s.message(tls.message_server_hello, retry)
+        s.message(tls.message_server_hello, server_hello(tls13, b"\x13\x01", server_random[..], @local))
+        try expect_err(&s, TLSErr.invalid_server_hello, 47)
+        -- The server must keep the group of its HelloRetryRequest as well. These are good key
+        -- shares for P-384 and X25519MLKEM768, which the second hello does not have.
+        let p384_key = Key<48>.new([48 of U8(9)][..])
+        let p384_share = try p384.public_key(&p384_key)
+        let with_p384 = tls13.concat([b"\x00\x33\x00\x65\x00\x18\x00\x61", p384_share[..]][..], @local)
+        s = Server.new(@local)
+        s.message(tls.message_server_hello, retry)
+        s.message(tls.message_server_hello, server_hello(with_p384, b"\x13\x02", server_random[..], @local))
+        try expect_err(&s, TLSErr.invalid_key_share, 47)
+        let x25519_key = Key<32>.new([32 of U8(9)][..])
+        let x25519_share = x25519.public_key(&x25519_key)
+        let ciphertext = [1088 of U8(0)]
+        let with_mlkem = tls13.concat(
+            [b"\x00\x33\x04\x64\x11\xec\x04\x60", ciphertext[..], x25519_share[..]][..], @local)
+        s = Server.new(@local)
+        s.message(tls.message_server_hello, retry)
+        s.message(tls.message_server_hello, server_hello(with_mlkem, b"\x13\x02", server_random[..], @local))
+        try expect_err(&s, TLSErr.invalid_key_share, 47)
+    })
+    suite.test("the EncryptedExtensions are checked", fun() !void {
+        let hello = tls.message_server_hello
+        let kind = tls.message_encrypted_extensions
+        try expect_message_err(hello, kind, b"\x00\x04\xaa\xaa\x00\x00", TLSErr.unrequested_extension, 110)
+        -- The key share belongs into the ServerHello.
+        try expect_message_err(hello, kind, b"\x00\x04\x00\x33\x00\x00", TLSErr.unrequested_extension, 110)
+        let twice = b"\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00"
+        try expect_message_err(hello, kind, twice, TLSErr.repeated_extension, 47)
+        try expect_message_err(hello, kind, b"\x00\x05\x00\x00\x00\x01\x00", TLSErr.malformed, 50)
+        try expect_message_err(hello, kind, b"\x00\x00\x00", TLSErr.malformed, 50)
+        -- These are application protocols. The client has offered h2 and http/1.1.
+        let h3 = b"\x00\x09\x00\x10\x00\x05\x00\x03\x02h3"
+        try expect_message_err(hello, kind, h3, TLSErr.unrequested_protocol, 47)
+        let two = b"\x00\x0c\x00\x10\x00\x08\x00\x06\x02h2\x02h2"
+        try expect_message_err(hello, kind, two, TLSErr.malformed, 50)
+    })
+    suite.test("the CertificateRequest and the Certificate are checked", fun() !void {
+        let extensions = tls.message_encrypted_extensions
+        let request = tls.message_certificate_request
+        try expect_message_err(extensions, request, b"\x00\x00\x00", TLSErr.missing_extension, 109)
+        let with_context = b"\x01a\x00\x08\x00\x0d\x00\x04\x00\x02\x04\x03"
+        try expect_message_err(extensions, request, with_context, TLSErr.malformed, 50)
+        let kind = tls.message_certificate
+        try expect_message_err(extensions, kind, b"\x00\x00\x00\x00", TLSErr.no_certificate, 50)
+        try expect_message_err(extensions, kind, b"\x01a\x00\x00\x00", TLSErr.malformed, 50)
+        let not_der = b"\x00\x00\x00\x06\x00\x00\x01\x30\x00\x00"
+        try expect_message_err(extensions, kind, not_der, DERErr.truncated, 42)
+        let with_extension = b"\x00\x00\x00\x0a\x00\x00\x01\x30\x00\x04\x00\x05\x00\x00"
+        try expect_message_err(extensions, kind, with_extension, TLSErr.unrequested_extension, 110)
+    })
+    suite.test("a certificate that cannot be parsed is skipped behind the one of the server", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_encrypted_extensions, @local)
+        let body = decode(certificate, @local).concat([b"\x00\x00\x01\x30\x00\x00"][..], @local)
+        -- This is the length of the list, which has 6 more bytes now.
+        body[3] += 6
+        s.message(tls.message_certificate, body)
+        try s.certificate_verify()
+        s.finish()
+        s.record(tls.record_data, b"hello")
+        mut client = try connect(&s, @local)
+        mut buf = [100 of U8(0)]
+        try test.eq(b"hello", try client.read(buf[..]))
+    })
+    suite.test("a certificate for another host is refused", fun() !void {
+        let @local = Arena()
+        mut s = Server.new(@local)
+        s.host = b"example.org"
+        try s.start()
+        -- The server says that it has used the server_name.
+        s.message(tls.message_encrypted_extensions, b"\x00\x04\x00\x00\x00\x00")
+        s.message(tls.message_certificate, decode(certificate, @local))
+        try expect_err(&s, x509.X509Err.wrong_host, 42)
+        -- For an IP address the client has not sent a server_name.
+        s = Server.new(@local)
+        s.host = b"127.0.0.1"
+        try s.start()
+        s.message(tls.message_encrypted_extensions, b"\x00\x04\x00\x00\x00\x00")
+        try expect_err(&s, TLSErr.unrequested_extension, 110)
+    })
+    suite.test("the CertificateVerify is checked", fun() !void {
+        let @local = Arena()
+        -- These are PKCS #1 v1.5, ECDSA with SHA-1, and ECDSA with P-384. The key has P-256.
+        for scheme in [b"\x04\x01", b"\x02\x03", b"\x05\x03"] {
+            mut s = try server_after(tls.message_certificate, @local)
+            try s.certificate_verify(scheme)
+            try expect_err(&s, TLSErr.unsupported_signature, 47)
+        }
+        mut s = try server_after(tls.message_certificate, @local)
+        -- This signature is for another transcript.
+        s.transcript.update(b"x")
+        try s.certificate_verify()
+        try expect_err(&s, TLSErr.bad_signature, 51)
+    })
+    suite.test("a key of the server that is not valid has its own error", fun() !void {
+        -- A wrong signature says that the server does not have the private key. No server
+        -- can have one for this key.
+        let @local = Arena()
+        mut s = try server_after(tls.message_encrypted_extensions, @local)
+        let body = decode(certificate_even_modulus, @local)
+        s.message(tls.message_certificate, body)
+        -- This is RSA-PSS with SHA-256 and a signature of 256 bytes.
+        let signature = [256 of U8(0)]
+        s.message(tls.message_certificate_verify, b"\x08\x04\x01\x00".concat([signature[..]][..], @local))
+        mut client = new_client(s.out.buf[..s.out.len], @local)
+        -- Nobody has signed the certificate, so the client trusts it as a root. 7 bytes of
+        -- lengths are in front of it, and 2 are behind it.
+        let roots = @local.new(x509.Roots.new(@local))
+        try roots.add_der(body[7..body.len - 2])
+        client.roots = roots
+        try test.err(handshake(&mut client), rsa.RsaErr.invalid_public_key)
+        -- With another last byte the key for P-256 is not a point on the curve.
+        s = try server_after(tls.message_encrypted_extensions, @local)
+        let off_curve = decode(certificate, @local)
+        let point = try off_curve.lfind(b"\x03\x42\x00\x04") else { panic("not found") }
+        off_curve[point.end + 63] ^= 1
+        s.message(tls.message_certificate, off_curve)
+        try expect_err(&s, nistec.EcErr.invalid_point, 42)
+    })
+    suite.test("the Finished is checked", fun() !void {
+        let zeros = [49 of U8(0)]
+        let verify = tls.message_certificate_verify
+        try expect_message_err(verify, tls.message_finished, zeros[..48], TLSErr.bad_finished, 51)
+        try expect_message_err(verify, tls.message_finished, zeros[..49], TLSErr.bad_finished, 51)
+    })
+    suite.test("a message at the wrong point is refused", fun() !void {
+        let err = TLSErr.unexpected_message
+        try expect_message_err(0, tls.message_encrypted_extensions, b"", err, 10)
+        try expect_message_err(tls.message_server_hello, tls.message_certificate, b"", err, 10)
+        try expect_message_err(tls.message_encrypted_extensions, tls.message_certificate_verify, b"", err, 10)
+        try expect_message_err(tls.message_certificate, tls.message_finished, b"", err, 10)
+        try expect_message_err(tls.message_finished, tls.message_certificate_request, b"", err, 10)
+        -- This is the HelloRequest of older versions.
+        try expect_message_err(tls.message_finished, 0, b"", err, 10)
+        -- No message may follow in the same record if the keys change.
+        let @local = Arena()
+        mut s = Server.new(@local)
+        s.message(tls.message_server_hello, server_hello(tls13, b"\x13\x02", server_random[..], @local), b"\x08")
+        try expect_err(&s, err, 10)
+        s = try server_after(tls.message_certificate_verify, @local)
+        s.finish(b"\x04")
+        try expect_err(&s, err, 10)
+        s = try server_after(tls.message_finished, @local)
+        s.message(tls.message_key_update, b"\x00", b"\x04")
+        try expect_err(&s, err, 10)
+    })
+    suite.test("records before the ServerHello are checked", fun() !void {
+        try expect_bytes_err(0, b"HTTP/1.1 400 Bad Request\r\n\r\n", TLSErr.not_a_record, 10)
+        try expect_bytes_err(0, b"\x16\x02\x00\x00\x01", TLSErr.not_a_record, 10)
+        try expect_bytes_err(0, b"\x17\x03\x03\x00\x01x", TLSErr.unexpected_message, 10)
+        try expect_bytes_err(0, b"\x16\x03\x03\x00\x00", TLSErr.unexpected_message, 10)
+        try expect_bytes_err(0, b"\x16\x03\x03\x40\x01", TLSErr.record_overflow, 22)
+        try expect_bytes_err(0, b"\x16\x03\x03\x00\x04\x02\x01\x00\x00", TLSErr.message_too_long, 80)
+        try expect_bytes_err(0, b"\x15\x03\x03\x00\x03\x02\x28\x00", TLSErr.malformed, 50)
+        -- An alert and a ChangeCipherSpec come between two parts of a message.
+        try expect_bytes_err(0, b"\x16\x03\x03\x00\x01\x02\x15\x03\x03\x00\x02\x02\x28", TLSErr.unexpected_message, 10)
+        try expect_bytes_err(0, b"\x16\x03\x03\x00\x01\x02\x14\x03\x03\x00\x01\x01", TLSErr.unexpected_message, 10)
+        -- These are wrong ChangeCipherSpecs.
+        try expect_bytes_err(0, b"\x14\x03\x03\x00\x01\x02", TLSErr.unexpected_message, 10)
+        try expect_bytes_err(0, b"\x14\x03\x03\x00\x02\x01\x01", TLSErr.unexpected_message, 10)
+        try expect_bytes_err(tls.message_finished, b"\x14\x03\x03\x00\x01\x01", TLSErr.unexpected_message, 10)
+    })
+    suite.test("encrypted records are checked", fun() !void {
+        let big = [16385 of U8('x')]
+        let hello = tls.message_server_hello
+        try expect_record_err(hello, tls.record_data, b"x", TLSErr.unexpected_message, 10)
+        try expect_record_err(hello, 24, b"x", TLSErr.unexpected_message, 10)
+        -- There is only padding, so there is no type.
+        try expect_record_err(hello, 0, b"", TLSErr.unexpected_message, 10, 3)
+        try expect_record_err(hello, tls.record_handshake, big[..], TLSErr.record_overflow, 22)
+        try expect_record_err(hello, tls.record_handshake, b"x", TLSErr.record_overflow, 22, 16384)
+        try expect_bytes_err(hello, b"\x17\x03\x03\x41\x01", TLSErr.record_overflow, 22)
+        try expect_bytes_err(hello, b"\x17\x03\x03\x00\x03abc", TLSErr.bad_record_mac, 20)
+        try expect_bytes_err(hello, b"\x17\x03\x01\x00\x11abcdefghijklmnopq", TLSErr.not_a_record, 10)
+        -- This record is not encrypted.
+        try expect_bytes_err(hello, b"\x16\x03\x03\x00\x06\x08\x00\x00\x02\x00\x00", TLSErr.unexpected_message, 10)
+    })
+    suite.test("a handshake with more than 64 KiB of messages is refused", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_encrypted_extensions, @local)
+        -- This Certificate says that it has 60,000 bytes, which fit. Its four records bring
+        -- 65,536 bytes, which do not fit behind the messages before.
+        mut part = [16384 of U8(0)]
+        _ = part[..].set([tls.message_certificate, 0x00, 0xEA, 0x60][..])
+        for i in 0..4 {
+            s.record(tls.record_handshake, part[..])
+        }
+        try expect_err(&s, TLSErr.message_too_long, 80)
+    })
+    suite.test("records without data are ignored, but not too many of them", fun() !void {
+        let @local = Arena()
+        mut s = Server.new(@local)
+        for i in 0..16 {
+            s.record(tls.record_change_cipher_spec, b"\x01")
+        }
+        try s.start()
+        s.out.bytes(b"\x14\x03\x03\x00\x01\x01")
+        try expect_err(&s, TLSErr.too_many_idle_records, 10)
+        s = try server_after(tls.message_finished, @local)
+        for i in 0..17 {
+            s.record(tls.record_data, b"")
+        }
+        try expect_err(&s, TLSErr.too_many_idle_records, 10)
+        -- One from the handshake does not count afterwards.
+        s = try server_after(tls.message_encrypted_extensions, @local)
+        s.out.bytes(b"\x14\x03\x03\x00\x01\x01")
+        let certificate_body = decode(certificate, @local)
+        s.message(tls.message_certificate, certificate_body)
+        try s.certificate_verify()
+        s.finish()
+        for i in 0..16 {
+            s.record(tls.record_data, b"")
+        }
+        s.record(tls.record_data, b"hello")
+        -- Data starts the count again.
+        for i in 0..16 {
+            s.record(tls.record_data, b"")
+        }
+        s.record(tls.record_data, b"world")
+        mut client = try connect(&s, @local)
+        mut buf = [10 of U8(0)]
+        try test.eq(b"hello", try client.read(buf[..]))
+        try test.eq(b"world", try client.read(buf[..]))
+        -- A NewSessionTicket and the alert user_canceled bring no data either.
+        s = try server_after(tls.message_finished, @local)
+        for i in 0..17 {
+            s.message(tls.message_new_session_ticket, b"\x00\x00\x00\x01\x00\x00\x00\x02\x01n\x00\x01t\x00\x00")
+        }
+        try expect_err(&s, TLSErr.too_many_idle_records, 10)
+        s = try server_after(tls.message_finished, @local)
+        for i in 0..17 {
+            s.record(tls.record_alert, b"\x01\x5a")
+        }
+        try expect_err(&s, TLSErr.too_many_idle_records, 10)
+    })
+    suite.test("an alert is an error, and the client sends none back", fun() !void {
+        for alert in enums.variants.<AlertErr>() {
+            let @local = Arena()
+            let code = alert.code.or_default(255)
+            let input = [U8(21), 3, 3, 0, 2, 2, code.to_u8_wrapping()]
+            mut client = new_client(input[..], @local)
+            try test.err(client.handshake(b"example.com"), alert)
+            try test.err(client.write(b"x"), alert)
+            let sent = client.stream.all_sent()
+            try test.eq(sent.len - 5, (sent[3].to_int() << 8) + sent[4].to_int(), "only the hello")
+        }
+    })
+    suite.test("read() returns data in the pieces that fit into the buffer", fun() !void {
+        let @local = Arena()
+        let big = [16384 of U8('x')]
+        mut s = try server_after(tls.message_finished, @local)
+        s.record(tls.record_data, b"hello")
+        s.record(tls.record_data, b"", 100)
+        s.record(tls.record_data, big[..])
+        mut client = try connect(&s, @local)
+        mut buf = [3 of U8(0)]
+        try test.eq(b"", try client.read(buf[..0]))
+        try test.ok(client.has_pending(), "the records are not decrypted yet")
+        try test.eq(b"hel", try client.read(buf[..]))
+        try test.eq(b"lo", try client.read(buf[..]))
+        let big_buf = @local.slice.<U8>(20_000, 0)
+        try test.eq(b"xxx", try client.read(buf[..]))
+        try test.ok(client.has_pending(), "the data is not read yet")
+        try test.eq(16381, (try client.read(big_buf)).len)
+        try test.not_ok(client.has_pending())
+        -- write() makes records of up to 16 KiB.
+        try client.write(b"")
+        try test.eq(0, client.stream.sent.len)
+        try client.write(big_buf[..16385])
+        try test.eq(5 + 16384 + 17 + 5 + 1 + 17, client.stream.sent.len)
+    })
+    suite.test("a NewSessionTicket is ignored, but not a malformed one", fun() !void {
+        let @local = Arena()
+        let kind = tls.message_new_session_ticket
+        let bad_extensions = b"\x00\x00\x00\x01\x00\x00\x00\x02\x01n\x00\x01t\x00\x02\x00\x00"
+        try expect_message_err(tls.message_finished, kind, bad_extensions, TLSErr.malformed, 50)
+        let empty = b"\x00\x00\x00\x01\x00\x00\x00\x02\x01n\x00\x00\x00\x00"
+        try expect_message_err(tls.message_finished, kind, empty, TLSErr.malformed, 50)
+        mut s = try server_after(tls.message_finished, @local)
+        -- The message is split into two records.
+        s.record(tls.record_handshake, b"\x04\x00\x00\x0f\x00\x00\x00\x01\x00")
+        s.record(tls.record_handshake, b"\x00\x00\x02\x01n\x00\x01t\x00\x00")
+        s.record(tls.record_data, b"hello")
+        -- Data comes between the two parts of this one.
+        s.record(tls.record_handshake, b"\x04\x00")
+        s.record(tls.record_data, b"world")
+        mut client = try connect(&s, @local)
+        -- A long handshake leaves no space behind its messages.
+        client.messages_start = client.messages.len
+        client.messages_end = client.messages.len
+        mut buf = [10 of U8(0)]
+        try test.eq(b"hello", try client.read(buf[..]))
+        try test.err(client.read(buf[..]), TLSErr.unexpected_message)
+    })
+    suite.test("the client changes its key if the server wants it, and before the limit of AES-GCM", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_finished, @local)
+        for request in [b"\x01", b"\x01", b"\x00"] {
+            s.message(tls.message_key_update, request)
+            s.keys.update()
+        }
+        s.record(tls.record_data, b"hello")
+        mut client = try connect(&s, @local)
+        mut buf = [10 of U8(0)]
+        try test.eq(b"hello", try client.read(buf[..]))
+        try test.eq(0, client.stream.sent.len, "read() does not write")
+        try client.write(b"x")
+        try test.eq(27 + 23, client.stream.sent.len, "one KeyUpdate and the data")
+        client.out_keys.records = tls.max_records_per_key - 1
+        try client.write(b"x")
+        try test.eq(50 + 23, client.stream.sent.len)
+        try client.write(b"x")
+        try test.eq(73 + 27 + 23, client.stream.sent.len, "a KeyUpdate and the data")
+        try test.eq(U64(1), client.out_keys.records)
+        try expect_message_err(tls.message_finished, tls.message_key_update, b"\x02", TLSErr.invalid_key_update, 47)
+        try expect_message_err(tls.message_finished, tls.message_key_update, b"\x00\x00", TLSErr.malformed, 50)
+    })
+    suite.test("after the end of the connection write() still works", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_finished, @local)
+        mut client = try connect(&s, @local)
+        mut buf = [10 of U8(0)]
+        try test.err(client.read(buf[..]), TLSErr.truncated)
+        try test.err(client.read(buf[..]), TLSErr.truncated)
+        try client.write(b"x")
+        -- These are user_canceled, close_notify and data, which comes too late.
+        s.record(tls.record_alert, b"\x01\x5a")
+        s.record(tls.record_alert, b"\x01\x00")
+        s.record(tls.record_data, b"x")
+        client = try connect(&s, @local)
+        try test.eq(b"", try client.read(buf[..]))
+        try test.eq(b"", try client.read(buf[..]))
+        try client.write(b"x")
+    })
+    suite.test("read() can be called again after a timeout, but not after another error", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_finished, @local)
+        s.record(tls.record_data, b"hello")
+        mut client = try connect(&s, @local, 1)
+        let input = client.stream.input
+        client.stream.input = input[..7]
+        client.stream.read_err = NetErr.would_block
+        mut buf = [10 of U8(0)]
+        try test.err(client.read(buf[..]), NetErr.would_block)
+        client.stream.input = input[7..]
+        try test.eq(b"hello", try client.read(buf[..]))
+        client.stream.read_err = NetErr.connection_reset
+        try test.err(client.read(buf[..]), NetErr.connection_reset)
+        client.stream.read_err = None()
+        try test.err(client.read(buf[..]), NetErr.connection_reset)
+        try client.write(b"x")
+        -- A timeout between the two parts of a NewSessionTicket loses nothing. The client
+        -- keeps the first part, which has 5 bytes. Its record has 27 bytes.
+        s = try server_after(tls.message_finished, @local)
+        s.record(tls.record_handshake, b"\x04\x00\x00\x0f\x00")
+        s.record(tls.record_handshake, b"\x00\x00\x01\x00\x00\x00\x02\x01n\x00\x01t\x00\x00")
+        s.record(tls.record_data, b"hello")
+        client = try connect(&s, @local, 1)
+        let records = client.stream.input
+        client.stream.input = records[..27]
+        client.stream.read_err = NetErr.would_block
+        try test.err(client.read(buf[..]), NetErr.would_block)
+        try test.ok(client.has_pending(), "the first part of the message")
+        client.stream.input = records[27..]
+        try test.eq(b"hello", try client.read(buf[..]))
+    })
+    suite.test("read() still works after close() and after a failed write()", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_finished, @local)
+        s.record(tls.record_data, b"hello")
+        mut client = try connect(&s, @local)
+        try client.close()
+        let sent = client.stream.all_sent()
+        client.out_keys.records = 0
+        try test.eq(b"\x01\x00\x15", try client.out_keys.decrypt(sent[..5], sent[5..]), "close_notify")
+        try test.err(client.write(b"x"), TLSErr.closed)
+        try test.err(client.close(), TLSErr.closed)
+        mut buf = [10 of U8(0)]
+        try test.eq(b"hello", try client.read(buf[..]))
+        client = try connect(&s, @local)
+        client.stream.write_err = NetErr.broken_pipe
+        try test.err(client.write(b"x"), NetErr.broken_pipe)
+        client.stream.write_err = None()
+        try test.err(client.write(b"x"), NetErr.broken_pipe)
+        try test.eq(b"hello", try client.read(buf[..]))
+    })
+    suite.test("no alert follows a close_notify or a failed write()", fun() !void {
+        let @local = Arena()
+        mut s = try server_after(tls.message_finished, @local)
+        -- This is the HelloRequest of older versions. It ends reading with an alert.
+        s.message(0, b"")
+        mut client = try connect(&s, @local)
+        try client.close()
+        let sent_len = client.stream.sent.len
+        mut buf = [10 of U8(0)]
+        try test.err(client.read(buf[..]), TLSErr.unexpected_message)
+        try test.eq(sent_len, client.stream.sent.len)
+        try test.err(client.write(b"x"), TLSErr.closed, "write() keeps its own error")
+        client = try connect(&s, @local)
+        client.stream.write_err = NetErr.broken_pipe
+        try test.err(client.write(b"x"), NetErr.broken_pipe)
+        client.stream.write_err = None()
+        try test.err(client.read(buf[..]), TLSErr.unexpected_message)
+        try test.eq(0, client.stream.sent.len)
+        try test.err(client.write(b"x"), NetErr.broken_pipe, "write() keeps its own error")
+    })
+    suite.test("an error of the certificate sends the alert that names it", fun() !void {
+        try expect_alert(x509.X509Err.unsupported_algorithm, 43)
+        try expect_alert(x509.X509Err.expired, 45)
+        try expect_alert(x509.X509Err.not_yet_valid, 45)
+        try expect_alert(x509.X509Err.unknown_issuer, 48)
+        try expect_alert(x509.X509Err.wrong_host, 42)
+        try expect_alert(DERErr.truncated, 42)
+        try expect_alert(rsa.RsaErr.invalid_public_key, 42)
+    })
+
+    _ = suite.run()
+}
+
+--- This is the certificate of the CA that has issued all other certificates. ---
+let root = "MIIBZzCCAQ6gAwIBAgIULZiJMo9QQvCYUioiV5SorjVpu2owCgYIKoZIzj0EAwIwEjEQMA4GA1UEAwwHVGVzdCBDQTAeFw0yNjEyMjcwOTU1MDhaFw0zNjEyMjQwOTU1MDhaMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATnxz4D7nQohnpX6bAueJE2HtF1nZ2J0CICjC1CufLNyET29BX0n3CmesB6H/eVgKltWBFvxdz7RmmGpUdPxOB2o0IwQDAdBgNVHQ4EFgQUOEl7vLnRJgbnRtHUZdFUi0WtPFgwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZIzj0EAwIDRwAwRAIga719ViYEngwZAdK/Jejj9x65PwXh5/Y+92YHgsjdTLYCIBy2vV6otukFdkaXlqYcnPXDkmsomU3wRUuiRo6o/tVO"
+
+--- This is a Certificate message without its header. The certificate is for example.com and has a P-256 key. ---
+let certificate = "AAABnAABlzCCAZMwggE5oAMCAQICFAv928J+4vA7YtJAK9CufDFIhWFjMAoGCCqGSM49BAMCMBIxEDAOBgNVBAMMB1Rlc3QgQ0EwHhcNMjYxMjI3MDk1NTA4WhcNMzYxMjI0MDk1NTA4WjAPMQ0wCwYDVQQDDARwMjU2MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECVhKvr3eHWG504ecE9kUdaTaluLhfOd5witqk1sb41Pr+lZPqCq3eQBva+QdS1qxa1zyNRqBgakUvJQOHwd/8aNwMG4wDAYDVR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEwOQYDVR0RBDIwMIIJbG9jYWxob3N0ggtleGFtcGxlLmNvbYcEfwAAAYcQAAAAAAAAAAAAAAAAAAAAATAKBggqhkjOPQQDAgNIADBFAiAv1SJc8y0mAeZfmML2SXxQbYS6q/6i0Suhqu3L4TEAEQIhAP2+I/H/YnvoTh8izT7VZHZIPn7eKT+VAyD9knoeKm1/AAA="
+let leaf_key = "4206a213a04f3cef1d74800e1d23dfcd24467261fd884be036339493c81e4da7"
+
+--- This is a Certificate message without its header. The certificate is for example.com and has an RSA key with an even modulus. Nobody has signed it. ---
+let certificate_even_modulus = "AAABuwABtjCCAbIwggGboAMCAQICAQEwDQYJKoZIhvcNAQELBQAwDzENMAsGA1UEAwwERXZlbjAeFw0yMDAxMDEwMDAwMDBaFw00MDAxMDEwMDAwMDBaMA8xDTALBgNVBAMMBEV2ZW4wggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQDuNAuc/7N6mJylROa7eAoseJAdP7M3OHaFEaMGF6+gHUv1Ei80RVTFO94uu4zSt+PRYArWMcOFpdfM4jx3hUWa28G0yQD/5I1XW12lxjgEASX2XbD+PiRJS3bqmGRX2YYIT+0IuXivTX0ZanRGqGtYAJ5ja2EdsWIRtlqarf8pxeUtnFCMUCNHNE2MB62Ry9YGivx1/2KS8GKgnKOByJ5x53uamunjCw29tvUQomTvneeBUB17a5KuiesFnFq3Q9tnWG6Y+tJ9oLmWi8A5oe80yTm5uOUjqL74nUeGCMXs9so1h1j20n5s9FJyk3l3p0j9iDkdtnnO2n3Hvx8AXuh4AgMBAAGjGjAYMBYGA1UdEQQPMA2CC2V4YW1wbGUuY29tMA0GCSqGSIb3DQEBCwUAAwIAAAAA"
+
+-- These are the bytes that the servers sent.
+let openssl_mlkem = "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"
+let gnutls_p384 = "FgMDALsCAAC3AwO99xg7VD7lCMS5SxfLGsAuLhXPOMvjc3Te49ZHCGQrfyAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMBAABvADMAZQAYAGEEjBV/eQxYGIF++g5SS1kDXbJtQmv7O4zUvnXwAH1ihYhlWGUYfPJRS/YxP4eq9YLRC5wRT7TBCMF6BX9CKCxqdg4H3OD7EkdUbcwbwbfxeKsYjdK3buauLv0kGBCoSlYaACsAAgMEFAMDAAEBFwMDABegAxtNmMgLQyrjkwq2YMd0tzLtKS5zSBcDAwJ+G5TjF8+t9xEI8z8oaGJb2RJvHc0s5h8rmRLs4rF4NGTro7RYDq9oZH9+4XrA1/QCGMPJv7G//xHauiNqf8mGM3qN7vcouvC6okZTDlK1v0Trkgv5vILNazGbZ0bp/5Z1g6tXbhWDNoBFadLcqmFC2JY+IdbMhmMoUJwx09swY/qMAL9+1uUl+RiSuczD2NMo1AAjPlzQRtPIJhD/dDK2Lg7Pih9YnnSxpU5rJhv8nTKy/91200/dHNrdiCHYOoMLk9LL0+dOfs3Gc6mjstfGPf4dAC1uqxESOLRw77nhLyaDEHV9UMqgMg9QosbhdlxCd3Rpv8/WPQ6FcjdLc3cQlknTXqhONfQFdZ2WtFeTFe+x4CH9N6ZaaVkdnzeaqWZwJiV0IfDv5S3Fb9y6LPlwG5Sbc4aU13UQgezuJLXz+Kf3ayEMNQwOgIQ//Z2/V1TWd4eQr9w7JWL/jXC7Rm4HhvGs/1qdpqTyBecgvAXMMqkYZc73HlIc6LYpk5V2+Ppr3coovLDiS6SsPMp6zqRnHJToklaJJiW993bqP9OdDhqDQ0a7pAtdn+3klatYaqjo87CDfoioS66C7ItJg0/NztLxnHH0VAtz5QaNORIZt6ESFjO+a7UGK41xu7l0tgL+O4JtCuIp35aRtoFl/gb5JFuvZTvWbBNh+D2L+fil+mRFlV2lQBIopsnYilBWmerGt+6/wKCQtLf1SRf+wTcG/IBiq7d5Hr0XPlUJ6TcnA7pnGTJHrMjZKrLObcw9sWjlyqUnUC8u3kL1BXYBhCbAoK2L5ctfdRORIo+nKXA87IjkjWPb6Ix0QKJJnXwX918Heegs+kjrH4raxZFlLYIXAwMBGcI3lInDlFWM1reFqIQ2nf8eGrGfYe7xzwBi2Rd2NqO8E3JonQDf8C6gfstTCNsSW+43xCUZUAOzPmYDkUiP5Vm1vgbx0pjJ/3PuY1H9t99YnVoMUgD061GZz0IhkA4kDziDEtDEKQyIOhzLESlx9KU/sAOajvfCzhgCmulbrSBsl2qqmJsxGJLWtSvTlHWjfYchdkcD8PLMkEkLOYeR+PMJmfaxZ8PU9M18/vmgVpXw00CL8oYBHoXkQFm40jYuyu6mApCom/GAMO17bGf1lcRTZM0jIxdyxEFNkJsCoHzEtGr9jHDqVHv6j16nPwJDS89R1hDH/nASsiZNF7rq591Wub3HsuDYdEwfeIYDK3Kzk5JO9BW88SvjFwMDADXD4UbcbIGSDRfsLty4kegYYLUUbcdlt1nIM+j1S/tjlapYAjaRcxdmDrGinN2FtFQ4/RNXuRcDAwAX+D+HRy8GodUPbmZY6R/ZFiALMZ0t0C4XAwMAEwywoxhXIjKXwSE1tDkxn1WULTc="
+let go_x25519 = "FgMDAFgCAABUAwPPIa105ZphEb4djAIeZbiRwqIRFnq7jF4HngniyKgznCAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMDAAAMACsAAgMEADMAAgAdFAMDAAEBFgMDAHoCAAB2AwPVyGh0ygiNTvTB31/jR7Q8WsaFnxDisUmZWEVo7xETRyAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMDAAAuACsAAgMEADMAJAAdACBVL8hZ7e7Cqe1sgAirT8Tm1WbCXQhYLNErd1v7AqK0dhcDAwAktQR+W9mrxYDd+FRA8kQrbUwKImnOsTVMuziPhoQAGcrO0/DcFwMDAFivLSJckfcXWNXu8LLFzlaypjfESO1dt1q+fnhEoXnhzom5UKB7/EpEjJQjN/gKHS/mHbsSPLPpk02j2F7xp/91VP0mKknwMrkns0wT1ibhq9ZvJPcBZ0UOFwMDAYih2KoWCDLhvz7p9wGDrHlLzuOwuOJ7KORvvcByVC7zpw6hmv5ly7x4YV1ooXppfxcAjo+TFXbtjcERTf697lT6Ek7sewzjdApmiZWMAm0x2r+e4LASovje8kfbuf5Cewn74fvr+NScQFOflv2sPssQZzDFCqny9NhJXd7nNhFQu0BsVZIkpOo9gYSfY36j0BY4QvmVOmD1NbCqo6CdJc2aNjJp52t+2WfpBEyI56KrnWnXoiK1EaWMCZDSeembHgqR4WPj/ZwyWM1zDupPEfZKhil2G2fg4A1gUSma3dg5UAWY039pPfYmOmJgMp0S8XMg+D14Ey3pDmVyru0j/S8lyjC2750zWQhjJwUauRTJvr6RZfvnP8YDsnYdOaaEzOxl+tjQh6dz9IbP3psARvjo4UwOFfP6B1sgBCifPnP59lww253hWopnPhReXYxHlBTG2fa2WtOyQkr7rrptaKPCEZrJVqrAwUusFlSTHYn/Hm9+9hiTGOSIsjahmHAkijwZOTMmv/xzsxcDAwBZik2eh85wLWipSzfb5FxMMYrvWceM6ko0yQuwHuTqx2gy4CE5Vua7Lv4SFpRY1PyPaE+3J0QlisStkp0ejg0Wdb6naGYu55uKy0KDotIyaz0GgymnQpU7xFEXAwMANePwTxHblbqvG8Cnoa80IHekqnhXVWzKVvecw2vEcNJ9khnpUU8WJm8i+bVhz2oZzhtzxD7zFwMDABf43C4ZlemQZywMjYJtRaeFhe6c6iaP4BcDAwATwI23c99rBKvk5vMe4itw8lC1SQ=="
+let openssl_p256 = "FgMDAFgCAABUAwPPIa105ZphEb4djAIeZbiRwqIRFnq7jF4HngniyKgznCAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMCAAAMACsAAgMEADMAAgAXFAMDAAEBFgMDAJsCAACXAwMAQ7s6YMqs/2fefBh5xI0tsZsNAdL1U7vsjdjGjK64CiAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMCAABPACsAAgMEADMARQAXAEEELSOAIrmESFp9U3IbsmGB8O2DuRrb+u4dwbctreXfos1m+ZTNvBLtgy0Snp2IfWM0MPJuyUE39WyDcVmLk+PCoxcDAwAXSGH+UmBuMeinxNyIvmYhJZSDuEeh1QQXAwMB0SKevlmcJ9fjLJmBYYyej72RkeHOkDpmMSSQhZgjEPa3TJ1sqhTUwCM6bvcYnpLc30BaQwUqHOJW9ud6eJaLOmq6PpLW0NOOJjgahLSuuJaVVbEcUbLNRMrtmL0JBrmAA9sBWDuVFC85P+y39EF7xYGmUWGWB0ObljwD2/G3zai9iXErkTG17f0XrHl5L0mVzr+edtaaMT0tRWW/87L1JhfWmyl5fxUGlhRB/jyV0wTzFjvDQYd/6a7y1Q4lqSJKk7nY47IbANg0EEF9OSfa1Cud3h/FZ5qHUqQDX6rTlEl7PJjYK2u80Vt90XcSC9Cnh3N8iyyMMdHm1v6oXWClquq3k8H6hL6bhQGluyQYwrlQZ3R06gOni0Vid/S7EZkOUFoa7ftZcb02P8GbGkALJ/au8wmlnJDqf8yp6r2lgg4ybaakIW9G1Q57uqKV1VAFTJXG99th2WU+jfBgnSkQ7Gl2Akubx0Mxvx6HOt5tnDH1Iqp0U67zGFRSCqQB0u1Q+5x567I4XwjBn+BK8b27z8sNN68d+e+AIt0YthD2+IIfRFPsN1IQWZhRX/ZaSSTw6nUKcdRuxsmLE603wEXEid0nOXgyQ8OA+A6WoCtziGpmvxcDAwCA4is80WMYpZA1hplv8VjSl38X3YC6IblWN9Gu8bnFR/WGNhyZ3sCjFn0ZfTq9Ywrki9QL+2c3v/g0xEo+jgNM+HIS2wmgu/ZHAcbHhXU4UFS5ELeuXoMVAdcEBalDcPI0cfMRzSLoTCO2+F5Pk+SFXCWE7XI8Fs4CdUrRgTU0T/YXAwMARdi4y2Ob7UATLvAeS9eOef8SlvjtRPQZiC94XSnDpBRWJ2YpJoyZjMtNljLrKFbKdGWQLEOoPnwOdzt1B9HyKneuFh5/eRcDAwAVod32D0R9RL4bKCkESf0xA1lcj5+eFwMDABYQSjpWiWIZQNSOOZ1gCcJV9O1JeOv3FwMDABWcMdGLV5gM+5udsusqVBZ29dNCpmcXAwMAFkBhTEWKEl08Ob+VtE53yrFLgh7xb/YXAwMAF8U/sqA2YTI+GLGs1hNMkE0+tLZEH7rb"
+let openssl_pss_sha384 = "FgMDALsCAAC3AwPbz2Nn1CK9A/9/tyvCXYSIw7F2c5bvHryNsw921A3C0CAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMDAABvACsAAgMEADMAZQAYAGEEvAI0CrhoGRSWPdYqnHfYfR1VG3IdIWKB12D/xT/8U7zxdDyG2QkLEhsg1UcIAmtktrGTIE7DRgYnQFHCHa84X3um6T5UehI6W3V6jim2wc4bF81VrrxNl6sAYmhXymc/FAMDAAEBFwMDABeVGc5Oqz+e8Nguo8myZd4YhKXT2lgo7RcDAwJ+vg7BcF44SMbqycR5wDq/QpWzD3Mq7+r/UhGWYbxRsJyTgxEJ4btAjrQ35f7tN29lx3aabsLhay5Zqw9LzmSh9dtmn5Dln4JXKqyLP1TSyQlcnnYVJ5Nv7mUj9Tj5TCpTbNe+CQ5cHIdXSdiIUyr5RJ1CesUcWXrYZt8dT6BelpOmkyghX7wQvMfbmyck3kEvY/ZnKwxyz5BPzzfb9stSwynmoT11KO/NCkmfAg9XRulmbBUlwXgTxcpnBEDF5cg0gjS0nxnAGJIyTCPejGPPZ4ePYVmIPPu54tG+YcmZKJUEHZsGQUEHD4c8UP3nVFG0/S04SB6WK1cc9xJhclXW+UPQm13St1l0tAhV5EPgs2QYMGbxVKlkg4G5D3Fn7pZScC8655umLE8ZUgUol47FxJv+xPE1pVwgjp3qtsx6G4/f/HTdlykO9jTSASr9mjc4XxNEnXxXblHbOjqAcMiO5qJGzRa5Ly4P0ytEy/sAYH8nDhe79GRUQy0wIPqW7UARxw/9KHkt4BTG3G7f0EZJoT9RlPrnuLsgb4xQKMjkykTvPPAZUbORbBRWpwHT5NqyGWXHHX2sVGixtIXlmrIf+K1/b1yIZ7+Nzbbtk8u8zxCNmdG9p0u7wu8rTDJPghPOZMifUpqTq+Kp/vXmaiaM2N9N3KaThIsLV6FI8kwhx/1WLh4c2dMEKCA3WM+pG/zK1P58oPKhj2aDtayzYWFhdilNd3zcNdiUqbcYZfYJlL0TydRJXbSNBNJQKR/+qSawtbRVNTVTbb2CQ8seKYs1EkG1SyZ0jDIHtSINJVimMmczdpCSaYZxeBLKENSzfliZBfM7fx4eN3bSYuaPQ4sXAwMBGSCwMJgPFvjpPaGh+E+8PHVI0dleW5+obyMj09M+I7UoWP5VCqMyx4HyFvKpckKZILBr1GjrVvvPxISvIaBrItV0dCcWQQBsjOGLNlzqAKhQxZmkf1EE2MuHRBznytapa/1itS4q/AJcs1E8SgJ86WqnuQJZRgTxejjC2XdqLBvpmYqvGbsxa4jhhbRPqEyamm7dL3DcXfA0HyZRqLb7VH8XnoGArXYt0eKD/FbZFkPsn18q+PRW5tqRhEwObGZ4jofvywjMQd5uHEM0OjkjK4Zwa3RIImkd/W5wZ+NJJkx4eJ+aROaYTZR6Zs4X6iGgEknHjN3Tr9E8vuusETSO4wRE4rBiCfpnF5kwc4TT/E+LNfH9hVdskUyDFwMDADU6mLX7u5yqs2zLICZZz/pdF8XixJDK+Y3q+j38RUMfjxAqDga5fXe6ZEjwT0eKP+6cds+qFBcDAwAXyktbNXOxIxa3FA25KDjfAllLv0SpLicXAwMAEz4HZonh15xM6qHFvXXtIWUlN6g="
+let openssl_pss_sha512 = "FgMDALsCAAC3AwM3R5M3HODxoF34AYyigBYPZe0Z0dymmDZo1moFYciEziAgISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+PxMDAABvACsAAgMEADMAZQAYAGEEftWvZkdhqlD3wJaaUOupM+/C2SS77PuyIfhhnjfYOdPmzIUa2uB6jv6ifDX4trQvPUi9j3R5y8cFR1EKR3mo+Z/J3XVOYR3TyREDWWSaey4jU4Z6HHNI+dM/GK9SkXKTFAMDAAEBFwMDABcRm2cRFCBjiPfS0OldZSd+UPTp5htFZRcDAwJ+ij2VXDUrDaAX3ZqwEb7GcBzlyBbr9At6oXJ+uB32tNBaNFlLKyx60zYWwkyjRlZOhR0uZ54u5aBolYX0FZmXAfuMzlhpxQOQNKQHPOg8u5V4ZGCDrbtV0Lyi7A49zhTtd4+d8CBBdLxi9f72evzodOWhH3EDWqa2Y/KMiwRiJqpkSJYoE2RFQoDN/O8AflZoQefJjJ5316qXyuCWKXKhqp/ruO2xj8Eonb1zhyghQ6JmD7VM0/3Kfs3qPUe1tZiQs22KIj29L5ajZDYKOunme5q8yb3wCKbzmUypGWLvJy+4wEfYghFw/lzkwEnNWpKtE51e4okNtkklL3cXdAGfOdsJTgEAy01BvC13BdhtZpPc6qhHvQBYMoswA6LFY3gAD1WuZzr8d77+YzK8Zj7/XlPfabAJ+xT0cf6W4ntKItVNX4+uYpWpSnktqring0Y4oyXScHDUG8eaalfwvfMkDTD4gDPxDOpo8rQ3Z2YMtE4jYNTIR9GudPA/wEipw8/F+aRgXP/zrv1BzxDqNXiNIEYgcsbavCbMot+/M8PwHR2CQ9uw3R2QAexKJzoIL5I5Rgms+pRXU267GUW5PBWsW3vgC9U4ZC62txwal5vxHwEGWLgOOI92s2GtGBggTgahuDDx+0Ll4M0D0+sfQB853buX6bfIqZJzq/ZqZU3JMfxCdUv9aaVCmWT/eWF5Zt9H4GqYkOTm9mOBZKgC/+vnwP4KovsY6VQXsBZDAmhoztOwI9y5W5Cwh6A6zBayEapg4OAirii2koSnIdMQj7qHEGoWTfnsZ9w7PbTC7W7FKzeHekyzik/HPjDyXpH5Dw4cFSDb3k7WoC1xk+7aCXAXAwMBGXg+BHf65GTog5Q7Ep3Do0M3wJRb6pXE3Hbmue0CWZUtTrTODTjWt78KnjgOBHDz0+WjiuJRFrzCTvdBGH/kDzj1DPi3rExaUF2STXpLgHoCZ/d8bqqcVbCHgP2gNs1COsgkN/fB6aR20vtuzY9mp6+JvezgjyaTohni3GlkkBk5fpNO0jdnzEjHkRbsMYHlJYvzbEPe+tYx0agTrbBBtkFrxyRs+bLww9iqKVRABbVI0KuMEUBBW37fFV/csbmKN6R0hDum5qPYmVHHo4PXbb5IToXgcRILT8hLoeipzIGFhRMrkDb29RNbFB56CX+ESGK03kfWXTWd/vqKdRI9MwZpY5kzPJbyqVAqL2LK09fuB1QRl6JODMqiFwMDADX/k1Zi58h5t6q6tKykE0jGVFa4NDMa8E9k5KH5ZOV6ftRYTiWb9OJDktd6wj1E3SjE5UbowhcDAwAXgMQ0lyp+gSzboREsygAygOe1yCCUoqgXAwMAEyMrKkjvWwI1K0kHeEdGtCDiDuQ="
