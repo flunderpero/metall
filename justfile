@@ -10,11 +10,21 @@ precommit:
     just go-mod
     just fmt
     just lint
-    just test safe native off
-    just test none wasm32
+    just _build-metallc
+    just _precommit-tests
     just test-compiler-speed
     just examples
     just benchmarks compile-check
+
+[parallel]
+_precommit-tests: (_test-with-prefix "safe" "native" "off") (_test-with-prefix "none" "wasm32" "off")
+
+# Run `just test` and start every line of its output with the opt level and
+# the target.
+_test-with-prefix opt target asan:
+    #!/usr/bin/env bash
+    set -o pipefail
+    just test {{opt}} {{target}} {{asan}} 2>&1 | awk '{ print "[{{opt}} {{target}}] " $0; fflush() }'
 
 lint:
     go tool golangci-lint run ./metallc/...
@@ -46,7 +56,7 @@ test opt="none" target="native" asan="on": (test-go opt target asan) (test-lib o
 #   target: native, wasm32, wasm64 - run the E2E tests for this target
 #   asan:   on, off - run the native E2E tests with the address sanitizer
 test-go opt="none" target="native" asan="on":
-    {{ if opt != "" { "METALL_E2E_TEST_OPTLEVEL=" + opt } else { "" } }} {{ if target != "" { "METALL_E2E_TEST_TARGET=" + target } else { "" } }} METALL_E2E_TEST_ASAN={{asan}} go test ./metallc/... -count 1
+    {{ if opt != "" { "METALL_E2E_TEST_OPTLEVEL=" + opt } else { "" } }} {{ if target != "" { "METALL_E2E_TEST_TARGET=" + target } else { "" } }} METALL_E2E_TEST_ASAN={{asan}} go test ./metallc/... -count 1 -parallel ${METALL_TEST_JOBS:-{{num_cpus()}}}
 
 # Check that no phase of the compiler is very slow or grows much faster than
 # the program. Prints how long each phase takes at every opt level.
@@ -67,41 +77,49 @@ _build-metallc:
     go build -buildvcs=false -o .tmp/metallc ./metallc
 
 # Run every *_test.met in lib, test and examples.
+# Half of the cores run one file each, because precommit runs two suites at the
+# same time. METALL_TEST_JOBS sets another number, also for `test-go`.
 #   opt: none, safe, fast - see `CompilerOpts`
 test-lib opt="none" target="native": _build-metallc
     #!/usr/bin/env bash
     set -uo pipefail
 
-    failed=0
-    out=$(mktemp)
-    trap 'rm -f "$out"' EXIT
-    for file in $(find lib test examples -name '*_test.met' | sort); do
-        case "{{target}}:$(basename "$file")" in
-            # These run under valgrind, see `test-constant-time`.
-            *:constant_time*) continue ;;
-            wasm*:os_test.met|wasm*:thread_test.met|wasm*:wycheproof_test.met)
-                echo ">>> $file (skipped on {{target}})"
-                echo ""
-                continue
-                ;;
-        esac
-        echo ">>> $file"
-        # Capture to a file, don't pipe into `grep -q FAILED`: `grep -q` exits on
-        # the first match and SIGPIPEs the producer, so under `pipefail` the
-        # pipeline status hid the match and a printed FAILED could still report
-        # "All tests passed".
-        METALL_WASM_RUN_TEST_PANICS=1 \
-            .tmp/metallc run --opt {{opt}} --target {{target}} "$file" 2>&1 | tee "$out"
-        if [ "${PIPESTATUS[0]}" -ne 0 ] || grep -q "FAILED" "$out"; then
-            failed=1
-        fi
-        echo ""
-    done
-    if [ $failed -ne 0 ]; then
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"' EXIT
+    # The constant time tests run under valgrind, see `test-constant-time`.
+    # Only this loop prints, so the output of two files never gets mixed up.
+    if find lib test examples -name '*_test.met' ! -name 'constant_time*' | sort \
+        | xargs -n 1 -P ${METALL_TEST_JOBS:-$(( ({{num_cpus()}} + 1) / 2 ))} just _test-lib-file {{opt}} {{target}} "$dir" \
+        | while read -r out; do cat "$out"; echo ""; done
+    then
+        echo "All tests passed"
+    else
         echo "At least one test FAILED"
         exit 1
-    else
-        echo "All tests passed"
+    fi
+
+# Run one test file, write its output to a file in dir and print the name of
+# that file.
+[no-exit-message]
+_test-lib-file opt target dir file:
+    #!/usr/bin/env bash
+    set -uo pipefail
+
+    out="{{dir}}/$(echo "{{file}}" | tr / _)"
+    case "{{target}}:$(basename "{{file}}")" in
+        wasm*:os_test.met|wasm*:thread_test.met|wasm*:wycheproof_test.met)
+            echo ">>> {{file}} (skipped on {{target}})" > "$out"
+            echo "$out"
+            exit 0
+            ;;
+    esac
+    echo ">>> {{file}}" > "$out"
+    METALL_WASM_RUN_TEST_PANICS=1 \
+        .tmp/metallc run --opt {{opt}} --target {{target}} "{{file}}" >> "$out" 2>&1
+    status=$?
+    echo "$out"
+    if [ $status -ne 0 ] || grep -q "FAILED" "$out"; then
+        exit 1
     fi
 
 # Check that the crypto modules of lib/std do not jump on a secret or use one

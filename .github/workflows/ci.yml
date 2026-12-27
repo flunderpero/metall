@@ -11,6 +11,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# The hosted runners are small, so run one test at a time.
+env:
+  METALL_TEST_JOBS: 1
+
 jobs:
   check:
     runs-on: ubuntu-24.04
