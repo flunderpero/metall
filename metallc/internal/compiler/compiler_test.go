@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/flunderpero/metall/metallc/internal/base"
+	"github.com/flunderpero/metall/metallc/internal/gen"
 )
 
 func TestCompileAndRunHello(t *testing.T) {
@@ -253,4 +254,57 @@ func TestCompilePrintsPhaseTimes(t *testing.T) {
 			t.Fatalf("timing output is missing %q:\n%s", want, printed)
 		}
 	}
+}
+
+func TestCompileDefaultCPUs(t *testing.T) {
+	assert := base.NewAssert(t)
+	assert.Equal("apple-m1", readDefaultCPU("arm64-apple-macosx11.0.0"))
+	assert.Equal("neoverse-n1", readDefaultCPU("aarch64-unknown-linux-gnu"))
+	assert.Equal("x86-64-v3", readDefaultCPU("x86_64-unknown-linux-gnu"))
+	assert.Equal("x86-64-v3", readDefaultCPU("x86_64-apple-macosx11.0.0"))
+	assert.Equal("", readDefaultCPU("wasm32-unknown-unknown"))
+}
+
+// `native` is the CPU of this machine, so it means nothing for a program that
+// is built for another architecture. LLVM would abort the whole process.
+func TestCompileReportsNativeCPUForAnotherArchitecture(t *testing.T) {
+	assert := base.NewAssert(t)
+	src := "fun main() void {\n}\n"
+	source := base.NewSource("test.met", "test", true, []rune(src))
+	opts := NewCompileOptsWithDefaults()
+	opts.MinimalPrelude = true
+	opts.LLVMPasses = DefaultLLVMPasses
+	opts.Output = filepath.Join(t.TempDir(), "native")
+	opts.EmitObject = true
+	opts.TargetCPU = "native"
+	opts.TargetArch = "x86_64"
+	if readHostArch() == "x86_64" {
+		opts.TargetArch = "aarch64"
+	}
+	err := Compile(t.Context(), source, opts)
+	assert.Error(err, "--cpu native cannot be used with --arch "+opts.TargetArch)
+	opts.TargetArch = readHostArch()
+	assert.NoError(Compile(t.Context(), source, opts))
+	opts.TargetArch = ""
+	opts.Target = gen.TargetWasm32
+	err = Compile(t.Context(), source, opts)
+	assert.Error(err, "--cpu native cannot be used with --target wasm32")
+}
+
+func TestCompileWasmWithCPU(t *testing.T) {
+	assert := base.NewAssert(t)
+	src := "fun main() void {\n}\n"
+	source := base.NewSource("test.met", "test", true, []rune(src))
+	opts := NewCompileOptsWithDefaults()
+	opts.MinimalPrelude = true
+	opts.LLVMPasses = DefaultLLVMPasses
+	opts.Output = filepath.Join(t.TempDir(), "wasm")
+	opts.EmitObject = true
+	opts.IncludePaths = []string{filepath.Join("..", "..", "..", "lib")}
+	opts.Target = gen.TargetWasm32
+	opts.TargetCPU = "bleeding-edge"
+	assert.NoError(Compile(t.Context(), source, opts))
+	opts.TargetCPU = "apple-m1"
+	err := Compile(t.Context(), source, opts)
+	assert.Error(err, `unknown --cpu "apple-m1" for wasm32`)
 }

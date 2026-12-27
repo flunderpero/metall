@@ -96,7 +96,7 @@ type CompileOpts struct {
 	LLVMPasses   string
 	OptLevel     OptLevel
 	// TargetCPU, when set (e.g. "native", "apple-m1"), targets that CPU for codegen.
-	// Empty targets a portable baseline so the binary runs on any CPU of the arch.
+	// Empty targets the baseline that readDefaultCPU returns.
 	TargetCPU string
 	// TargetArch, when set ("x86_64"/"aarch64"), cross-compiles the native target
 	// to that architecture instead of the host's. Empty means the host arch.
@@ -158,8 +158,8 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 	if opts.EmitTypeScript && !opts.Target.IsWasm() {
 		return base.Errorf("--emit-typescript is only valid for wasm targets")
 	}
-	if opts.TargetCPU != "" && opts.Target.IsWasm() {
-		return base.Errorf("--cpu is only valid for the native target")
+	if opts.TargetCPU == "native" && opts.Target.IsWasm() {
+		return base.Errorf("--cpu native cannot be used with --target wasm32 or wasm64")
 	}
 	if opts.TargetArch != "" && opts.Target.IsWasm() {
 		return base.Errorf("--arch is only valid for the native target")
@@ -185,6 +185,10 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 				"and hold only letters, digits and `_`", source.FileName, segment)
 		}
 	}
+	if opts.TargetCPU == "native" && opts.TargetArch != "" && opts.TargetArch != readHostArch() {
+		return base.Errorf("--cpu native cannot be used with --arch %s, this machine is %s",
+			opts.TargetArch, readHostArch())
+	}
 	targetTriple, err := buildTargetTriple(opts.Target, opts.TargetArch, opts.MacOSDeploymentTarget)
 	if err != nil {
 		return err
@@ -195,6 +199,9 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 	}
 	if opts.TargetCPU != "" && opts.TargetCPU != "native" && !backend.IsCPUValid(targetTriple, opts.TargetCPU) {
 		return base.Errorf("unknown --cpu %q for %s", opts.TargetCPU, targetTriple)
+	}
+	if opts.TargetCPU == "" {
+		opts.TargetCPU = readDefaultCPU(targetTriple)
 	}
 
 	timing := newPhaseTimes()
@@ -772,6 +779,27 @@ func buildTargetTriple(target gen.Target, arch, macosVersion string) (string, er
 	default:
 		return backend.ReadDefaultTriple(), nil
 	}
+}
+
+// readDefaultCPU returns the oldest CPU that a program runs on if no --cpu is given.
+//
+// LLVM's own default is the first CPU of each architecture. The ones here are
+// newer on purpose:
+//   - apple-m1 is the oldest Mac with an ARM CPU.
+//   - neoverse-n1 has the dot product, AES and SHA-2 instructions.
+//   - x86-64-v3 has AVX2, but not AES.
+//
+// Wasm stays at LLVM's default, because LLVM has no stable wasm CPU with SIMD.
+func readDefaultCPU(targetTriple string) string {
+	switch {
+	case strings.HasPrefix(targetTriple, "arm64-apple-"):
+		return "apple-m1"
+	case strings.HasPrefix(targetTriple, "aarch64-"):
+		return "neoverse-n1"
+	case strings.HasPrefix(targetTriple, "x86_64-"):
+		return "x86-64-v3"
+	}
+	return ""
 }
 
 // buildMacOSMinVersion resolves the macOS deployment target: the explicit value, then

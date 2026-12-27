@@ -19,7 +19,7 @@ import (
 
 var version = "dev"
 
-func main() {
+func main() { //nolint:funlen // most of it is the help text
 	flag.Usage = func() {
 		fmt.Fprint(os.Stderr, `Usage:
   metallc build [flags] <file.met>          Compile only
@@ -41,7 +41,15 @@ Flags for build/run:
   -I <path>            Add an include path for module resolution (repeatable)
   -link <flags>        Extra linker flags, LDFLAGS-style (repeatable, whitespace-split)
   -sanitize <name>     Enable a sanitizer: all, address, alignment (repeatable)
-  -cpu <name>          Target CPU for codegen; 'native' expands to the host's
+  -cpu <name>          Oldest CPU the program has to run on. Examples:
+                         native         the CPU of this machine
+                         apple-m1       all Macs with an ARM CPU (default there)
+                         apple-m4       newer Macs only
+                         neoverse-n1    ARM servers, Raspberry Pi 5 (default on Linux)
+                         generic        every 64-bit ARM CPU, also Raspberry Pi 4
+                         x86-64-v3      Intel since 2013, AMD since 2015 (default on x86_64)
+                         x86-64         every 64-bit Intel and AMD CPU
+                         bleeding-edge  wasm with SIMD, experimental in LLVM
   -arch <name>         Cross-compile the native target: x86_64, aarch64
   -macos-version <v>   Minimum macOS version the native binary requires
   -timing              Print compilation timing
@@ -87,7 +95,7 @@ func buildOrRun(args []string, run bool) { //nolint:funlen // one line per CLI f
 	targetName := fs.String("target", "native", "compile target: native, wasm32, wasm64")
 	noErrtrace := fs.Bool("no-errtrace", false, "disable automatic error return traces (on by default)")
 	timing := fs.Bool("timing", false, "print compilation timing")
-	cpu := fs.String("cpu", "", "target CPU for codegen (e.g. 'apple-m1'); 'native' expands to the host's CPU")
+	cpu := fs.String("cpu", "", "oldest CPU the program has to run on, 'native' is the one of this machine")
 	arch := fs.String("arch", "", "cross-compile the native target to this architecture: x86_64, aarch64")
 	macosVersion := fs.String("macos-version", "", "minimum macOS version the native binary requires")
 	errorLimit := fs.Int("error-limit", 1, "maximum number of diagnostics to print, 0 for no limit")
