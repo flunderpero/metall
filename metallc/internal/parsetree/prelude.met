@@ -7,8 +7,6 @@ pub shape HasEq {
 
 pub enum Ordering U8 = less | equal | greater
 
-pub fun Ordering.eq(o Ordering, other Ordering) Bool { o == other }
-
 pub fun Ordering.fmt(o Ordering, sw &mut StrWriter) void {
     sw.write(o.debug_name)
 }
@@ -30,8 +28,6 @@ pub fun Err.fmt(e Err, sw &mut StrWriter) void {
     sw.write("error: ")
     sw.write(e.debug_name)
 }
-
-pub fun Err.eq(e Err, other Err) Bool { e == other }
 
 pub fun Err.hash(e Err) U64 { e.tag.hash() }
 

@@ -2632,6 +2632,21 @@ test.met:1:34: type mismatch: binary operation '==' expects an integer, float, B
                                      ^
 ```
 
+**A type parameter whose constraint does not exist is reported once**
+
+`Nope` might have been a constraint that gives `T` a `==`, so `a == b` has
+nothing more to say.
+
+```metall
+fun same<T Nope>(a T, b T) Bool { a == b }
+```
+
+```error
+test.met:1:12: unknown type: Nope
+    fun same<T Nope>(a T, b T) Bool { a == b }
+               ^^^^
+```
+
 **A slice whose element type does not exist is reported once**
 
 `Nope` does not exist, and that is the whole story. It might have been a type
@@ -13260,16 +13275,22 @@ test.met:1:27: duplicate enum tag: 5
                               ^
 ```
 
-**A variant may not be called debug_name**
+**A variant can have the name of a field, because only a value has fields**
+
+`Op.debug_name` is the variant, and `op.debug_name` is the name of whichever
+variant `op` holds.
 
 ```metall
-{ enum E U8 = debug_name | other }
+{
+    enum Op(label Str) U8 = debug_name("a") | tag("b") | label("c")
+    let op Op = Op.debug_name
+    let name Str = op.debug_name
+    let tag U8 = Op.tag.tag
+    let label Str = Op.label.label
+}
 ```
 
 ```error
-test.met:1:15: debug_name is a reserved enum member name
-    { enum E U8 = debug_name | other }
-                  ^^^^^^^^^^
 ```
 
 **An associated value may name a variant of an enum written below it**
@@ -13901,6 +13922,111 @@ test.met:4:13: type mismatch: expected A, got B
         let r = A.x == B.p
                 ^^^^^^^^^^
     }
+```
+
+**Every enum has an `eq`**
+
+```metall
+{
+    shape HasEq {
+        pub fun HasEq.eq(e HasEq, other HasEq) Bool
+    }
+    enum Level U8 = low | high
+    enum AppErr U32
+    enum IOErr AppErr = closed
+    enum NetErr AppErr = timeout
+    fun same<T HasEq>(a T, b T) Bool { a.eq(b) }
+
+    _ = same(Level.low, Level.high)
+    _ = same(IOErr.closed, NetErr.timeout)
+    _ = Level.eq(Level.low, Level.high)
+}
+```
+
+```error
+```
+
+**A variant cannot be called `eq`, because `Op.eq` is the method**
+
+```metall
+enum Op U8 = eq | lt
+```
+
+```error
+test.met:1:14: eq is a reserved enum member name
+    enum Op U8 = eq | lt
+                 ^^
+```
+
+**An associated-data field cannot be called `eq`**
+
+```metall
+enum Op(eq Int) U8 = lt(1)
+```
+
+```error
+test.met:1:9: eq is a reserved associated-data field name
+    enum Op(eq Int) U8 = lt(1)
+            ^^^^^^
+```
+
+**An enum cannot declare its own `eq`**
+
+Every enum has an `eq` that does the same as `==`. If `Level` could replace it,
+`a == b` and `a.eq(b)` could give different answers.
+
+```metall module
+enum Level U8 = low | high
+pub fun Level.eq(a Level, b Level) Bool { true }
+```
+
+```error
+test.met:2:9: cannot declare `eq` on `Level`: every enum has an `eq`, and it is the same as `==`
+    enum Level U8 = low | high
+    pub fun Level.eq(a Level, b Level) Bool { true }
+            ^^^^^^^^
+```
+
+**A subset of an open enum cannot declare its own `eq` either**
+
+```metall module
+enum AppErr U32
+enum IOErr AppErr = closed
+pub fun IOErr.eq(a IOErr, b IOErr) Bool { true }
+```
+
+```error
+test.met:3:9: cannot declare `eq` on `IOErr`: every enum has an `eq`, and it is the same as `==`
+    enum IOErr AppErr = closed
+    pub fun IOErr.eq(a IOErr, b IOErr) Bool { true }
+            ^^^^^^^^
+```
+
+**`eq` does not compare values of two enums**
+
+```metall
+{
+    enum A U8 = x | y
+    enum B U8 = p | q
+    A.x.eq(B.p)
+}
+```
+
+```error
+test.met:4:12: type mismatch: expected A, got B
+        enum B U8 = p | q
+        A.x.eq(B.p)
+               ^^^
+    }
+```
+
+**A type parameter that must be an enum has `==`**
+
+```metall
+fun same<T Enum>(a T, b T) Bool { a == b }
+```
+
+```error
 ```
 
 **An enum does not compare equal to its backing integer**
@@ -20379,13 +20505,13 @@ parameter. It still takes the receiver, so the call passes `t` itself.
 
 ```metall
 {
-    shape HasEq {
-        fun HasEq.eq(e HasEq, other HasEq) Bool
+    shape HasRank {
+        fun HasRank.outranks(e HasRank, other HasRank) Bool
     }
     enum AppErr U32
     enum IOErr AppErr = file_not_found | broken_pipe
-    fun AppErr.eq(e AppErr, other AppErr) Bool { e == other }
-    fun check<T HasEq>(want T, got T) Bool { want.eq(got) }
+    fun AppErr.outranks(e AppErr, other AppErr) Bool { e.tag > other.tag }
+    fun check<T HasRank>(want T, got T) Bool { want.outranks(got) }
 
     let e AppErr = IOErr.file_not_found
     check(IOErr.file_not_found, e)

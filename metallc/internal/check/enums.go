@@ -107,7 +107,7 @@ func (c *Checker) resolveEnumParams(d *hir.Enum, et *types.EnumType) bool {
 			return false
 		}
 		seen[p.Name.Name] = true
-		if p.Name.Name == "debug_name" || p.Name.Name == "tag" {
+		if p.Name.Name == "debug_name" || p.Name.Name == "tag" || p.Name.Name == "eq" {
 			c.errorf(p, "%s is a reserved associated-data field name", p.Name)
 			return false
 		}
@@ -160,8 +160,8 @@ func (c *Checker) resolveEnumVariants( //nolint:funlen,gocognit // linear per-ru
 	// before a variant that stops the loop are still there to be checked.
 	c.info.EnumAssocArgs[enumType] = assocArgs
 	for i, v := range d.Variants {
-		if v.Name.Name == "debug_name" {
-			c.errorf(v, "debug_name is a reserved enum member name")
+		if v.Name.Name == "eq" {
+			c.errorf(v, "eq is a reserved enum member name")
 			return false
 		}
 		if seen[v.Name.Name] {

@@ -409,6 +409,9 @@ pub fun FBStr.build(s FBStr, @a Arena) []U8 {
 --- Built-in constraint satisfied by any enum. `T.Item` is the backing int. ---
 pub shape Enum<Item> {}
 
+--- Every enum has this method, and no enum can declare its own. ---
+pub fun Enum.eq<E Enum>(e E, other E) Bool { e == other }
+
 --- Built-in error enum. ---
 pub enum Err(code ?Int, description ?Str) U32
 

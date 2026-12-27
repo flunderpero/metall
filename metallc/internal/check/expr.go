@@ -578,6 +578,7 @@ func (c *Checker) declareDecls(decls []hir.Decl) { //nolint:funlen,gocognit // l
 	c.reg.EndTypeDecls()
 	c.completeEnums(declared)
 	c.declareSignatures(decls)
+	c.declareEnumEq(declared)
 	c.checkPendingConstraints(declared)
 	c.declareValues(decls)
 	c.checkDeclaredValues(declared)
@@ -1134,9 +1135,9 @@ func (c *Checker) resolveMemberRef(e *hir.FieldAccess, b *Binding) (*types.Type,
 // concrete type.
 //
 // A subset of an open enum falls back to the members of its root: the family
-// declares them once (`fun Err.eq(e Err, other Err) Bool`) and every subset
-// value is one of the family's values, so `IOErr.not_found.eq(..)` reaches
-// the same declaration.
+// declares them once (`fun Err.hash(e Err) U64`) and every subset value is one
+// of the family's values, so `IOErr.not_found.hash()` reaches the same
+// declaration.
 func (i *Info) FindMember(reg *types.Registry, t *types.Type, name string) (*Binding, bool) {
 	owner, hasOwner := i.findMemberOwner(reg, t)
 	if !hasOwner {
@@ -2073,6 +2074,9 @@ func isNumeric(t *types.Type) bool {
 //
 //	[]Str, [4][]U8   -- comparable
 //	[]Point, []&Int  -- not: a struct and a reference have no `==`
+//
+// A type parameter is comparable if its constraint is `Enum`, because every
+// enum is.
 func (c *Checker) isEqComparable(t *types.Type) bool {
 	switch k := t.Kind.(type) {
 	case types.IntType, types.FloatType, types.BoolType, types.EnumType:
@@ -2084,6 +2088,16 @@ func (c *Checker) isEqComparable(t *types.Type) bool {
 	case types.StructType:
 		d, isStruct := c.typeDecls[c.resolveBaseType(t)].(*hir.Struct)
 		return isStruct && d.Builtin && d.Name.Name == "Str"
+	case types.TypeParamType:
+		if k.Shape == nil {
+			return false
+		}
+		if isError(k.Shape) {
+			// A constraint that could not be read might have been `Enum`.
+			return true
+		}
+		constraint, _, _ := c.resolveConstraintBaseType(k.Shape)
+		return c.isEnumShape(constraint)
 	case types.ErrorType:
 		// A type that could not be read might have been a comparable one.
 		return true

@@ -718,6 +718,10 @@ Mars
 earth
 ```
 
+Every enum also has an `eq` method that does the same as `==`, so generic code can
+compare its values. An enum cannot declare its own `eq`. If you need another
+comparison, give the method another name.
+
 An _open_ enum declares no variants of its own. Subsets add variants and coerce
 up to the open root, so a hierarchy can grow across modules.
 

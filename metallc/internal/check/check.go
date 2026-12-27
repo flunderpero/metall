@@ -729,6 +729,10 @@ func (c *Checker) checkModules(mods ...*hir.Module) {
 		c.mainModule = m.Main
 		c.declareSignatures(m.Decls)
 	}
+	for i, m := range mods {
+		c.module = m.Name
+		c.declareEnumEq(declared[i])
+	}
 	c.checkPendingConstraints(slices.Concat(declared...))
 	for _, m := range mods {
 		c.module = m.Name
@@ -1496,6 +1500,32 @@ func (c *Checker) declareSignatures(decls []hir.Decl) {
 	}
 }
 
+// declareEnumEq makes the prelude's `Enum.eq` a member of every enum.
+//
+// An enum cannot declare its own, because `a.eq(b)` and `a == b` could then
+// give different answers.
+func (c *Checker) declareEnumEq(declared []TypeDecl) {
+	enum, ok := c.scope.lookup("Enum")
+	if !ok {
+		panic(base.Errorf("prelude shape Enum is not declared"))
+	}
+	eq := c.info.Members[enum.Type]["eq"]
+	for _, td := range declared {
+		d, isEnum := td.Decl.(*hir.Enum)
+		if !isEnum {
+			continue
+		}
+		if own, exists := c.info.Members[td.BaseType]["eq"]; exists {
+			c.errorAt(findDeclNameSpan(own.Decl),
+				"cannot declare `eq` on `%s`: every enum has an `eq`, and it is the same as `==`", d.Name)
+		}
+		if c.info.Members[td.BaseType] == nil {
+			c.info.Members[td.BaseType] = map[string]*Binding{}
+		}
+		c.info.Members[td.BaseType]["eq"] = eq
+	}
+}
+
 // declareValues reads the values that stand beside the signatures: the
 // constants, and the defaults of function parameters. A value is an ordinary
 // expression, so every type it uses has to be checked by now.
@@ -2124,7 +2154,8 @@ func (c *Checker) declareMember(owner string, name string, b *Binding) {
 // reporting a name the type already carries.
 //
 // A member and a field are read the same way (`x.name`), so one name cannot
-// mean both. Two members of one name are a plain redefinition, and the one
+// mean both. A variant is the exception: it is only read off the type
+// (`Op.label`), and a field only off a value. Two members of one name are a plain redefinition, and the one
 // registration that is not is the same declaration arriving twice, which a
 // generic instance does for the members it inherits.
 func (c *Checker) declareMemberOn(owner *types.Type, name string, b *Binding) {
@@ -2138,7 +2169,7 @@ func (c *Checker) declareMemberOn(owner *types.Type, name string, b *Binding) {
 			c.errorAt(findDeclNameSpan(b.Decl), "symbol already defined: %s.%s", c.qualify(owner), name)
 			return
 		}
-		if hasField(owner, name) {
+		if _, isVariant := b.Decl.(*hir.EnumVariant); !isVariant && hasField(owner, name) {
 			what := "method"
 			if _, isConst := b.Decl.(*hir.GlobalLet); isConst {
 				what = "constant"
