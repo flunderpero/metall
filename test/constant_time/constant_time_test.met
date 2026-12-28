@@ -256,6 +256,33 @@ fun main() void {
         })
     })
 
+    -- RSA makes a `Modulus` for each secret prime and reduces the message by it. A secret
+    -- here is a number of 64 limbs followed by a modulus of 32 limbs.
+    --
+    -- Three jumps are public: whether the modulus is odd, whether it is larger than 1, and
+    -- whether its highest bit is set. The last one tells how many bits the prime has.
+    suite.test("bigmod.Modulus<32>.new and reduce by number and modulus", fun() {
+        mut random = rand.PCG.new(1, 2)
+        mut first = [768 of U8(0)]
+        mut second = [768 of U8(0)]
+        for i in 0..768 {
+            first[i] = random.u64().to_u8_wrapping()
+            second[i] = random.u64().to_u8_wrapping()
+        }
+        for i in [512, 767] {
+            first[i] = first[i] | 0x81
+            second[i] = second[i] | 0x81
+        }
+        let secrets = [first, second, [768 of U8(0xFF)]]
+        try assert_constant_time(secrets, 3, fun(bytes [768]U8) U8 {
+            let x = bigmod.from_be.<64>(bytes[0..512])
+            let m = bigmod.from_be.<32>(bytes[512..768])
+            let modulus = bigmod.Modulus<32>.new(m)
+            let remainder = modulus.reduce(x)
+            remainder[0].to_u8_wrapping()
+        })
+    })
+
     suite.test("aesgcm.AesGcm.new and encrypt by key", fun() {
         let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
         let nonce = [12 of U8(1)]

@@ -23,7 +23,10 @@ pub struct Modulus<limbs Int> {
     r2 [limbs]U64
 }
 
---- Return the `Modulus` for `m`, or panic when `m` is even or not larger than 1. ---
+--- Return the `Modulus` for `m`, or panic when `m` is even or not larger than 1.
+
+    The running time depends on how many bits `m` has, but not on their
+    values. ---
 pub fun Modulus.new(m [limbs]U64) Modulus<limbs> {
     if m[0] & 1 == 0 {
         panic("bigmod: the modulus must be odd")
@@ -42,13 +45,26 @@ pub fun Modulus.new(m [limbs]U64) Modulus<limbs> {
     for _ in 0..5 {
         inv = inv *% (U64(2) -% m[0] *% inv)
     }
-    -- Doubling 1 for 2 * 64 * limbs times gives R^2 modulo m. This works
-    -- for any modulus, also one far below R.
     mut md = Modulus<limbs>(m, U64(0) -% inv, [limbs of U64(0)])
+    -- The highest bit of m alone is the largest power of 2 below m. Doubling
+    -- it up to 2^(64 * limbs) gives R modulo m, which is 1 in the Montgomery
+    -- domain.
+    mut top_bit = 64 * limbs - 1
+    for (m[top_bit / 64] >> (top_bit % 64).to_u64_wrapping()) & 1 == 0 {
+        top_bit -= 1
+    }
     mut x = [limbs of U64(0)]
-    x[0] = 1
-    for _ in 0..128 * limbs {
+    x[top_bit / 64] = U64(1) << (top_bit % 64).to_u64_wrapping()
+    for _ in top_bit..64 * limbs {
         x = md.add(x, x)
+    }
+    -- Doubling 1 for `limbs` times gives 2^limbs. Squaring that 6 times gives
+    -- 2^(64 * limbs), which is R. In the Montgomery domain this is R^2.
+    for _ in 0..limbs {
+        x = md.add(x, x)
+    }
+    for _ in 0..6 {
+        x = md.mul(x, x)
     }
     md.r2 = x
     md
@@ -201,7 +217,9 @@ pub fun Modulus.mul(md &Modulus, x [limbs]U64, y [limbs]U64) [limbs]U64 {
     reduce_carried(t, t_hi, md.m)
 }
 
---- Move `x` into the Montgomery domain: x * R modulo m. ---
+--- Move `x` into the Montgomery domain: x * R modulo m.
+
+    `x` may be any number, also one that is not below the modulus. ---
 pub fun Modulus.to_mont(md &Modulus, x [limbs]U64) [limbs]U64 {
     md.mul(x, md.r2)
 }
@@ -263,11 +281,16 @@ pub fun Modulus.exp(md &Modulus, x [limbs]U64, e []U8) [limbs]U64 {
     `x`. For a short `e` this is faster than `exp()`. ---
 pub fun Modulus.exp_public(md &Modulus, x [limbs]U64, e []U8) [limbs]U64 {
     mut r = md.one()
+    -- As long as no bit was set, `r` is 1 and squaring it would do nothing.
+    mut started = false
     for byte in e {
         for bit in 0..8 {
-            r = md.mul(r, r)
+            if started {
+                r = md.mul(r, r)
+            }
             if (byte >> (7 - bit).to_u8_wrapping()) & 1 == 1 {
-                r = md.mul(r, x)
+                r = if started { md.mul(r, x) } else { x }
+                started = true
             }
         }
     }
@@ -303,11 +326,27 @@ pub fun Modulus.inv_prime(md &Modulus, x [limbs]U64) [limbs]U64 {
 
 --- Return `x` modulo the modulus, for an `x` of any number of limbs.
 
-    `x` and the result are plain numbers, not in the Montgomery domain.
-    This takes `64 * wide` steps over the limbs of the modulus, whatever
-    the numbers are. ---
+    `x` and the result are plain numbers, not in the Montgomery domain. ---
 pub fun Modulus.reduce<wide Int>(md &Modulus, x [wide]U64) [limbs]U64 {
-    rem(x, md.m)
+    -- x is cut into parts of `limbs` limbs, which go in from the top. Each
+    -- one multiplies the result so far by R = 2^(64 * limbs).
+    let parts = (wide + limbs - 1) / limbs
+    mut r = [limbs of U64(0)]
+    for i in 0..parts {
+        let start = (parts - 1 - i) * limbs
+        mut part = [limbs of U64(0)]
+        for j in 0..limbs {
+            if start + j < wide {
+                part[j] = x[start + j]
+            }
+        }
+        let part_mont = md.to_mont(part)
+        let part_reduced = md.from_mont(part_mont)
+        -- `to_mont()` is a multiplication by R.
+        let shifted = md.to_mont(r)
+        r = md.add(shifted, part_reduced)
+    }
+    r
 }
 
 --- Return `x` modulo `m`, for an `x` of any number of limbs and an `m` that may be even.

@@ -99,6 +99,12 @@ fun main() void {
         let public = sut.exp_public(three, [U8(0x01), 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF][..])
         let public_out = sut.from_mont(public)
         try test.eq(U64(493901), public_out[0])
+        let public_padded = sut.exp_public(three, [U8(0), 0, 200][..])
+        let public_padded_out = sut.from_mont(public_padded)
+        try test.eq(U64(333986), public_padded_out[0])
+        let public_zero = sut.exp_public(three, [U8(0)][..])
+        let public_zero_out = sut.from_mont(public_zero)
+        try test.eq(U64(1), public_zero_out[0])
     })
 
     -- By Fermat, 2^(p - 1) is 1 modulo a prime p. With the prime of P-256
@@ -115,6 +121,24 @@ fun main() void {
         mut out = [32 of U8(0)]
         bigmod.to_be(r_out, out[..])
         try test.eq("0000000000000000000000000000000000000000000000000000000000000001", hex.encode_str(out[..], @local))
+    })
+
+    -- Each modulus is 2^bits + 1, so every number of bits occurs once. Moving x in and out
+    -- of the Montgomery domain only gives x modulo m if `Modulus.new()` got R^2 right.
+    -- `rem()` does not use R, so it is a good check.
+    suite.test("a modulus of every number of bits", fun() {
+        let x = [U64(0xFEDC_BA98_7654_3210), 0x0123_4567_89AB_CDEF, 0xF0E1_D2C3_B4A5_9687]
+        let wide = [
+            U64(0x0123_4567_89AB_CDEF), 0xFFFF_FFFF_FFFF_FFFF, 0xFEDC_BA98_7654_3210, 0,
+            0x8000_0000_0000_0001, 0xF0E1_D2C3_B4A5_9687, 0xFFFF_FFFF_FFFF_FFFF]
+        for bits in 1..192 {
+            mut m = [U64(1), 0, 0]
+            m[bits / 64] = m[bits / 64] | U64(1) << (bits % 64).to_u64_wrapping()
+            let sut = bigmod.Modulus<3>.new(m)
+            let x_mont = sut.to_mont(x)
+            try test.ok(bigmod.eq(sut.from_mont(x_mont), bigmod.rem(x, m)))
+            try test.ok(bigmod.eq(sut.reduce(wide), bigmod.rem(wide, m)))
+        }
     })
 
     -- The bits go in from the top across limbs: 2^64 is the lowest bit of

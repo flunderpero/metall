@@ -1,9 +1,9 @@
 --- This module makes and verifies RSA signatures (RFC 8017), PKCS #1 v1.5 and PSS, for moduli of 1024 to 4096 bits.
 
-    Verification runs on 4096-bit numbers. A smaller modulus leaves the
-    top limbs zero. Signing works with the two primes of the modulus (the
-    Chinese remainder theorem) on 2048-bit numbers and runs in constant
-    time. ---
+    Verification runs on numbers of 2048, 3072 or 4096 bits, whichever is
+    the smallest that holds the modulus. Signing works with the two primes
+    of the modulus (the Chinese remainder theorem) on numbers of 1024, 1536
+    or 2048 bits and runs in constant time. ---
 
 use std.bigmod
 use std.bigmod.Modulus
@@ -17,9 +17,14 @@ pub enum RsaErr Err = invalid_public_key | invalid_private_key
 --- This names the hash function that produced the digest of a message. ---
 pub enum Hash(digest_len Int) U8 = sha256(32) | sha384(48) | sha512(64)
 
+--- This holds the modulus of a key in as few limbs as it needs.
+
+    Half the limbs make a multiplication four times as fast. ---
+union SizedModulus = Modulus<32> | Modulus<48> | Modulus<64>
+
 --- This is an RSA public key: a modulus `n` and a public exponent `e`. ---
 pub struct PublicKey {
-    n Modulus<64>
+    n SizedModulus
     --- This is the number of bytes of the modulus, k in RFC 8017. ---
     size Int
     --- This is the number of bits of the modulus. ---
@@ -46,8 +51,11 @@ pub fun PublicKey.new(n []U8, e U32) !PublicKey {
     if bits < 1024 {
         return RsaErr.invalid_public_key
     }
-    let limbs = bigmod.from_be.<64>(n)
-    let modulus = Modulus<64>.new(limbs)
+    let modulus SizedModulus = when {
+        case bits <= 2048: Modulus<32>.new(bigmod.from_be.<32>(n))
+        case bits <= 3072: Modulus<48>.new(bigmod.from_be.<48>(n))
+        else: Modulus<64>.new(bigmod.from_be.<64>(n))
+    }
     PublicKey(modulus, n.len, bits, e)
 }
 
@@ -110,18 +118,27 @@ fun PublicKey.encrypt(k &PublicKey, signature []U8, em []mut U8) Bool {
     if signature.len != k.size {
         return false
     }
-    let s = bigmod.from_be.<64>(signature)
-    if not k.n.is_reduced(s) {
+    match &k.n {
+        case Modulus<32> &n: encrypt_with(n, k.e, signature, em)
+        case Modulus<48> &n: encrypt_with(n, k.e, signature, em)
+        case Modulus<64> &n: encrypt_with(n, k.e, signature, em)
+    }
+}
+
+--- This is the part of `PublicKey.encrypt()` that depends on the number of limbs. ---
+fun encrypt_with<limbs Int>(n &Modulus<limbs>, e U32, signature []U8, em []mut U8) Bool {
+    let s = bigmod.from_be.<limbs>(signature)
+    if not n.is_reduced(s) {
         return false
     }
     let e_bytes = [
-        (k.e >> 24).to_u8_wrapping(),
-        (k.e >> 16).to_u8_wrapping(),
-        (k.e >> 8).to_u8_wrapping(),
-        k.e.to_u8_wrapping()]
-    let s_mont = k.n.to_mont(s)
-    let m_mont = k.n.exp_public(s_mont, e_bytes[..])
-    let m = k.n.from_mont(m_mont)
+        (e >> 24).to_u8_wrapping(),
+        (e >> 16).to_u8_wrapping(),
+        (e >> 8).to_u8_wrapping(),
+        e.to_u8_wrapping()]
+    let s_mont = n.to_mont(s)
+    let m_mont = n.exp_public(s_mont, e_bytes[..])
+    let m = n.from_mont(m_mont)
     bigmod.to_be(m, em)
     true
 }
@@ -132,18 +149,25 @@ fun PublicKey.encrypt(k &PublicKey, signature []U8, em []mut U8) Bool {
     `mem.wipe_after()` call. ---
 pub nocopy struct PrivateKey {
     public PublicKey
-    p Modulus<32>
-    q Modulus<32>
-    --- This is q as a plain number, needed to join the two halves of a signature. ---
-    q_limbs [32]U64
-    --- This is q^-1 modulo p. ---
-    q_inv [32]U64
+    primes SizedPrimes
     --- This is d modulo p - 1 in the last `p_size` bytes, big-endian. ---
     dp [256]U8
     --- This is d modulo q - 1 in the last `q_size` bytes, big-endian. ---
     dq [256]U8
     p_size Int
     q_size Int
+}
+
+--- This holds the two primes of a key in as few limbs as the larger one needs, see `SizedModulus`. ---
+union SizedPrimes = Primes<16> | Primes<24> | Primes<32>
+
+struct Primes<limbs Int> {
+    p Modulus<limbs>
+    q Modulus<limbs>
+    --- This is q as a plain number, needed to join the two halves of a signature. ---
+    q_limbs [limbs]U64
+    --- This is q^-1 modulo p. ---
+    q_inv [limbs]U64
 }
 
 --- Return the private key with the modulus `n`, the public exponent `e`, the primes `p` and `q`, and the CRT values `dp`, `dq` and `q_inv` (RFC 8017 section 3.2).
@@ -172,41 +196,18 @@ pub fun PrivateKey.new<max_len Int>(
         dq_bytes.len > q_bytes.len or q_inv_bytes.len > p_bytes.len {
         return RsaErr.invalid_private_key
     }
-    let p_limbs = bigmod.from_be.<32>(p_bytes)
-    let q_limbs = bigmod.from_be.<32>(q_bytes)
-    -- n is odd, so p * q = n makes p and q odd. `Modulus.new()` also wants
-    -- them above 1, so only 1 is left to refuse.
-    let zero = [32 of U64(0)]
-    let product = mul_add(p_limbs, q_limbs, zero)
+    let max_prime_len = if p_bytes.len > q_bytes.len { p_bytes.len } else { q_bytes.len }
     let n_bytes = without_leading_zeros(n)
-    let n_limbs = bigmod.from_be.<64>(n_bytes)
-    mut one = [32 of U64(0)]
-    one[0] = 1
-    if not bigmod.eq(product, n_limbs) or bigmod.eq(p_limbs, one) or bigmod.eq(q_limbs, one) {
-        return RsaErr.invalid_private_key
-    }
-    let dp_limbs = bigmod.from_be.<32>(dp_bytes)
-    let dq_limbs = bigmod.from_be.<32>(dq_bytes)
-    if not is_crt_exponent(dp_limbs, e, p_limbs) or not is_crt_exponent(dq_limbs, e, q_limbs) {
-        return RsaErr.invalid_private_key
-    }
-    let p_mod = Modulus<32>.new(p_limbs)
-    let q_mod = Modulus<32>.new(q_limbs)
-    let q_inv_limbs = bigmod.from_be.<32>(q_inv_bytes)
-    if not p_mod.is_reduced(q_inv_limbs) {
-        return RsaErr.invalid_private_key
-    }
-    -- The check by signing below uses q^-1 only when the two halves of the
-    -- signature differ, so q^-1 is checked on its own.
-    let q_inv_mont = p_mod.to_mont(q_inv_limbs)
-    let q_mod_p = p_mod.reduce(q_limbs)
-    let should_be_one = p_mod.mul(q_inv_mont, q_mod_p)
-    if not bigmod.eq(should_be_one, one) {
-        return RsaErr.invalid_private_key
+    let primes SizedPrimes = when {
+        case max_prime_len <= 128:
+            try new_primes.<16, 32>(n_bytes, e, p_bytes, q_bytes, dp_bytes, dq_bytes, q_inv_bytes)
+        case max_prime_len <= 192:
+            try new_primes.<24, 48>(n_bytes, e, p_bytes, q_bytes, dp_bytes, dq_bytes, q_inv_bytes)
+        else:
+            try new_primes.<32, 64>(n_bytes, e, p_bytes, q_bytes, dp_bytes, dq_bytes, q_inv_bytes)
     }
     mut key = PrivateKey(
-        public, p_mod, q_mod, q_limbs, q_inv_limbs,
-        [256 of U8(0)], [256 of U8(0)], p_bytes.len, q_bytes.len)
+        public, primes, [256 of U8(0)], [256 of U8(0)], p_bytes.len, q_bytes.len)
     _ = key.dp[256 - dp_bytes.len..].set(dp_bytes)
     _ = key.dq[256 - dq_bytes.len..].set(dq_bytes)
     -- The checks above also pass for a p or q that is not prime. Such a key
@@ -220,6 +221,50 @@ pub fun PrivateKey.new<max_len Int>(
         return RsaErr.invalid_private_key
     }
     key
+}
+
+--- Return the primes of a private key after the checks of `PrivateKey.new()` that need no signature.
+
+    `wide` is twice `limbs`. ---
+fun new_primes<limbs Int, wide Int>(
+    n []U8, e U32, p []U8, q []U8, dp []U8, dq []U8, q_inv []U8) !Primes<limbs> {
+    -- A longer n cannot be the product of p and q.
+    if n.len > 8 * wide {
+        return RsaErr.invalid_private_key
+    }
+    let p_limbs = bigmod.from_be.<limbs>(p)
+    let q_limbs = bigmod.from_be.<limbs>(q)
+    -- n is odd, so p * q = n makes p and q odd. `Modulus.new()` also wants
+    -- them above 1, so only 1 is left to refuse.
+    let zero = [limbs of U64(0)]
+    let product = mul_add.<limbs, wide>(p_limbs, q_limbs, zero)
+    let n_limbs = bigmod.from_be.<wide>(n)
+    mut one = [limbs of U64(0)]
+    one[0] = 1
+    if not bigmod.eq(product, n_limbs) or bigmod.eq(p_limbs, one) or bigmod.eq(q_limbs, one) {
+        return RsaErr.invalid_private_key
+    }
+    let dp_limbs = bigmod.from_be.<limbs>(dp)
+    let dq_limbs = bigmod.from_be.<limbs>(dq)
+    if not is_crt_exponent.<limbs, wide>(dp_limbs, e, p_limbs) or
+        not is_crt_exponent.<limbs, wide>(dq_limbs, e, q_limbs) {
+        return RsaErr.invalid_private_key
+    }
+    let p_mod = Modulus<limbs>.new(p_limbs)
+    let q_mod = Modulus<limbs>.new(q_limbs)
+    let q_inv_limbs = bigmod.from_be.<limbs>(q_inv)
+    if not p_mod.is_reduced(q_inv_limbs) {
+        return RsaErr.invalid_private_key
+    }
+    -- The check by signing below uses q^-1 only when the two halves of the
+    -- signature differ, so q^-1 is checked on its own.
+    let q_inv_mont = p_mod.to_mont(q_inv_limbs)
+    let q_mod_p = p_mod.reduce(q_limbs)
+    let should_be_one = p_mod.mul(q_inv_mont, q_mod_p)
+    if not bigmod.eq(should_be_one, one) {
+        return RsaErr.invalid_private_key
+    }
+    Primes<limbs>(p_mod, q_mod, q_limbs, q_inv_limbs)
 }
 
 --- Return the public half of the key. ---
@@ -309,30 +354,43 @@ fun PrivateKey.sign_encoded(k &PrivateKey, em []U8, out []mut U8) []U8 {
     p and q (the Chinese remainder theorem), and the running time depends
     only on the sizes of the numbers. ---
 fun PrivateKey.decrypt(k &PrivateKey, em []U8, signature []mut U8) Bool {
-    let c = bigmod.from_be.<64>(em)
-    let c_p = k.p.reduce(c)
-    let c_q = k.q.reduce(c)
-    let c_p_mont = k.p.to_mont(c_p)
-    let c_q_mont = k.q.to_mont(c_q)
-    let m_p_mont = k.p.exp(c_p_mont, k.dp[256 - k.p_size..])
-    let m_q_mont = k.q.exp(c_q_mont, k.dq[256 - k.q_size..])
-    let m_p = k.p.from_mont(m_p_mont)
-    let m_q = k.q.from_mont(m_q_mont)
-    -- m = m_q + h * q with h = (m_p - m_q) * q^-1 modulo p. This m is below
-    -- p * q, so it needs no reduction. m_q may be above p, so it is reduced
-    -- modulo p before the subtraction.
-    let m_q_mod_p = k.p.reduce(m_q)
-    let diff = k.p.sub(m_p, m_q_mod_p)
-    let diff_mont = k.p.to_mont(diff)
-    let h = k.p.mul(diff_mont, k.q_inv)
-    let m = mul_add(h, k.q_limbs, m_q)
-    bigmod.to_be(m, signature)
+    let dp = k.dp[256 - k.p_size..]
+    let dq = k.dq[256 - k.q_size..]
+    match &k.primes {
+        case Primes<16> &primes: primes.decrypt.<32>(dp, dq, em, signature)
+        case Primes<24> &primes: primes.decrypt.<48>(dp, dq, em, signature)
+        case Primes<32> &primes: primes.decrypt.<64>(dp, dq, em, signature)
+    }
     mut check_buf = [512 of U8(0)]
     let check = check_buf[0..k.public.size]
     if not k.public.encrypt(signature, check) {
         return false
     }
     check.eq(em)
+}
+
+--- Write `em` to the power of d modulo p * q into `signature`, see `PrivateKey.decrypt()`.
+
+    `wide` is twice `limbs`. ---
+fun Primes.decrypt<wide Int>(primes &Primes, dp []U8, dq []U8, em []U8, signature []mut U8) void {
+    let c = bigmod.from_be.<wide>(em)
+    let c_p = primes.p.reduce(c)
+    let c_q = primes.q.reduce(c)
+    let c_p_mont = primes.p.to_mont(c_p)
+    let c_q_mont = primes.q.to_mont(c_q)
+    let m_p_mont = primes.p.exp(c_p_mont, dp)
+    let m_q_mont = primes.q.exp(c_q_mont, dq)
+    let m_p = primes.p.from_mont(m_p_mont)
+    let m_q = primes.q.from_mont(m_q_mont)
+    -- m = m_q + h * q with h = (m_p - m_q) * q^-1 modulo p. This m is below
+    -- p * q, so it needs no reduction. m_q may be above p, so it is reduced
+    -- modulo p before the subtraction.
+    let m_q_mod_p = primes.p.reduce(m_q)
+    let diff = primes.p.sub(m_p, m_q_mod_p)
+    let diff_mont = primes.p.to_mont(diff)
+    let h = primes.p.mul(diff_mont, primes.q_inv)
+    let m = mul_add.<limbs, wide>(h, primes.q_limbs, m_q)
+    bigmod.to_be(m, signature)
 }
 
 --- Write EMSA-PKCS1-v1_5-ENCODE (RFC 8017 section 9.2) of `digest` into `em`, which is as long as the modulus.
@@ -450,38 +508,38 @@ fun digest_info(hash Hash) [19]U8 {
     }
 }
 
---- Return `x * y + z`, which is below 2^4096 for numbers below 2^2048. ---
-fun mul_add(x [32]U64, y [32]U64, z [32]U64) [64]U64 {
-    mut r = [64 of U64(0)]
-    for i in 0..32 {
+--- Return `x * y + z`, which always fits when `wide` is twice `limbs`. ---
+fun mul_add<limbs Int, wide Int>(x [limbs]U64, y [limbs]U64, z [limbs]U64) [wide]U64 {
+    mut r = [wide of U64(0)]
+    for i in 0..limbs {
         r[i] = z[i]
     }
-    for i in 0..32 {
+    for i in 0..limbs {
         mut carry = U64(0)
-        for j in 0..32 {
+        for j in 0..limbs {
             let t = x[j].to_u128() * y[i].to_u128() + r[i + j].to_u128() + carry.to_u128()
             r[i + j] = t.to_u64_wrapping()
             carry = (t >> 64).to_u64_wrapping()
         }
-        r[i + 32] = carry
+        r[i + limbs] = carry
     }
     r
 }
 
 --- Return whether `d` is the CRT exponent for `prime` (RFC 8017 section 3.2), which means that `e * d` is 1 modulo `prime - 1`.
 
-    `prime` must be odd and above 1. Only the answer shows in the running
-    time. ---
-fun is_crt_exponent(d [32]U64, e U32, prime [32]U64) Bool {
-    mut e_limbs = [32 of U64(0)]
+    `prime` must be odd and above 1, and `wide` is twice `limbs`. Only the
+    answer shows in the running time. ---
+fun is_crt_exponent<limbs Int, wide Int>(d [limbs]U64, e U32, prime [limbs]U64) Bool {
+    mut e_limbs = [limbs of U64(0)]
     e_limbs[0] = e.to_u64()
-    let zero = [32 of U64(0)]
-    let product = mul_add(e_limbs, d, zero)
+    let zero = [limbs of U64(0)]
+    let product = mul_add.<limbs, wide>(e_limbs, d, zero)
     -- `prime` is odd, so flipping its lowest bit subtracts 1.
     mut prime_minus_1 = prime
     prime_minus_1[0] = prime_minus_1[0] ^ 1
     let remainder = bigmod.rem(product, prime_minus_1)
-    mut one = [32 of U64(0)]
+    mut one = [limbs of U64(0)]
     one[0] = 1
     bigmod.eq(remainder, one)
 }
