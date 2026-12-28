@@ -87,11 +87,11 @@ let benchmarks = [
     Benchmark("i128", "div", 1.00, 1.40, 1.10),
 
     --- Hash 256MB in one call: pure compression throughput. ---
-    Benchmark("sha256", "bulk", 0.10, 0.10, 0.15),
+    Benchmark("sha256", "bulk", 1.00, 0.90, 1.45),
     --- Hash 4M short messages: the per-digest cost of setup and padding. ---
-    Benchmark("sha256", "small", 0.10, 0.20, 0.20),
+    Benchmark("sha256", "small", 0.85, 1.15, 1.40),
     --- Feed 64MB through update() 7 bytes at a time: the buffering seam. ---
-    Benchmark("sha256", "chunked", 0.25, 0.25, 0.25),
+    Benchmark("sha256", "chunked", 0.95, 0.95, 1.00),
 
     --- Encrypt 256MB in place in one call: cipher and MAC throughput. Rust
         and Go use the RustCrypto crate and golang.org/x/crypto. C takes no
