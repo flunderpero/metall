@@ -5612,6 +5612,23 @@ test.met:3:34: unknown type: U
 ```error
 ```
 
+**A method can pass its owner's type parameter on to another receiver-less method**
+
+Inside of `Box.make`, `Box<T>` is the type that is being declared. It still
+fills the type parameter of `new`.
+
+```metall
+{
+    struct Box<T> { value ?T }
+    fun Box.new() Box<T> { Box<T>(None()) }
+    fun Box.make() Box<T> { Box<T>.new() }
+    let x ?Int = Box<Int>.make().value
+}
+```
+
+```error
+```
+
 **A type argument on the owner fills its type parameter for a receiver-less method**
 
 `echo` declares no type parameter of its own, so the argument goes on `Box`,

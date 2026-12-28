@@ -317,8 +317,8 @@ func (c *Checker) resolveGenericFunValue(
 //
 // Through an instance of the owner (`List<Int>.new(..)`, `Digest<32>.zero`)
 // the instance's arguments are the owner's, the way a receiver's type is for
-// a method call. A base type or anything else fixes nothing, and an owner
-// param that is no param of the member is left alone.
+// a method call. A bare base type or anything else fixes nothing, and an
+// owner param that is no param of the member is left alone.
 func (c *Checker) bindSubjectArgs(callee hir.Expr, params []*types.Type, bindings map[*types.Type]*types.Type) {
 	access, isAccess := callee.(*hir.FieldAccess)
 	if !isAccess {
@@ -337,6 +337,11 @@ func (c *Checker) bindSubjectArgs(callee hir.Expr, params []*types.Type, binding
 	} else if baseType, instanceArgs, isInstance := c.reg.InstanceArgs(subject); isInstance {
 		ownerParams, _ = c.reg.GenericParams(baseType)
 		args = instanceArgs
+	} else if len(findCalleeTypeArgs(access.Subject)) > 0 {
+		// Inside a member of Box<T>, `Box<T>` is the base type itself. A bare
+		// `Box` is the same type, so only what was written tells them apart.
+		ownerParams, _ = c.reg.GenericParams(subject)
+		args = ownerParams
 	}
 	for i, p := range ownerParams {
 		if slices.Contains(params, p) {
