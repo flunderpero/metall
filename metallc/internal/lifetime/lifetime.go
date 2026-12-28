@@ -268,6 +268,8 @@
 //	fun beside(q &&Int) &Int { ffi.ref_ptr(q).offset(1).read() }
 //	beside(&pair.a)                    -- `pair` is one piece from here on
 //
+// The captures of a closure stay apart, like two locals do.
+//
 // # Diagnostics
 //
 // A region remembers the first `&` that borrowed it, and every entry of a
@@ -362,6 +364,12 @@ func analyze(prog *mir.Program, trace bool) base.Diagnostics {
 		allocations: map[mir.Expr]*allocation{},
 		globalFuns:  nil,
 		runsFuns:    map[*mir.Fun]bool{},
+		captured:    map[*types.Type]bool{},
+	}
+	for _, f := range slices.Concat(prog.Funs, prog.Abstract) {
+		if env := captures(f); env != nil {
+			a.captured[env] = true
+		}
 	}
 	if prog.ConstInit != nil {
 		a.instance(prog.ConstInit, nil)
@@ -421,6 +429,8 @@ type analysis struct {
 	// The functions that can end up calling a fun value (findRunners). Only
 	// they do something else for another function handed in.
 	runsFuns map[*mir.Fun]bool
+	// The structs that hold the captures of a closure.
+	captured map[*types.Type]bool
 }
 
 // Find every function that can end up calling a fun value: its body calls
@@ -1756,6 +1766,12 @@ func (g *graph) allocate(site mir.Expr, arena mir.Expr, t *types.Type, val Reach
 //
 //	fun beside(q &&Int) &Int { ffi.ref_ptr(q).offset(1).read() }
 //	beside(&pair.a)                  -- `pair` is one piece from here on
+//
+// The captures of a closure stay apart, because they are variables like any
+// two locals. No program can name their order, so a raw pointer into one of
+// them does not get to another. One capture that is a struct becomes one piece.
+//
+//	let p = ffi.fun_ptr(fun[pair, r]() void { .. })    -- `pair` is one piece, `r` is apart
 func (g *graph) lump(val *Regions) *Regions {
 	out := g.none()
 	for x := range val.each() {
@@ -1763,9 +1779,16 @@ func (g *graph) lump(val *Regions) *Regions {
 		if x.kind == kindCaller {
 			g.effects.Lumps.put(x, nil)
 		}
+		var capture []fieldStep
+		if len(x.path) > 0 && g.captured[x.path[0].of] {
+			capture = x.path[:1]
+		}
 		for _, part := range x.whole {
-			if part.path != nil {
-				part.path = nil
+			if capture != nil && part.path[0] != capture[0] {
+				continue
+			}
+			if len(part.path) > len(capture) {
+				part.path = capture
 				g.changed = true
 			}
 			out.put(part, val.hop(x))

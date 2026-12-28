@@ -22209,6 +22209,106 @@ fun main() void {
 }
 ```
 
+**a raw pointer to a closure does not mix up its captures**
+
+The captures are three variables, and no program can name their order. So a raw
+pointer to them is no reason to believe that `last` might get `short`.
+
+```metall module
+use std.ffi
+
+fun remember(long &Int) void {
+    mut last = long
+    {
+        let n = 2
+        let short = &n
+        let f = fun[&mut last, long, short]() void {
+            _ = short
+            last.* = long
+        }
+        _ = ffi.fun_ptr(f)
+        f()
+    }
+}
+
+fun main() void {
+    let long = 1
+    remember(&long)
+}
+```
+
+```error
+```
+
+**returning what a raw pointer reads from a captured struct is an error when the field beside it points at a local**
+
+The raw pointer is made from `p.a` and moved to `p.b`, which points at `short`.
+
+```metall module
+use std.ffi
+
+struct Pair {
+    a &Int
+    b &Int
+}
+
+fun leak(long &Int) &Int {
+    let short = 2
+    let p = Pair(long, &short)
+    let f = fun[p]() &Int {
+        let raw = ffi.ref_ptr.<&Int>(&p.a)
+        let beside = raw.offset(1)
+        unsafe beside.read()
+    }
+    f()
+}
+
+fun main() void {
+    let long = 1
+    _ = leak(&long)
+}
+```
+
+```error
+test.met:10:24: reference escaping its allocation scope (via block result)
+        let short = 2
+        let p = Pair(long, &short)
+                           ^^^^^^
+        let f = fun[p]() &Int {
+    trace:
+      test.met:10:24: borrowed here
+            let p = Pair(long, &short)
+                               ^^^^^^
+      test.met:10:5: stored into `p` here
+            let p = Pair(long, &short)
+            ^^^^^^^^^^^^^^^^^^^^^^^^^^
+      test.met:11:13: captured by a closure here
+            let f = fun[p]() &Int {
+                    ^
+                let raw = ffi.ref_ptr.<&Int>(&p.a)
+                let beside = raw.offset(1)
+                unsafe beside.read()
+            }
+            ^
+      test.met:11:5: stored into `f` here
+            let f = fun[p]() &Int {
+            ^
+                let raw = ffi.ref_ptr.<&Int>(&p.a)
+                let beside = raw.offset(1)
+                unsafe beside.read()
+            }
+            ^
+      test.met:16:5: passed to a called fun value here
+            f()
+            ^
+      test.met:16:5: returned by a called fun value here
+            f()
+            ^^^
+      test.met:16:5: escapes here
+            f()
+            ^^^
+```
+
 **a function handed a reference to one field can move a raw pointer to the field beside it**
 
 The call hands over `p.a` only, but `beside` makes a raw pointer of it, and
