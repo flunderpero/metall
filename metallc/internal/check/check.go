@@ -2342,6 +2342,14 @@ func (c *Checker) bindTypeParams(decl hir.Node, tps []*hir.TypeParam) []*types.T
 				kind.Value = valueType
 			} else {
 				kind.Shape = c.resolveConstraintShape(constraint)
+				// With `T Source<Int>`, `T.Item` is an Int for everything that T
+				// is handed on to.
+				if shape, args, isInstance := c.reg.InstanceArgs(kind.Shape); isInstance {
+					decl := base.Cast[*hir.Shape](c.typeDecls[shape])
+					for j, assoc := range c.registerTypeParams(decl, decl.TypeParams) {
+						c.reg.UpdateAssocValue(params[i], assoc, args[j])
+					}
+				}
 			}
 			// A default whose type could not be read is kept: the param still
 			// HAS a default, so a use site that leaves it out does not have

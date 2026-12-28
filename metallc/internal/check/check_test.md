@@ -13965,6 +13965,102 @@ test.met:5:13: type Int does not satisfy Enum: not an enum type
     }
 ```
 
+**An enum with another backing type does not satisfy `Enum<I32>`**
+
+```metall module
+enum Small U8 = a | b
+
+fun accept<T Enum<I32>>(v T) void { }
+
+fun foo() void {
+    accept(Small.a)
+}
+
+fun main() void { }
+```
+
+```error
+test.met:6:5: type mismatch: expected Enum<I32>, got Enum<U8>
+    fun foo() void {
+        accept(Small.a)
+        ^^^^^^^^^^^^^^^
+    }
+```
+
+**An enum that is backed by an I32 satisfies `Enum<I32>`**
+
+```metall module
+enum Color I32 = red | green
+
+fun accept<T Enum<I32>>(v T) void { }
+
+fun foo() void {
+    accept(Color.red)
+}
+
+fun main() void { }
+```
+
+```error
+```
+
+**A `T Enum<U8>` cannot be passed on as a `T Enum<I32>`**
+
+```metall module
+fun accept<T Enum<I32>>(v T) void { }
+
+fun foo<T Enum<U8>>(v T) void {
+    accept(v)
+}
+
+fun main() void { }
+```
+
+```error
+test.met:4:5: type mismatch: expected Enum<I32>, got Enum<U8>
+    fun foo<T Enum<U8>>(v T) void {
+        accept(v)
+        ^^^^^^^^^
+    }
+```
+
+**A `T Enum` cannot be passed on as a `T Enum<I32>`**
+
+`T` can be any enum, also one that is backed by a `U8`.
+
+```metall module
+fun accept<T Enum<I32>>(v T) void { }
+
+fun foo<T Enum>(v T) void {
+    accept(v)
+}
+
+fun main() void { }
+```
+
+```error
+test.met:4:5: type mismatch: expected Enum<I32>, got Enum
+    fun foo<T Enum>(v T) void {
+        accept(v)
+        ^^^^^^^^^
+    }
+```
+
+**An `I32` is a `T.Item` for a function that `T Enum<I32>` is passed on to**
+
+```metall module
+fun from_tag<T Enum>(tag T.Item) void { }
+
+fun foo<T Enum<I32>>(tag I32) void {
+    from_tag.<T>(tag)
+}
+
+fun main() void { }
+```
+
+```error
+```
+
 **An enum arm must name a variant or a subset of that enum**
 
 ```metall
@@ -22126,6 +22222,130 @@ test.met:5:24: unknown type: Nope
     fun needs_int<S Source<Nope>>(s S) Int {
                            ^^^^
         1
+```
+
+**A constraint that spells the associated type fixes it for the function it is passed on to**
+
+```metall module
+shape Box<V> {
+    fun Box.get(b Box) V
+}
+
+fun same<T Box>(b T, v T.V) T.V { v }
+
+fun foo<T Box<Int>>(b T) Int {
+    same.<T>(b, 1)
+}
+
+fun main() void { }
+```
+
+```error
+```
+
+**A bare constraint does not satisfy one that spells the associated type**
+
+```metall module
+shape Box<V> {
+    fun Box.get(b Box) V
+}
+
+fun need_int<T Box<Int>>(b T) Int { b.get() }
+
+fun foo<T Box>(b T) void {
+    _ = need_int(b)
+}
+
+fun main() void { }
+```
+
+```error
+test.met:8:9: type mismatch: expected Box<Int>, got Box
+    fun foo<T Box>(b T) void {
+        _ = need_int(b)
+            ^^^^^^^^^^^
+    }
+```
+
+**A bare constraint does not satisfy one of another name that spells the associated type**
+
+```metall module
+shape Box<V> {
+    fun Box.get(b Box) V
+}
+
+shape Cup<V> {
+    fun Cup.get(c Cup) V
+}
+
+fun need_int<T Cup<Int>>(b T) Int { b.get() }
+
+fun foo<T Box>(b T) void {
+    _ = need_int(b)
+}
+
+fun main() void { }
+```
+
+```error
+test.met:12:9: type mismatch: expected Cup<Int>, got Box
+    fun foo<T Box>(b T) void {
+        _ = need_int(b)
+            ^^^^^^^^^^^
+    }
+```
+
+**A constraint that spells the associated type satisfies a bare one of another name**
+
+```metall module
+shape Box<V> {
+    fun Box.get(b Box) V
+}
+
+shape Cup<V> {
+    fun Cup.get(c Cup) V
+}
+
+fun need_any<T Cup>(b T) void { }
+
+fun foo<T Box<Int>>(b T) void {
+    need_any(b)
+}
+
+fun main() void { }
+```
+
+```error
+```
+
+**An associated type that is a type parameter of the caller is not the one that a constraint spells**
+
+The caller of `foo` picks `N`, and it does not have to be an `Int`.
+
+```metall module
+shape Box<V> {
+    fun Box.get(b Box) V
+}
+
+shape Cup<V> {
+    fun Cup.get(c Cup) V
+}
+
+fun need<N, T Cup<N>>(b T, n N) N { b.get() }
+
+fun foo<N, T Box<Int>>(b T, n N) void {
+    _ = need.<N, T>(b, n)
+}
+
+fun main() void { }
+```
+
+```error
+test.met:12:9: type mismatch: expected Cup<N>, got Box<Int>
+    fun foo<N, T Box<Int>>(b T, n N) void {
+        _ = need.<N, T>(b, n)
+            ^^^^^^^^^^^
+    }
 ```
 
 **A bigger shape does not satisfy a smaller one at a different associated type**

@@ -166,7 +166,7 @@ func (c *Checker) checkSatisfies(arg *types.Type, constraint *types.Type, at hir
 	}
 	baseType, args, _ := c.resolveConstraintBaseType(constraint)
 	if c.isEnumShape(baseType) {
-		return c.satisfiesEnum(arg, at)
+		return c.satisfiesEnum(arg, baseType, args, at)
 	}
 	// Methods live on the underlying type, not its ref form.
 	lookup := arg
@@ -576,17 +576,28 @@ func (i *Info) BuildMemberTypeArgs(reg *types.Registry, member *hir.Fun, recv *t
 }
 
 // satisfiesEnum implements the built-in Enum constraint: the argument must
-// be an enum type (through one ref level, like method lookup).
-func (c *Checker) satisfiesEnum(arg *types.Type, at hir.Node) bool {
+// be an enum type (through one ref level, like method lookup). If the constraint
+// is written as `Enum<I32>`, the enum must be backed by an I32.
+func (c *Checker) satisfiesEnum(arg *types.Type, baseType *types.Type, args []*types.Type, at hir.Node) bool {
 	t := arg
 	if ref, isRef := t.Kind.(types.RefType); isRef {
 		t = ref.Elem
 	}
-	if _, isEnum := t.Kind.(types.EnumType); isEnum {
+	enum, isEnum := t.Kind.(types.EnumType)
+	if !isEnum {
+		c.errorf(at, "type %s does not satisfy Enum: not an enum type", c.qualify(arg))
+		return false
+	}
+	if len(args) == 0 || holdsError(args[0]) || isError(enum.Backing) {
 		return true
 	}
-	c.errorf(at, "type %s does not satisfy Enum: not an enum type", c.qualify(arg))
-	return false
+	if enum.Backing != args[0] {
+		c.errorf(at, "type mismatch: expected %s, got %s",
+			c.qualify(c.reg.Instance(baseType, args, baseType.Origin)),
+			c.qualify(c.reg.Instance(baseType, []*types.Type{enum.Backing}, baseType.Origin)))
+		return false
+	}
+	return true
 }
 
 // isTypeParamSatisfying checks a type-param argument against a shape
@@ -616,7 +627,12 @@ func (c *Checker) isTypeParamSatisfying(
 	if c.isEnumShape(reqBaseType) {
 		haveBaseType, _, _ := c.resolveConstraintBaseType(tp.Shape)
 		if haveBaseType == reqBaseType {
-			return true
+			covering, _ := c.isShapeCovering(tp.Shape, constraint)
+			if !covering && !holdsError(constraint) && !holdsError(tp.Shape) {
+				c.errorf(at, "type mismatch: expected %s, got %s",
+					types.Display(constraint), types.Display(tp.Shape))
+			}
+			return covering
 		}
 		c.errorf(at, "type parameter %s with constraint %s does not satisfy shape %s",
 			types.Display(arg), c.qualify(tp.Shape), c.qualify(constraint))
@@ -664,44 +680,29 @@ func (c *Checker) isTypeParamSatisfying(
 //	shape Reader { fun Reader.read(r &Reader) Int }
 //	shape Source { fun Source.read(r &Source) Int }   -- covers Reader
 //
-// Matching runs in both directions because unification lets only the pattern
-// side's associated types take the other's concrete types, and one left
-// unbound on either side is equally unpinned.
+// Only the associated types of `required` may be left open. A bare `T Source` is
+// covered by a `T Source<Int>`, but it does not cover one, because nothing is
+// known about its own Item.
 //
 // unreadable is true when a signature could not be read where it was
 // declared, on either side, which leaves the two contracts uncomparable.
 func (c *Checker) isShapeCovering(have *types.Type, required *types.Type) (covering bool, unreadable bool) {
-	haveBaseType, haveArgs, haveIsInstance := c.resolveConstraintBaseType(have)
+	haveBaseType, haveArgs, _ := c.resolveConstraintBaseType(have)
 	reqBaseType, reqArgs, reqIsInstance := c.resolveConstraintBaseType(required)
 	if haveBaseType == reqBaseType {
 		// One shape against itself: only the arguments can disagree, which is
-		// cheaper to compare directly than through the signatures.
-		if !haveIsInstance || !reqIsInstance {
-			return true, false // a bare mention leaves every associated type unbound
+		// cheaper to compare directly than through the signatures. A bare mention
+		// has no arguments.
+		if !reqIsInstance {
+			return true, false // a bare mention demands nothing of the associated types
 		}
-		for i := range haveArgs {
-			if haveArgs[i] == reqArgs[i] {
-				continue
-			}
-			_, haveOpen := haveArgs[i].Kind.(types.TypeParamType)
-			_, reqOpen := reqArgs[i].Kind.(types.TypeParamType)
-			if !haveOpen && !reqOpen {
-				return false, false
-			}
-		}
-		return true, false
+		return slices.Equal(haveArgs, reqArgs), false
 	}
-	matching, unreadable := c.areShapeFunsMatching(haveBaseType, haveArgs, reqBaseType, reqArgs, false)
-	if matching {
-		return true, false
-	}
-	reversed, reversedUnreadable := c.areShapeFunsMatching(haveBaseType, haveArgs, reqBaseType, reqArgs, true)
-	return reversed, unreadable || reversedUnreadable
+	return c.areShapeFunsMatching(haveBaseType, haveArgs, reqBaseType, reqArgs)
 }
 
 // areShapeFunsMatching checks every fun `required` declares against `have`'s
-// fun of that name. reqLeads picks which side's unbound associated types may
-// take the other's types. isShapeCovering tries both.
+// fun of that name.
 //
 // Which funs each contract declares, and which of them are public, is read off
 // the two declarations, so those two demands are applied first and hold
@@ -711,7 +712,6 @@ func (c *Checker) isShapeCovering(have *types.Type, required *types.Type) (cover
 func (c *Checker) areShapeFunsMatching(
 	haveBaseType *types.Type, haveArgs []*types.Type,
 	reqBaseType *types.Type, reqArgs []*types.Type,
-	reqLeads bool,
 ) (matching bool, unreadable bool) {
 	haveDecl := base.Cast[*hir.Shape](c.typeDecls[haveBaseType])
 	reqDecl := base.Cast[*hir.Shape](c.typeDecls[reqBaseType])
@@ -758,20 +758,23 @@ func (c *Checker) areShapeFunsMatching(
 				return false, false
 			}
 		}
-		pattern, against := haveSig, reqSig
-		if reqLeads {
-			pattern, against = reqSig, haveSig
-		}
-		for i := range pattern.Params {
+		for i := range reqSig.Params {
 			// A receiver may be a `&` where `required` has a `&mut`.
 			if i == 0 && c.isAssignable(haveSig.Params[0], reqSig.Params[0]) {
 				continue
 			}
-			if !unifyTypeArg(c.reg, pattern.Params[i], against.Params[i], bindings) {
+			if !unifyTypeArg(c.reg, reqSig.Params[i], haveSig.Params[i], bindings) {
 				return false, false
 			}
 		}
-		if !unifyTypeArg(c.reg, pattern.Return, against.Return, bindings) {
+		if !unifyTypeArg(c.reg, reqSig.Return, haveSig.Return, bindings) {
+			return false, false
+		}
+	}
+	for p, bound := range bindings {
+		// In `fun f<N, T Box<Int>>(..)`, a `Cup<N>` is not covered. N is whatever
+		// the caller of f picks, so it cannot be taken to be the Int.
+		if p != bound && !slices.Contains(c.shapeParams[reqBaseType], p) {
 			return false, false
 		}
 	}
