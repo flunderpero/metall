@@ -91,7 +91,6 @@ pub fun Game.run(
         g.painter.paint()
         g.renderer.present()
     }
-    panic("unreachable")
 }
 
 fun Game.handle_sim_events(g &mut Game, events []sim.SimEvent) void {
@@ -138,5 +137,4 @@ fun Game.handle_events(g &mut Game, @loop Arena) !Bool {
             io.println(ev)
         }
     }
-    panic("unreachable")
 }

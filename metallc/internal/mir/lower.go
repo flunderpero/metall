@@ -1235,7 +1235,7 @@ func (lw *mirLowerer) lowerExprInner(e hir.Expr) Expr { //nolint:funlen // one c
 		lw.loopBases = append(lw.loopBases, len(lw.deferScopes))
 		body := lw.lowerBlock(e.Body)
 		lw.loopBases = lw.loopBases[:len(lw.loopBases)-1]
-		return &Loop{newNode(lw.reg.Void, e.Origin()), body}
+		return &Loop{newNode(lw.lookupType(e), e.Origin()), body}
 	case *hir.Match:
 		return lw.lowerMatch(e)
 	case *hir.ValueWhen:

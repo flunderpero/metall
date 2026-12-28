@@ -267,7 +267,6 @@ pub fun PipeReader.read(r &mut PipeReader, buf []mut U8) ![]mut U8 {
             return io.IOErr.from_errno(errno)
         }
     }
-    panic("unreachable")
 }
 
 --- Close this end of the pipe.

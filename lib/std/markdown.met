@@ -1468,7 +1468,6 @@ fun Parser.read_title(p &Parser, s &mut Scanner) ?Text {
             else: _ = s.take(1)
         }
     }
-    panic("unreachable")
 }
 
 fun match_label_char(rest []U8) ?Int { match_unless(rest, b"[]") }

@@ -528,7 +528,6 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
             }
         }
     }
-    panic("unreachable")
 }
 
 fun Decoder.new(src &mut R, inbuf []mut U8, input []U8) Decoder<R> {

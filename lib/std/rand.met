@@ -61,7 +61,6 @@ pub fun System.u64_less_than(p &mut System, max U64) U64 {
             return value % max
         }
     }
-    panic("unreachable")
 }
 
 pub fun System.key<n Int>(p &mut System) crypto.Key<n> {

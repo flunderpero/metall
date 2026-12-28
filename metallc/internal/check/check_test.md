@@ -20380,6 +20380,88 @@ test.met:3:17: never is a type, not a value
 ```error
 ```
 
+**A `for` without a condition and without a `break` can end a function that returns a value**
+
+```metall module
+fun foo(n Int) Int {
+    mut i = 0
+    for {
+        i += 1
+        if i == n { return i }
+    }
+}
+```
+
+```error
+```
+
+**A `for` with a `break` cannot end a function that returns a value**
+
+```metall module
+fun foo(n Int) Int {
+    for {
+        if n == 1 { break }
+    }
+}
+```
+
+```error
+test.met:2:5: type mismatch: expected Int, got void
+    fun foo(n Int) Int {
+        for {
+        ^
+            if n == 1 { break }
+        }
+        ^
+    }
+```
+
+**A `break` of an inner loop does not end the `for` around it**
+
+```metall module
+fun foo() Int {
+    for {
+        for { break }
+    }
+}
+```
+
+```error
+```
+
+**A `for` with a condition cannot end a function that returns a value, even if the condition is `true`**
+
+```metall module
+fun foo() Int {
+    for true {}
+}
+```
+
+```error
+test.met:2:5: type mismatch: expected Int, got void
+    fun foo() Int {
+        for true {}
+        ^^^^^^^^^^^
+    }
+```
+
+**Code after a `for` without a condition and without a `break` is unreachable**
+
+```metall module
+fun foo() void {
+    for {}
+    foo()
+}
+```
+
+```error
+test.met:3:5: unreachable code
+        for {}
+        foo()
+        ^^^^^
+    }
+```
+
 **never can only be the type of a block's last expression**
 
 Wherever control leaves, the statement after it is not reached. That holds

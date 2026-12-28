@@ -418,7 +418,6 @@ fun Table.find(t Table, hash U64, key K) Int {
         step = step +% U64(1)
         group = (group +% step) & t.last_group
     }
-    panic("unreachable")
 }
 
 --- Insert an entry whose key is not in the table. The table must have an empty

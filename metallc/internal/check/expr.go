@@ -77,6 +77,11 @@ func (c *Checker) checkExpr(e hir.Expr, hint *types.Type) (*types.Type, bool) { 
 		return c.checkIf(e, hint)
 	case *hir.Loop:
 		c.checkLoopBody(e, e.Body)
+		// `for cond { .. }` arrives here as `for { if cond { .. } else { break } }`.
+		// So a loop without a `break` is one that has no condition either.
+		if !hasBreak(e) {
+			return c.reg.Never, true
+		}
 		return c.reg.Void, true
 	case *hir.Break:
 		if e.Target == nil {
@@ -476,8 +481,8 @@ func (c *Checker) checkUnusedResult(e hir.Expr, got *types.Type) {
 
 // Check the body of a loop, which yields nothing.
 //
-// A loop is void whatever its body does, so an error inside the body does not
-// change the loop's type. Nothing reads what the body's last expression
+// The type of a loop does not depend on the type of its body, so an error
+// inside the body does not change it. Nothing reads what the body's last expression
 // produces either, so a value there is held to void exactly as an else-less
 // if's branch is, and `_ =` is how a program says the throw-away is
 // deliberate.
@@ -486,6 +491,18 @@ func (c *Checker) checkLoopBody(loop hir.Expr, body *hir.Block) {
 	if ok && !isVoid(t) && !isNever(t) {
 		c.errorf(loop, "loop body type mismatch: expected void, got %s", t)
 	}
+}
+
+// hasBreak reports whether a `break` leaves the loop.
+func hasBreak(loop *hir.Loop) bool {
+	found := false
+	hir.Walk(loop.Body, func(n hir.Node) bool {
+		if b, isBreak := n.(*hir.Break); isBreak && b.Target == loop {
+			found = true
+		}
+		return !found
+	})
+	return found
 }
 
 // declareLocals runs the module-level declaration phases over the

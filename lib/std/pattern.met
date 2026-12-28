@@ -78,7 +78,6 @@ pub fun RunePred.lfind_pattern(p RunePred, haystack []U8, anchored Bool = false)
                 }
         }
     }
-    panic("unreachable")
 }
 
 pub fun rune_pred(predicate fun(Rune) Bool) RunePred {

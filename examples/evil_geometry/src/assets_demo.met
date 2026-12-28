@@ -231,7 +231,6 @@ pub fun run(screen_size math.IPoint, audio_ &mut audio.Audio, assets_ &assets.As
         }
         r.present()
     }
-    panic("unreachable")
 }
 
 --- The screen rectangle of the `i`th sound button, the row centered horizontally. ---

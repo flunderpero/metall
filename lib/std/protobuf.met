@@ -1790,7 +1790,6 @@ fun Parser.read_string(p &mut Parser) !Str {
         }
         _ = try p.s.take(1)
     }
-    panic("unreachable")
 }
 
 fun Parser.is_at_quote(p &Parser) Bool {
@@ -1927,7 +1926,6 @@ fun Parser.read_comments(p &mut Parser, is_start Bool = false) Str {
             can_be_behind = false
         }
     }
-    panic("unreachable")
 }
 
 --- Return both comments with an empty line between them, or the one that is not empty. ---

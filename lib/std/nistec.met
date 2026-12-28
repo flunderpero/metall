@@ -165,7 +165,6 @@ pub fun Curve.sign<size Int, hash_size Int, T hmac.Hash<hash_size>>(
         bigmod.to_be(s, s_bytes[..])
         return encode_signature(r_bytes[..], s_bytes[..], out)
     }
-    panic("unreachable")
 }
 
 --- Return whether `signature` is a valid ECDSA signature (FIPS 186-5 section 6.4.2) over `digest` by `public_key`.

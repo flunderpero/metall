@@ -784,7 +784,6 @@ pub fun Listener.accept(l &mut Listener) !Stream {
             return err_from_errno(errno)
         }
     }
-    panic("unreachable")
 }
 
 --- Return the address the listener listens on. ---
@@ -851,7 +850,6 @@ pub fun Stream.read(s &mut Stream, buf []mut U8) ![]mut U8 {
             return err_from_errno(errno)
         }
     }
-    panic("unreachable")
 }
 
 --- Return whether a read would return right away, with data, with the end of the stream or with
@@ -872,7 +870,6 @@ pub fun Stream.is_readable(s &Stream) !Bool {
             return err_from_errno(errno)
         }
     }
-    panic("unreachable")
 }
 
 --- Write all of `data` to the stream, or return an error.
@@ -902,7 +899,6 @@ pub fun Stream.write_some(s &mut Stream, data []U8) !Int {
             return err_from_errno(errno)
         }
     }
-    panic("unreachable")
 }
 
 --- Shut down reading, writing or both, while the stream stays open.

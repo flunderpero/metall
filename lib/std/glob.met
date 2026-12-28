@@ -381,5 +381,4 @@ pub fun Pattern.matches(pattern Pattern, text []U8, is_dir Bool) Bool {
                 }
         }
     }
-    panic("unreachable")
 }

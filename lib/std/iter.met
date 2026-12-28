@@ -74,7 +74,6 @@ pub fun PipeIterToIter.next(it &mut PipeIterToIter) ?A {
             else v: return v
         }
     }
-    panic("unreachable")
 }
 
 struct MapIter<A, B, I PipeIter<A>> {

@@ -316,7 +316,6 @@ pub fun ElementIter.next(it &mut ElementIter) ?[]U8 {
             return element
         }
     }
-    None()
 }
 
 pub struct Chunked {}
@@ -429,7 +428,6 @@ pub fun read_head<R io.Reader<U8>, G mem.HasGrow<U8>>(r &mut R, b &mut io.Buffer
         }
         b.advance(read.len)
     }
-    panic("unreachable")
 }
 
 --- Parse the head of a request, as `read_head()` returns it.
@@ -1014,7 +1012,6 @@ fun BodyReader.read_some(br &mut BodyReader, buf []mut U8) ![]mut U8 {
                     return buf[0..decoded.produced]
                 }
             }
-            panic("unreachable")
     }
 }
 
@@ -1565,7 +1562,6 @@ fun Client.read_response(c &mut Client, method []U8, close_after Bool, asked_gzi
         return Response(
             resp.version, resp.status, resp.reason, Headers(c.fields[0..n]), None(), conn.body)
     }
-    panic("unreachable")
 }
 
 fun write_request_head<W io.Writer<U8>>(

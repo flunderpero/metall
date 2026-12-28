@@ -869,6 +869,9 @@ func (f *funGen) genExpr(e mir.Expr) string { //nolint:funlen // one case per no
 			f.writeTerminatorf("br label %%%s", head)
 		}
 		f.writeLabel(end)
+		if isNever(e.Type()) {
+			f.writeTerminatorf("unreachable")
+		}
 		f.loops = f.loops[:len(f.loops)-1]
 		return ""
 	case *mir.Break:

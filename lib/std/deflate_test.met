@@ -41,7 +41,6 @@ fun read_to_end<R io.Reader<U8>>(r &mut R, out []mut U8, step Int) ![]U8 {
         }
         n += part.len
     }
-    panic("unreachable")
 }
 
 --- Return 300000 bytes of text and noise mixed, more than the compressor's window holds several times over. ---
