@@ -8976,15 +8976,15 @@ struct Cell {
     second &mut Holder
 }
 
-fun get_first(c &Cell) noescape nostore &mut Holder {
+fun get_first(c &mut Cell) noescape nostore &mut Holder {
     c.first
 }
 
-fun get_second(c &Cell) noescape nostore &mut Holder {
+fun get_second(c &mut Cell) noescape nostore &mut Holder {
     c.second
 }
 
-fun set(get fun(&Cell) noescape nostore &mut Holder, c &Cell) void {
+fun set(get fun(&mut Cell) noescape nostore &mut Holder, c &mut Cell) void {
     get(c).value = c.second.other
 }
 
@@ -8993,13 +8993,13 @@ fun main() void {
     let two = 2
     mut h1 = Holder(&one, &one)
     mut h2 = Holder(&two, &two)
-    let cell = Cell(&mut h1, &mut h2)
+    mut cell = Cell(&mut h1, &mut h2)
     mut get = get_first
     get = choose()
-    set(get, &cell)
+    set(get, &mut cell)
 }
 
-fun choose() sync fun(&Cell) noescape nostore &mut Holder {
+fun choose() sync fun(&mut Cell) noescape nostore &mut Holder {
     get_second
 }
 ```
@@ -9023,19 +9023,19 @@ struct Cell {
     second &mut Holder
 }
 
-fun get_first(c &Cell) noescape nostore &mut Holder {
+fun get_first(c &mut Cell) noescape nostore &mut Holder {
     c.first
 }
 
-fun get_second(c &Cell) noescape nostore &mut Holder {
+fun get_second(c &mut Cell) noescape nostore &mut Holder {
     c.second
 }
 
-fun set(get fun(&Cell) noescape nostore &mut Holder, c &Cell) void {
+fun set(get fun(&mut Cell) noescape nostore &mut Holder, c &mut Cell) void {
     get(c).value = c.second.other
 }
 
-fun choose(n Int) sync fun(&Cell) noescape nostore &mut Holder {
+fun choose(n Int) sync fun(&mut Cell) noescape nostore &mut Holder {
     if n > 0 {
         work(n - 1)
     }
@@ -9047,10 +9047,10 @@ fun work(n Int) void {
     let two = 2
     mut h1 = Holder(&one, &one)
     mut h2 = Holder(&two, &two)
-    let cell = Cell(&mut h1, &mut h2)
+    mut cell = Cell(&mut h1, &mut h2)
     mut get = get_first
     get = choose(n)
-    set(get, &cell)
+    set(get, &mut cell)
 }
 
 fun main() void {
@@ -14635,7 +14635,7 @@ struct Names {
     items []mut Str
 }
 
-fun Names.view(n &Names) noescape []mut Str { n.items }
+fun Names.view(n &mut Names) noescape []mut Str { n.items }
 
 fun order(s []mut Str, less fun(Str, Str) Bool) void {
     if less(s[1], s[0]) {
@@ -14653,7 +14653,7 @@ fun main() void {
     let anna = unsafe name()
     let bo = unsafe name()
     mut backing = [anna.*, bo.*]
-    let names = Names(backing[..])
+    mut names = Names(backing[..])
     sort(names.view(), fun(a Str, b Str) Bool { a.data.len < b.data.len })
 }
 ```
@@ -18810,8 +18810,7 @@ test.met:5:12: reference escaping its allocation scope (via mutation of outer va
 **casting a `&&Int` to a `&&mut Int` through a raw pointer is no lifetime error**
 
 The closure makes a `&&mut Int` out of `a` and stores it in `cell`. Everything
-lives in `main`, so no reference outlives what it points at. The last line
-writes into `long` through `r`, and the `unsafe` at the cast answers for that.
+lives in `main`, so no reference outlives what it points at.
 
 ```metall module
 use std.ffi
@@ -18827,7 +18826,7 @@ fun main() void {
         o.* = unsafe p.cast()
     }
     put(&mut cell, &r)
-    cell.*.* = 9
+    DebugIntern.print_int(cell.*.*)
 }
 ```
 

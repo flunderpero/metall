@@ -418,7 +418,7 @@ pub fun ArrayList.ensure_capacity(l &mut ArrayList, cap Int) void {
     The returned slice will not reflect items added to the list
     and it points to stale data once the backing slice gets re-allocated
     by modifying methods like `ArrayList.push()`. ---
-pub fun ArrayList.as_slice(l &ArrayList) noescape []mut T {
+pub fun ArrayList.as_slice(l &ArrayList) noescape []T {
     l.data[..l.len]
 }
 

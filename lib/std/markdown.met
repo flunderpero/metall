@@ -236,7 +236,7 @@ pub enum HTMLOutput U8 =
 pub fun Document.fmt_ext(d Document, sw &mut StrWriter, spans Bool = false, html HTMLOutput = HTMLOutput.br_only) void {
     let @local = Arena()
     let levels = List<Level>.new(8, @local)
-    let w = HTMLWriter(sw, sw.len, spans, html, levels)
+    mut w = HTMLWriter(sw, sw.len, spans, html, levels)
     w.write_blocks(d.blocks, false)
 }
 
@@ -264,7 +264,7 @@ struct Level {
 
     `tight` is true for the blocks of an item in a tight list. Their paragraphs are written
     without `<p>`. ---
-fun HTMLWriter.write_blocks(w &HTMLWriter, blocks []Block, tight Bool) void {
+fun HTMLWriter.write_blocks(w &mut HTMLWriter, blocks []Block, tight Bool) void {
     for block in blocks {
         match block {
             case Paragraph n if tight: w.write_inlines(n.content)
@@ -355,7 +355,7 @@ fun HTMLWriter.write_blocks(w &HTMLWriter, blocks []Block, tight Bool) void {
     }
 }
 
-fun HTMLWriter.write_row(w &HTMLWriter, name Str, cells []Cell, align []Align) void {
+fun HTMLWriter.write_row(w &mut HTMLWriter, name Str, cells []Cell, align []Align) void {
     w.sw.write("<tr>\n")
     for cell, i in cells {
         w.write_tag(name, cell.span)
@@ -376,7 +376,7 @@ fun HTMLWriter.write_row(w &HTMLWriter, name Str, cells []Cell, align []Align) v
 
     The open elements are in a list. Emphasis can be nested as deep as a text is long, so recursion
     would overflow the stack. ---
-fun HTMLWriter.write_inlines(w &HTMLWriter, inlines []Inline) void {
+fun HTMLWriter.write_inlines(w &mut HTMLWriter, inlines []Inline) void {
     w.levels.push(Level(inlines, ""))
     for w.levels.len > 0 {
         let top = w.levels.len - 1
@@ -442,7 +442,7 @@ fun HTMLWriter.write_inlines(w &HTMLWriter, inlines []Inline) void {
 }
 
 --- Write only the text of the inlines, because an `alt` attribute cannot hold elements. ---
-fun HTMLWriter.write_plain(w &HTMLWriter, inlines []Inline) void {
+fun HTMLWriter.write_plain(w &mut HTMLWriter, inlines []Inline) void {
     -- The levels below this one belong to the text that the image is in.
     let bottom = w.levels.len
     w.levels.push(Level(inlines, ""))
@@ -469,7 +469,7 @@ fun HTMLWriter.write_plain(w &HTMLWriter, inlines []Inline) void {
 }
 
 --- Start a new line, unless this is the start of one. ---
-fun HTMLWriter.write_break(w &HTMLWriter) void {
+fun HTMLWriter.write_break(w &mut HTMLWriter) void {
     let written = w.sw.as_str().as_bytes()[w.start..]
     if written.len > 0 and written[written.len - 1] != '\n' {
         w.sw.write("\n")
@@ -477,20 +477,20 @@ fun HTMLWriter.write_break(w &HTMLWriter) void {
 }
 
 --- Write the start of a tag up to its span. The caller adds attributes and the `>`. ---
-fun HTMLWriter.write_tag<T HasFmt>(w &HTMLWriter, name T, span Span) void {
+fun HTMLWriter.write_tag<T HasFmt>(w &mut HTMLWriter, name T, span Span) void {
     w.sw.write("<")
     w.sw.write(name)
     w.write_span("span", span)
 }
 
 --- Write the attribute `name` with the span, if spans are asked for. ---
-fun HTMLWriter.write_span(w &HTMLWriter, name Str, span Span) void {
+fun HTMLWriter.write_span(w &mut HTMLWriter, name Str, span Span) void {
     if w.spans {
         w.sw.write(f#" #{name}="#{span.start}..#{span.end}""#)
     }
 }
 
-fun HTMLWriter.write_title(w &HTMLWriter, title ?Text) void {
+fun HTMLWriter.write_title(w &mut HTMLWriter, title ?Text) void {
     match title {
         case Text t if not t.text.is_empty():
             w.sw.write(" title=\"")
@@ -501,7 +501,7 @@ fun HTMLWriter.write_title(w &HTMLWriter, title ?Text) void {
     }
 }
 
-fun HTMLWriter.write_escaped(w &HTMLWriter, s Str) void {
+fun HTMLWriter.write_escaped(w &mut HTMLWriter, s Str) void {
     for r in s.iter() {
         when r {
             case '&': w.sw.write("&amp;")
@@ -524,7 +524,7 @@ fun is_br(tag Str) Bool {
 
     A `%` is kept, because the URL may already be encoded in the source. Nothing is written
     for a URL that can run a script or read a file, unless all HTML is asked for. ---
-fun HTMLWriter.write_url(w &HTMLWriter, url Str) void {
+fun HTMLWriter.write_url(w &mut HTMLWriter, url Str) void {
     if w.html != HTMLOutput.all {
         -- `Str.fold_case()` would also turn `javaſcript:` into `javascript:`. No browser does that.
         mut start = [16 of U8(0)]

@@ -192,7 +192,7 @@ pub fun encode(
     if indent < 0 {
         panic("`indent` must be >= 0")
     }
-    let e = Encoder(sw, indent, none_value, invalid_float, max_depth)
+    mut e = Encoder(sw, indent, none_value, invalid_float, max_depth)
     e.write_value(v, 0)
 }
 
@@ -227,7 +227,7 @@ pub fun Value.fmt_ext(v Value, sw &mut StrWriter, indent Int = 0) void {
 pub fun Value.fmt(v Value, sw &mut StrWriter) void { v.fmt_ext(sw) }
 
 --- Write `v`, which is inside `depth` arrays and objects. ---
-fun Encoder.write_value(e &Encoder, v Value, depth Int) !void {
+fun Encoder.write_value(e &mut Encoder, v Value, depth Int) !void {
     match v {
         case Str s: write_string(s, e.sw)
         case Int i: e.sw.write(i)
@@ -305,7 +305,7 @@ fun Encoder.write_value(e &Encoder, v Value, depth Int) !void {
 }
 
 --- Return whether `v` is left out of the object or array it is in. ---
-fun Encoder.is_excluded(e &Encoder, v Value) Bool {
+fun Encoder.is_excluded(e &mut Encoder, v Value) Bool {
     match v {
         case Float f: e.invalid_float == InvalidValue.exclude and not f.is_finite()
         case None: e.none_value == InvalidValue.exclude
@@ -316,7 +316,7 @@ fun Encoder.is_excluded(e &Encoder, v Value) Bool {
 --- Start a new line that is indented for `depth` levels.
 
     With an `indent` of 0 the text is one line, and nothing is written. ---
-fun Encoder.write_break(e &Encoder, depth Int) void {
+fun Encoder.write_break(e &mut Encoder, depth Int) void {
     if e.indent == 0 {
         return void
     }

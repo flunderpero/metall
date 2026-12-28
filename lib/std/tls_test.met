@@ -57,7 +57,7 @@ pub fun Wire.write(w &mut Wire, data []U8) !void {
     }
 }
 
-fun Wire.all_sent(w &Wire) []mut U8 {
+fun Wire.all_sent(w &mut Wire) []mut U8 {
     w.sent.buf[..w.sent.len]
 }
 

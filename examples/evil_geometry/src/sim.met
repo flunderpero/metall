@@ -423,7 +423,7 @@ fun Enemy.update(e &mut Enemy, s &Sim) ?SimEvent {
 }
 
 --- The live enemy nearest to `from` within `radius`, or None when none qualify. ---
-fun Sim.find_closest_enemy(s &Sim, from math.Point, radius F32) ?mem.PoolHandle<Enemy> {
+fun Sim.find_closest_enemy(s &mut Sim, from math.Point, radius F32) ?mem.PoolHandle<Enemy> {
     let radius_sq = radius * radius
     mut best ?mem.PoolHandle<Enemy> = None()
     mut best_dist = F32(100000000000.0)
@@ -445,7 +445,7 @@ fun Sim.find_closest_enemy(s &Sim, from math.Point, radius F32) ?mem.PoolHandle<
 
 --- Fill `out` with every live enemy within `radius` of `from`, returned as a slice
     backed by `out`. ---
-fun Sim.find_enemies(s &Sim, from math.Point, radius F32, out &mut FixedSized<mem.PoolHandle<Enemy>>) []mem.PoolHandle<Enemy> {
+fun Sim.find_enemies(s &mut Sim, from math.Point, radius F32, out &mut FixedSized<mem.PoolHandle<Enemy>>) []mem.PoolHandle<Enemy> {
     out.reset()
     let radius_sq = radius * radius
     for handle in s.enemies.iter() {
@@ -460,7 +460,7 @@ fun Sim.find_enemies(s &Sim, from math.Point, radius F32, out &mut FixedSized<me
 }
 
 --- Return false should remove the shot. ---
-fun Shot.update(shot &mut Shot, s &Sim) Bool {
+fun Shot.update(shot &mut Shot, s &mut Sim) Bool {
     -- Is shot dead?
     if s.timer - shot.fired_at > shot.kind.shot_duration {
         return false

@@ -6,7 +6,7 @@ use std.fs
 
 pub shape Level {
     pub fun Level.update(l &mut Level) void
-    pub fun Level.sim(l &Level) &mut sim.Sim
+    pub fun Level.sim(l &mut Level) &mut sim.Sim
     pub fun Level.song(l &Level, @a Arena) !music.Song
 }
 
@@ -103,7 +103,7 @@ pub fun Level1.new(@a Arena) &mut Level1 {
     ))
 }
 
-pub fun Level1.sim(l &Level1) &mut sim.Sim {
+pub fun Level1.sim(l &mut Level1) &mut sim.Sim {
     l.sim_
 }
 

@@ -23,6 +23,9 @@ import (
 // reads it, the same way resolveType's callers treat a written type.
 func (c *Checker) check(e hir.Expr, hint *types.Type) (*types.Type, bool) {
 	t, ok := c.checkExpr(e, hint)
+	if ok && c.isBehindImmutable(e) {
+		t = c.withoutMut(t, e.Origin())
+	}
 	c.info.Types[e] = t
 	if !ok {
 		return t, false
@@ -2165,6 +2168,57 @@ func (c *Checker) needsAutoRefReceiver(recv hir.Expr, got *types.Type, param *ty
 	return true
 }
 
+// Return whether `e` is a place that is reached through a `&` or a `[]T`. What
+// is read from such a place is immutable as well:
+//
+//	struct View { bytes []mut U8 }
+//
+//	fun f(v &View) void { v.bytes[0] = 1 }   -- error: `v.bytes` is a `[]U8`
+//	fun g(v View) void { v.bytes[0] = 1 }    -- fine
+//
+// A `let` or a parameter does not count. It only protects the value it holds,
+// not what a reference in that value points at.
+func (c *Checker) isBehindImmutable(e hir.Expr) bool {
+	var subject hir.Expr
+	switch e := e.(type) {
+	case *hir.FieldAccess:
+		subject = e.Subject
+	case *hir.Index:
+		subject = e.Subject
+	case *hir.Deref:
+		subject = e.Subject
+	default:
+		return false
+	}
+	t := c.info.Types[subject]
+	ref, isRef := t.Kind.(types.RefType)
+	if isRef {
+		if !ref.Mut {
+			return true
+		}
+		t = ref.Elem
+	}
+	if slice, isSlice := t.Kind.(types.SliceType); isSlice {
+		return !slice.Mut
+	}
+	// Looking at the first reference is enough. If it was read from behind a `&`,
+	// it is not a `&mut` anymore.
+	return !isRef && c.isBehindImmutable(subject)
+}
+
+// Turn a `&mut T` into a `&T` and a `[]mut T` into a `[]T`. Every other type
+// stays the same.
+func (c *Checker) withoutMut(t *types.Type, origin base.Origin) *types.Type {
+	switch k := t.Kind.(type) {
+	case types.RefType:
+		return c.reg.Ref(k.Elem, false, origin)
+	case types.SliceType:
+		return c.reg.Slice(k.Elem, false, origin)
+	default:
+		return t
+	}
+}
+
 // isPlaceMutable reports whether e is a place expression and whether that
 // place may be written. A field access inherits its root's mutability, and
 // through a reference the reference's own mutability applies. A non-place
@@ -2196,12 +2250,6 @@ func (c *Checker) isPlaceMutable(e hir.Expr) (isPlace bool, mut bool) {
 // non-place slice subject still indexes mutably, the write goes through the
 // returned header. A subject the index check already reported on counts as
 // mutable, so one mistake yields one message.
-//
-// todo: A `[]mut T` field read through an immutable `&` is not reference-typed
-// itself, so the `&` is forgotten and the element is writable. Passing such a
-// field on as a `[]mut T` argument is not checked at all. The reference's
-// immutability should reach every place read through it. See
-// .tmp/findings/f111.
 func (c *Checker) isIndexMutable(e *hir.Index) (isPlace bool, mut bool) {
 	t := c.info.Types[e.Subject]
 	var throughRef *types.RefType

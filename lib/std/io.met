@@ -189,7 +189,7 @@ pub fun SliceWriter.write(w &mut SliceWriter, data []T) !void {
     w.pos += data.len
 }
 
-pub fun SliceWriter.result(w &SliceWriter) []mut T {
+pub fun SliceWriter.result(w &SliceWriter) []T {
     w.out[0..w.pos]
 }
 

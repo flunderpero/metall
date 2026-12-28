@@ -17970,6 +17970,158 @@ test.met:4:9: cannot assign to immutable a
         }
 ```
 
+## Reading through a `&` or a `[]T`
+
+What is read from an immutable place is immutable too. A `[]mut T` becomes a
+`[]T`, and a `&mut T` becomes a `&T`.
+
+**The elements of a `[]mut T` field cannot be written through a `&` to the struct**
+
+```metall module
+struct View {
+    items []mut Int
+}
+
+fun foo(v &View) void {
+    v.items[0] = 1
+}
+```
+
+```error
+test.met:6:5: cannot assign to element of immutable array or slice
+    fun foo(v &View) void {
+        v.items[0] = 1
+        ^^^^^^^^^^
+    }
+```
+
+**A `[]mut T` field read through a `&` cannot be passed as a `[]mut T`**
+
+```metall module
+struct View {
+    items []mut Int
+}
+
+fun fill(items []mut Int) void { }
+
+fun foo(v &View) void {
+    fill(v.items)
+}
+```
+
+```error
+test.met:8:10: type mismatch: expected []mut Int, got []Int
+    fun foo(v &View) void {
+        fill(v.items)
+             ^^^^^^^
+    }
+```
+
+**A `&mut T` field cannot be written through a `&` to the struct**
+
+```metall module
+struct View {
+    count &mut Int
+}
+
+fun foo(v &View) void {
+    v.count.* = 1
+}
+```
+
+```error
+test.met:6:5: cannot assign through dereference: expected mutable reference, got &Int
+    fun foo(v &View) void {
+        v.count.* = 1
+        ^^^^^^^^^
+    }
+```
+
+**A field of a nested struct cannot be written through a `&` to the outer struct**
+
+```metall module
+struct View {
+    items []mut Int
+}
+
+struct Outer {
+    view View
+}
+
+fun foo(o &Outer) void {
+    o.view.items[0] = 1
+}
+```
+
+```error
+test.met:10:5: cannot assign to element of immutable array or slice
+    fun foo(o &Outer) void {
+        o.view.items[0] = 1
+        ^^^^^^^^^^^^^^^
+    }
+```
+
+**A `[]mut T` field cannot be written through an element of a `[]T`**
+
+```metall module
+struct View {
+    items []mut Int
+}
+
+fun foo(views []View) void {
+    views[0].items[0] = 1
+}
+```
+
+```error
+test.met:6:5: cannot assign to element of immutable array or slice
+    fun foo(views []View) void {
+        views[0].items[0] = 1
+        ^^^^^^^^^^^^^^^^^
+    }
+```
+
+**A `&&mut T` cannot be written through**
+
+```metall module
+fun foo(r &&mut Int) void {
+    r.*.* = 1
+}
+```
+
+```error
+test.met:2:5: cannot assign through dereference: expected mutable reference, got &Int
+    fun foo(r &&mut Int) void {
+        r.*.* = 1
+        ^^^^^
+    }
+```
+
+**The mutable fields of a `let`, a parameter and a `&mut` can be written through**
+
+A `let` or a parameter only protects the value it holds. What a reference in
+that value points at is a different place.
+
+```metall module
+struct View {
+    items []mut Int
+    count &mut Int
+}
+
+fun foo(param View, ref &mut View) void {
+    let v = param
+    v.items[0] = 1
+    v.count.* = 1
+    param.items[0] = 1
+    param.count.* = 1
+    ref.items[0] = 1
+    ref.count.* = 1
+}
+```
+
+```error
+```
+
 ## Allocators
 
 An arena is an `@`-bound allocator. Everything it hands out lives as long as
