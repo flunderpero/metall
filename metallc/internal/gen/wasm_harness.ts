@@ -260,6 +260,11 @@ function snprintfFloat(v: number, prec: number, mode: number): string {
     const sign = v < 0 || Object.is(v, -0) ? "-" : ""
     const a = Math.abs(v)
     if (mode === 102) {
+        // toFixed switches to the exponent form at 1e21. Every number from there
+        // on is an integer.
+        if (a >= 1e21) {
+            return sign + BigInt(a).toString() + (prec > 0 ? "." + "0".repeat(prec) : "")
+        }
         return sign + a.toFixed(prec)
     }
     if (mode === 101) {

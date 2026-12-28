@@ -1637,10 +1637,17 @@ pub fun Bool.fmt_ext(b Bool, sw &mut StrWriter, true_str Str = "true", false_str
 }
 pub fun Bool.fmt(b Bool, sw &mut StrWriter) void { b.fmt_ext(sw) }
 pub fun Float.fmt_ext(v Float, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
-    -- A Float can be at most 48 bytes stringified.
-    let buf = unsafe sw.reserve(if width > 48 { width } else { 48 })
-    let n = try v.fmt_into(buf, precision, width, fill) else { panic("did not reserve enough bytes") }
-    sw.advance(n)
+    mut buf = unsafe sw.reserve(if width > 48 { width } else { 48 })
+    mut n = v.fmt_into(buf, precision, width, fill)
+    if n.is_none() {
+        -- Only a fixed precision can need more than 48 bytes. The largest Float
+        -- has 309 digits before the point. The sign, the point and the zero
+        -- byte that snprintf writes at the end need 3 more bytes.
+        let max = 312 + precision
+        buf = unsafe sw.reserve(if width > max { width } else { max })
+        n = v.fmt_into(buf, precision, width, fill)
+    }
+    sw.advance(try n else { panic("did not reserve enough bytes") })
 }
 pub fun Float.fmt(f Float, sw &mut StrWriter) void { f.fmt_ext(sw) }
 pub fun F32.fmt_ext(v F32, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
@@ -2006,14 +2013,17 @@ pub fun Float.fmt_into(v Float, dst []mut U8, precision Int = -1, width Int = 0,
         let word = if v < 0.0 { "-inf" } else { "+inf" }
         scratch[0..scratch.set(word.as_bytes())]
     case precision >= 0:
-        -- Fixed-point with exactly `precision` fractional digits. snprintf truncates
-        -- at the scratch capacity, so a full-buffer result is unreliable; report it
-        -- as not fitting rather than emit a truncated value.
+        -- Fixed-point with exactly `precision` fractional digits. A number that
+        -- is too long for `scratch` is written to `dst` directly. snprintf needs
+        -- one more byte there for the zero byte at the end.
         let n = unsafe __snprintf_float(v, precision, 'f', &mut scratch[0], scratch.len)
-        if n >= scratch.len {
-            return None()
+        when {
+            case n < scratch.len: scratch[0..n]
+            case n < dst.len:
+                _ = unsafe __snprintf_float(v, precision, 'f', &mut dst[0], dst.len)
+                dst[0..n]
+            else: return None()
         }
-        scratch[0..n]
     else:
         -- Shortest: smallest significant-digit count whose %e reads back to v.
         mut sd = 1
@@ -2055,10 +2065,12 @@ pub fun Float.fmt_into(v Float, dst []mut U8, precision Int = -1, width Int = 0,
         return None()
     }
     let pad = len - result.len
+    -- `result` can be in `dst`, so it must be moved before `fill` is written.
+    _ = dst[pad..len].set(result)
     for i in 0..pad {
         dst[i] = fill
     }
-    Option(pad + dst[pad..len].set(result))
+    Option(len)
 }
 
 pub fun F32.fmt_into(v F32, dst []mut U8, precision Int = -1, width Int = 0, fill U8 = 32) ?Int {

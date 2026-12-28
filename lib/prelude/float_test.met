@@ -44,6 +44,18 @@ fun main() void {
         try test.eq("00003.14", f"{Float(3.14):width=8, fill='0'}".build(@local))
         try test.eq("002.500", f"{F32(2.5):precision=3, width=7, fill='0'}".build(@local))
     })
+    fmt_suite.test("Float.fmt_ext prints all digits of a large number with a precision", fun() !void {
+        let @local = Arena()
+        try test.eq("100000000000000007629769841091887003294964970946560.00", f"{1.0e50:precision=2}".build(@local))
+        try test.eq(
+            "******100000000000000007629769841091887003294964970946560.00",
+            f"{1.0e50:precision=2, width=60, fill='*'}".build(@local))
+        -- The largest number has 309 digits before the point.
+        let largest = f"{-1.7976931348623157e308:precision=1}".build(@local)
+        try test.eq(312, largest.bytes_len())
+        try test.ok(largest.starts_with("-17976931348623157081"))
+        try test.ok(largest.ends_with("4124858368.0"))
+    })
     _ = fmt_suite.run()
 
     let to_float_suite = test.Suite.new("Int.to_float", @local)
@@ -91,7 +103,7 @@ fun main() void {
         -- precision 0 drops the fractional part (and the point), rounding to nearest.
         try test.eq(Option(1), Float(3.0).fmt_into(buf, 0))
         try test.eq("3", Str.from_utf8_lossy(buf[0..1], @local))
-        -- A precision whose output overflows the formatter's scratch reports no fit.
+        -- A number that is too long for `dst` reports no fit.
         try test.ok(Float(1.5).fmt_into(buf, 60).is_none())
     })
     fmt_into_suite.test("Float.fmt_into width", fun() !void {
