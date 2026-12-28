@@ -138,7 +138,11 @@ pub fun sleep(d Duration) void {
             panic("failed to sleep")
             #end
             #if os.linux or os.darwin
-            panic(posix.Errno(res).to_str())
+            -- A signal can interrupt the sleep. The loop sleeps for the rest.
+            let errno = posix.errno()
+            if errno.value != posix.ErrnoKind.eintr.tag {
+                panic(errno.to_str())
+            }
             #end
         }
         remaining = until - Instant.new().nsec
@@ -166,7 +170,7 @@ fun call_clock_gettime(ts &mut TimeSpec, clock_id I32) void {
         panic("failed to call clock_gettime")
         #end
         #if os.linux or os.darwin
-        panic(posix.Errno(res).to_str())
+        panic(posix.errno().to_str())
         #end
     }
 }

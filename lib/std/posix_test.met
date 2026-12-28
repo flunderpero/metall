@@ -1,0 +1,20 @@
+use std.posix
+use std.test
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("posix", @local)
+    suite.test("Errno.to_str and fmt give the description of a known error", fun() !void {
+        let @local = Arena()
+        let sut = posix.Errno(2)
+        try test.eq("ENOENT: no such file or directory", sut.to_str())
+        try test.eq("ENOENT: no such file or directory", f"{sut}".build(@local))
+    })
+    suite.test("Errno.fmt gives the number of an unknown error", fun() !void {
+        let @local = Arena()
+        try test.eq("unknown error 9001", f"{posix.Errno(9001)}".build(@local))
+        try test.eq("unknown error -1", f"{posix.Errno(-1)}".build(@local))
+        try test.eq("unknown error", posix.Errno(9001).to_str())
+    })
+    _ = suite.run()
+}

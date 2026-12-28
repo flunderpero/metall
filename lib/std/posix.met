@@ -1,4 +1,4 @@
-use std.ffi.Ptr
+use std.enums
 use std.ffi.PtrMut
 
 #if os.darwin
@@ -6,11 +6,6 @@ extern("__error") fun __errno() PtrMut<I32>
 #end
 #if os.linux
 extern("__errno_location") fun __errno() PtrMut<I32>
-#end
-
-#if not os.wasm
-extern("strerror") fun strerror_(e I32) Ptr<U8>
-extern fun strlen(s Ptr<U8>) Int
 #end
 
 --- Posix `errno` representation. 
@@ -22,342 +17,336 @@ pub struct Errno {
     pub value I32
 }
 
-pub fun Errno.from_kind(e ErrnoKind) Errno {
-    Errno(e.tag)
-}
-
-pub fun Errno.eq(e Errno, o Errno) Bool { e.value == o.value }
-
-pub fun Errno.hash(e Errno) U64 { e.value.hash() }
-
 pub fun Errno.fmt(e Errno, sw &mut StrWriter) void {
-    sw.write(e.to_str())
+    match enums.from_tag.<ErrnoKind>(e.value) {
+        case None:
+            sw.write("unknown error ")
+            sw.write(e.value)
+        else kind: sw.write(kind.description)
+    }
 }
 
+--- Return the description of the error, or "unknown error" for a number
+    that no `ErrnoKind` has. Use `fmt` to see that number. ---
 pub fun Errno.to_str(e Errno) Str {
-    #if os.wasm
-    "Errno.to_str() not supported on wasm"
-    #end
-    #if not os.wasm
-    -- todo: Make the first character lower case.
-    let cstr = unsafe strerror_(e.value)
-    let l = unsafe strlen(cstr)
-    unsafe (unsafe cstr.as_slice(l)).as_str()
-    #end
+    match enums.from_tag.<ErrnoKind>(e.value) {
+        case None: "unknown error"
+        else kind: kind.description
+    }
 }
 
 #if os.darwin
 -- All errno values from macOS <sys/errno.h>.
-pub enum ErrnoKind I32 =
-    | eperm = 1
-    | enoent = 2
-    | esrch = 3
-    | eintr = 4
-    | eio = 5
-    | enxio = 6
-    | e2big = 7
-    | enoexec = 8
-    | ebadf = 9
-    | echild = 10
-    | edeadlk = 11
-    | enomem = 12
-    | eacces = 13
-    | efault = 14
-    | enotblk = 15
-    | ebusy = 16
-    | eexist = 17
-    | exdev = 18
-    | enodev = 19
-    | enotdir = 20
-    | eisdir = 21
-    | einval = 22
-    | enfile = 23
-    | emfile = 24
-    | enotty = 25
-    | etxtbsy = 26
-    | efbig = 27
-    | enospc = 28
-    | espipe = 29
-    | erofs = 30
-    | emlink = 31
-    | epipe = 32
-    | edom = 33
-    | erange = 34
-    | eagain = 35
-    | einprogress = 36
-    | ealready = 37
-    | enotsock = 38
-    | edestaddrreq = 39
-    | emsgsize = 40
-    | eprototype = 41
-    | enoprotoopt = 42
-    | eprotonosupport = 43
-    | esocktnosupport = 44
-    | enotsup = 45
-    | epfnosupport = 46
-    | eafnosupport = 47
-    | eaddrinuse = 48
-    | eaddrnotavail = 49
-    | enetdown = 50
-    | enetunreach = 51
-    | enetreset = 52
-    | econnaborted = 53
-    | econnreset = 54
-    | enobufs = 55
-    | eisconn = 56
-    | enotconn = 57
-    | eshutdown = 58
-    | etoomanyrefs = 59
-    | etimedout = 60
-    | econnrefused = 61
-    | eloop = 62
-    | enametoolong = 63
-    | ehostdown = 64
-    | ehostunreach = 65
-    | enotempty = 66
-    | eproclim = 67
-    | eusers = 68
-    | edquot = 69
-    | estale = 70
-    | eremote = 71
-    | ebadrpc = 72
-    | erpcmismatch = 73
-    | eprogunavail = 74
-    | eprogmismatch = 75
-    | eprocunavail = 76
-    | enolck = 77
-    | enosys = 78
-    | eftype = 79
-    | eauth = 80
-    | eneedauth = 81
-    | epwroff = 82
-    | edeverr = 83
-    | eoverflow = 84
-    | ebadexec = 85
-    | ebadarch = 86
-    | eshlibvers = 87
-    | ebadmacho = 88
-    | ecanceled = 89
-    | eidrm = 90
-    | enomsg = 91
-    | eilseq = 92
-    | enoattr = 93
-    | ebadmsg = 94
-    | emultihop = 95
-    | enodata = 96
-    | enolink = 97
-    | enosr = 98
-    | enostr = 99
-    | eproto = 100
-    | etime = 101
-    | eopnotsupp = 102
-    | enopolicy = 103
-    | enotrecoverable = 104
-    | eownerdead = 105
-    | eqfull = 106
-    | enotcapable = 107
+pub enum ErrnoKind(description Str) I32 =
+    | eperm("EPERM: operation not permitted") = 1
+    | enoent("ENOENT: no such file or directory") = 2
+    | esrch("ESRCH: no such process") = 3
+    | eintr("EINTR: interrupted system call") = 4
+    | eio("EIO: input/output error") = 5
+    | enxio("ENXIO: no such device or address") = 6
+    | e2big("E2BIG: argument list too long") = 7
+    | enoexec("ENOEXEC: exec format error") = 8
+    | ebadf("EBADF: bad file descriptor") = 9
+    | echild("ECHILD: no child processes") = 10
+    | edeadlk("EDEADLK: resource deadlock avoided") = 11
+    | enomem("ENOMEM: cannot allocate memory") = 12
+    | eacces("EACCES: permission denied") = 13
+    | efault("EFAULT: bad address") = 14
+    | enotblk("ENOTBLK: block device required") = 15
+    | ebusy("EBUSY: device or resource busy") = 16
+    | eexist("EEXIST: file exists") = 17
+    | exdev("EXDEV: invalid cross-device link") = 18
+    | enodev("ENODEV: no such device") = 19
+    | enotdir("ENOTDIR: not a directory") = 20
+    | eisdir("EISDIR: is a directory") = 21
+    | einval("EINVAL: invalid argument") = 22
+    | enfile("ENFILE: too many open files in system") = 23
+    | emfile("EMFILE: too many open files") = 24
+    | enotty("ENOTTY: inappropriate ioctl for device") = 25
+    | etxtbsy("ETXTBSY: text file busy") = 26
+    | efbig("EFBIG: file too large") = 27
+    | enospc("ENOSPC: no space left on device") = 28
+    | espipe("ESPIPE: illegal seek") = 29
+    | erofs("EROFS: read-only file system") = 30
+    | emlink("EMLINK: too many links") = 31
+    | epipe("EPIPE: broken pipe") = 32
+    | edom("EDOM: numerical argument out of domain") = 33
+    | erange("ERANGE: numerical result out of range") = 34
+    | eagain("EAGAIN: resource temporarily unavailable") = 35
+    | einprogress("EINPROGRESS: operation now in progress") = 36
+    | ealready("EALREADY: operation already in progress") = 37
+    | enotsock("ENOTSOCK: socket operation on non-socket") = 38
+    | edestaddrreq("EDESTADDRREQ: destination address required") = 39
+    | emsgsize("EMSGSIZE: message too long") = 40
+    | eprototype("EPROTOTYPE: protocol wrong type for socket") = 41
+    | enoprotoopt("ENOPROTOOPT: protocol not available") = 42
+    | eprotonosupport("EPROTONOSUPPORT: protocol not supported") = 43
+    | esocktnosupport("ESOCKTNOSUPPORT: socket type not supported") = 44
+    | enotsup("ENOTSUP: operation not supported") = 45
+    | epfnosupport("EPFNOSUPPORT: protocol family not supported") = 46
+    | eafnosupport("EAFNOSUPPORT: address family not supported by protocol") = 47
+    | eaddrinuse("EADDRINUSE: address already in use") = 48
+    | eaddrnotavail("EADDRNOTAVAIL: cannot assign requested address") = 49
+    | enetdown("ENETDOWN: network is down") = 50
+    | enetunreach("ENETUNREACH: network is unreachable") = 51
+    | enetreset("ENETRESET: network dropped connection on reset") = 52
+    | econnaborted("ECONNABORTED: software caused connection abort") = 53
+    | econnreset("ECONNRESET: connection reset by peer") = 54
+    | enobufs("ENOBUFS: no buffer space available") = 55
+    | eisconn("EISCONN: socket is already connected") = 56
+    | enotconn("ENOTCONN: socket is not connected") = 57
+    | eshutdown("ESHUTDOWN: cannot send after socket shutdown") = 58
+    | etoomanyrefs("ETOOMANYREFS: too many references: cannot splice") = 59
+    | etimedout("ETIMEDOUT: connection timed out") = 60
+    | econnrefused("ECONNREFUSED: connection refused") = 61
+    | eloop("ELOOP: too many levels of symbolic links") = 62
+    | enametoolong("ENAMETOOLONG: file name too long") = 63
+    | ehostdown("EHOSTDOWN: host is down") = 64
+    | ehostunreach("EHOSTUNREACH: no route to host") = 65
+    | enotempty("ENOTEMPTY: directory not empty") = 66
+    | eproclim("EPROCLIM: too many processes") = 67
+    | eusers("EUSERS: too many users") = 68
+    | edquot("EDQUOT: disk quota exceeded") = 69
+    | estale("ESTALE: stale file handle") = 70
+    | eremote("EREMOTE: object is remote") = 71
+    | ebadrpc("EBADRPC: RPC struct is bad") = 72
+    | erpcmismatch("ERPCMISMATCH: RPC version wrong") = 73
+    | eprogunavail("EPROGUNAVAIL: RPC prog. not avail") = 74
+    | eprogmismatch("EPROGMISMATCH: program version wrong") = 75
+    | eprocunavail("EPROCUNAVAIL: bad procedure for program") = 76
+    | enolck("ENOLCK: no locks available") = 77
+    | enosys("ENOSYS: function not implemented") = 78
+    | eftype("EFTYPE: inappropriate file type or format") = 79
+    | eauth("EAUTH: authentication error") = 80
+    | eneedauth("ENEEDAUTH: need authenticator") = 81
+    | epwroff("EPWROFF: device power is off") = 82
+    | edeverr("EDEVERR: device error") = 83
+    | eoverflow("EOVERFLOW: value too large for defined data type") = 84
+    | ebadexec("EBADEXEC: bad executable (or shared library)") = 85
+    | ebadarch("EBADARCH: bad CPU type in executable") = 86
+    | eshlibvers("ESHLIBVERS: shared library version mismatch") = 87
+    | ebadmacho("EBADMACHO: malformed Mach-o file") = 88
+    | ecanceled("ECANCELED: operation canceled") = 89
+    | eidrm("EIDRM: identifier removed") = 90
+    | enomsg("ENOMSG: no message of desired type") = 91
+    | eilseq("EILSEQ: invalid or incomplete multibyte or wide character") = 92
+    | enoattr("ENOATTR: attribute not found") = 93
+    | ebadmsg("EBADMSG: bad message") = 94
+    | emultihop("EMULTIHOP: multihop attempted") = 95
+    | enodata("ENODATA: no data available") = 96
+    | enolink("ENOLINK: link has been severed") = 97
+    | enosr("ENOSR: out of streams resources") = 98
+    | enostr("ENOSTR: device not a stream") = 99
+    | eproto("EPROTO: protocol error") = 100
+    | etime("ETIME: timer expired") = 101
+    | eopnotsupp("EOPNOTSUPP: operation not supported") = 102
+    | enopolicy("ENOPOLICY: policy not found") = 103
+    | enotrecoverable("ENOTRECOVERABLE: state not recoverable") = 104
+    | eownerdead("EOWNERDEAD: owner died") = 105
+    | eqfull("EQFULL: interface output queue is full") = 106
+    | enotcapable("ENOTCAPABLE: capabilities insufficient") = 107
     -- In Linux's errno space but not macOS's. Synthetic values, never returned by errno() here.
-    | echrng = 1000
-    | el2nsync = 1001
-    | el3hlt = 1002
-    | el3rst = 1003
-    | elnrng = 1004
-    | eunatch = 1005
-    | enocsi = 1006
-    | el2hlt = 1007
-    | ebade = 1008
-    | ebadr = 1009
-    | exfull = 1010
-    | enoano = 1011
-    | ebadrqc = 1012
-    | ebadslt = 1013
-    | ebfont = 1014
-    | enonet = 1015
-    | enopkg = 1016
-    | eadv = 1017
-    | esrmnt = 1018
-    | ecomm = 1019
-    | edotdot = 1020
-    | enotuniq = 1021
-    | ebadfd = 1022
-    | eremchg = 1023
-    | elibacc = 1024
-    | elibbad = 1025
-    | elibscn = 1026
-    | elibmax = 1027
-    | elibexec = 1028
-    | erestart = 1029
-    | estrpipe = 1030
-    | euclean = 1031
-    | enotnam = 1032
-    | enavail = 1033
-    | eisnam = 1034
-    | eremoteio = 1035
-    | enomedium = 1036
-    | emediumtype = 1037
-    | enokey = 1038
-    | ekeyexpired = 1039
-    | ekeyrevoked = 1040
-    | ekeyrejected = 1041
-    | erfkill = 1042
-    | ehwpoison = 1043
+    | echrng("ECHRNG: channel number out of range") = 1000
+    | el2nsync("EL2NSYNC: level 2 not synchronized") = 1001
+    | el3hlt("EL3HLT: level 3 halted") = 1002
+    | el3rst("EL3RST: level 3 reset") = 1003
+    | elnrng("ELNRNG: link number out of range") = 1004
+    | eunatch("EUNATCH: protocol driver not attached") = 1005
+    | enocsi("ENOCSI: no CSI structure available") = 1006
+    | el2hlt("EL2HLT: level 2 halted") = 1007
+    | ebade("EBADE: invalid exchange") = 1008
+    | ebadr("EBADR: invalid request descriptor") = 1009
+    | exfull("EXFULL: exchange full") = 1010
+    | enoano("ENOANO: no anode") = 1011
+    | ebadrqc("EBADRQC: invalid request code") = 1012
+    | ebadslt("EBADSLT: invalid slot") = 1013
+    | ebfont("EBFONT: bad font file format") = 1014
+    | enonet("ENONET: machine is not on the network") = 1015
+    | enopkg("ENOPKG: package not installed") = 1016
+    | eadv("EADV: advertise error") = 1017
+    | esrmnt("ESRMNT: srmount error") = 1018
+    | ecomm("ECOMM: communication error on send") = 1019
+    | edotdot("EDOTDOT: RFS specific error") = 1020
+    | enotuniq("ENOTUNIQ: name not unique on network") = 1021
+    | ebadfd("EBADFD: file descriptor in bad state") = 1022
+    | eremchg("EREMCHG: remote address changed") = 1023
+    | elibacc("ELIBACC: cannot access a needed shared library") = 1024
+    | elibbad("ELIBBAD: accessing a corrupted shared library") = 1025
+    | elibscn("ELIBSCN: .lib section in a.out corrupted") = 1026
+    | elibmax("ELIBMAX: attempting to link in too many shared libraries") = 1027
+    | elibexec("ELIBEXEC: cannot exec a shared library directly") = 1028
+    | erestart("ERESTART: interrupted system call should be restarted") = 1029
+    | estrpipe("ESTRPIPE: streams pipe error") = 1030
+    | euclean("EUCLEAN: structure needs cleaning") = 1031
+    | enotnam("ENOTNAM: not a XENIX named type file") = 1032
+    | enavail("ENAVAIL: no XENIX semaphores available") = 1033
+    | eisnam("EISNAM: is a named type file") = 1034
+    | eremoteio("EREMOTEIO: remote I/O error") = 1035
+    | enomedium("ENOMEDIUM: no medium found") = 1036
+    | emediumtype("EMEDIUMTYPE: wrong medium type") = 1037
+    | enokey("ENOKEY: required key not available") = 1038
+    | ekeyexpired("EKEYEXPIRED: key has expired") = 1039
+    | ekeyrevoked("EKEYREVOKED: key has been revoked") = 1040
+    | ekeyrejected("EKEYREJECTED: key was rejected by service") = 1041
+    | erfkill("ERFKILL: operation not possible due to RF-kill") = 1042
+    | ehwpoison("EHWPOISON: memory page has hardware error") = 1043
 #end
 #if os.linux or os.wasm
 -- All errno values from the Linux asm-generic uapi headers
 -- (include/uapi/asm-generic/errno-base.h and errno.h).
-pub enum ErrnoKind I32 =
-    | eperm = 1
-    | enoent = 2
-    | esrch = 3
-    | eintr = 4
-    | eio = 5
-    | enxio = 6
-    | e2big = 7
-    | enoexec = 8
-    | ebadf = 9
-    | echild = 10
-    | eagain = 11
-    | enomem = 12
-    | eacces = 13
-    | efault = 14
-    | enotblk = 15
-    | ebusy = 16
-    | eexist = 17
-    | exdev = 18
-    | enodev = 19
-    | enotdir = 20
-    | eisdir = 21
-    | einval = 22
-    | enfile = 23
-    | emfile = 24
-    | enotty = 25
-    | etxtbsy = 26
-    | efbig = 27
-    | enospc = 28
-    | espipe = 29
-    | erofs = 30
-    | emlink = 31
-    | epipe = 32
-    | edom = 33
-    | erange = 34
-    | edeadlk = 35
-    | enametoolong = 36
-    | enolck = 37
-    | enosys = 38
-    | enotempty = 39
-    | eloop = 40
-    | enomsg = 42
-    | eidrm = 43
-    | echrng = 44
-    | el2nsync = 45
-    | el3hlt = 46
-    | el3rst = 47
-    | elnrng = 48
-    | eunatch = 49
-    | enocsi = 50
-    | el2hlt = 51
-    | ebade = 52
-    | ebadr = 53
-    | exfull = 54
-    | enoano = 55
-    | ebadrqc = 56
-    | ebadslt = 57
-    | ebfont = 59
-    | enostr = 60
-    | enodata = 61
-    | etime = 62
-    | enosr = 63
-    | enonet = 64
-    | enopkg = 65
-    | eremote = 66
-    | enolink = 67
-    | eadv = 68
-    | esrmnt = 69
-    | ecomm = 70
-    | eproto = 71
-    | emultihop = 72
-    | edotdot = 73
-    | ebadmsg = 74
-    | eoverflow = 75
-    | enotuniq = 76
-    | ebadfd = 77
-    | eremchg = 78
-    | elibacc = 79
-    | elibbad = 80
-    | elibscn = 81
-    | elibmax = 82
-    | elibexec = 83
-    | eilseq = 84
-    | erestart = 85
-    | estrpipe = 86
-    | eusers = 87
-    | enotsock = 88
-    | edestaddrreq = 89
-    | emsgsize = 90
-    | eprototype = 91
-    | enoprotoopt = 92
-    | eprotonosupport = 93
-    | esocktnosupport = 94
-    | eopnotsupp = 95
-    | epfnosupport = 96
-    | eafnosupport = 97
-    | eaddrinuse = 98
-    | eaddrnotavail = 99
-    | enetdown = 100
-    | enetunreach = 101
-    | enetreset = 102
-    | econnaborted = 103
-    | econnreset = 104
-    | enobufs = 105
-    | eisconn = 106
-    | enotconn = 107
-    | eshutdown = 108
-    | etoomanyrefs = 109
-    | etimedout = 110
-    | econnrefused = 111
-    | ehostdown = 112
-    | ehostunreach = 113
-    | ealready = 114
-    | einprogress = 115
-    | estale = 116
-    | euclean = 117
-    | enotnam = 118
-    | enavail = 119
-    | eisnam = 120
-    | eremoteio = 121
-    | edquot = 122
-    | enomedium = 123
-    | emediumtype = 124
-    | ecanceled = 125
-    | enokey = 126
-    | ekeyexpired = 127
-    | ekeyrevoked = 128
-    | ekeyrejected = 129
-    | eownerdead = 130
-    | enotrecoverable = 131
-    | erfkill = 132
-    | ehwpoison = 133
+pub enum ErrnoKind(description Str) I32 =
+    | eperm("EPERM: operation not permitted") = 1
+    | enoent("ENOENT: no such file or directory") = 2
+    | esrch("ESRCH: no such process") = 3
+    | eintr("EINTR: interrupted system call") = 4
+    | eio("EIO: input/output error") = 5
+    | enxio("ENXIO: no such device or address") = 6
+    | e2big("E2BIG: argument list too long") = 7
+    | enoexec("ENOEXEC: exec format error") = 8
+    | ebadf("EBADF: bad file descriptor") = 9
+    | echild("ECHILD: no child processes") = 10
+    | eagain("EAGAIN: resource temporarily unavailable") = 11
+    | enomem("ENOMEM: cannot allocate memory") = 12
+    | eacces("EACCES: permission denied") = 13
+    | efault("EFAULT: bad address") = 14
+    | enotblk("ENOTBLK: block device required") = 15
+    | ebusy("EBUSY: device or resource busy") = 16
+    | eexist("EEXIST: file exists") = 17
+    | exdev("EXDEV: invalid cross-device link") = 18
+    | enodev("ENODEV: no such device") = 19
+    | enotdir("ENOTDIR: not a directory") = 20
+    | eisdir("EISDIR: is a directory") = 21
+    | einval("EINVAL: invalid argument") = 22
+    | enfile("ENFILE: too many open files in system") = 23
+    | emfile("EMFILE: too many open files") = 24
+    | enotty("ENOTTY: inappropriate ioctl for device") = 25
+    | etxtbsy("ETXTBSY: text file busy") = 26
+    | efbig("EFBIG: file too large") = 27
+    | enospc("ENOSPC: no space left on device") = 28
+    | espipe("ESPIPE: illegal seek") = 29
+    | erofs("EROFS: read-only file system") = 30
+    | emlink("EMLINK: too many links") = 31
+    | epipe("EPIPE: broken pipe") = 32
+    | edom("EDOM: numerical argument out of domain") = 33
+    | erange("ERANGE: numerical result out of range") = 34
+    | edeadlk("EDEADLK: resource deadlock avoided") = 35
+    | enametoolong("ENAMETOOLONG: file name too long") = 36
+    | enolck("ENOLCK: no locks available") = 37
+    | enosys("ENOSYS: function not implemented") = 38
+    | enotempty("ENOTEMPTY: directory not empty") = 39
+    | eloop("ELOOP: too many levels of symbolic links") = 40
+    | enomsg("ENOMSG: no message of desired type") = 42
+    | eidrm("EIDRM: identifier removed") = 43
+    | echrng("ECHRNG: channel number out of range") = 44
+    | el2nsync("EL2NSYNC: level 2 not synchronized") = 45
+    | el3hlt("EL3HLT: level 3 halted") = 46
+    | el3rst("EL3RST: level 3 reset") = 47
+    | elnrng("ELNRNG: link number out of range") = 48
+    | eunatch("EUNATCH: protocol driver not attached") = 49
+    | enocsi("ENOCSI: no CSI structure available") = 50
+    | el2hlt("EL2HLT: level 2 halted") = 51
+    | ebade("EBADE: invalid exchange") = 52
+    | ebadr("EBADR: invalid request descriptor") = 53
+    | exfull("EXFULL: exchange full") = 54
+    | enoano("ENOANO: no anode") = 55
+    | ebadrqc("EBADRQC: invalid request code") = 56
+    | ebadslt("EBADSLT: invalid slot") = 57
+    | ebfont("EBFONT: bad font file format") = 59
+    | enostr("ENOSTR: device not a stream") = 60
+    | enodata("ENODATA: no data available") = 61
+    | etime("ETIME: timer expired") = 62
+    | enosr("ENOSR: out of streams resources") = 63
+    | enonet("ENONET: machine is not on the network") = 64
+    | enopkg("ENOPKG: package not installed") = 65
+    | eremote("EREMOTE: object is remote") = 66
+    | enolink("ENOLINK: link has been severed") = 67
+    | eadv("EADV: advertise error") = 68
+    | esrmnt("ESRMNT: srmount error") = 69
+    | ecomm("ECOMM: communication error on send") = 70
+    | eproto("EPROTO: protocol error") = 71
+    | emultihop("EMULTIHOP: multihop attempted") = 72
+    | edotdot("EDOTDOT: RFS specific error") = 73
+    | ebadmsg("EBADMSG: bad message") = 74
+    | eoverflow("EOVERFLOW: value too large for defined data type") = 75
+    | enotuniq("ENOTUNIQ: name not unique on network") = 76
+    | ebadfd("EBADFD: file descriptor in bad state") = 77
+    | eremchg("EREMCHG: remote address changed") = 78
+    | elibacc("ELIBACC: cannot access a needed shared library") = 79
+    | elibbad("ELIBBAD: accessing a corrupted shared library") = 80
+    | elibscn("ELIBSCN: .lib section in a.out corrupted") = 81
+    | elibmax("ELIBMAX: attempting to link in too many shared libraries") = 82
+    | elibexec("ELIBEXEC: cannot exec a shared library directly") = 83
+    | eilseq("EILSEQ: invalid or incomplete multibyte or wide character") = 84
+    | erestart("ERESTART: interrupted system call should be restarted") = 85
+    | estrpipe("ESTRPIPE: streams pipe error") = 86
+    | eusers("EUSERS: too many users") = 87
+    | enotsock("ENOTSOCK: socket operation on non-socket") = 88
+    | edestaddrreq("EDESTADDRREQ: destination address required") = 89
+    | emsgsize("EMSGSIZE: message too long") = 90
+    | eprototype("EPROTOTYPE: protocol wrong type for socket") = 91
+    | enoprotoopt("ENOPROTOOPT: protocol not available") = 92
+    | eprotonosupport("EPROTONOSUPPORT: protocol not supported") = 93
+    | esocktnosupport("ESOCKTNOSUPPORT: socket type not supported") = 94
+    | eopnotsupp("EOPNOTSUPP: operation not supported") = 95
+    | epfnosupport("EPFNOSUPPORT: protocol family not supported") = 96
+    | eafnosupport("EAFNOSUPPORT: address family not supported by protocol") = 97
+    | eaddrinuse("EADDRINUSE: address already in use") = 98
+    | eaddrnotavail("EADDRNOTAVAIL: cannot assign requested address") = 99
+    | enetdown("ENETDOWN: network is down") = 100
+    | enetunreach("ENETUNREACH: network is unreachable") = 101
+    | enetreset("ENETRESET: network dropped connection on reset") = 102
+    | econnaborted("ECONNABORTED: software caused connection abort") = 103
+    | econnreset("ECONNRESET: connection reset by peer") = 104
+    | enobufs("ENOBUFS: no buffer space available") = 105
+    | eisconn("EISCONN: socket is already connected") = 106
+    | enotconn("ENOTCONN: socket is not connected") = 107
+    | eshutdown("ESHUTDOWN: cannot send after socket shutdown") = 108
+    | etoomanyrefs("ETOOMANYREFS: too many references: cannot splice") = 109
+    | etimedout("ETIMEDOUT: connection timed out") = 110
+    | econnrefused("ECONNREFUSED: connection refused") = 111
+    | ehostdown("EHOSTDOWN: host is down") = 112
+    | ehostunreach("EHOSTUNREACH: no route to host") = 113
+    | ealready("EALREADY: operation already in progress") = 114
+    | einprogress("EINPROGRESS: operation now in progress") = 115
+    | estale("ESTALE: stale file handle") = 116
+    | euclean("EUCLEAN: structure needs cleaning") = 117
+    | enotnam("ENOTNAM: not a XENIX named type file") = 118
+    | enavail("ENAVAIL: no XENIX semaphores available") = 119
+    | eisnam("EISNAM: is a named type file") = 120
+    | eremoteio("EREMOTEIO: remote I/O error") = 121
+    | edquot("EDQUOT: disk quota exceeded") = 122
+    | enomedium("ENOMEDIUM: no medium found") = 123
+    | emediumtype("EMEDIUMTYPE: wrong medium type") = 124
+    | ecanceled("ECANCELED: operation canceled") = 125
+    | enokey("ENOKEY: required key not available") = 126
+    | ekeyexpired("EKEYEXPIRED: key has expired") = 127
+    | ekeyrevoked("EKEYREVOKED: key has been revoked") = 128
+    | ekeyrejected("EKEYREJECTED: key was rejected by service") = 129
+    | eownerdead("EOWNERDEAD: owner died") = 130
+    | enotrecoverable("ENOTRECOVERABLE: state not recoverable") = 131
+    | erfkill("ERFKILL: operation not possible due to RF-kill") = 132
+    | ehwpoison("EHWPOISON: memory page has hardware error") = 133
     -- In macOS's errno space but not Linux's. Synthetic values, never returned by errno() here.
-    | enotsup = 1000
-    | eproclim = 1001
-    | ebadrpc = 1002
-    | erpcmismatch = 1003
-    | eprogunavail = 1004
-    | eprogmismatch = 1005
-    | eprocunavail = 1006
-    | eftype = 1007
-    | eauth = 1008
-    | eneedauth = 1009
-    | epwroff = 1010
-    | edeverr = 1011
-    | ebadexec = 1012
-    | ebadarch = 1013
-    | eshlibvers = 1014
-    | ebadmacho = 1015
-    | enoattr = 1016
-    | enopolicy = 1017
-    | eqfull = 1018
-    | enotcapable = 1019
+    | enotsup("ENOTSUP: operation not supported") = 1000
+    | eproclim("EPROCLIM: too many processes") = 1001
+    | ebadrpc("EBADRPC: RPC struct is bad") = 1002
+    | erpcmismatch("ERPCMISMATCH: RPC version wrong") = 1003
+    | eprogunavail("EPROGUNAVAIL: RPC prog. not avail") = 1004
+    | eprogmismatch("EPROGMISMATCH: program version wrong") = 1005
+    | eprocunavail("EPROCUNAVAIL: bad procedure for program") = 1006
+    | eftype("EFTYPE: inappropriate file type or format") = 1007
+    | eauth("EAUTH: authentication error") = 1008
+    | eneedauth("ENEEDAUTH: need authenticator") = 1009
+    | epwroff("EPWROFF: device power is off") = 1010
+    | edeverr("EDEVERR: device error") = 1011
+    | ebadexec("EBADEXEC: bad executable (or shared library)") = 1012
+    | ebadarch("EBADARCH: bad CPU type in executable") = 1013
+    | eshlibvers("ESHLIBVERS: shared library version mismatch") = 1014
+    | ebadmacho("EBADMACHO: malformed Mach-o file") = 1015
+    | enoattr("ENOATTR: attribute not found") = 1016
+    | enopolicy("ENOPOLICY: policy not found") = 1017
+    | eqfull("EQFULL: interface output queue is full") = 1018
+    | enotcapable("ENOTCAPABLE: capabilities insufficient") = 1019
 #end
 
 pub fun reset_errno() void {
@@ -367,7 +356,7 @@ pub fun reset_errno() void {
     #end
 }
 
---- Return the posix `errno` value or panic if it is not set (0). ---
+--- Return the current `errno` of this thread. The value is 0 if no error is set. ---
 pub fun errno() Errno {
     #if os.wasm
     Errno(0)
