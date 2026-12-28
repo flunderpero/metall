@@ -704,11 +704,12 @@ func (p *Parser) ParseExpr(minPrecedence int) (NodeID, bool) {
 	// Unary prefix operators `not`, `~`, `-` bind tighter than every binary operator
 	// (operand at precedence 9, above the highest binary at 8) and feed the binary
 	// loop below, so `~a | b` is `(~a) | b` and `not a == b` is `(not a) == b`
-	// (matching Rust/Zig). `-<number/float literal>` is folded as a primary instead,
-	// so postfix binds to it (`-5.abs()` is `(-5).abs()`), hence the literal guard.
-	isMinus := t.Kind == token.Minus
-	literalNext := hasNext && (next.Kind == token.Number || next.Kind == token.Float)
-	unaryMinus := isMinus && !literalNext
+	// (matching Rust/Zig). The minus of `-5` is part of the literal instead. A
+	// member access binds tighter than the minus, so `-5.abs()` is `-(5.abs())`,
+	// the same as `-x.abs()`.
+	literalNext := hasNext && (next.Kind == token.Number || next.Kind == token.Float) &&
+		!p.lookAhead(token.Minus, next.Kind, token.Dot)
+	unaryMinus := t.Kind == token.Minus && !literalNext
 	if t.Kind == token.Not || t.Kind == token.Tilde || unaryMinus {
 		p.next()
 		operand, opOk := p.ParseExpr(9)
@@ -998,9 +999,7 @@ func (p *Parser) ParsePrimaryExpr(minPrecedence int) (NodeID, bool) { //nolint:f
 			expr = array
 		}
 	case token.Minus, token.Number, token.Float:
-		// A number or float literal, with an optional `-` folded in. Folding here
-		// (rather than at the unary-minus level) keeps `-5`/`-1.5` a primary, so
-		// postfix binds to the negative literal: `-1.5.abs()` is `(-1.5).abs()`.
+		// A number or float literal, with an optional `-` folded in.
 		isFloat := t.Kind == token.Float
 		if t.Kind == token.Minus {
 			next, peekOk := p.mayPeek1()
@@ -1118,7 +1117,7 @@ func (p *Parser) ParseRefExpr() (NodeID, bool) {
 		p.next()
 		mut = true
 	}
-	target, ok := p.ParsePostfixExpr(0)
+	target, ok := p.ParseExpr(9)
 	if !ok {
 		return ParseFailed, false
 	}
@@ -1788,7 +1787,7 @@ func (p *Parser) ParseNumber() (NodeID, bool) {
 
 // ParseFloat parses a float literal with an optional leading `-`, folding the sign
 // into one Float node so `-1.5` is a negative literal (like ParseNumber). That lets
-// postfix bind to it and lets `let x F32 = -1.5` narrow like the positive form.
+// `let x F32 = -1.5` narrow like the positive form.
 func (p *Parser) ParseFloat() (NodeID, bool) {
 	start, ok := p.mustPeek()
 	if !ok {

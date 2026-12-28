@@ -839,7 +839,7 @@ fun main() void {
         try test.eq(Option(4), 1234.fmt_into(buf))
         try test.eq("1234", Str.from_utf8_lossy(buf[0..4], @local))
 
-        try test.eq(Option(5), -1234.fmt_into(buf))
+        try test.eq(Option(5), (-1234).fmt_into(buf))
         try test.eq("-1234", Str.from_utf8_lossy(buf[0..5], @local))
 
         try test.eq(Option(1), 0.fmt_into(buf))
@@ -863,14 +863,14 @@ fun main() void {
         try test.eq(Option(8), 1234.fmt_into(buf, 10, false, 8))
         try test.eq("    1234", Str.from_utf8_lossy(buf[0..8], @local))
 
-        try test.eq(Option(8), -1234.fmt_into(buf, 10, false, 8))
+        try test.eq(Option(8), (-1234).fmt_into(buf, 10, false, 8))
         try test.eq("   -1234", Str.from_utf8_lossy(buf[0..8], @local))
 
         try test.eq(Option(4), 0.fmt_into(buf, 10, false, 4))
         try test.eq("   0", Str.from_utf8_lossy(buf[0..4], @local))
 
         -- A custom fill byte; it precedes the sign.
-        try test.eq(Option(8), -1234.fmt_into(buf, 10, false, 8, '0'))
+        try test.eq(Option(8), (-1234).fmt_into(buf, 10, false, 8, '0'))
         try test.eq("000-1234", Str.from_utf8_lossy(buf[0..8], @local))
     })
     fmt_into_suite.test("Int.fmt_into (min and max, all bases)", fun() !void {
@@ -974,7 +974,7 @@ fun main() void {
         try test.eq(Option(3), I8(127).fmt_into(buf))
         try test.eq("127", Str.from_utf8_lossy(buf[0..3], @local))
 
-        try test.eq(Option(4), -128.fmt_into(buf))
+        try test.eq(Option(4), (-128).fmt_into(buf))
         try test.eq("-128", Str.from_utf8_lossy(buf[0..4], @local))
     })
     fmt_into_suite.test("I16.fmt_into", fun() !void {
@@ -984,7 +984,7 @@ fun main() void {
         try test.eq(Option(5), I16(32767).fmt_into(buf))
         try test.eq("32767", Str.from_utf8_lossy(buf[0..5], @local))
 
-        try test.eq(Option(6), -32768.fmt_into(buf))
+        try test.eq(Option(6), (-32768).fmt_into(buf))
         try test.eq("-32768", Str.from_utf8_lossy(buf[0..6], @local))
     })
     fmt_into_suite.test("I32.fmt_into", fun() !void {
@@ -994,7 +994,7 @@ fun main() void {
         try test.eq(Option(10), I32(2147483647).fmt_into(buf))
         try test.eq("2147483647", Str.from_utf8_lossy(buf[0..10], @local))
 
-        try test.eq(Option(11), -2147483648.fmt_into(buf))
+        try test.eq(Option(11), (-2147483648).fmt_into(buf))
         try test.eq("-2147483648", Str.from_utf8_lossy(buf[0..11], @local))
     })
     fmt_into_suite.test("U8.fmt_into", fun() !void {

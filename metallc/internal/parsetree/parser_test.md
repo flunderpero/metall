@@ -754,6 +754,71 @@ Assign()
   rhs=Int(value=-42)
 ```
 
+**A minus in front of a method call on an integer literal negates the result**
+
+```metall
+-5.abs()
+```
+
+```ast
+Unary(op=-)
+  expr=Call()
+    callee=FieldAccess(field=abs)
+      target=Int(value=5)
+```
+
+**A minus in front of a method call on a float literal negates the result**
+
+```metall
+-1.5.abs()
+```
+
+```ast
+Unary(op=-)
+  expr=Call()
+    callee=FieldAccess(field=abs)
+      target=Float(value=1.5)
+```
+
+**A minus in front of a method call on a variable negates the result**
+
+```metall
+-x.abs()
+```
+
+```ast
+Unary(op=-)
+  expr=Call()
+    callee=FieldAccess(field=abs)
+      target=Ident(name="x")
+```
+
+**A minus in parentheses belongs to the literal the method is called on**
+
+```metall
+(-5).abs()
+```
+
+```ast
+Call()
+  callee=FieldAccess(field=abs)
+    target=Int(value=-5)
+```
+
+**A reference to a negated method call on a literal refers to the negated result**
+
+```metall
+&-5.abs()
+```
+
+```ast
+Ref()
+  target=Unary(op=-)
+    expr=Call()
+      callee=FieldAccess(field=abs)
+        target=Int(value=5)
+```
+
 **A minus between two operands is subtraction, not a negative literal**
 
 ```metall
