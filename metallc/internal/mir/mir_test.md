@@ -398,6 +398,21 @@ Fun(name="test.make",return=Foo)
       value=IntConst(value=42): Int
 ```
 
+**A rune literal stays a Rune if the union has both a Rune and an integer**
+
+```metall module
+union Foo = U8 | Rune
+
+fun make() Foo { 'a' }
+```
+
+```mir
+Fun(name="test.make",return=Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=UnionMake(tag=1): Foo
+      value=IntConst(value=97): Rune
+```
+
 **A `return` in a function literal is wrapped if the last expression is a union**
 
 ```metall module

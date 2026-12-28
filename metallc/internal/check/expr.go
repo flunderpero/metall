@@ -22,7 +22,13 @@ import (
 // caller hands that on rather than checking or reporting anything more that
 // reads it, the same way resolveType's callers treat a written type.
 func (c *Checker) check(e hir.Expr, hint *types.Type) (*types.Type, bool) {
-	t, ok := c.checkExpr(e, hint)
+	exprHint := hint
+	if hint != nil && isUntyped(e) {
+		if union, isUnion := hint.Kind.(types.UnionType); isUnion {
+			exprHint = c.findVariantForUntyped(e, union)
+		}
+	}
+	t, ok := c.checkExpr(e, exprHint)
 	if ok && c.isBehindImmutable(e) {
 		t = c.withoutMut(t, e.Origin())
 	}
@@ -2018,6 +2024,58 @@ func isUntyped(e hir.Expr) bool {
 		return isUntyped(e.Subject)
 	default:
 		return false
+	}
+}
+
+// findVariantForUntyped returns the variant that an expression without a type of
+// its own takes its type from, or nil if the union does not settle it:
+//
+//	let a ?U8 = 7            -- U8
+//	let b ?[2]U8 = [1, 2]    -- [2]U8
+//	union Foo = U8 | U16
+//	let c Foo = 7            -- nil, two variants are integers
+//	union Bar = U8 | Rune
+//	let d Bar = 'a'          -- nil, the literal is a Rune already
+func (c *Checker) findVariantForUntyped(e hir.Expr, union types.UnionType) *types.Type {
+	var isCandidate func(*types.Type) bool
+	switch literal := findFirstLiteral(e).(type) {
+	case *hir.IntLit:
+		isCandidate = isIntType
+	case *hir.FloatLit:
+		isCandidate = func(v *types.Type) bool { return isNumeric(v) && !isIntType(v) }
+	case *hir.RuneLit:
+		if slices.Contains(union.Variants, c.resolveNamedType(literal, "Rune")) {
+			return nil
+		}
+		isCandidate = isIntType
+	case *hir.ArrayLit, *hir.ArrayConstruct:
+		isCandidate = func(v *types.Type) bool { _, isArray := v.Kind.(types.ArrayType); return isArray }
+	default:
+		isCandidate = func(v *types.Type) bool { _, isSlice := v.Kind.(types.SliceType); return isSlice }
+	}
+	var found *types.Type
+	for _, v := range union.Variants {
+		if !isCandidate(v) {
+			continue
+		}
+		if found != nil {
+			return nil
+		}
+		found = v
+	}
+	return found
+}
+
+// findFirstLiteral returns the leftmost operand of arithmetic on literals, and
+// any other expression as it is.
+func findFirstLiteral(e hir.Expr) hir.Expr {
+	switch e := e.(type) {
+	case *hir.Unary:
+		return findFirstLiteral(e.Operand)
+	case *hir.Binary:
+		return findFirstLiteral(e.LHS)
+	default:
+		return e
 	}
 }
 

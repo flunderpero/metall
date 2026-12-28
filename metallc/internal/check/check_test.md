@@ -3104,6 +3104,88 @@ F32(1.5) + 2.5
 ```error
 ```
 
+**A number literal takes the type of the value in an optional**
+
+```metall module
+fun foo() void {
+    let x ?U8 = 7
+    let y ?F32 = 1.5
+    let z ?U8 = 'a'
+}
+```
+
+```error
+```
+
+**Arithmetic on number literals takes the type of the value in an optional**
+
+```metall module
+fun foo() void {
+    let x ?I8 = -(7 + 1)
+}
+```
+
+```error
+```
+
+**An array literal takes the type of the value in an optional**
+
+```metall module
+fun foo() void {
+    let x ?[2]U8 = [1, 2]
+    let y ?[]U8 = [1, 2][..]
+    let z ?[]U8 = []
+}
+```
+
+```error
+```
+
+**A number literal that does not fit the type in the optional does not compile**
+
+```metall module
+fun foo() void {
+    let x ?U8 = 300
+}
+```
+
+```error
+test.met:2:17: literal 300 out of range for U8
+    fun foo() void {
+        let x ?U8 = 300
+                    ^^^
+    }
+```
+
+**A number literal is an Int if Int is a variant of the union**
+
+```metall module
+union Foo = U8 | Int
+fun foo() void {
+    let x Foo = 300
+}
+```
+
+```error
+```
+
+**A number literal for a union with two other integer types does not compile**
+
+```metall module
+union Foo = U8 | U16
+fun foo() void {
+    let x Foo = 7
+}
+```
+
+```error
+test.met:3:17: type mismatch: expected Foo, got Int
+    fun foo() void {
+        let x Foo = 7
+                    ^
+    }
+```
+
 **Integer literals stay integers whatever float the binding declares**
 
 ```metall
