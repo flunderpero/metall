@@ -425,6 +425,25 @@ fun main() void {
             time.sleep(time.millisecond)
         }
         try test.ok(failed)
+
+        -- A write to an accepted stream must fail in the same way. On macOS the stream takes
+        -- its `no_sigpipe` from the listener.
+        mut peer = try net.Stream.connect(addr)
+        mut accepted = try listener.accept()
+        defer { _ = accepted.close() }
+        try peer.close()
+        mut accepted_failed = false
+        for i in 0..100 {
+            match accepted.write("data".as_bytes()) {
+                case Err e:
+                    try test.ok(e == net.NetErr.broken_pipe or e == net.NetErr.connection_reset)
+                    accepted_failed = true
+                    break
+                else:
+            }
+            time.sleep(time.millisecond)
+        }
+        try test.ok(accepted_failed)
     })
     stream_suite.test("a stream option reads back as it was set", fun() !void {
         mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
@@ -606,6 +625,22 @@ fun main() void {
         try server.set_linger(zero)
         try server.close()
         try test.err(client.read(buf[..]), net.NetErr.connection_reset)
+    })
+    stream_suite.test("a connection that the peer reset before accept is accepted, and its read fails", fun() !void {
+        mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
+        defer { _ = listener.close() }
+        let addr = try listener.local_address()
+        mut client = try net.Stream.connect(addr)
+        let zero = time.Duration.new(0, time.second)
+        try client.set_linger(zero)
+        try client.close()
+        -- macOS handles the reset a moment later.
+        time.sleep(time.millisecond.times(50))
+        -- A server stops when its `accept()` fails, so one such client must not make it fail.
+        mut server = try listener.accept()
+        defer { _ = server.close() }
+        mut buf = [16 of U8(0)]
+        try test.err(server.read(buf[..]), net.NetErr.connection_reset)
     })
     stream_suite.test("closing a stream with a linger waits for unsent data, but for the linger time at most", fun() !void {
         let @local = Arena()

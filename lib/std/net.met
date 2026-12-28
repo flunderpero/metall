@@ -771,9 +771,13 @@ pub fun Listener.accept(l &mut Listener) !Stream {
         #end
         if conn >= 0 {
             #if os.darwin
-            try prepare_socket(conn) else e {
+            -- The stream has the `no_sigpipe` of the listener. It cannot be set here, because
+            -- macOS refuses a socket option on a connection that the peer has already reset.
+            let res = unsafe ioctl(conn, fioclex)
+            if res < 0 {
+                let errno = posix.errno()
                 _ = unsafe close(conn)
-                return e
+                return err_from_errno(errno)
             }
             #end
             return Stream(conn)
