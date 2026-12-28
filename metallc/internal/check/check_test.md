@@ -12733,6 +12733,22 @@ union Foo = Str | Int | Bool
 ```error
 ```
 
+**The result of a unary operator wraps into the union the function returns**
+
+The operand keeps its own type. It is the result that becomes a `Foo`.
+
+```metall
+{
+    union Foo = Bool | Int
+    fun flip(b Bool) Foo { not b }
+    fun negate(x Int) Foo { -x }
+    fun invert(x Int) Foo { ~x }
+}
+```
+
+```error
+```
+
 **A variant's value wraps on assignment to a union binding**
 
 ```metall

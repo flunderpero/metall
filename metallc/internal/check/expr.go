@@ -2185,6 +2185,15 @@ func (c *Checker) isEqComparable(t *types.Type) bool {
 }
 
 func (c *Checker) checkUnary(e *hir.Unary, hint *types.Type) (*types.Type, bool) {
+	// Only a hint that fits the operand reaches it. That is Bool for `not`
+	// and a numeric type for the other operators. A union hint would wrap
+	// the operand into the union, and the operator would then refuse it.
+	switch {
+	case e.Op == hir.UnaryOpNot:
+		hint = c.reg.Bool
+	case hint != nil && !isNumeric(hint):
+		hint = nil
+	}
 	got, ok := c.check(e.Operand, hint)
 	if !ok {
 		return c.reg.Error, false
