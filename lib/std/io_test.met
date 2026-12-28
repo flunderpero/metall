@@ -1,6 +1,9 @@
 use std.test
 use std.io
 use std.mem
+#if not os.wasm
+use std.os
+#end
 
 fun main() !void {
     let @local = Arena()
@@ -324,4 +327,26 @@ fun main() !void {
         }, "size of `buf` is zero")
     })
     _ = copy_suite.run()
+
+    #if not os.wasm
+    let print_suite = test.Suite.new("print", @local)
+    print_suite.test("print and println write to stdout, eprint and eprintln to stderr", fun() !void {
+        let @local = Arena()
+        mut stderr = try os.pipe()
+        defer { _ = stderr.reader.close() }
+        defer { _ = stderr.writer.close() }
+        let stderr_ref = &mut stderr
+        let res = try os.fork_output(fun[stderr_ref]() !void {
+            try stderr_ref.writer.redirect(2)
+            io.print("a")
+            io.eprint("b")
+            io.println(1)
+            io.eprintln(2)
+        }, @local)
+        try stderr.writer.close()
+        try test.eq("a1\n".as_bytes(), res.output)
+        try test.eq("b2\n".as_bytes(), try io.read_all(&mut stderr.reader, -1, @local))
+    })
+    _ = print_suite.run()
+    #end
 }

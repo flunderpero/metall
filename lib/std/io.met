@@ -259,21 +259,26 @@ pub fun copy<T, R Reader<T>, W Writer<T>>(r &mut R, w &mut W, buf []mut T) !Int 
 
 extern fun write(fd I32, buf Ptr<U8>, len Int) Int
 
-pub fun print<T HasFmt>(obj T) void {
-    -- todo: We should be able to have a shortcut if is is Str.
-    let @a = Arena()
-    let sw = StrWriter.new(32, @a)
-    sw.write(obj)
-    let s = sw.as_str()
-    _ = unsafe write(1, ffi.slice_ptr(s.as_bytes()), s.bytes_len())
-}
+--- Print to stdout. ---
+pub fun print<T HasFmt>(obj T) void { print_to(1, obj, new_line = false) }
 
-pub fun println<T HasFmt>(obj T) void {
+--- Print to stdout, followed by a newline. ---
+pub fun println<T HasFmt>(obj T) void { print_to(1, obj, new_line = true) }
+
+--- Print to stderr. ---
+pub fun eprint<T HasFmt>(obj T) void { print_to(2, obj, new_line = false) }
+
+--- Print to stderr, followed by a newline. ---
+pub fun eprintln<T HasFmt>(obj T) void { print_to(2, obj, new_line = true) }
+
+fun print_to<T HasFmt>(fd I32, obj T, new_line Bool) void {
     -- todo: We should be able to have a shortcut if is is Str.
     let @a = Arena()
     let sw = StrWriter.new(32, @a)
     sw.write(obj)
-    sw.write("\n")
+    if new_line {
+        sw.write("\n")
+    }
     let s = sw.as_str()
-    _ = unsafe write(1, ffi.slice_ptr(s.as_bytes()), s.bytes_len())
+    _ = unsafe write(fd, ffi.slice_ptr(s.as_bytes()), s.bytes_len())
 }
