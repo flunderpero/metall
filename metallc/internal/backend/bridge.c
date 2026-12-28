@@ -4,6 +4,7 @@
 #include "bridge.h"
 
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -77,11 +78,24 @@ int metall_data_layout(const char *triple, char **out, char **err) {
     return 0;
 }
 
+// Keep the first error in *err. LLVM reports an error in inline assembly only
+// here and still finishes the object file.
+static void handle_diagnostic(LLVMDiagnosticInfoRef info, void *err) {
+    char **first = err;
+    char *msg = LLVMGetDiagInfoDescription(info);
+    LLVMDiagnosticSeverity severity = LLVMGetDiagInfoSeverity(info);
+    if (severity == LLVMDSError && !*first) *first = dup_msg(msg);
+    if (severity == LLVMDSWarning) fprintf(stderr, "warning: %s\n", msg);
+    LLVMDisposeMessage(msg);
+}
+
 int metall_emit_object(const char *ir, size_t ir_len, const char *triple,
                        const char *cpu, int codegen_level, const char *passes,
                        const char *out_path, char **err) {
     init_once();
     LLVMContextRef ctx = LLVMContextCreate();
+    *err = NULL;
+    LLVMContextSetDiagnosticHandler(ctx, handle_diagnostic, err);
     LLVMMemoryBufferRef buf =
         LLVMCreateMemoryBufferWithMemoryRangeCopy(ir, ir_len, "metall-ir");
 
@@ -156,5 +170,10 @@ int metall_emit_object(const char *ir, size_t ir_len, const char *triple,
     LLVMDisposeTargetMachine(tm);
     LLVMDisposeModule(mod);
     LLVMContextDispose(ctx);
+    if (*err) {
+        // LLVM has written an object file in spite of the error.
+        remove(out_path);
+        return 6;
+    }
     return 0;
 }
