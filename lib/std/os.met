@@ -21,6 +21,7 @@ extern fun fread(buf PtrMut<U8>, sizeof Int, len Int, file Ptr<void>) Int
 extern fun pclose(file Ptr<void>) I32
 extern("chdir") fun c_chdir(dir Ptr<U8>) I32
 extern fun getcwd(buf PtrMut<U8>, len Int) PtrMut<U8>
+extern fun getenv(name Ptr<U8>) Ptr<U8>
 extern("fork") fun c_fork() I32
 extern("_exit") fun c_exit(code I32) never
 extern fun waitpid(pid I32, status PtrMut<I32>, options I32) I32
@@ -396,6 +397,22 @@ pub fun cwd(@a Arena) !fs.Path {
         }
         len *= 2
     }
+}
+
+--- Return the value of an environment variable, or `None` if it is not set.
+
+    A variable can be set to nothing, and then the value is empty. ---
+pub fun env(name Str, @a Arena) ?[]U8 {
+    -- C would only see the part in front of the NUL byte and read another variable.
+    if name.contains("\0") {
+        return None()
+    }
+    let @local = Arena()
+    let value = unsafe getenv(ffi.cstr(name.as_bytes(), @local))
+    if value.is_null() {
+        return None()
+    }
+    (unsafe ffi.from_cstr(value)).copy(@a)
 }
 
 --- The command line arguments passed to this process. ---

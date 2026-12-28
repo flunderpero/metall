@@ -1,3 +1,5 @@
+use std.ffi
+use std.ffi.Ptr
 use std.test
 use std.fs
 use std.io
@@ -256,4 +258,48 @@ fun main() void {
         try os.chdir(fs.Path.from_str("/"))
     })
     _ = cwd_suite.run()
+
+    let env_suite = test.Suite.new("env", @local)
+    env_suite.test("happy path", fun() !void {
+        let @local = Arena()
+        set_env("METALL_TEST_ENV", b"8080")
+        try test.eq(Option(b"8080"), os.env("METALL_TEST_ENV", @local))
+    })
+    env_suite.test("a variable that is not set is None", fun() !void {
+        let @local = Arena()
+        try test.ok(os.env("METALL_TEST_ENV_MISSING", @local).is_none())
+        try test.ok(os.env("", @local).is_none())
+    })
+    env_suite.test("a variable that is set to nothing is empty and not None", fun() !void {
+        let @local = Arena()
+        set_env("METALL_TEST_ENV", b"")
+        try test.eq(Option(b""), os.env("METALL_TEST_ENV", @local))
+    })
+    env_suite.test("a value does not have to be valid UTF-8", fun() !void {
+        let @local = Arena()
+        set_env("METALL_TEST_ENV", b"a\xffb")
+        try test.eq(Option(b"a\xffb"), os.env("METALL_TEST_ENV", @local))
+    })
+    env_suite.test("a value stays the same if the variable changes later", fun() !void {
+        let @local = Arena()
+        set_env("METALL_TEST_ENV", b"old")
+        let value = os.env("METALL_TEST_ENV", @local)
+        set_env("METALL_TEST_ENV", b"new")
+        try test.eq(Option(b"old"), value)
+    })
+    env_suite.test("a name with a NUL byte does not find the variable in front of it", fun() !void {
+        let @local = Arena()
+        set_env("METALL_TEST_ENV", b"8080")
+        try test.ok(os.env("METALL_TEST_ENV\0x", @local).is_none())
+    })
+    _ = env_suite.run()
+}
+
+extern fun setenv(name Ptr<U8>, value Ptr<U8>, overwrite I32) I32
+
+fun set_env(name Str, value []U8) void {
+    let @local = Arena()
+    if (unsafe setenv(ffi.cstr(name.as_bytes(), @local), ffi.cstr(value, @local), 1)) != 0 {
+        panic("setenv failed")
+    }
 }
