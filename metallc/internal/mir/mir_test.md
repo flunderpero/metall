@@ -398,6 +398,182 @@ Fun(name="test.make",return=Foo)
       value=IntConst(value=42): Int
 ```
 
+**A `return` in a function literal is wrapped if the last expression is a union**
+
+```metall module
+union Foo = Str | Int
+
+fun make() Foo { 42 }
+fun run<T>(f fun() T) T { f() }
+
+fun main() void {
+    _ = run(fun() {
+        if true { return 5 }
+        make()
+    })
+}
+```
+
+```mir
+Fun(name="test.make",return=Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=UnionMake(tag=1): Foo
+      value=IntConst(value=42): Int
+
+Fun(name="test.main",return=void,main=true)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Call(fun=test.run<Foo>): Foo
+        args[0]=ClosureMake(fun=test.main.__fun_lit_0): sync fun() Foo
+          env=StructMake(): __env_0
+
+Fun(name="test.run<Foo>",return=Foo)
+  params[0]=Local(name="f",type=fun() Foo)
+  locals[0]=Local(name="f",type=fun() Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=CallIndirect(): Foo
+      callee=Load(): fun() Foo
+        place=LocalPlace(): fun() Foo
+          local=Local(name="f",type=fun() Foo)
+
+Fun(name="test.main.__fun_lit_0",return=Foo,closure=true)
+  params[0]=Local(name="__ctx",type=&__env_0)
+  locals[0]=Local(name="__ctx",type=&__env_0)
+  body=Block(scope=true): Foo
+    exprs[0]=If()
+      cond=BoolConst(value=true): Bool
+      then=Block(scope=true)
+        exprs[0]=Return()
+          value=UnionMake(tag=1): Foo
+            value=IntConst(value=5): Int
+    exprs[1]=Call(fun=test.make): Foo
+```
+
+**The last expression of a function literal is wrapped if a `return` gives back a union**
+
+```metall module
+union Foo = Str | Int
+
+fun make() Foo { 42 }
+fun run<T>(f fun() T) T { f() }
+
+fun main() void {
+    _ = run(fun() {
+        if true { return make() }
+        5
+    })
+}
+```
+
+```mir
+Fun(name="test.make",return=Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=UnionMake(tag=1): Foo
+      value=IntConst(value=42): Int
+
+Fun(name="test.main",return=void,main=true)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Call(fun=test.run<Foo>): Foo
+        args[0]=ClosureMake(fun=test.main.__fun_lit_0): sync fun() Foo
+          env=StructMake(): __env_0
+
+Fun(name="test.run<Foo>",return=Foo)
+  params[0]=Local(name="f",type=fun() Foo)
+  locals[0]=Local(name="f",type=fun() Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=CallIndirect(): Foo
+      callee=Load(): fun() Foo
+        place=LocalPlace(): fun() Foo
+          local=Local(name="f",type=fun() Foo)
+
+Fun(name="test.main.__fun_lit_0",return=Foo,closure=true)
+  params[0]=Local(name="__ctx",type=&__env_0)
+  locals[0]=Local(name="__ctx",type=&__env_0)
+  body=Block(): Foo
+    exprs[0]=UnionMake(tag=1): Foo
+      value=Block(scope=true): Int
+        exprs[0]=If()
+          cond=BoolConst(value=true): Bool
+          then=Block(scope=true)
+            exprs[0]=Return()
+              value=Call(fun=test.make): Foo
+        exprs[1]=IntConst(value=5): Int
+```
+
+**A `try` in a function literal wraps the error if the last expression is a union**
+
+```metall module
+union Foo = Str | Int
+
+fun make() Foo { 42 }
+fun run<T>(f fun() T) T { f() }
+
+fun main() void {
+    _ = run(fun() {
+        _ = try make()
+        make()
+    })
+}
+```
+
+```mir
+Fun(name="test.make",return=Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=UnionMake(tag=1): Foo
+      value=IntConst(value=42): Int
+
+Fun(name="test.main",return=void,main=true)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Call(fun=test.run<Foo>): Foo
+        args[0]=ClosureMake(fun=test.main.__fun_lit_0): sync fun() Foo
+          env=StructMake(): __env_0
+
+Fun(name="test.run<Foo>",return=Foo)
+  params[0]=Local(name="f",type=fun() Foo)
+  locals[0]=Local(name="f",type=fun() Foo)
+  body=Block(scope=true): Foo
+    exprs[0]=CallIndirect(): Foo
+      callee=Load(): fun() Foo
+        place=LocalPlace(): fun() Foo
+          local=Local(name="f",type=fun() Foo)
+
+Fun(name="test.main.__fun_lit_0",return=Foo,closure=true)
+  params[0]=Local(name="__ctx",type=&__env_0)
+  locals[0]=Local(name="__ctx",type=&__env_0)
+  locals[1]=Local(index=1,name="__f0",type=Foo)
+  locals[2]=Local(index=2,name="__try",type=Str)
+  locals[3]=Local(index=3,name="__try_e",type=Int)
+  body=Block(scope=true): Foo
+    exprs[0]=Block()
+      exprs[0]=Block(): Str
+        exprs[0]=Store()
+          place=LocalPlace(): Foo
+            local=Local(index=1,name="__f0",type=Foo)
+          value=Call(fun=test.make): Foo
+        exprs[1]=Switch(): Str
+          subject=Load(): Foo
+            place=LocalPlace(): Foo
+              local=Local(index=1,name="__f0",type=Foo)
+          cases[0]=SwitchCase(tags=[0])
+            candidates[0]=SwitchCandidate()
+              binding=Local(index=2,name="__try",type=Str)
+              body=Block(scope=true): Str
+                exprs[0]=Load(): Str
+                  place=LocalPlace(): Str
+                    local=Local(index=2,name="__try",type=Str)
+          else=SwitchElse()
+            binding=Local(index=3,name="__try_e",type=Int)
+            body=Block(scope=true)
+              exprs[0]=Return(propagates=true)
+                value=UnionMake(tag=1): Foo
+                  value=Load(): Int
+                    place=LocalPlace(): Int
+                      local=Local(index=3,name="__try_e",type=Int)
+    exprs[1]=Call(fun=test.make): Foo
+```
+
 **A union-typed parameter wraps its argument at the call site**
 
 `take` is entered with a `Foo` already made, so no body wraps on behalf of its

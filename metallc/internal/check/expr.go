@@ -100,7 +100,7 @@ func (c *Checker) checkExpr(e hir.Expr, hint *types.Type) (*types.Type, bool) { 
 		ret := base.Cast[types.FunType](c.fun.Kind).Return
 		got, ok := c.check(e.Value, ret)
 		if ok {
-			if !c.isAssignable(ret, got) {
+			if ret != nil && !c.isAssignable(ret, got) {
 				c.reportTypeMismatch(e.Value, "type mismatch", ret, got)
 			}
 			c.checkNocopy(e.Value)

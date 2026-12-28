@@ -316,6 +316,7 @@ type Checker struct {
 	checkPreludeBodies bool
 
 	// fun is the function whose body is being checked (return type context).
+	// Its return type is nil while a function literal infers it from the body.
 	fun *types.Type
 	// The declaration whose body is being checked, nil outside any.
 	//

@@ -148,23 +148,11 @@ func (c *Checker) checkTry(t *hir.Try, hint *types.Type) (*types.Type, bool) { /
 	info.SuccessType = successType
 
 	if t.Else == nil {
-		// The implicit return: the error value leaves through the enclosing
-		// function's return type, wrapped into it where it is a variant. A
-		// mismatch is the propagation's error alone; the try still yields its
-		// success value.
+		// A mismatch is the propagation's error alone. The try still yields
+		// its success value.
 		ret := base.Cast[types.FunType](c.fun.Kind).Return
-		got := info.ErrType
-		if union, isUnion := ret.Kind.(types.UnionType); isUnion && got != ret {
-			for _, v := range union.Variants {
-				if c.isAssignable(v, got) {
-					info.PropagateWrap = &UnionAutoWrap{Union: ret, Variant: v}
-					got = ret
-					break
-				}
-			}
-		}
-		if !c.isAssignable(ret, got) {
-			c.reportTypeMismatch(t, "type mismatch", ret, got)
+		if ret != nil && !c.resolveTryPropagation(info, ret) {
+			c.reportTypeMismatch(t, "type mismatch", ret, info.ErrType)
 		}
 		c.checkPayloadCopy(t.Span(), t.Subject, info.ErrType)
 	} else {
@@ -195,6 +183,24 @@ func (c *Checker) checkTry(t *hir.Try, hint *types.Type) (*types.Type, bool) { /
 	}
 	c.info.Tries[t] = info
 	return successType, !isError(successType)
+}
+
+// resolveTryPropagation settles how the error value of a try without an else
+// arm leaves through the return type `ret`. The value is wrapped where it is a
+// variant of `ret`. It returns false if `ret` cannot hold the value.
+func (c *Checker) resolveTryPropagation(info *CheckedTry, ret *types.Type) bool {
+	if c.isAssignable(ret, info.ErrType) {
+		return true
+	}
+	if union, isUnion := ret.Kind.(types.UnionType); isUnion {
+		for _, v := range union.Variants {
+			if c.isAssignable(v, info.ErrType) {
+				info.PropagateWrap = &UnionAutoWrap{Union: ret, Variant: v}
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // checkTryElseAlone checks the else arm of a try whose subject or pattern

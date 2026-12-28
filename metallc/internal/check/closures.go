@@ -177,10 +177,16 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 	// A closure body is a control scope of its own: a break inside it cannot
 	// target a loop the literal sits in.
 	if inferRet {
-		// The return type is unknown while the body checks, so c.fun stays
-		// the enclosing function and a `return` in the body resolves against
-		// it.
+		// This type has no return type yet, so it must not reach the registry.
+		prevFun := c.fun
+		c.fun = &types.Type{ID: 0, Origin: e.Origin(), Kind: types.FunType{
+			Params: params, Return: nil,
+			Sync: c.isFunSync(d.Sync, cc.Captures), Unsafe: d.Unsafe,
+			NoescapeParams: noescape, NostoreParams: nostore, NoescapeReturn: d.NoescapeReturn,
+			NostoreReturn: d.NostoreReturn,
+		}}
 		body, ok := c.check(d.Body, nil)
+		c.fun = prevFun
 		c.leaveScope()
 		if ok {
 			c.checkNocopy(findLastExprOrBlock(d.Body))
@@ -191,23 +197,53 @@ func (c *Checker) checkClosure(e *hir.Closure, hint *types.Type) (*types.Type, b
 			// type to hand the context.
 			return c.reg.Error, false
 		}
-		ret = body
-		// A `return` yields from this literal, not from the function around
-		// it, so its type joins the last expression's in the result.
-		// Inference sees only the last one, so the rest are joined in here.
-		joined := true
-		c.eachReturn(d.Body, func(r *hir.Return) {
-			got := c.reg.Void
-			if r.Value != nil {
-				got = c.info.Types[r.Value]
+		type result struct {
+			at    hir.Node
+			value hir.Expr
+			typ   *types.Type
+		}
+		results := []result{{findLastExprOrBlock(d.Body), d.Body, body}}
+		tries := []*hir.Try{}
+		hir.Walk(d.Body, func(n hir.Node) bool {
+			switch n := n.(type) {
+			case *hir.Closure, *hir.Fun:
+				// What is in there leaves another function.
+				return false
+			case *hir.Try:
+				if n.Else == nil {
+					tries = append(tries, n)
+				}
+			case *hir.Return:
+				got := c.info.Types[n.Value]
+				if got != nil && !isError(got) {
+					results = append(results, result{n, n.Value, got})
+				}
 			}
-			if !joined || got == nil || isError(got) {
-				return
-			}
-			ret, joined = c.unifyBranches(r, ret, got)
+			return true
 		})
-		if !joined {
-			return c.reg.Error, false
+		// The last expression and every `return` give the literal its return
+		// type. If one of them is a union, the others are wrapped into it. A
+		// `try` does not take part. It is held to the type that comes out.
+		ret = body
+		for _, r := range results {
+			if _, isUnion := r.typ.Kind.(types.UnionType); isUnion {
+				ret = r.typ
+				break
+			}
+		}
+		for _, r := range results {
+			var joined bool
+			ret, joined = c.unifyBranches(r.at, ret, c.resolveUnionAutoWrap(r.value, r.typ, ret))
+			if !joined {
+				return c.reg.Error, false
+			}
+		}
+		for _, t := range tries {
+			info, checked := c.info.Tries[t]
+			if checked && !c.resolveTryPropagation(info, ret) {
+				c.errorf(t, "a function literal that returns %s cannot return %s: write out its return type",
+					ret, info.ErrType)
+			}
 		}
 	} else {
 		sig := c.reg.Fun(types.FunType{
@@ -346,19 +382,4 @@ func isLocalBinding(b *Binding) bool {
 	// for-in binding through the ForIn (or its iterable, for the counter).
 	_, isExpr := b.Decl.(hir.Expr)
 	return isExpr
-}
-
-// eachReturn invokes fn on every `return` of a function literal's body,
-// without crossing into a nested literal, whose returns are its own.
-func (c *Checker) eachReturn(e hir.Expr, fn func(*hir.Return)) {
-	switch e := e.(type) {
-	case *hir.Return:
-		fn(e)
-		return
-	case *hir.Closure:
-		return
-	}
-	visitChildExprs(e, func(child hir.Expr) {
-		c.eachReturn(child, fn)
-	})
 }

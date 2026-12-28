@@ -4325,6 +4325,110 @@ test.met:2:15: unknown type: Nope
 ```error
 ```
 
+**A `return` in a function literal belongs to the literal and not to the function around it**
+
+The literal returns an `Int`, although `foo` returns an `?Int`.
+
+```metall module
+fun run<T>(f fun() T) T { f() }
+fun foo() ?Int {
+    let x Int = run(fun() {
+        if true { return 7 }
+        5
+    })
+    None()
+}
+```
+
+```error
+```
+
+**A local function in a function literal does not take part in the literal's result**
+
+```metall module
+fun run<T>(f fun() T) T { f() }
+fun foo() void {
+    let x Int = run(fun() {
+        fun name() Str { return "a" }
+        5
+    })
+}
+```
+
+```error
+```
+
+**A function literal without a written return type cannot use `try` if its result has no place for the error**
+
+The error would leave the literal and not `foo`, so it does not help that `foo`
+returns a `!void`.
+
+```metall module
+fun fails() !Bool { true }
+fun run<T>(f fun() T) T { f() }
+fun foo() !void {
+    _ = run(fun() { try fails() })
+}
+```
+
+```error
+test.met:4:21: a function literal that returns Bool cannot return Err: write out its return type
+    fun foo() !void {
+        _ = run(fun() { try fails() })
+                        ^^^^^^^^^^^
+    }
+```
+
+**A function literal without a written return type can use `try` if its last expression has a place for the error**
+
+```metall module
+fun works() !Int { 3 }
+fun run<T>(f fun() T) T { f() }
+fun foo() void {
+    let x !Int = run(fun() {
+        let n = try works()
+        works()
+    })
+}
+```
+
+```error
+```
+
+**A `return` in a function literal can give back an error if the last expression has a place for it**
+
+```metall module
+enum E Err = bad
+fun works() !Int { 3 }
+fun run<T>(f fun() T) T { f() }
+fun foo() void {
+    let x !Int = run(fun() {
+        if true { return E.bad }
+        works()
+    })
+}
+```
+
+```error
+```
+
+**The last expression of a function literal can be a plain value if a `return` gives back a result**
+
+```metall module
+enum E Err = bad
+fun works() !Int { 3 }
+fun run<T>(f fun() T) T { f() }
+fun foo() void {
+    let x !Int = run(fun() {
+        if true { return works() }
+        5
+    })
+}
+```
+
+```error
+```
+
 **Two type arguments may be fixed by two different arguments**
 
 ```metall
@@ -4339,12 +4443,12 @@ test.met:2:15: unknown type: Nope
 
 **A function literal takes its types from the field it is written for**
 
-```metall
+```metall module
 struct Wrapper {
     f fun(Int) Int
 }
 fun foo() void {
-    let w = Wrapper { f: fun(a) { a } }
+    let w = Wrapper(fun(a) { a })
     _ = w
 }
 ```
