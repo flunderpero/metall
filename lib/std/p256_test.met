@@ -330,5 +330,40 @@ fun main() void {
         }
     })
 
+    -- `add()` is the complete formula, which also adds a point to itself, so it checks the
+    -- other formula in `double()`. From the second round on, z is no longer 1.
+    suite.test("double gives the same point as add", fun() {
+        let c = nistec.Curve<4>.new(p256.p, p256.n, p256.b, p256.g_table[..])
+        mut point = c.base_mult([U64(1), 0, 0, 0])
+        for _ in 0..200 {
+            mut want = [65 of U8(0)]
+            mut got = [65 of U8(0)]
+            c.encode(c.add(point, point), want[..])
+            c.encode(c.double(point), got[..])
+            try test.ok(got[..].eq(want[..]))
+            point = c.double(point)
+        }
+    })
+
+    -- `scalar_mult()` doubles the point at infinity for as long as the scalar has only zeros,
+    -- and adds to it afterwards. So the double must still be a point that can be added to.
+    -- (n - 1) * G + G is the point at infinity too, with another y than `identity()` has.
+    suite.test("doubling the point at infinity", fun() {
+        let c = nistec.Curve<4>.new(p256.p, p256.n, p256.b, p256.g_table[..])
+        let g = c.base_mult([U64(1), 0, 0, 0])
+        mut n_minus_1 = p256.n
+        n_minus_1[0] -= 1
+        let sum = c.add(c.base_mult(n_minus_1), g)
+        mut want = [65 of U8(0)]
+        c.encode(g, want[..])
+        for infinity in [c.identity(), sum] {
+            let doubled = c.double(infinity)
+            try test.ok(c.affine_x(doubled).is_none())
+            mut got = [65 of U8(0)]
+            c.encode(c.add(doubled, g), got[..])
+            try test.ok(got[..].eq(want[..]))
+        }
+    })
+
     _ = suite.run()
 }

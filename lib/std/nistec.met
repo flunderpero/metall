@@ -2,10 +2,12 @@
 
     Both NIST curves are y^2 = x^3 - 3x + b over the integers modulo a
     prime, with a group of prime order. Points are kept in projective
-    coordinates. They are added with the complete formulas of Renes,
-    Costello and Batina (eprint 2015/1060), which have no special cases
-    for doubling or for the point at infinity. Together with `bigmod`,
-    this keeps the running time independent of secret scalars. ---
+    coordinates. They are added with the complete formula of Renes,
+    Costello and Batina (eprint 2015/1060), which has no special cases for
+    equal points or for the point at infinity. Doubling has a cheaper
+    formula and treats the point at infinity without a branch. Together
+    with `bigmod`, this keeps the running time independent of secret
+    scalars. ---
 
 use std.bigmod
 use std.bigmod.Modulus
@@ -322,45 +324,44 @@ pub fun Curve.add(c &Curve, p1 Point<limbs>, p2 Point<limbs>) Point<limbs> {
 
 --- Return `p + p`, the point at infinity included.
 
-    This is Algorithm 6 of Renes, Costello and Batina for a = -3, in the
-    order of the paper. ---
+    This is `dbl-2007-bl-2` of the Explicit-Formulas Database for a = -3
+    in projective coordinates (Bernstein and Lange). It takes fewer steps
+    than the complete formula for doubling. Its one special case is the
+    point at infinity. ---
 pub fun Curve.double(c &Curve, p Point<limbs>) Point<limbs> {
     let f = &c.p
-    mut t0 = f.mul(p.x, p.x)
-    let t1 = f.mul(p.y, p.y)
-    mut t2 = f.mul(p.z, p.z)
-    mut t3 = f.mul(p.x, p.y)
-    t3 = f.add(t3, t3)
-    mut z3 = f.mul(p.x, p.z)
-    z3 = f.add(z3, z3)
-    mut y3 = f.mul(c.b, t2)
-    y3 = f.sub(y3, z3)
-    mut x3 = f.add(y3, y3)
-    y3 = f.add(x3, y3)
-    x3 = f.sub(t1, y3)
-    y3 = f.add(t1, y3)
-    y3 = f.mul(x3, y3)
-    x3 = f.mul(x3, t3)
-    t3 = f.add(t2, t2)
-    t2 = f.add(t2, t3)
-    z3 = f.mul(c.b, z3)
-    z3 = f.sub(z3, t2)
-    z3 = f.sub(z3, t0)
-    t3 = f.add(z3, z3)
-    z3 = f.add(z3, t3)
-    t3 = f.add(t0, t0)
-    t0 = f.add(t3, t0)
-    t0 = f.sub(t0, t2)
-    t0 = f.mul(t0, z3)
-    y3 = f.add(y3, t0)
-    t0 = f.mul(p.y, p.z)
-    t0 = f.add(t0, t0)
-    z3 = f.mul(t0, z3)
-    x3 = f.sub(x3, z3)
-    z3 = f.mul(t0, t1)
-    z3 = f.add(z3, z3)
-    z3 = f.add(z3, z3)
-    Point<limbs>(x3, y3, z3)
+    let x_minus_z = f.sub(p.x, p.z)
+    let x_plus_z = f.add(p.x, p.z)
+    let t = f.mul(x_minus_z, x_plus_z)
+    let t2 = f.add(t, t)
+    let w = f.add(t2, t)
+    let yz = f.mul(p.y, p.z)
+    let s = f.add(yz, yz)
+    let ss = f.mul(s, s)
+    let sss = f.mul(s, ss)
+    let r = f.mul(p.y, s)
+    let rr = f.mul(r, r)
+    let xr = f.mul(p.x, r)
+    let b = f.add(xr, xr)
+    let b2 = f.add(b, b)
+    let ww = f.mul(w, w)
+    let h = f.sub(ww, b2)
+    let x3 = f.mul(h, s)
+    let b_minus_h = f.sub(b, h)
+    let wb = f.mul(w, b_minus_h)
+    let rr2 = f.add(rr, rr)
+    let y3 = f.sub(wb, rr2)
+    -- At infinity z is 0, and the formula gives 0 for all three coordinates.
+    -- That is no point, so y is kept as it was. No other point has a double
+    -- at infinity, because the order of the group is odd.
+    mut z_bits = U64(0)
+    for limb in p.z {
+        z_bits = z_bits | limb
+    }
+    -- The highest bit of `z_bits | -z_bits` is only clear when `z_bits` is 0.
+    let is_infinity = ((z_bits | (U64(0) -% z_bits)) >> 63) -% 1
+    let y = bigmod.select(is_infinity, p.y, y3)
+    Point<limbs>(x3, y, sss)
 }
 
 --- Return `k` times `q`, in constant time with respect to `k`.
@@ -369,7 +370,7 @@ pub fun Curve.double(c &Curve, p Point<limbs>) Point<limbs> {
     of `q` are computed up front. For every window each multiple is read,
     and a mask keeps the wanted one. So neither the sequence of operations
     nor the memory accesses depend on `k`. A window of 0 adds the point at
-    infinity, which the complete formulas handle like any other point. ---
+    infinity, which `add()` handles like any other point. ---
 pub fun Curve.scalar_mult(c &Curve, q Point<limbs>, k [limbs]U64) Point<limbs> {
     mut table = [15 of q]
     for i in 1..15 {
