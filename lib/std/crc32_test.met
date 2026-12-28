@@ -6,31 +6,72 @@ pub fun main() void {
     let @local = Arena()
     let suite = test.Suite.new("crc32", @local)
 
-    -- The values come from C zlib.
-    suite.test("known values", fun() {
-        try test.eq(U32(0x00000000), crc32.crc32(b""))
-        try test.eq(U32(0xE8B7BE43), crc32.crc32(b"a"))
-        try test.eq(U32(0x352441C2), crc32.crc32(b"abc"))
+    suite.test("happy path", fun() {
         try test.eq(U32(0xCBF43926), crc32.crc32(b"123456789"))
+    })
+    _ = suite.run()
+
+    test_update("CRC32.update", CRC32.update)
+    test_update("CRC32.update_portable", CRC32.update_portable)
+}
+
+fun test_update(name Str, sut fun(&mut CRC32, []U8) void) void {
+    fun checksum(sut fun(&mut CRC32, []U8) void, data []U8) U32 {
+        mut c = CRC32.new()
+        sut(&mut c, data)
+        c.sum()
+    }
+
+    let @local = Arena()
+    let suite = test.Suite.new(name, @local)
+
+    -- The values come from C zlib.
+    suite.test("known values", fun[sut]() {
+        try test.eq(U32(0x00000000), checksum(sut, b""))
+        try test.eq(U32(0xE8B7BE43), checksum(sut, b"a"))
+        try test.eq(U32(0x352441C2), checksum(sut, b"abc"))
+        try test.eq(U32(0xCBF43926), checksum(sut, b"123456789"))
     })
 
     -- Every byte value once, so a wrong number in the table shows up.
-    suite.test("all byte values", fun() {
+    suite.test("all byte values", fun[sut]() {
         mut data = [256 of U8(0)]
         for i in 0..256 {
             data[i] = i.to_u8_wrapping()
         }
-        try test.eq(U32(0x29058C73), crc32.crc32(data[..]))
+        try test.eq(U32(0x29058C73), checksum(sut, data[..]))
     })
 
-    suite.test("update() in pieces equals one call", fun() {
+    suite.test("pieces equal one call", fun[sut]() {
         mut c = CRC32.new()
-        c.update(b"1")
-        c.update(b"")
-        c.update(b"2345678")
-        c.update(b"9")
+        sut(&mut c, b"1")
+        sut(&mut c, b"")
+        sut(&mut c, b"2345678")
+        sut(&mut c, b"9")
         try test.eq(U32(0xCBF43926), c.sum())
+    })
+
+    -- `update` handles 8 or 16 bytes at a time if the CPU can do it, but never a single
+    -- byte. So this compares the two ways for every length and alignment. The data
+    -- starts with "abc", because the state must not always be the initial one.
+    suite.test("one call equals a call for each byte", fun[sut]() {
+        mut data = [300 of U8(0)]
+        for i in 0..300 {
+            data[i] = (i * 7 + i / 256).to_u8_wrapping()
+        }
+        for start in 0..17 {
+            mut want = CRC32.new()
+            sut(&mut want, b"abc")
+            for end in start..300 {
+                mut got = CRC32.new()
+                sut(&mut got, b"abc")
+                sut(&mut got, data[start..end])
+                try test.eq(want.sum(), got.sum())
+                sut(&mut want, data[end..end + 1])
+            }
+        }
     })
 
     _ = suite.run()
 }
+

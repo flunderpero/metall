@@ -1,3 +1,9 @@
+#if not os.wasm
+use std.asm
+use std.cpu
+use std.ffi
+#end
+
 --- The CRC-32 checksum from RFC 1952, which gzip, PNG and Ethernet use.
 
     It only catches accidental corruption, never deliberate tampering. ---
@@ -63,7 +69,76 @@ pub fun crc32(data []U8) U32 {
     c.sum()
 }
 
+--- Add `data` to the checksum. This uses special instructions if the CPU has them. ---
 pub fun CRC32.update(c &mut CRC32, data []U8) void {
+    #if arch.aarch64
+    if data.len >= 8 and cpu.has(cpu.Feature.crc32) {
+        let words = data.len / 8
+        let address = ffi.slice_ptr(data).as_u64()
+        let out = unsafe asm.asm(m"
+            .arch_extension crc
+            mov x9, {0}
+            2:
+            ldr x10, [{1}], 8
+            crc32x w9, w9, x10
+            subs {2}, {2}, 1
+            b.ne 2b
+            mov {0}, x9
+            ", [c.state.to_u64(), address, words.to_u64_wrapping()], [asm.Reg.x9, asm.Reg.x10][..])
+        c.state = out[0].to_u32_wrapping()
+        c.update_portable(data[words * 8..])
+        return void
+    }
+    #end
+    #if arch.x86_64
+    if data.len >= 64 and cpu.has(cpu.Feature.pclmul) {
+        -- There is no instruction for this polynomial. But 16 bytes can be multiplied
+        -- by a constant and added to the next 16 bytes without a change to the
+        -- checksum. This shrinks all blocks to a single one.
+        --
+        -- The constants are from "Fast CRC Computation for Generic Polynomials Using
+        -- PCLMULQDQ Instruction" by Intel.
+        let blocks = data.len / 16
+        let address = ffi.slice_ptr(data).as_u64()
+        mut last = [16 of U8(0)]
+        let last_address = ffi.slice_ptr_mut(last[..]).as_u64()
+        _ = unsafe asm.asm(m"
+            movdqu xmm0, [{1}]
+            movq xmm1, {0}
+            pxor xmm0, xmm1
+            mov rax, 0x1751997d0
+            movq xmm1, rax
+            mov rax, 0x0ccaa009e
+            movq xmm2, rax
+            punpcklqdq xmm1, xmm2
+            2:
+            add {1}, 16
+            movdqa xmm2, xmm0
+            pclmulqdq xmm0, xmm1, 0x00
+            pclmulqdq xmm2, xmm1, 0x11
+            pxor xmm0, xmm2
+            movdqu xmm2, [{1}]
+            pxor xmm0, xmm2
+            sub {2}, 1
+            jne 2b
+            movdqu [{3}], xmm0
+            ", [c.state.to_u64(), address, blocks.to_u64_wrapping() - 1, last_address],
+            [asm.Reg.rax, asm.Reg.xmm0, asm.Reg.xmm1, asm.Reg.xmm2][..])
+        -- The old state is part of the block now.
+        c.state = 0
+        c.update_portable(last[..])
+        c.update_portable(data[blocks * 16..])
+        return void
+    }
+    #end
+    c.update_portable(data)
+}
+
+--- Do the same as `update`, but without special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU. ---
+pub fun CRC32.update_portable(c &mut CRC32, data []U8) void {
     mut state = c.state
     for byte in data {
         let index = ((state ^ byte.to_u32()) & 255).to_int()
