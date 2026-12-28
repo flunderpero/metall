@@ -269,7 +269,6 @@ fun read_encrypted_record(socket &mut net.Stream, keys &mut Keys, buf []mut U8) 
         }
         return Record(plaintext[end - 1], record.payload[0..end - 1])
     }
-    panic("unreachable")
 }
 
 fun write_plain_record(socket &mut net.Stream, type U8, payload []U8) !void {

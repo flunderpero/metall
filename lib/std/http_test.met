@@ -123,6 +123,104 @@ fun TestServer.received(s TestServer, @a Arena) ![]U8 {
     try s.state.listener.close()
     s.state.log.as_slice().copy(@a)
 }
+
+--- An `http.Server` that runs `handle()` in a thread of its own. ---
+struct RunningServer {
+    server http.Server
+    address net.Address
+    thread thread.Thread<!void>
+}
+
+fun RunningServer.start(server http.Server, @a Arena) !RunningServer {
+    let listener = @a.new(try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0)))
+    let state = ClosingServer(listener)
+    let t = try thread.spawn(@a, @a.closure(fun[server, state]() !void { server.serve(state.listener) }))
+    RunningServer(server, try listener.local_address(), t)
+}
+
+fun RunningServer.stop(s RunningServer) !void {
+    try s.server.stop()
+    try s.thread.join()
+}
+
+--- Send `data` on a new connection and return all that comes back until the
+    server closes it, without the Date lines. ---
+fun RunningServer.exchange(s RunningServer, data []U8, @a Arena) ![]U8 {
+    mut conn = try net.Stream.connect(s.address)
+    defer { _ = conn.close() }
+    try conn.set_read_timeout(time.second.times(10))
+    try conn.write(data)
+    let received = try io.read_all(&mut conn, -1, @a)
+    without_date(received, @a)
+}
+
+fun without_date(response []U8, @a Arena) []U8 {
+    let result = @a.slice(response.len, U8(0))
+    mut len = 0
+    mut rest = response
+    for {
+        let date = try rest.lfind(b"Date: ") else { break }
+        len += result[len..].set(rest[..date.start])
+        rest = rest[date.start + b"Date: Sun, 06 Nov 1994 08:49:37 GMT\r\n".len..]
+    }
+    len += result[len..].set(rest)
+    result[..len]
+}
+
+--- What the server under test does, chosen by the path. ---
+fun handle(r &mut http.Request, @a Arena) !void {
+    let path = r.head.url.path
+    when {
+        case path == b"/":
+            try r.respond(200, b"hello")
+        case path == b"/echo":
+            let body = try r.read_body(10, @a)
+            try r.respond(200, body)
+        case path == b"/echo-all":
+            let body = try r.read_body(-1, @a)
+            try r.respond(200, body)
+        case path == b"/header":
+            try r.respond(302, b"", [http.Header(b"Location", b"/new")][..])
+        case path == b"/no-content":
+            try r.respond(204, b"")
+        case path == b"/large":
+            try r.respond(200, @a.slice(5000, U8('x')))
+        case path == b"/stream":
+            mut out = try r.respond_streaming(200)
+            try out.write(b"hello, ")
+            try out.write(b"")
+            try out.write(b"streaming world")
+        case path == b"/stream-error":
+            mut out = try r.respond_streaming(200)
+            try out.write(b"hello")
+            return io.IOErr.other
+        case path == b"/error":
+            return io.IOErr.other
+        case path == b"/silent":
+        case path == b"/slow":
+            time.sleep(time.millisecond.times(300))
+            try r.respond(200, b"slow")
+        case path == b"/twice":
+            try r.respond(200, b"one")
+            try test.err(r.respond(200, b"two"), http.ServerErr.already_responded)
+            mut buf = [1 of U8(0)]
+            try test.err(r.read(buf[..]), http.ServerErr.already_responded)
+        case path == b"/refused":
+            try test.err(r.respond(200, b"", [http.Header(b"a b", b"")][..]), http.ServerErr.invalid_header, "a space in a name")
+            try test.err(r.respond(200, b"", [http.Header(b"", b"")][..]), http.ServerErr.invalid_header, "an empty name")
+            try test.err(r.respond(200, b"", [http.Header(b"a", b"b\r\nc: d")][..]), http.ServerErr.invalid_header, "a second line")
+            try test.err(r.respond(200, b"", [http.Header(b"content-length", b"0")][..]), http.ServerErr.invalid_header)
+            try test.err(r.respond(200, b"", [http.Header(b"Transfer-Encoding", b"chunked")][..]), http.ServerErr.invalid_header)
+            try test.err(r.respond(200, b"", [http.Header(b"Connection", b"close")][..]), http.ServerErr.invalid_header)
+            try test.err(r.respond(199, b""), http.ServerErr.invalid_status)
+            try test.err(r.respond(1000, b""), http.ServerErr.invalid_status)
+            try test.err(r.respond(204, b"x"), http.ServerErr.invalid_status)
+            try test.err(r.respond(304, b"x"), http.ServerErr.invalid_status)
+            try r.respond(200, b"all refused")
+        else:
+            try r.respond(404, b"")
+    }
+}
 #end
 
 fun main() !void {
@@ -2008,8 +2106,12 @@ fun main() !void {
         mut buf = io.Buffer.new(memory[..], &mut grower)
         mut r = io.SliceReader.new(b"5\r\nhello\r\n0\r\nX: y\r\n\r\nGET")
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
-        let @local = Arena()
-        try test.eq(b"hello", try io.read_all(&mut sut, 5, @local))
+        mut out = [5 of U8(0)]
+        mut len = 0
+        for len < 5 {
+            len += (try sut.read(out[len..])).len
+        }
+        try test.eq(b"hello", out[..])
         try test.not_ok(sut.is_done(), "the last chunk is still to come")
         try test.ok(try sut.skip_rest(1))
         try test.eq(b"GET", r.remaining())
@@ -2915,5 +3017,305 @@ fun main() !void {
         _ = try server.received(@local)
     })
     _ = client_suite.run()
+
+    let server_suite = test.Suite.new("Server", @local)
+    server_suite.test("requests on one connection are answered in order", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let got = try sut.exchange(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /header HTTP/1.1\r\nHost: x\r\n\r\nGET /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloHTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\nHTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", got)
+        try sut.stop()
+    })
+    server_suite.test("a response has the current date", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        mut client = http.Client.new(@local)
+        defer { client.close() }
+        let before = time.unix_timestamp()
+        let resp = try client.get(f"http://127.0.0.1:{sut.address.port}/".build(@local).as_bytes())
+        let date = resp.headers.get(b"date").or_default(b"")
+        mut is_current = false
+        for t in before..time.unix_timestamp() + 1 {
+            is_current = is_current or date == http.format_date(t, @local)
+        }
+        try test.ok(is_current)
+        client.close()
+        try sut.stop()
+    })
+    server_suite.test("a response to HEAD and one with status 204 have no body", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let got = try sut.exchange(b"HEAD / HTTP/1.1\r\nHost: x\r\n\r\nHEAD /stream HTTP/1.1\r\nHost: x\r\n\r\nGET /no-content HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nHTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", got)
+        try sut.stop()
+    })
+    server_suite.test("a body that does not fit into the write of the head arrives whole", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let got = try sut.exchange(b"GET /large HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        let head = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5000\r\n\r\n"
+        try test.ok(got.starts_with(head))
+        let body []U8 = @local.slice(5000, U8('x'))
+        try test.eq(body, got[head.len..])
+        try sut.stop()
+    })
+    server_suite.test("read_body returns a body up to the limit, and a longer one leads to 413", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let fits = try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n0123456789POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\nhelloworld", fits)
+        let known_length = try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n0123456789a", @local)
+        try test.eq(b"HTTP/1.1 413 Content Too Large\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 17\r\n\r\nContent Too Large", known_length)
+        let chunked = try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n0123456789a\r\n0\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 413 Content Too Large\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 17\r\n\r\nContent Too Large", chunked)
+        try sut.stop()
+    })
+    server_suite.test("read_body with a negative limit returns a body of any length", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let known_length = try sut.exchange(b"POST /echo-all HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: 11\r\n\r\n0123456789a", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n0123456789a", known_length)
+        let chunked = try sut.exchange(b"POST /echo-all HTTP/1.1\r\nHost: x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n0123456789a\r\n0\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n0123456789a", chunked)
+        let empty = try sut.exchange(b"GET /echo-all HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", empty)
+        try sut.stop()
+    })
+    server_suite.test("a client that is still sending gets the early response", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let body = @local.slice(4 * 1024 * 1024, U8('x'))
+        for _ in 0..5 {
+            mut client = http.Client.new(@local)
+            let url_ = f"http://127.0.0.1:{sut.address.port}/echo".build(@local)
+            let resp = try client.request(b"POST", url_.as_bytes(), body)
+            try test.eq(413, resp.status)
+            try test.eq(b"Content Too Large", try io.read_all(resp.body, 100, @local))
+            client.close()
+        }
+        try sut.stop()
+    })
+    server_suite.test("an unread body is skipped, and one that is too long ends the connection", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let skipped = try sut.exchange(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabcGET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhelloHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello", skipped)
+        let long = @local.slice(300 * 1024, U8('x'))
+        _ = long.set(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello", try sut.exchange(long, @local))
+        try sut.stop()
+    })
+    server_suite.test("a handler that fails, or does not respond, leads to 500", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let failed = b"HTTP/1.1 500 Internal Server Error\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 21\r\n\r\nInternal Server Error"
+        try test.eq(failed, try sut.exchange(b"GET /error HTTP/1.1\r\nHost: x\r\n\r\n", @local))
+        try test.eq(failed, try sut.exchange(b"GET /silent HTTP/1.1\r\nHost: x\r\n\r\n", @local))
+        try sut.stop()
+    })
+    server_suite.test("a malformed request leads to the status for its error", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let bad = b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Request"
+        try test.eq(bad, try sut.exchange(b"GET / HTTP/1.1\r\n\r\n", @local), "no Host")
+        try test.eq(bad, try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", @local), "the body")
+        let version = try sut.exchange(b"GET / HTTP/2.0\r\nHost: x\r\n\r\n", @local)
+        try test.ok(version.starts_with(b"HTTP/1.1 505 HTTP Version Not Supported\r\n"))
+        let encoding = try sut.exchange(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n", @local)
+        try test.ok(encoding.starts_with(b"HTTP/1.1 501 Not Implemented\r\n"))
+        let long = @local.slice(40000, U8('x'))
+        _ = long.set(b"GET / HTTP/1.1\r\nHost: ")
+        let too_long = try sut.exchange(long, @local)
+        try test.ok(too_long.starts_with(b"HTTP/1.1 431 Request Header Fields Too Large\r\n"))
+        try sut.stop()
+    })
+    server_suite.test("a streamed body goes out in chunks, or until the end of the connection with HTTP/1.0", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let chunks = try sut.exchange(b"GET /stream HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n7\r\nhello, \r\nf\r\nstreaming world\r\n0\r\n\r\n", chunks)
+        let until_close = try sut.exchange(b"GET /stream HTTP/1.0\r\nConnection: keep-alive\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello, streaming world", until_close)
+        try sut.stop()
+    })
+    server_suite.test("a handler that fails while it streams leaves the body without an end", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let got = try sut.exchange(b"GET /stream-error HTTP/1.1\r\nHost: x\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n", got)
+        try sut.stop()
+    })
+    server_suite.test("HTTP/1.0 keeps the connection only if the client asks for it", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let got = try sut.exchange(b"GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\nGET / HTTP/1.0\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhelloHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello", got)
+        try sut.stop()
+    })
+    server_suite.test("a second response and a response that cannot be sent are errors", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let twice = try sut.exchange(b"GET /twice HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\none", twice)
+        let refused = try sut.exchange(b"GET /refused HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\nall refused", refused)
+        try sut.stop()
+    })
+    server_suite.test("100 Continue is sent when the handler reads the body, and not before", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        let read = try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi", @local)
+        try test.eq(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nhi", read)
+        let not_read = try sut.exchange(b"POST / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello", not_read)
+        let unknown = try sut.exchange(b"GET / HTTP/1.1\r\nHost: x\r\nExpect: a miracle\r\n\r\n", @local)
+        try test.ok(unknown.starts_with(b"HTTP/1.1 417 Expectation Failed\r\n"))
+        try sut.stop()
+    })
+    server_suite.test("an idle connection gives its worker to one that waits", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 1, @local), @local)
+        mut idle = try net.Stream.connect(sut.address)
+        defer { _ = idle.close() }
+        try idle.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        mut buf = [1000 of U8(0)]
+        _ = try idle.read(buf[..])
+        let got = try sut.exchange(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", @local)
+        try test.ok(got.ends_with(b"hello"))
+        try sut.stop()
+    })
+    server_suite.test("a busy connection closes after its response if another one waits", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 1, @local), @local)
+        mut busy = try net.Stream.connect(sut.address)
+        defer { _ = busy.close() }
+        try busy.write(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(time.millisecond.times(100))
+        mut waiting = try net.Stream.connect(sut.address)
+        defer { _ = waiting.close() }
+        let got = without_date(try io.read_all(&mut busy, -1, @local), @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nslow", got)
+        try sut.stop()
+    })
+    server_suite.test("a client that sends its head too slowly is cut off", fun() !void {
+        let @local = Arena()
+        mut server = http.Server.new(handle, 1, @local)
+        server.head_timeout = time.millisecond.times(300)
+        let sut = try RunningServer.start(server, @local)
+        mut slow = try net.Stream.connect(sut.address)
+        defer { _ = slow.close() }
+        let start = time.Instant.new()
+        -- Each byte comes well within the timeout, so a limit on a single read
+        -- would never end this.
+        for start.elapsed().to(time.millisecond) < 5000 {
+            try slow.write(b"G") else { break }
+            time.sleep(time.millisecond.times(50))
+            if try slow.is_readable() {
+                break
+            }
+        }
+        try test.ok(start.elapsed().to(time.millisecond) < 2000)
+        try sut.stop()
+    })
+    server_suite.test("a body that comes too slowly leads to 408", fun() !void {
+        let @local = Arena()
+        mut server = http.Server.new(handle, 1, @local)
+        server.io_timeout = time.millisecond.times(100)
+        let sut = try RunningServer.start(server, @local)
+        let timed_out = b"HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 15\r\n\r\nRequest Timeout"
+        let read = try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc", @local)
+        try test.eq(timed_out, read, "the handler reads the body")
+        let skipped = try sut.exchange(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\nabc", @local)
+        try test.eq(timed_out, skipped, "the server skips the body")
+        try sut.stop()
+    })
+    server_suite.test("a request that takes longer than the request timeout is cut off", fun() !void {
+        let @local = Arena()
+        mut server = http.Server.new(handle, 1, @local)
+        server.request_timeout = time.millisecond.times(300)
+        let sut = try RunningServer.start(server, @local)
+        let in_time = try sut.exchange(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc", in_time)
+
+        mut slow_body = try net.Stream.connect(sut.address)
+        defer { _ = slow_body.close() }
+        try slow_body.write(b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n")
+        -- Each byte comes well within `io_timeout`, so only the limit for the
+        -- whole request can end this.
+        for _ in 0..9 {
+            time.sleep(time.millisecond.times(50))
+            try slow_body.write(b"x") else { break }
+        }
+        let timed_out = without_date(try io.read_all(&mut slow_body, -1, @local), @local)
+        try test.eq(b"HTTP/1.1 408 Request Timeout\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 15\r\n\r\nRequest Timeout", timed_out)
+
+        let slow_head = try sut.exchange(b"GET / HTTP/1.1\r\n", @local)
+        try test.eq(b"", slow_head)
+        try sut.stop()
+    })
+    server_suite.test("a connection without a request closes after the idle timeout", fun() !void {
+        let @local = Arena()
+        mut server = http.Server.new(handle, 1, @local)
+        server.idle_timeout = time.millisecond.times(200)
+        let sut = try RunningServer.start(server, @local)
+        let got = try sut.exchange(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", got)
+        try sut.stop()
+    })
+    server_suite.test("stop finishes the running request and closes idle connections and the listener", fun() !void {
+        let @local = Arena()
+        let sut = try RunningServer.start(http.Server.new(handle, 2, @local), @local)
+        mut idle = try net.Stream.connect(sut.address)
+        defer { _ = idle.close() }
+        try idle.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        mut running = try net.Stream.connect(sut.address)
+        defer { _ = running.close() }
+        try running.write(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+        time.sleep(time.millisecond.times(100))
+        try sut.stop()
+        let idle_got = without_date(try io.read_all(&mut idle, -1, @local), @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", idle_got)
+        let running_got = without_date(try io.read_all(&mut running, -1, @local), @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 4\r\n\r\nslow", running_got)
+        try test.err(net.Stream.connect(sut.address), net.NetErr.connection_refused)
+        try sut.server.stop()
+    })
+    server_suite.test("a handler can stop the server, and its response still arrives", fun() !void {
+        let @local = Arena()
+        -- The handler exists before the server, so it finds the server here.
+        let holder = thread.Mutex<?http.Server>.new(None(), @local)
+        let stopping = fun[holder](r &mut http.Request, @a Arena) !void {
+            let stopped = try holder.with_lock(fun(h) !void {
+                match h.* {
+                    case None:
+                    else server: try server.stop()
+                }
+            })
+            try stopped
+            try r.respond(200, b"bye")
+        }
+        -- With one worker, no other thread can finish what `stop()` begins.
+        let server = http.Server.new(stopping, 1, @local)
+        try holder.with_lock(fun[server](h) { h.* = server })
+        let sut = try RunningServer.start(server, @local)
+        let got = try sut.exchange(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", @local)
+        try test.eq(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 3\r\n\r\nbye", got)
+        try try sut.thread.join()
+    })
+    _ = server_suite.run()
     #end
+
+    let date_suite = test.Suite.new("format_date", @local)
+    date_suite.test("happy path", fun() !void {
+        let @local = Arena()
+        try test.eq(b"Thu, 01 Jan 1970 00:00:00 GMT", http.format_date(0, @local))
+        try test.eq(b"Sun, 06 Nov 1994 08:49:37 GMT", http.format_date(784111777, @local))
+        try test.eq(b"Tue, 31 Dec 2024 23:59:59 GMT", http.format_date(1735689599, @local))
+    })
+    date_suite.test("a leap day exists in 2000 and not in 2100", fun() !void {
+        let @local = Arena()
+        try test.eq(b"Tue, 29 Feb 2000 00:00:00 GMT", http.format_date(951782400, @local))
+        try test.eq(b"Mon, 01 Mar 2100 00:00:00 GMT", http.format_date(4107542400, @local))
+    })
+    _ = date_suite.run()
 }

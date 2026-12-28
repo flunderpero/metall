@@ -1,7 +1,7 @@
 --- # HTTP
 
-    A client for HTTP/1.1, and a parser after RFC 9110 and RFC 9112 that does
-    not allocate and also serves to build a server.
+    A client and a server for HTTP/1.1, and the parser after RFC 9110 and
+    RFC 9112 that both use.
 
     The client sends a request and returns the response. The body is an
     `io.Reader`, so a large one does not have to fit into memory. The client
@@ -16,23 +16,22 @@
     certificate of the server against the roots of the system, or against
     `Client.roots`.
 
-    A server reads the requests of a connection one after another.
-    `read_head()` reads the head of a message into an `io.Buffer`,
-    `RequestHead.parse()` splits it into its parts, and `BodyReader` reads the
-    body. This loop needs no memory but `buffer` and `fields`:
+    The server calls a function for each request, see `Server`. It speaks no
+    TLS, so it needs a proxy in front of it for `https`.
 
-        for {
-            let head = try http.read_head(&mut stream, &mut buffer, http.default_max_request_head_len)
-            let req = try http.RequestHead.parse(head, fields[..])
-            mut body = http.BodyReader.new(&mut stream, &mut buffer, req.body_len)
-            -- Read `body` and write the response to `stream` here.
-            if not req.keep_alive or not try body.skip_rest(max_skipped) {
-                break
-            }
-            buffer.compact()
+        fun handle(r &mut http.Request, @a Arena) !void {
+            r.respond(200, b"hello\n")
         }
 
-    `req` points into `buffer`, so it is valid until `compact()`.
+        let server = http.Server.new(handle, 64, @local)
+        let address = try net.Address.parse(b"0.0.0.0:8080")
+        mut listener = try net.Listener.listen(address)
+        try server.serve(&mut listener)
+
+    The parser does not allocate and works without the two. `read_head()` reads
+    the head of a message into an `io.Buffer`, `RequestHead.parse()` splits it
+    into its parts, and `BodyReader` reads the body. The parts point into the
+    buffer, so they are valid until `Buffer.compact()`.
 
     The parser is strict about where a message ends and where its lines end.
     If a proxy and a server disagree on that, an attacker can sneak a second
@@ -56,6 +55,9 @@ use std.io
 use std.mem
 use std.net
 use std.scanner.Scanner
+#if not os.wasm
+use std.thread
+#end
 use std.time
 use std.tls
 use std.url
@@ -1614,18 +1616,8 @@ fun write_request_head<W io.Writer<U8>>(
         try w.write(f"Content-Length: {body_len}\r\n".build(@local).as_bytes())
     }
     for h in headers.fields {
-        if h.name.len == 0 {
+        if not h.is_valid() {
             return ClientErr.invalid_header
-        }
-        for ch in h.name {
-            if not is_tchar(ch) {
-                return ClientErr.invalid_header
-            }
-        }
-        for ch in h.value {
-            if (ch < 0x20 and ch != '\t') or ch == 0x7F {
-                return ClientErr.invalid_header
-            }
         }
         -- An empty User-Agent turns the default off. Go and curl agree.
         if h.value.len == 0 and eq_ignore_case(h.name, b"user-agent") {
@@ -1648,7 +1640,719 @@ fun write_request_head<W io.Writer<U8>>(
     try w.write(b"\r\n")
 }
 
+--- Why a handler cannot respond, or cannot read the body. ---
+pub enum ServerErr Err =
+    --- The request already has a response.
+
+        Its body cannot be read anymore either. ---
+    | already_responded
+    --- A header of the response cannot be sent.
+
+        Its name is not a token, its value holds a control character, or it is
+        a Connection, a Content-Length or a Transfer-Encoding. The server
+        writes these three itself. ---
+    | invalid_header
+    --- The status is not a number from 200 to 999.
+
+        A response with a body also gets this error for the statuses 204 and
+        304, which do not allow one. ---
+    | invalid_status
+    --- The body of the request is longer than the handler allows. ---
+    | body_too_large
+
+--- How many bytes of a body the server reads and drops if the handler did not
+    read them.
+
+    Go                  256 KiB ---
+let max_skipped_body_len = 256 * 1024
+
+--- A server for HTTP/1.1 without TLS, which is meant to run behind a proxy.
+
+        fun handle(r &mut http.Request, @a Arena) !void {
+            if r.head.url.path != b"/" {
+                return r.respond(404, b"not found\n")
+            }
+            r.respond(200, b"hello\n")
+        }
+
+        let server = http.Server.new(handle, 64, @local)
+        let address = try net.Address.parse(b"0.0.0.0:8080")
+        mut listener = try net.Listener.listen(address)
+        try server.serve(&mut listener)
+
+    The handler runs in many threads at the same time. Its arena dies with the
+    request.
+
+    If the handler returns an error before it has responded, the client gets
+    the status 413 for `ServerErr.body_too_large`, 400 if the body is
+    malformed, 408 if the body came too slowly and 500 for everything else. A
+    handler that returns without a response also leads to 500. The server does
+    not log the error, so a handler that wants a log has to write it.
+
+    A connection keeps its worker until it is closed, also while no request
+    comes. If no worker is free for a new connection, the server closes one of
+    the others after its response or while it is idle. This costs the proxy a
+    new connection, so have at least as many workers as the proxy keeps
+    connections. ---
+pub struct Server {
+    --- How long a client can take to send the head of a request, from its
+        first byte on.
+
+        A new connection has the same time to send its first byte.
+
+        nginx               60 seconds
+        Node.js             60 seconds ---
+    pub head_timeout time.Duration
+    --- How long a single read of the body or a single write can wait.
+
+        nginx               60 seconds ---
+    pub io_timeout time.Duration
+    --- How long a client can take to send a whole request, or `None` for no
+        limit.
+
+        The time starts with the first byte. It goes on while the handler works,
+        until the handler has read the body. A large body needs a long time on a
+        slow connection, so choose the limit for the largest body you accept.
+
+        Go                  no limit
+        Caddy               no limit
+        Node.js             300 seconds ---
+    pub request_timeout ?time.Duration
+    --- How long a connection can stay open without a request.
+
+        This must be longer than the proxy keeps an idle connection. The proxy
+        can otherwise send a request while the server closes the connection.
+        The load balancer of Google Cloud keeps one for 600 seconds, and the
+        default is a little longer than that. ---
+    pub idle_timeout time.Duration
+    handler sync fun(&mut Request, Arena) !void
+    workers Int
+    state thread.Mutex<ServerState>
+}
+
+struct ServerState {
+    --- This is the address that `serve()` accepts connections on. ---
+    address ?net.Address
+    is_stopping Bool
+    --- How many connections have a worker or wait for one.
+
+        A connection that is about to close does not count. ---
+    open Int
+}
+
+--- Create a server that serves up to `workers` connections at the same time.
+
+    Each worker is a thread. This function panics if `workers` is less than 1. ---
+pub fun Server.new(handler sync fun(&mut Request, Arena) !void, workers Int, @a Arena) Server {
+    if workers < 1 {
+        panic("Server.new: `workers` must be at least 1")
+    }
+    let state = thread.Mutex<ServerState>.new(ServerState(None(), false, 0), @a)
+    let minute = time.second.times(60)
+    Server(minute, minute, None(), time.second.times(620), handler, workers, state)
+}
+
+--- Serve the connections of `listener` until another thread or a handler calls
+    `stop()`.
+
+    This function closes the listener and returns when all requests that have
+    begun are done. It returns an error if a thread cannot be started or if the
+    listener fails. ---
+pub fun Server.serve(s Server, listener &mut net.Listener) !void {
+    let @local = Arena()
+    let conns = thread.Channel<net.Stream>.new(s.workers, @local)
+    let threads = thread.ThreadGroup<void>.new(@local)
+    defer {
+        _ = s.state.with_lock(fun(st) {
+            st.is_stopping = true
+            st.address = None()
+        })
+        _ = listener.close()
+        conns.close()
+        _ = threads.join(@local)
+    }
+    let work = fun[s, conns]() void { s.work(conns) }
+    for _ in 0..s.workers {
+        try threads.spawn(work)
+    }
+    let address = try listener.local_address()
+    try s.state.with_lock(fun[address](st) { st.address = address })
+    for not try s.is_stopping() {
+        let conn = try listener.accept() else e {
+            -- Try again when the process has too many open files, because a
+            -- connection that ends frees one. Go and axum agree. Go waits
+            -- 5 ms at first and up to one second later, axum one second.
+            if e == io.IOErr.too_many_open_files {
+                time.sleep(time.millisecond.times(100))
+                continue
+            }
+            return e
+        }
+        try s.state.with_lock(fun(st) { st.open += 1 })
+        conns.send(conn)
+    }
+}
+
+--- Tell the server to stop.
+
+    `serve()` then accepts no more connections, finishes the requests that have
+    begun, closes the idle connections and returns. `stop()` does not wait until
+    `serve()` has returned. The server cannot serve again afterwards. ---
+pub fun Server.stop(s Server) !void {
+    let address = try s.state.with_lock(fun(st) {
+        st.is_stopping = true
+        st.address
+    })
+    let addr = try address else { return void }
+    -- Connect to the listener, because nothing else wakes up a thread that
+    -- waits in `accept()` on every OS. Tomcat and tiny_http agree.
+    mut conn = try net.Stream.connect(addr) else e {
+        -- `serve()` has closed the listener in the meantime.
+        if e == net.NetErr.connection_refused {
+            return void
+        }
+        return e
+    }
+    conn.close()
+}
+
+fun Server.is_stopping(s Server) !Bool {
+    s.state.with_lock(fun(st) { st.is_stopping })
+}
+
+--- Serve one connection after another until the channel is closed. ---
+fun Server.work(s Server, conns thread.Channel<net.Stream>) void {
+    let @local = Arena()
+    mut grower = mem.NoGrower<U8>()
+    mut buf = io.Buffer.new(unsafe @local.slice_uninit.<U8>(default_max_request_head_len), &mut grower)
+    let fields = @local.slice(max_headers, Header(b"", b""))
+    for {
+        let stream = try conns.receive() else { return void }
+        mut conn = ServerConn(s, stream, true, None())
+        -- An error here means that the client is gone or too slow.
+        _ = conn.serve(&mut buf, fields)
+        _ = conn.stream.close()
+        _ = buf.close()
+        if conn.is_counted {
+            _ = s.state.with_lock(fun(st) { st.open -= 1 })
+        }
+    }
+}
+
+--- A connection that has a worker. ---
+nocopy struct ServerConn {
+    server Server
+    stream net.Stream
+    --- Whether the connection is part of `ServerState.open`. ---
+    is_counted Bool
+    --- The first error of a write.
+
+        The client may have received a part of the data, so nothing can follow. ---
+    failed ?Err
+}
+
+--- Serve the requests of the connection until one side wants to close it. ---
+fun ServerConn.serve(c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>, fields []mut Header) !void {
+    try c.stream.set_no_delay(true)
+    try c.stream.set_write_timeout(c.server.io_timeout)
+    mut is_first = true
+    for try c.wait_for_request(buf, is_first) {
+        if not try c.serve_request(buf, fields) {
+            return c.drain()
+        }
+        buf.compact()
+        is_first = false
+    }
+}
+
+--- Wait until `buf` holds the first bytes of a request.
+
+    Return false if the connection should be closed instead. ---
+fun ServerConn.wait_for_request(
+    c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>, is_first Bool) !Bool {
+    if buf.peek().len > 0 {
+        return true
+    }
+    let timeout = if is_first { c.server.head_timeout } else { c.server.idle_timeout }
+    let start = time.Instant.new()
+    -- Nothing can interrupt a read, so look up from time to time whether the
+    -- worker is needed elsewhere.
+    try c.stream.set_read_timeout(time.millisecond.times(100))
+    for start.elapsed().to(time.nanosecond) < timeout.to(time.nanosecond) {
+        let got = try c.stream.read(buf.spare()) else e {
+            if e != net.NetErr.would_block {
+                return e
+            }
+            -- Close an idle connection if another one needs the worker. nginx
+            -- and Apache agree. Leave a new connection alone, because its
+            -- first request can still be on its way.
+            let must_close = if is_first { try c.server.is_stopping() } else { try c.give_up_worker() }
+            if must_close {
+                return false
+            }
+            continue
+        }
+        buf.advance(got.len)
+        return got.len > 0
+    }
+    false
+}
+
+--- Return whether the connection must close to free its worker.
+
+    That is so if the server stops, or if more connections are open than there
+    are workers. ---
+fun ServerConn.give_up_worker(c &mut ServerConn) !Bool {
+    let workers = c.server.workers
+    let must_close = try c.server.state.with_lock(fun[workers](st) {
+        let must_close = st.is_stopping or st.open > workers
+        -- Count down right away, so that not every connection closes for the
+        -- same one that waits.
+        if must_close {
+            st.open -= 1
+        }
+        must_close
+    })
+    c.is_counted = not must_close
+    must_close
+}
+
+--- Serve one request and return whether the connection can carry another one. ---
+fun ServerConn.serve_request(
+    c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>, fields []mut Header) !Bool {
+    let start = time.Instant.new()
+    let head_nsec = c.server.head_timeout.to(time.nanosecond)
+    let request_timeout = c.server.request_timeout.or_default(c.server.head_timeout)
+    let request_nsec = request_timeout.to(time.nanosecond)
+    let head_limit = time.nanosecond.times(cmp.min(head_nsec, request_nsec))
+    mut head_reader = TimedReader(&mut c.stream, start, head_limit, head_limit)
+    let raw = try read_head(&mut head_reader, buf, default_max_request_head_len) else e { return c.refuse(e) }
+    let head = try RequestHead.parse(raw, fields) else e { return c.refuse(e) }
+    mut body_reader = TimedReader(&mut c.stream, start, c.server.io_timeout, c.server.request_timeout)
+    try c.stream.set_read_timeout(c.server.io_timeout)
+    let body = BodyReader.new(&mut body_reader, buf, head.body_len)
+    let expects_continue = head.version == Version.http_1_1 and not body.is_done() and
+        head.headers.has_token(b"expect", b"100-continue")
+    mut r = Request(head, c, body, expects_continue, Sent.nothing, false)
+    let @local = Arena()
+
+    -- Refuse any other expectation. Go agrees. nginx and hyper are less strict
+    -- and ignore it.
+    if head.headers.has(b"expect") and not head.headers.has_token(b"expect", b"100-continue") {
+        try r.respond_error(417)
+        return false
+    }
+    let handler = c.server.handler
+    try handler(&mut r, @local) else e {
+        if r.sent != Sent.nothing {
+            return e
+        }
+        -- Answer 408 for a body that came too slowly. nginx and Node.js agree.
+        -- Go leaves the answer to the handler.
+        try r.respond_error(when {
+            case e == ServerErr.body_too_large: 413
+            case r.body.failed.is_none(): 500
+            case e == net.NetErr.would_block: 408
+            else: 400
+        })
+        return false
+    }
+    if r.sent == Sent.nothing {
+        try r.respond_error(500)
+        return false
+    }
+    if r.sent == Sent.chunks and head.method != b"HEAD" {
+        try c.send(b"0\r\n\r\n")
+    }
+    match c.failed {
+        case None: r.keep_alive
+        else e: e
+    }
+}
+
+--- Answer a head that cannot be parsed and return false.
+
+    Every other error is returned. It means that the client is gone or too
+    slow. ---
+fun ServerConn.refuse(c &mut ServerConn, err Err) !Bool {
+    let status = match err {
+        case ParseErr.closed or ParseErr.incomplete: return err
+        case ParseErr.unsupported_version: 505
+        case ParseErr.unsupported_transfer_encoding: 501
+        case ParseErr.head_too_long or ParseErr.too_many_headers: 431
+        case ParseErr: 400
+        else: return err
+    }
+    let reason = reason_phrase(status)
+    let @local = Arena()
+    let own = f"Connection: close\r\nContent-Length: {reason.len}\r\n".build(@local)
+    try c.send_response(status, [Header(b"Content-Type", b"text/plain")][..], own.as_bytes(), reason)
+    false
+}
+
+--- Send the head of a response and then `body`.
+
+    The head ends with the header lines in `own`. ---
+fun ServerConn.send_response(c &mut ServerConn, status Int, headers []Header, own []U8, body []U8) !void {
+    let @local = Arena()
+    mut grower = mem.ArenaGrower<U8>.new(Int.max_value, 2.0, @local, None())
+    mut out = io.Buffer.new(unsafe @local.slice_uninit.<U8>(512), &mut grower)
+    try out.write(f"HTTP/1.1 {status} ".build(@local).as_bytes())
+    try out.write(reason_phrase(status))
+    try out.write(b"\r\n")
+    -- Send a Date unless the handler has one, as RFC 9110, 6.6.1 asks of a
+    -- server with a clock. Go, nginx and hyper agree.
+    if not Headers(headers).has(b"date") {
+        try out.write(b"Date: ")
+        try out.write(format_date(time.unix_timestamp(), @local))
+        try out.write(b"\r\n")
+    }
+    for h in headers {
+        try out.write(h.name)
+        try out.write(b": ")
+        try out.write(h.value)
+        try out.write(b"\r\n")
+    }
+    try out.write(own)
+    try out.write(b"\r\n")
+    -- Send a small body in the same write as the head, which saves a packet.
+    -- Go and Zig agree. Go copies both into a buffer of 4 KiB.
+    if body.len <= 4096 {
+        try out.write(body)
+        return c.send(out.peek())
+    }
+    try c.send(out.peek())
+    c.send(body)
+}
+
+fun ServerConn.send(c &mut ServerConn, data []U8) !void {
+    match c.failed {
+        case None:
+        else e: return e
+    }
+    try c.stream.write(data) else e {
+        c.failed = e
+        return e
+    }
+}
+
+--- Tell the client that no more data comes, and drop what it still sends.
+
+    The OS resets a connection that is closed with unread data, and the client
+    can then lose the response. Go waits for 500 ms for the same reason, and
+    nginx for up to 30 seconds. ---
+fun ServerConn.drain(c &mut ServerConn) !void {
+    try c.stream.shutdown(net.ShutdownMode.write)
+    let limit = time.millisecond.times(500)
+    mut timed = TimedReader(&mut c.stream, time.Instant.new(), limit, limit)
+    mut buf = unsafe [4096 uninit U8]
+    for {
+        let got = try timed.read(buf[..])
+        if got.len == 0 {
+            return void
+        }
+    }
+}
+
+--- Reads from a connection until `limit` has passed since `start`.
+
+    The timeout of a stream only limits a single read, so a client could send
+    one byte at a time without an end. ---
+nocopy struct TimedReader {
+    stream &mut net.Stream
+    start time.Instant
+    --- How long a single read can wait.
+
+        Without a `limit` the timeout that is set on the stream counts. ---
+    read_timeout time.Duration
+    limit ?time.Duration
+}
+
+--- Implementation of `io.Reader`. ---
+pub fun TimedReader.read(r &mut TimedReader, buf []mut U8) ![]mut U8 {
+    let limit = try r.limit else { return r.stream.read(buf) }
+    let left = limit.to(time.nanosecond) - r.start.elapsed().to(time.nanosecond)
+    if left <= 0 {
+        return net.NetErr.would_block
+    }
+    let wait = cmp.min(left, r.read_timeout.to(time.nanosecond))
+    try r.stream.set_read_timeout(time.nanosecond.times(wait))
+    r.stream.read(buf)
+}
+
+--- What was sent of a response, and how the client finds the end of its body. ---
+enum Sent U8 =
+    | nothing = 1
+    | whole = 2
+    | chunks = 3
+    | until_close = 4
+
+--- A request that waits for its response.
+
+    A handler reads the body first and then responds once. ---
+pub nocopy struct Request {
+    --- This is valid until the handler returns.
+
+        Its parts point into memory that the next request overwrites. ---
+    pub head RequestHead
+    conn &mut ServerConn
+    body BodyReader<TimedReader, mem.NoGrower<U8>>
+    --- Whether the client waits for `100 Continue` before it sends the body. ---
+    expects_continue Bool
+    sent Sent
+    keep_alive Bool
+}
+
+--- Implementation of `io.Reader` for the body.
+
+    Return `ServerErr.already_responded` after a response. ---
+pub fun Request.read(r &mut Request, buf []mut U8) ![]mut U8 {
+    if r.sent != Sent.nothing {
+        return ServerErr.already_responded
+    }
+    if r.expects_continue {
+        r.expects_continue = false
+        try r.conn.send(b"HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    r.body.read(buf)
+}
+
+--- Read the whole body.
+
+    Return `ServerErr.body_too_large` if it is longer than `max_len` bytes. A
+    negative `max_len` reads everything. ---
+pub fun Request.read_body(r &mut Request, max_len Int, @a Arena) ![]U8 {
+    -- Refuse a length that is too large before the client sends the body.
+    match r.head.body_len {
+        case Int n:
+            if max_len >= 0 and n > max_len {
+                return ServerErr.body_too_large
+            }
+        else:
+    }
+    let body = try io.read_all(r, max_len, @a) else e {
+        if e == io.IOErr.limit_exceeded {
+            return ServerErr.body_too_large
+        }
+        return e
+    }
+    body
+}
+
+--- Send a response with the whole `body`.
+
+    The body is left out in the response to a `HEAD` request. ---
+pub fun Request.respond(
+    r &mut Request, status Int, body []U8, headers []Header = [0 of Header(b"", b"")][..]) !void {
+    if body.len > 0 and not allows_body(status) {
+        return ServerErr.invalid_status
+    }
+    r.send_response(status, headers, Sent.whole, body)
+}
+
+--- Send the head of a response and return an `io.Writer` for its body.
+
+    The body ends when the handler returns. If the handler returns an error, the
+    server closes the connection in the middle of the body. The client can see
+    that the body is incomplete, unless it speaks HTTP/1.0. ---
+pub fun Request.respond_streaming(
+    r &mut Request, status Int, headers []Header = [0 of Header(b"", b"")][..]) !BodyWriter {
+    if not allows_body(status) {
+        return ServerErr.invalid_status
+    }
+    -- HTTP/1.0 has no chunks.
+    let sent = if r.head.version == Version.http_1_0 { Sent.until_close } else { Sent.chunks }
+    try r.send_response(status, headers, sent, b"")
+    BodyWriter(r.conn, sent, r.head.method == b"HEAD")
+}
+
+--- Respond with the reason phrase as the body and close the connection. ---
+fun Request.respond_error(r &mut Request, status Int) !void {
+    r.head.keep_alive = false
+    r.respond(status, reason_phrase(status), [Header(b"Content-Type", b"text/plain")][..])
+}
+
+--- Send the head of the response and then `body`, which is empty for a
+    streamed response. ---
+fun Request.send_response(r &mut Request, status Int, headers []Header, sent Sent, body []U8) !void {
+    if r.sent != Sent.nothing {
+        return ServerErr.already_responded
+    }
+    if status < 200 or status > 999 {
+        return ServerErr.invalid_status
+    }
+    for h in headers {
+        if not h.is_valid() or eq_ignore_case(h.name, b"connection") or
+            eq_ignore_case(h.name, b"content-length") or eq_ignore_case(h.name, b"transfer-encoding") {
+            return ServerErr.invalid_header
+        }
+    }
+    -- Drop the rest of the body before the response, because many clients only
+    -- read when they have sent everything. Go and Zig agree. A client that
+    -- still waits for `100 Continue` may never send the body.
+    if r.head.keep_alive and sent != Sent.until_close and not r.expects_continue {
+        let must_close = try r.conn.give_up_worker()
+        r.keep_alive = not must_close and try r.body.skip_rest(max_skipped_body_len)
+    }
+    let @local = Arena()
+    let connection = when {
+        case not r.keep_alive: "Connection: close\r\n"
+        case r.head.version == Version.http_1_0: "Connection: keep-alive\r\n"
+        else: ""
+    }
+    let framing = when {
+        case sent == Sent.chunks: "Transfer-Encoding: chunked\r\n"
+        case sent == Sent.whole and allows_body(status): f"Content-Length: {body.len}\r\n".build(@local)
+        else: ""
+    }
+    r.sent = sent
+    let own = f"{connection}{framing}".build(@local)
+    let sent_body = if r.head.method == b"HEAD" { b"" } else { body }
+    r.conn.send_response(status, headers, own.as_bytes(), sent_body)
+}
+
+--- Writes the body of a response piece by piece. ---
+pub nocopy struct BodyWriter {
+    conn &mut ServerConn
+    sent Sent
+    is_head Bool
+}
+
+--- Implementation of `io.Writer`.
+
+    The data is sent right away. An error is final, so every later call returns
+    it again. ---
+pub fun BodyWriter.write(w &mut BodyWriter, data []U8) !void {
+    -- An empty chunk would end the body.
+    if w.is_head or data.len == 0 {
+        return void
+    }
+    if w.sent == Sent.until_close {
+        return w.conn.send(data)
+    }
+    let @local = Arena()
+    try w.conn.send(f"{data.len:base=16}\r\n".build(@local).as_bytes())
+    try w.conn.send(data)
+    w.conn.send(b"\r\n")
+}
+
+--- Return whether a response with this status can have a body.
+
+    RFC 9110, 6.4.1 names the statuses that cannot. ---
+fun allows_body(status Int) Bool {
+    status >= 200 and status != 204 and status != 304
+}
+
+--- Return the text for a status that RFC 9110 or the IANA registry gives, or
+    nothing for an unknown status. ---
+fun reason_phrase(status Int) []U8 {
+    when status {
+        case 200: b"OK"
+        case 201: b"Created"
+        case 202: b"Accepted"
+        case 203: b"Non-Authoritative Information"
+        case 204: b"No Content"
+        case 205: b"Reset Content"
+        case 206: b"Partial Content"
+        case 300: b"Multiple Choices"
+        case 301: b"Moved Permanently"
+        case 302: b"Found"
+        case 303: b"See Other"
+        case 304: b"Not Modified"
+        case 307: b"Temporary Redirect"
+        case 308: b"Permanent Redirect"
+        case 400: b"Bad Request"
+        case 401: b"Unauthorized"
+        case 402: b"Payment Required"
+        case 403: b"Forbidden"
+        case 404: b"Not Found"
+        case 405: b"Method Not Allowed"
+        case 406: b"Not Acceptable"
+        case 408: b"Request Timeout"
+        case 409: b"Conflict"
+        case 410: b"Gone"
+        case 411: b"Length Required"
+        case 412: b"Precondition Failed"
+        case 413: b"Content Too Large"
+        case 414: b"URI Too Long"
+        case 415: b"Unsupported Media Type"
+        case 416: b"Range Not Satisfiable"
+        case 417: b"Expectation Failed"
+        case 421: b"Misdirected Request"
+        case 422: b"Unprocessable Content"
+        case 425: b"Too Early"
+        case 426: b"Upgrade Required"
+        case 428: b"Precondition Required"
+        case 429: b"Too Many Requests"
+        case 431: b"Request Header Fields Too Large"
+        case 451: b"Unavailable For Legal Reasons"
+        case 500: b"Internal Server Error"
+        case 501: b"Not Implemented"
+        case 502: b"Bad Gateway"
+        case 503: b"Service Unavailable"
+        case 504: b"Gateway Timeout"
+        case 505: b"HTTP Version Not Supported"
+        else: b""
+    }
+}
+
 #end
+
+--- Format a time for a header like Date or Last-Modified.
+
+    The result looks like `Sun, 06 Nov 1994 08:49:37 GMT`. `unix_seconds` counts
+    from 1970-01-01 UTC. This function panics if it is negative. ---
+pub fun format_date(unix_seconds Int, @a Arena) []U8 {
+    if unix_seconds < 0 {
+        panic("format_date: the time is before 1970")
+    }
+    let weekdays = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"]
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let seconds = unix_seconds % 86400
+    let days = unix_seconds / 86400
+    let weekday = weekdays[days % 7]
+
+    mut year = 1970
+    mut day = days
+    mut month_lens = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for {
+        let is_leap_year = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+        month_lens[1] = if is_leap_year { 29 } else { 28 }
+        let year_len = if is_leap_year { 366 } else { 365 }
+        if day < year_len {
+            break
+        }
+        day -= year_len
+        year += 1
+    }
+    mut month = 0
+    for day >= month_lens[month] {
+        day -= month_lens[month]
+        month += 1
+    }
+    let date = f"{day + 1:width=2, fill='0'} {months[month]} {year:width=4, fill='0'}"
+    let hour = seconds / 3600
+    let minute = seconds / 60 % 60
+    let clock = f"{hour:width=2, fill='0'}:{minute:width=2, fill='0'}:{seconds % 60:width=2, fill='0'}"
+    f"{weekday}, {date} {clock} GMT".build(@a).as_bytes()
+}
+
+--- Return whether the header can be sent.
+
+    Its name must be a token, and its value must not hold a control character. ---
+fun Header.is_valid(h Header) Bool {
+    for c in h.name {
+        if not is_tchar(c) {
+            return false
+        }
+    }
+    for c in h.value {
+        if (c < 0x20 and c != '\t') or c == 0x7F {
+            return false
+        }
+    }
+    h.name.len > 0
+}
 
 --- Return whether `c` may stand in a token, like a method or a header name. ---
 fun is_tchar(c U8) Bool {
