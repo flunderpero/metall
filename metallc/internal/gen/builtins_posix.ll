@@ -65,6 +65,19 @@ exit:
     ret void
 }
 
+; The CPU features that std/cpu.met detects at the start of the program.
+@__cpu_features = internal global i64 0
+
+define internal i64 @__cpu_features_get() {
+    %r = load i64, ptr @__cpu_features
+    ret i64 %r
+}
+
+define internal void @__cpu_features_set(i64 %features) {
+    store i64 %features, ptr @__cpu_features
+    ret void
+}
+
 ; Float <-> string: thin libc wrappers. The shortest-digit loop, the parse
 ; classification, and the positional/scientific rendering all live in the
 ; prelude; these just expose strtod, strtof and snprintf.

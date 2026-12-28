@@ -1,0 +1,80 @@
+use std.test
+#if not os.wasm
+use std.cpu
+#end
+#if os.linux
+use std.fs
+#end
+
+#if os.linux
+-- The kernel detects the features on its own, so this is an independent answer.
+fun kernel_has(name Str) !Bool {
+    let @local = Arena()
+    let bytes = try fs.read_file(fs.Path.from_str("/proc/cpuinfo"), @local)
+    let info = Str.from_utf8_lossy(bytes, @local)
+    for line in info.lsplit("\n") {
+        if line.starts_with("flags") or line.starts_with("Features") {
+            for word in line.lsplit(" ") {
+                if word == name {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+#end
+
+fun main() void {
+    let @a = Arena()
+    let suite = test.Suite.new("cpu", @a)
+    #if os.linux and arch.aarch64
+    suite.test("the features are the ones of the kernel", fun() !void {
+        try test.eq(try kernel_has("aes"), cpu.has(cpu.Feature.aes))
+        try test.eq(try kernel_has("pmull"), cpu.has(cpu.Feature.pmull))
+        try test.eq(try kernel_has("sha2"), cpu.has(cpu.Feature.sha2))
+        try test.eq(try kernel_has("sha512"), cpu.has(cpu.Feature.sha512))
+        try test.eq(try kernel_has("sha3"), cpu.has(cpu.Feature.sha3))
+        try test.eq(try kernel_has("crc32"), cpu.has(cpu.Feature.crc32))
+        try test.eq(try kernel_has("asimddp"), cpu.has(cpu.Feature.dotprod))
+        try test.eq(try kernel_has("i8mm"), cpu.has(cpu.Feature.i8mm))
+    })
+    #end
+    #if os.linux and arch.x86_64
+    suite.test("the features are the ones of the kernel", fun() !void {
+        try test.eq(try kernel_has("aes"), cpu.has(cpu.Feature.aes))
+        try test.eq(try kernel_has("pclmulqdq"), cpu.has(cpu.Feature.pclmul))
+        try test.eq(try kernel_has("sha_ni"), cpu.has(cpu.Feature.sha))
+        try test.eq(try kernel_has("avx"), cpu.has(cpu.Feature.avx))
+        try test.eq(try kernel_has("avx2"), cpu.has(cpu.Feature.avx2))
+        try test.eq(try kernel_has("bmi2"), cpu.has(cpu.Feature.bmi2))
+        try test.eq(try kernel_has("adx"), cpu.has(cpu.Feature.adx))
+        try test.eq(try kernel_has("avx512f"), cpu.has(cpu.Feature.avx512f))
+        try test.eq(try kernel_has("avx512bw"), cpu.has(cpu.Feature.avx512bw))
+        try test.eq(try kernel_has("avx512vl"), cpu.has(cpu.Feature.avx512vl))
+        try test.eq(try kernel_has("vaes"), cpu.has(cpu.Feature.vaes))
+        try test.eq(try kernel_has("vpclmulqdq"), cpu.has(cpu.Feature.vpclmulqdq))
+    })
+    #end
+    #if os.darwin and arch.aarch64
+    suite.test("every Mac with an ARM CPU has the features of the M1", fun() !void {
+        try test.ok(cpu.has(cpu.Feature.aes))
+        try test.ok(cpu.has(cpu.Feature.pmull))
+        try test.ok(cpu.has(cpu.Feature.sha2))
+        try test.ok(cpu.has(cpu.Feature.sha512))
+        try test.ok(cpu.has(cpu.Feature.sha3))
+        try test.ok(cpu.has(cpu.Feature.crc32))
+        try test.ok(cpu.has(cpu.Feature.dotprod))
+    })
+    #end
+    #if arch.x86_64
+    suite.test("a feature that builds on another one does not come alone", fun() !void {
+        try test.ok(cpu.has(cpu.Feature.avx) or not cpu.has(cpu.Feature.avx2))
+        try test.ok(cpu.has(cpu.Feature.avx) or not cpu.has(cpu.Feature.avx512f))
+        try test.ok(cpu.has(cpu.Feature.avx512f) or not cpu.has(cpu.Feature.avx512bw))
+        try test.ok(cpu.has(cpu.Feature.avx512f) or not cpu.has(cpu.Feature.avx512vl))
+    })
+    #end
+    _ = suite.run()
+}

@@ -152,7 +152,7 @@ func GenIR(p *mir.Program, opts IROpts) []byte { //nolint:funlen // linear emiss
 	for _, global := range p.Globals {
 		g.writeLinef("@%s = internal global %s zeroinitializer", buildFunSym(global.Name), g.buildTypeIR(global.Type))
 	}
-	g.genEnsureInit()
+	g.genEnsureInit(p)
 	var funs strings.Builder
 	if p.ConstInit == nil {
 		g.writeLinef("define internal void @__const_init() {")
@@ -198,10 +198,11 @@ func GenIR(p *mir.Program, opts IROpts) []byte { //nolint:funlen // linear emiss
 }
 
 // genEnsureInit emits the once-only module setup: seeding the wasm bump
-// allocator (constant initializers may allocate) and running @__const_init.
+// allocator (constant initializers may allocate), running @__const_init, and
+// detecting the CPU features if the program uses std.cpu.
 // main calls it, and so does every export, because a host can call an export
 // without main ever running.
-func (g *IRGen) genEnsureInit() {
+func (g *IRGen) genEnsureInit(p *mir.Program) {
 	g.writeLinef("@__init_done = internal global i1 false")
 	g.writeLinef("define internal void @__ensure_init() {")
 	g.writeLinef("    %%done = load i1, ptr @__init_done")
@@ -212,6 +213,11 @@ func (g *IRGen) genEnsureInit() {
 		g.writeLinef("    call {} @runtime$wasmalloc.init(ptr @__heap_base)")
 	}
 	g.writeLinef("    call void @__const_init()")
+	for _, f := range p.Funs {
+		if f.Name == "std$cpu.init" {
+			g.writeLinef("    call {} @std$cpu.init()")
+		}
+	}
 	g.writeLinef("    br label %%ret")
 	g.writeLinef("ret:")
 	g.writeLinef("    ret void")

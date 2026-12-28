@@ -1,0 +1,267 @@
+--- # CPU features
+
+    This module tells what the CPU can do. Some instructions only exist on newer CPUs,
+    and a program can ask for them here.
+
+        #if arch.x86_64
+        if cpu.has(cpu.Feature.sha) {
+            unsafe compress_sha(blocks)
+        } else {
+            compress_portable(blocks)
+        }
+        #end
+
+    A program that uses this module detects the features once at the start. The option
+    `--cpu` does not matter here. `has` only reads one number, so it is cheap.
+
+    `Feature` differs between architectures, because the instructions do. WebAssembly has
+    no `Feature` and no `has`. An engine checks a whole module before it runs, so a
+    program cannot ask first. ---
+#if arch.x86_64
+use std.asm
+#end
+#if os.darwin and arch.aarch64
+use std.ffi
+use std.ffi.Ptr
+use std.ffi.PtrMut
+#end
+
+#if arch.aarch64
+--- This is a group of instructions that a CPU may or may not have. ---
+pub enum Feature U8 =
+    --- AES, without the multiplication that GCM needs. ---
+    | aes = 1
+    --- The carry-less multiplication of 64-bit integers that GCM needs. ---
+    | pmull = 2
+    --- SHA-256. ---
+    | sha2 = 3
+    --- SHA-512. ---
+    | sha512 = 4
+    --- SHA-3. ---
+    | sha3 = 5
+    --- CRC-32 and CRC-32C. ---
+    | crc32 = 6
+    --- Dot products of 8-bit integers. ---
+    | dotprod = 7
+    --- Matrix products of 8-bit integers. ---
+    | i8mm = 8
+#end
+
+#if arch.x86_64
+--- This is a group of instructions that a CPU may or may not have.
+
+    A feature that needs the AVX or AVX-512 registers is only reported if the operating
+    system saves these registers when it switches threads. ---
+pub enum Feature U8 =
+    --- AES, without the multiplication that GCM needs. ---
+    | aes = 1
+    --- The carry-less multiplication of 64-bit integers that GCM needs. ---
+    | pclmul = 2
+    --- SHA-1 and SHA-256. ---
+    | sha = 3
+    | avx = 4
+    | avx2 = 5
+    | bmi2 = 6
+    --- Additions with two independent carry flags. ---
+    | adx = 7
+    | avx512f = 8
+    | avx512bw = 9
+    --- The AVX-512 instructions for `xmm` and `ymm` registers. ---
+    | avx512vl = 10
+    --- AES on whole `ymm` registers, and with `avx512f` on `zmm` registers. ---
+    | vaes = 11
+    --- `pclmul` on whole `ymm` registers, and with `avx512f` on `zmm` registers. ---
+    | vpclmulqdq = 12
+#end
+
+#if not os.wasm
+--- Return whether the CPU has `feature`. ---
+pub fun has(feature Feature) Bool {
+    let found = unsafe __cpu_features_get()
+    found & feature.bit() != 0
+}
+
+fun Feature.bit(f Feature) U64 {
+    U64(1) << f.tag.to_u64()
+}
+
+extern fun __cpu_features_get() U64
+extern fun __cpu_features_set(features U64) void
+
+-- The compiler calls this before `main`.
+fun init() void {
+    unsafe __cpu_features_set(detect())
+}
+#end
+
+#if os.darwin and arch.aarch64
+fun detect() U64 {
+    mut found = U64(0)
+    if sysctl(b"hw.optional.arm.FEAT_AES\0") {
+        found = found | Feature.aes.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_PMULL\0") {
+        found = found | Feature.pmull.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_SHA256\0") {
+        found = found | Feature.sha2.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_SHA512\0") {
+        found = found | Feature.sha512.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_SHA3\0") {
+        found = found | Feature.sha3.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_CRC32\0") {
+        found = found | Feature.crc32.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_DotProd\0") {
+        found = found | Feature.dotprod.bit()
+    }
+    if sysctl(b"hw.optional.arm.FEAT_I8MM\0") {
+        found = found | Feature.i8mm.bit()
+    }
+    found
+}
+
+-- macOS 11 does not know these names. All features count as missing there.
+fun sysctl(name []U8) Bool {
+    mut value = I32(0)
+    mut len = 4
+    let value_ptr = unsafe ffi.ref_ptr_mut(&mut value).cast_ptr.<void>()
+    let len_ptr = ffi.ref_ptr_mut(&mut len)
+    let res = unsafe sysctlbyname(ffi.slice_ptr(name), value_ptr, len_ptr, Ptr<void>.null(), 0)
+    res == 0 and value != 0
+}
+
+extern fun sysctlbyname(
+    name Ptr<U8>, old PtrMut<void>, old_len PtrMut<Int>, new Ptr<void>, new_len Int,
+) I32
+#end
+
+#if os.linux and arch.aarch64
+let at_hwcap = U64(16)
+let at_hwcap2 = U64(26)
+
+-- The bits come from arch/arm64/include/uapi/asm/hwcap.h of the Linux kernel.
+fun detect() U64 {
+    let hwcap = unsafe getauxval(at_hwcap)
+    let hwcap2 = unsafe getauxval(at_hwcap2)
+    mut found = U64(0)
+    if is_set(hwcap, 3) {
+        found = found | Feature.aes.bit()
+    }
+    if is_set(hwcap, 4) {
+        found = found | Feature.pmull.bit()
+    }
+    if is_set(hwcap, 6) {
+        found = found | Feature.sha2.bit()
+    }
+    if is_set(hwcap, 21) {
+        found = found | Feature.sha512.bit()
+    }
+    if is_set(hwcap, 17) {
+        found = found | Feature.sha3.bit()
+    }
+    if is_set(hwcap, 7) {
+        found = found | Feature.crc32.bit()
+    }
+    if is_set(hwcap, 20) {
+        found = found | Feature.dotprod.bit()
+    }
+    if is_set(hwcap2, 13) {
+        found = found | Feature.i8mm.bit()
+    }
+    found
+}
+
+extern fun getauxval(kind U64) U64
+#end
+
+#if arch.x86_64
+fun detect() U64 {
+    let highest_leaf = cpuid(0).eax
+    let basic = cpuid(1)
+    -- Intel CPUs answer with the data of another leaf if this one does not exist.
+    let extended = if highest_leaf >= 7 { cpuid(7) } else { CPUID(0, 0, 0) }
+
+    -- `xgetbv` crashes if bit 27 is not set.
+    let os_saves = if is_set(basic.ecx, 27) { xgetbv() } else { U64(0) }
+    let has_avx = is_set(basic.ecx, 28) and os_saves & 0b110 == 0b110
+    let has_avx512f = has_avx and is_set(extended.ebx, 16) and os_saves & 0b1110_0000 == 0b1110_0000
+
+    mut found = U64(0)
+    if is_set(basic.ecx, 25) {
+        found = found | Feature.aes.bit()
+    }
+    if is_set(basic.ecx, 1) {
+        found = found | Feature.pclmul.bit()
+    }
+    if is_set(extended.ebx, 29) {
+        found = found | Feature.sha.bit()
+    }
+    if has_avx {
+        found = found | Feature.avx.bit()
+    }
+    if has_avx and is_set(extended.ebx, 5) {
+        found = found | Feature.avx2.bit()
+    }
+    -- Some Skylake CPUs without AVX report BMI2 but do not have it.
+    if has_avx and is_set(extended.ebx, 8) {
+        found = found | Feature.bmi2.bit()
+    }
+    if is_set(extended.ebx, 19) {
+        found = found | Feature.adx.bit()
+    }
+    if has_avx512f {
+        found = found | Feature.avx512f.bit()
+    }
+    if has_avx512f and is_set(extended.ebx, 30) {
+        found = found | Feature.avx512bw.bit()
+    }
+    if has_avx512f and is_set(extended.ebx, 31) {
+        found = found | Feature.avx512vl.bit()
+    }
+    if has_avx and is_set(extended.ecx, 9) {
+        found = found | Feature.vaes.bit()
+    }
+    if has_avx and is_set(extended.ecx, 10) {
+        found = found | Feature.vpclmulqdq.bit()
+    }
+    found
+}
+
+struct CPUID {
+    eax U64
+    ebx U64
+    ecx U64
+}
+
+fun cpuid(leaf U64) CPUID {
+    let out = unsafe asm.asm(m"
+        mov rax, {0}
+        xor ecx, ecx
+        cpuid
+        mov {0}, rax
+        mov {1}, rbx
+        mov {2}, rcx
+        ", [leaf, 0, 0], [asm.Reg.rax, asm.Reg.rbx, asm.Reg.rcx, asm.Reg.rdx][..])
+    CPUID(out[0], out[1], out[2])
+}
+
+--- Return which registers the operating system saves when it switches threads. ---
+fun xgetbv() U64 {
+    let out = unsafe asm.asm(m"
+        xor ecx, ecx
+        xgetbv
+        mov {0}, rax
+        ", [1 of U64(0)], [asm.Reg.rax, asm.Reg.rcx, asm.Reg.rdx][..])
+    out[0]
+}
+#end
+
+#if arch.x86_64 or (os.linux and arch.aarch64)
+fun is_set(word U64, bit U64) Bool {
+    word >> bit & 1 != 0
+}
+#end
