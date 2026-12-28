@@ -40,6 +40,28 @@ fun main() void {
         try test.eq(Option<Str>(None()), sut.get(1))
         try test.eq(0, sut.len)
     })
+    suite.test("get_ref and get_ref_mut point to the place, also after set", fun() !void {
+        let @local = Arena()
+        let sut = Map<Str, Int>.new(4, @local)
+        sut.set("a", 1)
+        sut.set("b", 2)
+        let ref = try sut.get_ref("b") else { return test.AssertErr.not_found }
+        try test.eq(2, ref.*)
+        sut.set("b", 42)
+        try test.eq(42, ref.*)
+        let ref_mut = try sut.get_ref_mut("b") else { return test.AssertErr.not_found }
+        ref_mut.* = 43
+        try test.eq(43, ref.*)
+        try test.eq(Option(43), sut.get("b"))
+        try test.eq(Option(1), sut.get("a"))
+    })
+    suite.test("get_ref and get_ref_mut return None if the key is not found", fun() !void {
+        let @local = Arena()
+        let sut = Map<Str, Int>.new(4, @local)
+        sut.set("a", 1)
+        try test.eq(true, sut.get_ref("b").is_none())
+        try test.eq(true, sut.get_ref_mut("b").is_none())
+    })
     suite.test("keys with the same hash", fun() !void {
         let @local = Arena()
         let sut = Map<ConstantHash, Str>.new(3, @local)

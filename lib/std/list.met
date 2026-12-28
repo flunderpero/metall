@@ -102,11 +102,22 @@ pub fun List.swap(l &mut List, i1 Int, i2 Int) void {
 }
 
 pub fun List.get(l &List, i Int) T {
-    unsafe l.element(i).read()
+    (unsafe l.element(i).cast()).*
 }
 
---- Return a reference to the element. It stays valid when the list grows. ---
-pub fun List.get_mut(l &mut List, i Int) &mut T {
+--- Return a reference to the place at index `i`.
+
+    It stays valid when the list grows. It refers to the place and not to the
+    element that is there now. After `l.set(i, v)` it points to `v`. ---
+pub fun List.get_ref(l &List, i Int) noescape &T {
+    unsafe l.element(i).cast()
+}
+
+--- Return a mutable reference to the place at index `i`.
+
+    It stays valid when the list grows. It refers to the place and not to the
+    element that is there now. After `l.set(i, v)` it points to `v`. ---
+pub fun List.get_ref_mut(l &mut List, i Int) noescape &mut T {
     unsafe l.element(i).cast()
 }
 
@@ -210,7 +221,7 @@ pub fun ListIter.next(it &mut ListIter) ?T {
         it.base = unsafe it.bases.read()
         it.end = cmp.min(it.end *% 2, it.len)
     }
-    let v = unsafe it.base.offset(it.pos).read()
+    let v = (unsafe it.base.offset(it.pos).cast()).*
     it.pos = it.pos +% 1
     v
 }
@@ -427,6 +438,30 @@ pub fun ArrayList.get(l &ArrayList, i Int) T {
         panic("index out of bounds")
     }
     return l.data[i]
+}
+
+--- Return a reference to the place at index `i`.
+
+    It refers to the place and not to the element that is there now. After
+    `l.set(i, v)` it points to `v`. It points to stale data once the list has
+    grown, see `ArrayList.push()`. ---
+pub fun ArrayList.get_ref(l &ArrayList, i Int) noescape &T {
+    if i >= l.len {
+        panic("index out of bounds")
+    }
+    &l.data[i]
+}
+
+--- Return a mutable reference to the place at index `i`.
+
+    It refers to the place and not to the element that is there now. After
+    `l.set(i, v)` it points to `v`. It points to stale data once the list has
+    grown, see `ArrayList.push()`. ---
+pub fun ArrayList.get_ref_mut(l &mut ArrayList, i Int) noescape &mut T {
+    if i >= l.len {
+        panic("index out of bounds")
+    }
+    &mut l.data[i]
 }
 
 pub fun ArrayList.set(l &mut ArrayList, i Int, v T) void {

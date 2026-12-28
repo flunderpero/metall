@@ -10,6 +10,8 @@ shape Sut {
     pub fun Sut.push_all(l &mut Sut, v []Int) void
     pub fun Sut.pop(l &mut Sut) ?Int
     pub fun Sut.get(l &Sut, i Int) Int
+    pub fun Sut.get_ref(l &Sut, i Int) noescape &Int
+    pub fun Sut.get_ref_mut(l &mut Sut, i Int) noescape &mut Int
     pub fun Sut.set(l &mut Sut, i Int, v Int) void
     pub fun Sut.swap(l &mut Sut, i1 Int, i2 Int) void
     pub fun Sut.reset(l &mut Sut) void
@@ -37,6 +39,19 @@ fun common_tests<L Sut>(suite &mut test.Suite) void {
         try test.eq(3, sut.get(2))
         sut.set(1, 42)
         try test.eq("[1, 42, 3]", text(sut, @local))
+    })
+    suite.test("get_ref and get_ref_mut point to the place, also after set", fun() !void {
+        let @local = Arena()
+        let sut = L.new(2, @local)
+        sut.push(1)
+        sut.push(2)
+        let ref = sut.get_ref(1)
+        try test.eq(2, ref.*)
+        sut.set(1, 42)
+        try test.eq(42, ref.*)
+        sut.get_ref_mut(1).* = 43
+        try test.eq(43, ref.*)
+        try test.eq("[1, 43]", text(sut, @local))
     })
     suite.test("pop", fun() !void {
         let @local = Arena()
@@ -142,6 +157,34 @@ fun common_tests<L Sut>(suite &mut test.Suite) void {
             _ = sut.get(-1)
         }, "index out of bounds", "negative")
     })
+    suite.test("get_ref with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.get_ref(1)
+        }, "index out of bounds", "right behind the last item")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.get_ref(-1)
+        }, "index out of bounds", "negative")
+    })
+    suite.test("get_ref_mut with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.get_ref_mut(1)
+        }, "index out of bounds", "right behind the last item")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.get_ref_mut(-1)
+        }, "index out of bounds", "negative")
+    })
     suite.test("set with an index out of bounds panics", fun() !void {
         try test.panics(fun() !void {
             let @local = Arena()
@@ -197,7 +240,7 @@ fun list_tests(suite &mut test.Suite) void {
         let @local = Arena()
         let sut = List<Int>.new(1, @local)
         sut.push(1)
-        let ref = sut.get_mut(0)
+        let ref = sut.get_ref_mut(0)
         for i in 0..1000 {
             sut.push(i)
             try test.eq(i, sut.get(i + 1))
@@ -206,14 +249,6 @@ fun list_tests(suite &mut test.Suite) void {
         try test.eq(42, sut.get(0))
         sut.set(0, 43)
         try test.eq(43, ref.*)
-    })
-    suite.test("get_mut with an index out of bounds panics", fun() !void {
-        try test.panics(fun() !void {
-            let @local = Arena()
-            let sut = List<Int>.new(32, @local)
-            sut.push(1)
-            _ = sut.get_mut(1)
-        }, "index out of bounds", "right behind the last item")
     })
     suite.test("push and pop across segments", fun() !void {
         let @local = Arena()

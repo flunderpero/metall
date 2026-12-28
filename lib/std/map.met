@@ -127,6 +127,42 @@ pub fun Map.get(m &Map, key K) ?V {
     (unsafe t.entry(slot).cast()).value
 }
 
+--- Get a reference to the place of the value associated with the key.
+
+    Return `None` if the key is not found. The reference refers to the place and
+    not to the value that is there now. After `m.set(key, v)` it points to `v`.
+
+    Do not use it after another key was added. The map can move its entries then,
+    and the place can belong to another key if `key` was deleted. ---
+pub fun Map.get_ref(m &Map, key K) noescape ?&V {
+    let hash = spread_hash.<K>(key)
+    let t = m.table(hash)
+    let slot = t.find(hash, key)
+    if slot < 0 {
+        return None()
+    }
+    let entry = unsafe t.entry(slot).cast()
+    &entry.value
+}
+
+--- Get a mutable reference to the place of the value associated with the key.
+
+    Return `None` if the key is not found. The reference refers to the place and
+    not to the value that is there now. After `m.set(key, v)` it points to `v`.
+
+    Do not use it after another key was added. The map can move its entries then,
+    and the place can belong to another key if `key` was deleted. ---
+pub fun Map.get_ref_mut(m &mut Map, key K) noescape ?&mut V {
+    let hash = spread_hash.<K>(key)
+    let t = m.table(hash)
+    let slot = t.find(hash, key)
+    if slot < 0 {
+        return None()
+    }
+    let entry = unsafe t.entry(slot).cast()
+    &mut entry.value
+}
+
 pub fun Map.has(m &Map, key K) Bool {
     let hash = spread_hash.<K>(key)
     m.table(hash).find(hash, key) >= 0
@@ -191,7 +227,7 @@ pub fun MapIter.next(it &mut MapIter) ?MapEntry<K, V> {
     }
     let slot = slot_of(it.group, it.rest)
     it.rest = it.rest & (it.rest -% U64(1))
-    unsafe it.t.entry(slot).read()
+    (unsafe it.t.entry(slot).cast()).*
 }
 
 fun Map.table(m &Map, hash U64) Table<K, V> {
