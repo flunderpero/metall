@@ -1,0 +1,218 @@
+--- A small web app that shows and stores notes.
+
+        GET  /notes/7       the note as an HTML page
+        GET  /api/notes/7   the note as JSON
+        POST /api/notes     store a note that is sent as JSON
+
+    Each request needs the cookie `session=<user>.<mac>`. ---
+use std.crypto.Digest
+use std.crypto.Key
+use std.hex
+use std.hmac
+use std.http
+use std.json
+use std.map.Map
+use std.markdown
+use std.sha
+use std.time
+
+enum AppErr Err =
+    | not_logged_in
+    | not_found
+    | invalid_note
+
+let max_note_len = 64 * 1024
+
+struct Note {
+    id Int
+    author Str
+    text Str
+}
+
+pub struct App {
+    session_key [32]U8
+    db Database
+}
+
+pub fun App.new(session_key [32]U8, db Database) App {
+    App(session_key, db)
+}
+
+--- Return the cookie of a user who has logged in. ---
+pub fun App.new_session(a App, user Str, @a Arena) Str {
+    f"session={user}.{a.session_mac(user.as_bytes())}".build(@a)
+}
+
+--- Serve a request and turn the errors of the app into responses.
+
+    Every other error goes to the server, which responds with 500. ---
+pub fun App.handle(a App, r &mut http.Request, @a Arena) !void {
+    try a.route(r, @a) else e {
+        match e {
+            case AppErr.not_logged_in: return respond_error(r, 401, "please log in", @a)
+            case AppErr.not_found: return respond_error(r, 404, "there is no such page", @a)
+            case AppErr.invalid_note: return respond_error(r, 400, "the note needs a `text`", @a)
+            case json.DecodeErr: return respond_error(r, 400, "the body is not valid JSON", @a)
+            else: return e
+        }
+    }
+}
+
+fun App.route(a App, r &mut http.Request, @a Arena) !void {
+    let user = try a.logged_in_user(r.head.headers, @a)
+    let path = r.head.url.path
+    let is_get = r.head.method == b"GET"
+    when {
+        case is_get and path.starts_with(b"/notes/"):
+            let id = try parse_id(path[b"/notes/".len..])
+            try a.show_page(r, id, @a)
+        case is_get and path.starts_with(b"/api/notes/"):
+            let id = try parse_id(path[b"/api/notes/".len..])
+            let note = try a.db.load_note(id)
+            try respond_json(r, 200, note.to_json(@a), @a)
+        case r.head.method == b"POST" and path == b"/api/notes":
+            try a.store_note(r, user, @a)
+        else: return AppErr.not_found
+    }
+}
+
+--- Return the user of the session cookie, if its MAC is right. ---
+fun App.logged_in_user(a App, headers http.Headers, @a Arena) !Str {
+    let cookie = headers.get(b"cookie").or_default(b"")
+    if not cookie.starts_with(b"session=") {
+        return AppErr.not_logged_in
+    }
+    let session = cookie[b"session=".len..]
+    let dot = try session.lfind(b".") else { return AppErr.not_logged_in }
+    let user = session[..dot.start]
+    let mac_bytes = try hex.decode_arr.<32>(session[dot.end..]) else { return AppErr.not_logged_in }
+    let given = Digest<32>.new(mac_bytes)
+    let expected = a.session_mac(user)
+    if not expected.eq(&given) {
+        return AppErr.not_logged_in
+    }
+    Str.from_utf8_lossy(user, @a)
+}
+
+fun App.session_mac(a App, user []U8) Digest<32> {
+    let key = Key<32>.new(a.session_key[..])
+    hmac.hmac(sha.SHA256.new, key.as_secret(), user)
+}
+
+fun App.show_page(a App, r &mut http.Request, id Int, @a Arena) !void {
+    let note = try a.db.load_note(id)
+    let doc = markdown.parse(note.text, @a)
+    let page = fm#"
+        <!DOCTYPE html>
+        <meta charset="utf-8">
+        <title>Note #{note.id}</title>
+        <article>#{doc}</article>
+        "#.build(@a).as_bytes()
+
+    -- The browser asks again with this tag and keeps its copy if nothing has changed.
+    let etag = f#""#{sha.sha256(page)}""#.build(@a).as_bytes()
+    let headers = [http.Header(b"Content-Type", b"text/html; charset=utf-8"), http.Header(b"ETag", etag)]
+    if r.head.headers.get(b"if-none-match").or_default(b"") == etag {
+        return r.respond(304, b"", headers[..])
+    }
+    r.respond(200, page, headers[..])
+}
+
+fun App.store_note(a App, r &mut http.Request, user Str, @a Arena) !void {
+    let body = try r.read_body(max_note_len, @a)
+    let sent = try json.decode(body, @a)
+    let text = try sent.get("text").as_str() else { return AppErr.invalid_note }
+    let note = a.db.insert_note(user, text)
+    respond_json(r, 201, note.to_json(@a), @a)
+}
+
+fun Note.to_json(n Note, @a Arena) json.Value {
+    let fields = Map<Str, json.Value>.new(4, @a)
+    fields.set("id", n.id)
+    fields.set("author", n.author)
+    fields.set("text", n.text)
+    fields
+}
+
+fun parse_id(s []U8) !Int {
+    let id = try Int.from_ascii_str(s) else { return AppErr.not_found }
+    id
+}
+
+fun respond_json(r &mut http.Request, status Int, value json.Value, @a Arena) !void {
+    let text = try json.encode_str(value, @a, indent=0)
+    r.respond(status, text.as_bytes(), [http.Header(b"Content-Type", b"application/json")][..])
+}
+
+fun respond_error(r &mut http.Request, status Int, message Str, @a Arena) !void {
+    let fields = Map<Str, json.Value>.new(1, @a)
+    fields.set("error", message)
+    respond_json(r, status, fields, @a)
+}
+
+--- This stands for a real database. Each query takes `latency` and needs no CPU. ---
+pub struct Database {
+    latency time.Duration
+}
+
+pub fun Database.new(latency time.Duration) Database {
+    Database(latency)
+}
+
+--- Return the note, or `AppErr.not_found` for an `id` that is not from 1 to 1000. ---
+fun Database.load_note(d Database, id Int) !Note {
+    time.sleep(d.latency)
+    if id < 1 or id > 1000 {
+        return AppErr.not_found
+    }
+    Note(id, "Ada", sample_text)
+}
+
+fun Database.insert_note(d Database, author Str, text Str) Note {
+    time.sleep(d.latency)
+    Note(1001, author, text)
+}
+
+let sample_text = m"
+    # How we deploy
+
+    We ship **several times a day**. A deployment takes about *five minutes*, and
+    everybody on the team can start one. Read the [handbook](https://example.com/handbook)
+    before your first one.
+
+    ## Before you start
+
+    - Is the build of `main` green?
+    - Did somebody look at your change?
+    - Do you have time to watch the graphs for the next 15 minutes?
+
+    ## Step by step
+
+    1. Merge your branch.
+    2. Wait for the build, which looks like this:
+
+    ```sh
+    just precommit
+    just release --target linux-aarch64
+    scp build/app server:/opt/app/next
+    ```
+
+    3. Watch the **error rate** and the *response times*.
+
+    ## What to look at
+
+    | Graph          | Normal    | Roll back at |
+    | -------------- | --------- | ------------ |
+    | Error rate     | 0.1 %     | 1 %          |
+    | Response time  | 20 ms     | 200 ms       |
+    | Open requests  | 50        | 1000         |
+
+    > If you are not sure, roll back first and ask questions later. Nobody will
+    > be angry about a rollback that was not needed.
+
+    ## If something goes wrong
+
+    Run `just rollback` and write into the channel. Then find out what happened, and
+    write down **what you saw**, *what you did* and what we can do so that it does not
+    happen again. Thank you!
+    "

@@ -1,0 +1,384 @@
+--- Compare `http.Server` with the server of Go, with more and more connections.
+
+    Each step starts a server in a process of its own and opens the connections. In
+    Metall every connection has a worker thread. Every connection sends its next
+    request as soon as it has the response, so all workers are busy all the time.
+
+    The arguments are described at the recipe `run-http-server` in the justfile. ---
+use local.notes
+use local.server
+use std.http
+use std.io
+use std.json
+use std.list.List
+use std.mem
+use std.net
+use std.os
+use std.thread
+use std.time
+
+--- One kind of request. ---
+struct Work {
+    request Str
+}
+
+--- A stretch of time in which all clients send the same kind of request. ---
+struct Round {
+    --- The index of the work. ---
+    work Int
+    start time.Instant
+    duration time.Duration
+}
+
+enum Language Int =
+    | metall = 1
+    | go = 2
+
+struct Measurement {
+    per_second Float
+    p50_nsec Int
+    p99_nsec Int
+    --- How many cores the server keeps busy. ---
+    cores Float
+    --- The CPU time per request in microseconds. ---
+    cpu_usec Float
+    peak_kib Int
+    --- How many clients got no good response. ---
+    failed Int
+}
+
+struct Usage {
+    cpu_usec Int
+    peak_kib Int
+}
+
+fun main() !void {
+    let @local = Arena()
+    mut filter = ""
+    mut steps = "64,256,1024,2048"
+    mut duration_ms = 100
+    mut query_ms = 5
+    mut wait_ms = 10
+    mut cpu_limit = 20000
+    let args = os.args()[1..]
+    mut i = 0
+    for i + 1 < args.len {
+        let value = args[i + 1]
+        when args[i] {
+            case "--filter": filter = value
+            case "--workers": steps = value
+            case "--time-ms": duration_ms = try Int.from_ascii_str(value.as_bytes())
+            case "--query-ms": query_ms = try Int.from_ascii_str(value.as_bytes())
+            case "--wait-ms": wait_ms = try Int.from_ascii_str(value.as_bytes())
+            case "--cpu-limit": cpu_limit = try Int.from_ascii_str(value.as_bytes())
+            else: break
+        }
+        i += 2
+    }
+    if i < args.len {
+        io.println(f"invalid argument or missing value: {args[i]}".build(@local))
+        return LoadErr.invalid_argument
+    }
+    let duration = time.millisecond.times(duration_ms)
+
+    io.println(fm"
+        The load generator runs on the same machine and needs some of the cores.
+
+        empty  the handler does nothing
+        wait   the handler sleeps for {wait_ms} ms, like one that waits for a database
+        cpu    the handler counts the prime numbers below {cpu_limit}
+        page   the notes app checks a session, asks the database ({query_ms} ms) and renders Markdown
+        api    the notes app checks a session, parses JSON, asks the database and writes JSON
+        ".build(@local))
+
+    mut failed = 0
+    for step in steps.lsplit(",") {
+        let workers = try Int.from_ascii_str(step.as_bytes())
+        let metall = try measure(Language.metall, filter, workers, duration, query_ms, wait_ms, cpu_limit)
+        let go = try measure(Language.go, filter, workers, duration, query_ms, wait_ms, cpu_limit)
+        io.println(f"[{workers} connections]".build(@local))
+        io.println("                requests/s        p50        p99   cores  CPU/request  peak memory")
+        for expected, i in expectations {
+            if not expected.work.starts_with(filter) {
+                continue
+            }
+            print_row(expected.work, "Metall", metall[i])
+            print_row("", "Go", go[i])
+            let requests = metall[i].per_second / go[i].per_second
+            let cpu = go[i].cpu_usec / metall[i].cpu_usec
+            io.print(f"    requests {requests:precision=2} / {expected.requests:precision=2}".build(@local))
+            io.print(f"    CPU {cpu:precision=2} / {expected.cpu:precision=2}".build(@local))
+            -- We expect at least 90% of both ratios to account for fluctuations.
+            let is_slower = requests < expected.requests * 0.90 or cpu < expected.cpu * 0.90
+            if metall[i].failed + go[i].failed > 0 or is_slower {
+                io.println("    \x1b[31mFAILED\x1b[0m")
+                failed += 1
+            } else {
+                io.println("    \x1b[32mPASSED\x1b[0m")
+            }
+        }
+    }
+    if failed == 0 {
+        io.println("All benchmarks passed")
+    } else {
+        io.println(f"\x1b[31m{failed} benchmarks failed\x1b[0m".build(@local))
+        return LoadErr.benchmark_failed
+    }
+}
+
+--- How Metall compares with Go. A ratio above 1 means that Metall is better.
+
+    The ratios change a lot between runs, because the load generator needs the same
+    cores. So these are at the lower end of what we see. ---
+struct Expectation {
+    work Str
+    --- The requests per second of Metall divided by those of Go. ---
+    requests Float
+    --- The CPU time per request of Go divided by that of Metall. ---
+    cpu Float
+}
+
+let expectations = [
+    Expectation("empty", 0.65, 1.35),
+    Expectation("wait", 0.80, 1.10),
+    Expectation("cpu", 0.80, 0.85),
+    Expectation("page", 0.90, 1.75),
+    Expectation("api", 0.65, 1.05),
+]
+
+fun print_row(work Str, language Str, m Measurement) void {
+    let @local = Arena()
+    let row = StrWriter.new(128, @local)
+    row.write(work.rpad(6, @local))
+    row.write(language.rpad(6, @local))
+    row.write(f"{m.per_second:width=14, precision=0}")
+    row.write(f"{millis(m.p50_nsec):width=8, precision=1} ms{millis(m.p99_nsec):width=8, precision=1} ms")
+    row.write(f"{m.cores:width=8, precision=1}{m.cpu_usec:width=10, precision=0} us")
+    row.write(f"{m.peak_kib / 1024:width=10} MB")
+    if m.failed > 0 {
+        row.write(f"   {m.failed} clients failed")
+    }
+    io.println(row.as_str())
+}
+
+--- Start a server, open `workers` connections and measure each kind of request.
+
+    The result of a kind that does not start with `filter` stays zero. ---
+fun measure(
+    language Language, filter Str, workers Int, duration time.Duration, query_ms Int, wait_ms Int,
+    cpu_limit Int) ![5]Measurement {
+    let @local = Arena()
+    mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0), 1024)
+    let address = try listener.local_address()
+    let listener_ref = &mut listener
+    let process = try os.fork(fun[language, listener_ref, address, workers, query_ms]() !void {
+        match language {
+            case Language.metall:
+                -- One more worker serves the connection of the main thread.
+                server.serve(listener_ref, workers + 1, query_ms)
+            case Language.go:
+                let @local = Arena()
+                -- Go listens itself, so make the port free again.
+                try listener_ref.close()
+                let port = f"{address.port}".build(@local)
+                let query = f"{query_ms}".build(@local)
+                os.shell_checked([".build/http_server_go", port, query][..], @local)
+        }
+    })
+    try listener.close()
+
+    let control = try Conn.open_when_ready(address, @local)
+    let rounds = thread.Channel<Round>.new(workers, @local)
+    -- A client sends whether all of its requests in the round have worked.
+    let done = thread.Channel<Bool>.new(workers, @local)
+    let latencies = thread.Isolated<&mut List<Int>>.build(fun(@a) { List<Int>.new(4096, @a) }, @local)
+    let clients = thread.ThreadGroup<!void>.new(@local)
+    defer {
+        -- Stop the server first. The side that closes a connection first keeps its port
+        -- busy for a while, and all steps together need many ports.
+        _ = control.exchange(get_request("/stop", "", @local))
+        _ = process.wait()
+        rounds.close()
+        _ = clients.join(@local)
+    }
+
+    let app = notes.App.new(server.session_key, notes.Database.new(time.millisecond))
+    let cookie = app.new_session("ada", @local)
+    let body = #"{"text": "Pizza at *noon*?", "tags": ["food", "team"]}"#
+    let length = body.as_bytes().len
+    let post = f"POST /api/notes HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\nContent-Length: {length}\r\n\r\n{body}"
+    let works = [
+        Work(get_request("/empty", cookie, @local)),
+        Work(get_request(f"/wait?{wait_ms}", cookie, @local)),
+        Work(get_request(f"/cpu?{cpu_limit}", cookie, @local)),
+        Work(get_request("/notes/7", cookie, @local)),
+        Work(post.build(@local)),
+    ]
+    let run = @local.closure(fun[address, works, rounds, done, latencies]() !void {
+        run_client(address, works, rounds, done, latencies)
+    })
+    for _ in 0..workers {
+        try clients.spawn(run)
+        -- Connect one after another, so that the queue of the listener cannot overflow.
+        if not done.receive().or_default(false) {
+            return LoadErr.cannot_connect
+        }
+    }
+
+    mut result = [5 of Measurement(0.0, 0, 0, 0.0, 0.0, 0, 0)]
+    for i in 0..works.len {
+        if not expectations[i].work.starts_with(filter) {
+            continue
+        }
+        try latencies.with_lock(fun(l) { l.*.reset() })
+        let before = try get_usage(control)
+        let start = time.Instant.new()
+        for _ in 0..workers {
+            rounds.send(Round(i, start, duration))
+        }
+        mut failed = 0
+        for _ in 0..workers {
+            if not done.receive().or_default(false) {
+                failed += 1
+            }
+        }
+        let elapsed_usec = start.elapsed().to(time.microsecond).to_float()
+        let after = try get_usage(control)
+        let s = try latencies.with_lock(fun(l) { summarize(l.*) })
+
+        let count = s.count.to_float()
+        let cpu_usec = (after.cpu_usec - before.cpu_usec).to_float()
+        result[i] = Measurement(
+            count * 1000000.0 / elapsed_usec, s.p50, s.p99, cpu_usec / elapsed_usec, cpu_usec / count,
+            after.peak_kib, failed)
+    }
+    result
+}
+
+--- Send requests in every round until `rounds` is closed. ---
+fun run_client(
+    address net.Address, works [5]Work, rounds thread.Channel<Round>, done thread.Channel<Bool>,
+    latencies thread.Isolated<&mut List<Int>>) !void {
+    let @local = Arena()
+    let conn = try Conn.open(address, @local) else e {
+        done.send(false)
+        return e
+    }
+    defer { _ = conn.stream.close() }
+    done.send(conn.exchange(get_request("/empty", "", @local)).is_ok())
+    let own = List<Int>.new(256, @local)
+    for {
+        let round = try rounds.receive() else { return void }
+        let request = works[round.work].request
+        own.reset()
+        mut is_ok = true
+        for is_ok and round.start.elapsed().to(time.nanosecond) < round.duration.to(time.nanosecond) {
+            let sent = time.Instant.new()
+            is_ok = conn.exchange(request).is_ok()
+            own.push(sent.elapsed().to(time.nanosecond))
+        }
+        try latencies.with_lock(fun[own](l) {
+            for nsec in own.iter() {
+                l.*.push(nsec)
+            }
+        })
+        done.send(is_ok)
+    }
+}
+
+enum LoadErr Err =
+    | bad_status
+    | benchmark_failed
+    | cannot_connect
+    | invalid_argument
+
+--- A connection to the server.
+
+    It does not use `http.Client`, because that brings all of TLS along and the
+    program would take three times as long to compile. ---
+struct Conn {
+    stream &mut net.Stream
+    buf &mut io.Buffer<U8, mem.NoGrower<U8>>
+    fields []mut http.Header
+    body []mut U8
+}
+
+fun Conn.open(address net.Address, @a Arena) !Conn {
+    let stream = @a.new(try net.Stream.connect(address))
+    try stream.set_read_timeout(time.second.times(30))
+    try stream.set_no_delay(true)
+    let grower = @a.new(mem.NoGrower<U8>())
+    let buf = @a.new(io.Buffer.new(@a.slice(2048, U8(0)), grower))
+    Conn(stream, buf, @a.slice(16, http.Header(b"", b"")), @a.slice(4096, U8(0)))
+}
+
+--- Connect to a server that has just been started, and wait until it responds. ---
+fun Conn.open_when_ready(address net.Address, @a Arena) !Conn {
+    for _ in 0..1000 {
+        let conn = try Conn.open(address, @a) else {
+            time.sleep(time.millisecond.times(5))
+            continue
+        }
+        -- A connection alone is not enough. The port can still belong to the listener that
+        -- `measure()` has opened to find a free one.
+        if conn.exchange(get_request("/empty", "", @a)).is_ok() {
+            return conn
+        }
+        _ = conn.stream.close()
+    }
+    LoadErr.cannot_connect
+}
+
+--- Send a request and return the body of the response.
+
+    The body is valid until the next call. ---
+fun Conn.exchange(c Conn, request Str) ![]U8 {
+    try c.stream.write(request.as_bytes())
+    c.buf.compact()
+    let head_bytes = try http.read_head(c.stream, c.buf, 2048)
+    let head = try http.ResponseHead.parse(head_bytes, c.fields, b"GET")
+    mut reader = http.BodyReader.new(c.stream, c.buf, head.body_len)
+    mut len = 0
+    for {
+        let part = try reader.read(c.body[len..])
+        if part.len == 0 {
+            break
+        }
+        len += part.len
+    }
+    if head.status >= 300 {
+        return LoadErr.bad_status
+    }
+    c.body[..len]
+}
+
+fun get_request<T HasFmt>(target T, cookie Str, @a Arena) Str {
+    f"GET {target} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n".build(@a)
+}
+
+fun get_usage(c Conn) !Usage {
+    let @local = Arena()
+    let body = try c.exchange(get_request("/usage", "", @local))
+    let usage = try json.decode(body, @local)
+    Usage(usage.get("cpu_usec").as_int().or_default(0), usage.get("peak_kib").as_int().or_default(0))
+}
+
+struct Summary {
+    count Int
+    p50 Int
+    p99 Int
+}
+
+fun summarize(latencies &List<Int>) Summary {
+    let @local = Arena()
+    let sorted = latencies.to_slice(@local)
+    if sorted.len == 0 {
+        return Summary(0, 0, 0)
+    }
+    sorted.sort_in_place(Int.cmp)
+    Summary(sorted.len, sorted[sorted.len / 2], sorted[sorted.len * 99 / 100])
+}
+
+fun millis(nsec Int) Float {
+    nsec.to_float() / 1000000.0
+}

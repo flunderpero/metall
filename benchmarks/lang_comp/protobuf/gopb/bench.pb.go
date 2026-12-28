@@ -1,7 +1,7 @@
 // The messages of the protobuf benchmark.
 //
 // Every language uses its fastest generator. After a change, run these commands
-// in `benchmarks/protobuf`:
+// in `benchmarks/lang_comp/protobuf`:
 //
 // Metall:
 //     metall run generate.met
@@ -11,10 +11,10 @@
 //     protoc --go_out=gopb --go_opt=paths=source_relative \
 //         --go-vtproto_out=gopb --go-vtproto_opt=paths=source_relative \
 //         --go-vtproto_opt=features=marshal+unmarshal_unsafe+size+pool \
-//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Order \
-//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Address \
-//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Item \
-//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/protobuf/gopb.Series \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/lang_comp/protobuf/gopb.Order \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/lang_comp/protobuf/gopb.Address \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/lang_comp/protobuf/gopb.Item \
+//         --go-vtproto_opt=pool=github.com/flunderpero/metall/benchmarks/lang_comp/protobuf/gopb.Series \
 //         bench.proto
 // Rust, with pb-rs 0.10.0:
 //     pb-rs -s -d rust bench.proto
@@ -429,7 +429,7 @@ const file_bench_proto_rawDesc = "" +
 	"\x06Status\x12\x16\n" +
 	"\x12STATUS_UNSPECIFIED\x10\x00\x12\x0f\n" +
 	"\vSTATUS_OPEN\x10\x01\x12\x12\n" +
-	"\x0eSTATUS_SHIPPED\x10\x02B8Z6github.com/flunderpero/metall/benchmarks/protobuf/gopbb\x06proto3"
+	"\x0eSTATUS_SHIPPED\x10\x02BBZ@github.com/flunderpero/metall/benchmarks/lang_comp/protobuf/gopbb\x06proto3"
 
 var (
 	file_bench_proto_rawDescOnce sync.Once

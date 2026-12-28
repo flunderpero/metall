@@ -8,47 +8,47 @@ autobins = false
 
 [[bin]]
 name = "base64"
-path = "base64.rs"
+path = "lang_comp/base64.rs"
 
 [[bin]]
 name = "deflate"
-path = "deflate.rs"
+path = "lang_comp/deflate.rs"
 
 [[bin]]
 name = "heap"
-path = "heap.rs"
+path = "lang_comp/heap.rs"
 
 [[bin]]
 name = "i128"
-path = "i128.rs"
+path = "lang_comp/i128.rs"
 
 [[bin]]
 name = "iter"
-path = "iter.rs"
+path = "lang_comp/iter.rs"
 
 [[bin]]
 name = "list"
-path = "list.rs"
+path = "lang_comp/list.rs"
 
 [[bin]]
 name = "map"
-path = "map.rs"
+path = "lang_comp/map.rs"
 
 [[bin]]
 name = "protobuf"
-path = "protobuf.rs"
+path = "lang_comp/protobuf.rs"
 
 [[bin]]
 name = "sha256"
-path = "sha256.rs"
+path = "lang_comp/sha256.rs"
 
 [[bin]]
 name = "split"
-path = "split.rs"
+path = "lang_comp/split.rs"
 
 [[bin]]
 name = "xchacha20poly1305"
-path = "xchacha20poly1305.rs"
+path = "lang_comp/xchacha20poly1305.rs"
 
 [dependencies]
 base64 = "0.22.1"

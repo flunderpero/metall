@@ -1,0 +1,102 @@
+--- The server that `load.met` measures.
+
+    It serves the app from `notes.met`, three paths that do only one kind of work,
+    and two paths for `load.met` itself:
+
+        /empty      respond at once
+        /wait?10    sleep for 10 ms
+        /cpu?20000  count the prime numbers below 20000
+        /usage      the CPU time and the peak memory of the server as JSON
+        /stop       stop the server ---
+use local.notes
+use std.ffi
+use std.ffi.PtrMut
+use std.http
+use std.net
+use std.thread
+use std.time
+
+-- A real server reads its key from a file that nobody else can read.
+pub let session_key = [32 of U8('k')]
+
+extern fun getrusage(who I32, usage PtrMut<Int>) I32
+
+--- Serve `listener` until a request for `/stop` comes in. ---
+pub fun serve(listener &mut net.Listener, workers Int, query_ms Int) !void {
+    let @local = Arena()
+    let db = notes.Database.new(time.millisecond.times(query_ms))
+    let app = notes.App.new(session_key, db)
+    -- Nobody sends a value. Closing the channel is the signal to stop.
+    let stop = thread.Channel<Bool>.new(1, @local)
+    let handle = fun[app, stop](r &mut http.Request, @a Arena) !void {
+        when r.head.url.path {
+            case b"/empty": r.respond(200, b"ok")
+            case b"/wait":
+                time.sleep(time.millisecond.times(try query_number(r)))
+                r.respond(200, b"ok")
+            case b"/cpu":
+                let count = count_primes(try query_number(r))
+                r.respond(200, f"{count}".build(@a).as_bytes())
+            case b"/usage": respond_usage(r, @a)
+            case b"/stop":
+                stop.close()
+                r.respond(200, b"ok")
+            else: app.handle(r, @a)
+        }
+    }
+    let server = http.Server.new(handle, workers, @local)
+    let stopper = try thread.spawn(@local, @local.closure(fun[server, stop]() !void {
+        _ = stop.receive()
+        server.stop()
+    }))
+    defer {
+        stop.close()
+        _ = stopper.join()
+    }
+    server.serve(listener)
+}
+
+--- Count the prime numbers below `limit`.
+
+    This is slow on purpose. `server.go` has the same loops, so that the languages
+    do the same work. ---
+fun count_primes(limit Int) Int {
+    mut count = 0
+    for n in 2..limit {
+        mut is_prime = true
+        mut d = 2
+        for d * d <= n {
+            if n % d == 0 {
+                is_prime = false
+                break
+            }
+            d += 1
+        }
+        if is_prime {
+            count += 1
+        }
+    }
+    count
+}
+
+fun query_number(r &http.Request) !Int {
+    Int.from_ascii_str(r.head.url.query.or_default(b""))
+}
+
+fun respond_usage(r &mut http.Request, @a Arena) !void {
+    -- `struct rusage` has 144 bytes on macOS and Linux. It starts with the seconds and
+    -- microseconds in user code, then the same for the kernel, then the peak memory.
+    mut usage = [18 of 0]
+    _ = unsafe getrusage(0, ffi.slice_ptr_mut(usage[..]))
+    -- The microseconds have only 32 bits on macOS.
+    let cpu_usec = (usage[0] + usage[2]) * 1000000 + (usage[1] & 0xFFFFFFFF) + (usage[3] & 0xFFFFFFFF)
+    -- macOS counts the memory in bytes and Linux in KiB.
+    #if os.darwin
+    let peak_kib = usage[4] / 1024
+    #end
+    #if os.linux
+    let peak_kib = usage[4]
+    #end
+    let text = f#"{"cpu_usec": #{cpu_usec}, "peak_kib": #{peak_kib}}"#.build(@a)
+    r.respond(200, text.as_bytes())
+}

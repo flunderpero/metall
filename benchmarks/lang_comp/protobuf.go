@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/flunderpero/metall/benchmarks/protobuf/gopb"
+	"github.com/flunderpero/metall/benchmarks/lang_comp/protobuf/gopb"
 )
 
 const (

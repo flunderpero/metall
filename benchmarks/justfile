@@ -1,13 +1,57 @@
-run *args:
+# Run all benchmarks. The second kind also runs if the first one fails.
+run:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    status=0
+    just run-lang-comp || status=1
+    just run-http-server || status=1
+    exit $status
+
+# Compare Metall with C, Rust and Go.
+#   --filter: run only the benchmarks that start with this, for example `map` or `map/grow`
+#   --loops:  run each benchmark this many times and take the fastest run
+run-lang-comp *args:
+    #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p .build
-    go run ../metallc/... build -I ../lib --opt fast -o .build/run run.met
+    go run ../metallc/... build -I ../lib --opt fast -o .build/run lang_comp/run.met
     ./.build/run {{args}}
 
-# Run the full benchmark suite over 5 loops and record the (de-colored) output to results.txt.
+# Compare `http.Server` with the server of Go.
+#   --filter:    run only the kinds of work that start with this, for example `page`
+#   --workers:   numbers of connections to try one after the other, each has a worker thread in Metall (64,256,1024,2048)
+#   --time-ms:   how long to measure each kind of work, use 1000 from 4096 workers on (100)
+#   --query-ms:  how long a database query of the notes app takes (5)
+#   --wait-ms:   how long the `wait` handler sleeps (10)
+#   --cpu-limit: the `cpu` handler counts the prime numbers below this (20000)
+run-http-server *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p .build
+    go run ../metallc/... build -I ../lib --opt fast -o .build/http_server http_server/load.met
+    GOWORK=off go build -o .build/http_server_go ./http_server
+    .build/http_server {{args}}
+
+# Run all benchmarks and record the (de-colored) output in their `results.txt`.
 record:
     #!/usr/bin/env bash
-    just run --loops 5 | tee >(perl -pe 's/\x1b\[[0-9;]*[A-Za-z]//g' > results.txt)
+    set -uo pipefail
+    status=0
+    just record-lang-comp || status=1
+    just record-http-server || status=1
+    exit $status
+
+# Record the language comparison over 5 loops.
+record-lang-comp:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just run-lang-comp --loops 5 | tee >(perl -pe 's/\x1b\[[0-9;]*[A-Za-z]//g' > lang_comp/results.txt)
+
+# Record the comparison of `http.Server` with the server of Go.
+record-http-server:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just run-http-server | tee >(perl -pe 's/\x1b\[[0-9;]*[A-Za-z]//g' > http_server/results.txt)
 
 compile-check:
     #!/usr/bin/env bash
@@ -15,7 +59,7 @@ compile-check:
     echo ">>> Compile-check benchmarks"
     mkdir -p .build ../.tmp
     go build -buildvcs=false -o ../.tmp/metallc ../metallc
-    for file in *.met; do
+    for file in lang_comp/*.met http_server/load.met; do
         echo "    $file"
-        ../.tmp/metallc build -I ../lib --opt fast -o ".build/${file%.met}" "$file"
+        ../.tmp/metallc build -I ../lib --opt fast -o ".build/$(basename "$file" .met)" "$file"
     done

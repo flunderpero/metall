@@ -1,4 +1,7 @@
---- Run all benchmarks. ---
+--- Compare Metall with C, Rust and Go.
+
+    Each benchmark is one program per language, and we compare how long they run.
+    All paths are relative to `benchmarks/`. ---
 use std.time
 use std.os
 use std.io
@@ -130,6 +133,9 @@ let benchmarks = [
     Benchmark("protobuf", "packed", 1.05, 0.70, 1.05),
 ]
 
+enum BenchmarkErr Err =
+    | benchmark_failed
+
 struct Benchmark {
     group Str
     name Str
@@ -144,6 +150,7 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
     let c_bin = ".build/".concat(b.group, @a).concat("_c", @a)
     let go_bin = ".build/".concat(b.group, @a).concat("_go", @a)
     let met_bin = ".build/".concat(b.group, @a).concat("_met", @a)
+    let source = "lang_comp/".concat(b.group, @a)
     if recompile {
         -- On arm64, clang's -march=native turns OFF features the default target
         -- has (crypto, FP16). -mcpu=native is the spelling that keeps them.
@@ -153,8 +160,8 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
         match b.ratio_rust {
         case None:
         else:
-            -- Every Rust benchmark is a binary of the Cargo package next to
-            -- this file, so a benchmark can use a crate from vendor-rust. The
+            -- Every Rust benchmark is a binary of the Cargo package in
+            -- `benchmarks/`, so it can use a crate from vendor-rust. The
             -- optimization flags live in Cargo.toml and .cargo/config.toml.
             _ = try run(["cargo", "build", "--release", "--offline", "--quiet", "--bin", b.group][..], @a)
         }
@@ -162,7 +169,7 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
         case None:
         else:
             _ = try run(
-                ["clang", "-O3", native, "-Ivendor-c", "-o", c_bin, b.group.concat(".c", @a)][..], @a)
+                ["clang", "-O3", native, "-I.", "-Ivendor-c", "-o", c_bin, source.concat(".c", @a)][..], @a)
         }
         match b.ratio_go {
         case None:
@@ -170,11 +177,11 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
             -- The Go benchmarks are their own module with a vendor directory,
             -- outside the repository's go.work.
             _ = try run(
-                ["env", "GOWORK=off", "go", "build", "-o", go_bin, b.group.concat(".go", @a)][..], @a)
+                ["env", "GOWORK=off", "go", "build", "-o", go_bin, source.concat(".go", @a)][..], @a)
         }
         _ = try run([
             "go", "run", "../metallc/...", "build", "-I", "../lib",
-            "-opt", "fast", "-cpu", "native", "-o", met_bin, b.group.concat(".met", @a)][..], @a)
+            "-opt", "fast", "-cpu", "native", "-o", met_bin, source.concat(".met", @a)][..], @a)
     }
 
     io.print("[")
@@ -302,5 +309,6 @@ fun main() !void {
         io.print(failed)
         io.println(" benchmarks failed")
         io.print("\x1b[0m")
+        return BenchmarkErr.benchmark_failed
     }
 }

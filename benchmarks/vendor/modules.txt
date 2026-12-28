@@ -1,6 +1,17 @@
 # github.com/planetscale/vtprotobuf v0.6.0
 ## explicit; go 1.20
 github.com/planetscale/vtprotobuf/protohelpers
+# github.com/yuin/goldmark v1.8.8
+## explicit; go 1.22
+github.com/yuin/goldmark
+github.com/yuin/goldmark/ast
+github.com/yuin/goldmark/extension
+github.com/yuin/goldmark/extension/ast
+github.com/yuin/goldmark/parser
+github.com/yuin/goldmark/renderer
+github.com/yuin/goldmark/renderer/html
+github.com/yuin/goldmark/text
+github.com/yuin/goldmark/util
 # golang.org/x/crypto v0.55.0
 ## explicit; go 1.25.0
 golang.org/x/crypto/chacha20
