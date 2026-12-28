@@ -9,6 +9,8 @@ use std.ffi
     It only catches accidental corruption, never deliberate tampering. ---
 pub struct CRC32 {
     state U32
+    --- This is true if the checksum must not use special instructions of the CPU. ---
+    portable Bool
 }
 
 -- The remainder of each byte, divided by the polynomial 0xEDB88320.
@@ -58,8 +60,17 @@ let table = [
     0xB40BBE37, 0xC30C8EA1, 0x5A05DF1B, 0x2D02EF8D,
 ]
 
+--- Return a checksum that uses special instructions if the CPU has them. ---
 pub fun CRC32.new() CRC32 {
-    CRC32(0xFFFFFFFF)
+    CRC32(0xFFFFFFFF, false)
+}
+
+--- Return a checksum that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU. ---
+pub fun CRC32.new_portable() CRC32 {
+    CRC32(0xFFFFFFFF, true)
 }
 
 --- Return the CRC-32 checksum of `data`. ---
@@ -69,10 +80,10 @@ pub fun crc32(data []U8) U32 {
     c.sum()
 }
 
---- Add `data` to the checksum. This uses special instructions if the CPU has them. ---
+--- Add `data` to the checksum, in any number of calls of any size. ---
 pub fun CRC32.update(c &mut CRC32, data []U8) void {
     #if arch.aarch64
-    if data.len >= 8 and cpu.has(cpu.Feature.crc32) {
+    if not c.portable and data.len >= 8 and cpu.has(cpu.Feature.crc32) {
         let words = data.len / 8
         let address = ffi.slice_ptr(data).as_u64()
         let out = unsafe asm.asm(m"
@@ -91,7 +102,7 @@ pub fun CRC32.update(c &mut CRC32, data []U8) void {
     }
     #end
     #if arch.x86_64
-    if data.len >= 64 and cpu.has(cpu.Feature.pclmul) {
+    if not c.portable and data.len >= 64 and cpu.has(cpu.Feature.pclmul) {
         -- There is no instruction for this polynomial. But 16 bytes can be multiplied
         -- by a constant and added to the next 16 bytes without a change to the
         -- checksum. This shrinks all blocks to a single one.
@@ -134,11 +145,7 @@ pub fun CRC32.update(c &mut CRC32, data []U8) void {
     c.update_portable(data)
 }
 
---- Do the same as `update`, but without special instructions of the CPU.
-
-    The result is the same, only slower. This is public so that it can be tested on
-    every CPU. ---
-pub fun CRC32.update_portable(c &mut CRC32, data []U8) void {
+fun CRC32.update_portable(c &mut CRC32, data []U8) void {
     mut state = c.state
     for byte in data {
         let index = ((state ^ byte.to_u32()) & 255).to_int()

@@ -3,52 +3,43 @@ use std.crc32.CRC32
 use std.test
 
 pub fun main() void {
-    let @local = Arena()
-    let suite = test.Suite.new("crc32", @local)
-
-    suite.test("happy path", fun() {
-        try test.eq(U32(0xCBF43926), crc32.crc32(b"123456789"))
-    })
-    _ = suite.run()
-
-    test_update("CRC32.update", CRC32.update)
-    test_update("CRC32.update_portable", CRC32.update_portable)
+    test_crc32("CRC32", CRC32.new)
+    test_crc32("CRC32(portable)", CRC32.new_portable)
 }
 
-fun test_update(name Str, sut fun(&mut CRC32, []U8) void) void {
-    fun checksum(sut fun(&mut CRC32, []U8) void, data []U8) U32 {
-        mut c = CRC32.new()
-        sut(&mut c, data)
+fun test_crc32(name Str, sut fun() CRC32) void {
+    let @local = Arena()
+    let suite = test.Suite.new(name, @local)
+    let checksum = fun[sut](data []U8) U32 {
+        mut c = sut()
+        c.update(data)
         c.sum()
     }
 
-    let @local = Arena()
-    let suite = test.Suite.new(name, @local)
-
     -- The values come from C zlib.
-    suite.test("known values", fun[sut]() {
-        try test.eq(U32(0x00000000), checksum(sut, b""))
-        try test.eq(U32(0xE8B7BE43), checksum(sut, b"a"))
-        try test.eq(U32(0x352441C2), checksum(sut, b"abc"))
-        try test.eq(U32(0xCBF43926), checksum(sut, b"123456789"))
+    suite.test("known values", fun[checksum]() {
+        try test.eq(U32(0x00000000), checksum(b""))
+        try test.eq(U32(0xE8B7BE43), checksum(b"a"))
+        try test.eq(U32(0x352441C2), checksum(b"abc"))
+        try test.eq(U32(0xCBF43926), checksum(b"123456789"))
     })
 
     -- Every byte value once, so a wrong number in the table shows up.
-    suite.test("all byte values", fun[sut]() {
+    suite.test("all byte values", fun[checksum]() {
         mut data = [256 of U8(0)]
         for i in 0..256 {
             data[i] = i.to_u8_wrapping()
         }
-        try test.eq(U32(0x29058C73), checksum(sut, data[..]))
+        try test.eq(U32(0x29058C73), checksum(data[..]))
     })
 
-    suite.test("pieces equal one call", fun[sut]() {
-        mut c = CRC32.new()
-        sut(&mut c, b"1")
-        sut(&mut c, b"")
-        sut(&mut c, b"2345678")
-        sut(&mut c, b"9")
-        try test.eq(U32(0xCBF43926), c.sum())
+    suite.test("update() in pieces equals one call", fun[sut]() {
+        mut c = sut()
+        c.update(b"1")
+        c.update(b"")
+        c.update(b"2345678")
+        c.update(b"9")
+        try test.eq(crc32.crc32(b"123456789"), c.sum())
     })
 
     -- `update` handles 8 or 16 bytes at a time if the CPU can do it, but never a single
@@ -60,18 +51,17 @@ fun test_update(name Str, sut fun(&mut CRC32, []U8) void) void {
             data[i] = (i * 7 + i / 256).to_u8_wrapping()
         }
         for start in 0..17 {
-            mut want = CRC32.new()
-            sut(&mut want, b"abc")
+            mut want = sut()
+            want.update(b"abc")
             for end in start..300 {
-                mut got = CRC32.new()
-                sut(&mut got, b"abc")
-                sut(&mut got, data[start..end])
+                mut got = sut()
+                got.update(b"abc")
+                got.update(data[start..end])
                 try test.eq(want.sum(), got.sum())
-                sut(&mut want, data[end..end + 1])
+                want.update(data[end..end + 1])
             }
         }
     })
 
     _ = suite.run()
 }
-
