@@ -1,0 +1,159 @@
+--- # Inline Assembly
+
+    Run instructions of the CPU that Metall does not offer. This function rotates
+    the bits of `a` to the right by `n`:
+
+        fun rotate_right(a U64, n U64) U64 {
+            #if arch.aarch64
+            let out = unsafe asm.asm("ror {0}, {0}, {1}", [a, n], [])
+            #end
+            #if arch.x86_64
+            let out = unsafe asm.asm(m"
+                mov rcx, {1}
+                ror {0}, cl
+                ", [a, n], [asm.Reg.rcx][..])
+            #end
+            #if arch.wasm32 or arch.wasm64
+            let out = unsafe asm.asm(m"
+                local.get {0}
+                local.get {1}
+                i64.rotr
+                local.set {0}
+                ", [a, n], [])
+            #end
+            out[0]
+        }
+
+    The code depends on the architecture and not on the operating system. The one
+    exception is `x18` on aarch64. macOS reserves this register, so do not use it.
+
+    ## Values
+
+    `{0}` is the register that holds the first value, `{1}` holds the second one.
+    The compiler picks the registers. Each value has its own, and it is always the
+    full 64 bit register. The result is what the registers hold at the end. Here
+    `out[0]` is the rotated number and `out[1]` is still `n`.
+
+    WebAssembly has no registers. There, `{0}` is a local.
+
+    ## Scratch registers
+
+    Name every other register that the code overwrites, like `rcx` above. **Nobody
+    checks this list.** If a register is missing, the compiler can keep a value of
+    its own there, and the code destroys it.
+
+    Memory and the CPU flags do not have to be named.
+
+    ## Syntax
+
+    Write one instruction per line. Comments start with `//`, and a `;` outside of a
+    comment is an error.
+
+    x86_64 has two syntaxes, and the code is always in Intel syntax. The other
+    architectures have only one. Do not use `$` on x86_64, it is lost on the way to
+    the assembler.
+
+    Some instructions are not part of every aarch64 CPU. Start the code with a line
+    like `.arch_extension i8mm` to use them.
+
+    ## Jumps
+
+    Use numbers as labels and jump with `2b` (backward) or `2f` (forward).
+    WebAssembly has no labels, but `block` and `loop`. This function adds up the
+    numbers from 1 to `n`, and `n` must not be 0:
+
+        fun sum(n U64) U64 {
+            #if arch.aarch64
+            let out = unsafe asm.asm(m"
+                2:
+                add {1}, {1}, {0}
+                subs {0}, {0}, 1
+                b.ne 2b
+                ", [n, 0], [])
+            #end
+            #if arch.x86_64
+            let out = unsafe asm.asm(m"
+                2:
+                add {1}, {0}
+                sub {0}, 1
+                jnz 2b
+                ", [n, 0], [])
+            #end
+            #if arch.wasm32 or arch.wasm64
+            let out = unsafe asm.asm(m"
+                loop
+                local.get {1}
+                local.get {0}
+                i64.add
+                local.set {1}
+                local.get {0}
+                i64.const 1
+                i64.sub
+                local.tee {0}
+                i64.const 0
+                i64.ne
+                br_if 0
+                end_loop
+                ", [n, 0], [])
+            #end
+            out[1]
+        }
+
+    Do not use names as labels. The compiler can copy the code to several places, and
+    the name would then exist twice. On x86_64, do not use numbers that consist only
+    of the digits 0 and 1, because `1b` and `10b` are also binary numbers there. ---
+
+#if arch.aarch64
+--- The registers in which the compiler can keep a value.
+
+    Not every CPU has all of them. A register has one name here, so `x0` also stands
+    for `w0`, and `v0` for `z0`, `q0`, `d0`, `s0`, `h0` and `b0`.
+
+    The compiler can need `x19` and `x29` itself. It then prints a warning and does
+    not save the register. Copy it to another register and restore it at the end. The
+    same warning appears for `x18` on macOS, where you must not use it at all. ---
+pub enum Reg U8 =
+    | x0 | x1 | x2 | x3 | x4 | x5 | x6 | x7
+    | x8 | x9 | x10 | x11 | x12 | x13 | x14 | x15
+    | x16 | x17 | x18 | x19 | x20 | x21 | x22 | x23
+    | x24 | x25 | x26 | x27 | x28 | x29 | x30
+    | v0 | v1 | v2 | v3 | v4 | v5 | v6 | v7
+    | v8 | v9 | v10 | v11 | v12 | v13 | v14 | v15
+    | v16 | v17 | v18 | v19 | v20 | v21 | v22 | v23
+    | v24 | v25 | v26 | v27 | v28 | v29 | v30 | v31
+    | p0 | p1 | p2 | p3 | p4 | p5 | p6 | p7
+    | p8 | p9 | p10 | p11 | p12 | p13 | p14 | p15
+    | ffr | za | zt0
+#end
+
+#if arch.x86_64
+--- The registers in which the compiler can keep a value.
+
+    Not every CPU has all of them. A register has one name here, so `rax` also stands
+    for `eax`, `ax`, `ah` and `al`, and `xmm0` for `ymm0` and `zmm0`. ---
+pub enum Reg U8 =
+    | rax | rbx | rcx | rdx | rsi | rdi | rbp
+    | r8 | r9 | r10 | r11 | r12 | r13 | r14 | r15
+    | r16 | r17 | r18 | r19 | r20 | r21 | r22 | r23
+    | r24 | r25 | r26 | r27 | r28 | r29 | r30 | r31
+    | xmm0 | xmm1 | xmm2 | xmm3 | xmm4 | xmm5 | xmm6 | xmm7
+    | xmm8 | xmm9 | xmm10 | xmm11 | xmm12 | xmm13 | xmm14 | xmm15
+    | xmm16 | xmm17 | xmm18 | xmm19 | xmm20 | xmm21 | xmm22 | xmm23
+    | xmm24 | xmm25 | xmm26 | xmm27 | xmm28 | xmm29 | xmm30 | xmm31
+    | k0 | k1 | k2 | k3 | k4 | k5 | k6 | k7
+    | mm0 | mm1 | mm2 | mm3 | mm4 | mm5 | mm6 | mm7
+    | st0 | st1 | st2 | st3 | st4 | st5 | st6 | st7
+    | tmm0 | tmm1 | tmm2 | tmm3 | tmm4 | tmm5 | tmm6 | tmm7
+#end
+
+#if arch.wasm32 or arch.wasm64
+--- WebAssembly has no registers. ---
+pub enum Reg U8 = none
+#end
+
+--- Run `code` with the values of `inout` and return what they are at the end.
+
+    `code` and `scratch_regs` must be literals or module-level constants. ---
+pub unsafe fun asm<n Int>(code Str, inout [n]U64, scratch_regs []Reg) [n]U64 {
+    panic("Implemented by the compiler")
+}

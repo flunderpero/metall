@@ -1299,6 +1299,9 @@ func (g *graph) reach(e mir.Expr) *Regions { //nolint:gocyclo,funlen // one case
 	case *mir.EnumFromTag:
 		g.reach(e.Value)
 		return g.none()
+	case *mir.Asm:
+		g.reach(e.Values)
+		return g.none()
 	case *mir.EnumData:
 		// The table it lives in is a constant global, which nothing outlives.
 		g.reach(e.Value)

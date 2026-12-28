@@ -94,6 +94,8 @@ func formatAttr(value any) (formatted string, isZero bool) {
 		return fmt.Sprintf("%v", v), len(v) == 0
 	case []*big.Int:
 		return fmt.Sprintf("%v", v), len(v) == 0
+	case []string:
+		return fmt.Sprintf("%q", v), len(v) == 0
 	case string:
 		return fmt.Sprintf("%q", v), v == ""
 	case BinOp:

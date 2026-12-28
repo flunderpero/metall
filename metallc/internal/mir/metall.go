@@ -382,6 +382,8 @@ func (p *mirPrinter) formatExpr(e Expr, minPrec int) string { //nolint:funlen //
 			return "ffi.alignof<" + types.Display(e.Of) + ">()"
 		}
 		return "ffi.sizeof<" + types.Display(e.Of) + ">()"
+	case *Asm:
+		return fmt.Sprintf("asm.asm(%q, %s, %q)", e.Code, p.formatExpr(e.Values, 0), e.Scratch)
 	case *Call:
 		args := make([]string, 0, len(e.Args))
 		for _, a := range e.Args {

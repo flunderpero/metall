@@ -457,6 +457,14 @@ func (n *TypeLayout) describe(v visitor) {
 	v.attr("align", n.Align)
 }
 
+func (n *Asm) describe(v visitor) {
+	v.attr("code", n.Code)
+	v.attr("scratch", n.Scratch)
+	if n.Values != nil {
+		v.child("values", n.Values)
+	}
+}
+
 func (n *Call) describe(v visitor) {
 	v.attr("fun", n.Fun)
 	for i, c := range n.Args {

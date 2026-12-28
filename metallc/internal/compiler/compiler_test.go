@@ -217,6 +217,25 @@ func TestCompileReportsAProgramWithoutMain(t *testing.T) {
 	}
 }
 
+// LLVM writes an object file even if it cannot assemble inline assembly. The
+// error still fails the build, and no object file is left behind.
+func TestCompileReportsAnErrorInInlineAssembly(t *testing.T) {
+	src := "use std.asm\n\nfun main() void {\n    _ = unsafe asm.asm(\"foo\", [0 of U64(0)], [])\n}\n"
+	opts := NewCompileOptsWithDefaults()
+	opts.MinimalPrelude = true
+	opts.LLVMPasses = DefaultLLVMPasses
+	opts.IncludePaths = []string{"../../../lib"}
+	opts.EmitObject = true
+	opts.Output = filepath.Join(t.TempDir(), "asm.o")
+	err := Compile(t.Context(), base.NewSource("asm_error.met", "asm_error", true, []rune(src)), opts)
+	if err == nil || !strings.Contains(err.Error(), "instruction mnemonic") {
+		t.Fatalf("error = %v, want the unknown instruction reported", err)
+	}
+	if _, statErr := os.Stat(opts.Output); !os.IsNotExist(statErr) {
+		t.Fatalf("the object file still exists: %v", statErr)
+	}
+}
+
 // PrintTiming reports the whole pipeline, one line per phase that ran.
 func TestCompilePrintsPhaseTimes(t *testing.T) {
 	src := "fun main() void {\n    DebugIntern.print_int(123)\n}\n"

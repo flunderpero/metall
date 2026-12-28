@@ -1971,6 +1971,8 @@ const (
 	// BuiltinSliceAddress is the prelude's Slice.address: the address of the
 	// first element as a number.
 	BuiltinSliceAddress
+	// BuiltinAsm is std.asm's asm: inline assembly.
+	BuiltinAsm
 )
 
 // resolvePreludeBuiltinKind identifies the prelude's intrinsics by their

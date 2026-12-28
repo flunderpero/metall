@@ -99,8 +99,11 @@ func (r *mirRunner) Run(_ *testing.T, assert base.Assert, tc mdtest.TestCase) ma
 	imported := make([]*hir.Module, 0, len(order))
 	for _, modID := range order {
 		m := hir.Lower(combined, modID)
-		if base.Cast[parsetree.Module](combined.Node(modID).Kind).Name == "std::enums" {
+		switch base.Cast[parsetree.Module](combined.Node(modID).Kind).Name {
+		case "std::enums":
 			intrinsics.Enums = m
+		case "std::asm":
+			intrinsics.Asm = m
 		}
 		imported = append(imported, m)
 	}

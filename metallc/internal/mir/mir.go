@@ -696,6 +696,18 @@ type TypeLayout struct {
 	Align bool
 }
 
+// Asm is std.asm's asm: inline assembly for the target's CPU. Values is the
+// [n]U64 that goes in, and the node's value is the [n]U64 that comes back.
+//
+// In Code, `{0}` is the register of the first value. A brace that names no
+// value is part of the assembly.
+type Asm struct {
+	node
+	Code    string
+	Values  Expr
+	Scratch []string
+}
+
 // Call invokes a concrete function. Args are complete: receiver first if the
 // surface call was a method call, defaults already filled in.
 type Call struct {

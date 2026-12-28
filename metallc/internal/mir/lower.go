@@ -24,12 +24,14 @@ import (
 //	std.os      args, which reads what main's prologue stored
 //	std.debug   location, which is the call site's own span
 //	std.mem     replace, which moves a value out of a place
+//	std.asm     asm, which is inline assembly
 type Intrinsics struct {
 	FFI   *hir.Module
 	Enums *hir.Module
 	OS    *hir.Module
 	Debug *hir.Module
 	Mem   *hir.Module
+	Asm   *hir.Module
 }
 
 // Lower turns the checked program into MIR. The prelude contributes only its
@@ -48,8 +50,8 @@ type Intrinsics struct {
 // here, and every recorded Instantiation demand (a call site) interns one
 // monomorphic instance per (declaration, type-arg tuple), whose body lowers
 // exactly once from the same checked Info the generic body got. The worklist
-// never diagnoses, with one exception: the instantiation-depth guard, which
-// catches polymorphic recursion and is the only way lowering can fail.
+// diagnoses only two things: polymorphic recursion, which the
+// instantiation-depth guard catches, and inline assembly that is no constant.
 func Lower( //nolint:funlen // linear declaration and lowering phases
 	info *check.Info, reg *types.Registry,
 	prelude *hir.Module, modules []*hir.Module, intrinsics Intrinsics, program *hir.Module,
@@ -93,6 +95,7 @@ func Lower( //nolint:funlen // linear declaration and lowering phases
 	lw.registerOSBuiltins(intrinsics.OS)
 	lw.registerDebugBuiltins(intrinsics.Debug)
 	lw.registerMemBuiltins(intrinsics.Mem)
+	lw.registerAsmBuiltins(intrinsics.Asm)
 	lw.lowerEnumTables()
 	for _, d := range prelude.Decls {
 		if g, isGlobal := d.(*hir.GlobalLet); isGlobal {
@@ -321,8 +324,7 @@ type mirLowerer struct {
 	// being lowered right now (nil in concrete functions), carrying the
 	// substitution every type read applies. funNames disambiguates mangled
 	// names that collide (same-named generic funs in different scopes).
-	// diags carries the depth guard's error, the only diagnostic lowering
-	// can produce.
+	// diags holds the errors that lowering reports, see Lower.
 	instances map[string]*funInstance
 	queue     []*funInstance
 	inst      *funInstance
@@ -558,6 +560,18 @@ func (lw *mirLowerer) registerMemBuiltins(mem *hir.Module) {
 	for _, d := range mem.Decls {
 		if fun, isFun := d.(*hir.Fun); isFun && fun.Owner.Name == "" && fun.Name.Name == "replace" {
 			lw.builtins[fun] = check.BuiltinReplace
+		}
+	}
+}
+
+// registerAsmBuiltins assigns the interception kind to std.asm's asm.
+func (lw *mirLowerer) registerAsmBuiltins(asm *hir.Module) {
+	if asm == nil {
+		return
+	}
+	for _, d := range asm.Decls {
+		if fun, isFun := d.(*hir.Fun); isFun && fun.Owner.Name == "" && fun.Name.Name == "asm" {
+			lw.builtins[fun] = check.BuiltinAsm
 		}
 	}
 }
@@ -2880,6 +2894,51 @@ func (lw *mirLowerer) lowerBuiltinCall(e *hir.Call, kind check.BuiltinKind) Expr
 			panic(base.Errorf("sizeof/alignof call without an instantiation (checker/lowering out of sync)"))
 		}
 		return &TypeLayout{node: n, Of: lw.substType(demand.TypeArgs[0]), Align: kind == check.BuiltinAlignOf}
+	case check.BuiltinAsm:
+		// LLVM takes the code and the scratch registers at compile time.
+		out := &Asm{node: n, Code: "", Values: lw.lowerExpr(args[1]), Scratch: nil}
+		code, isConst := lw.lowerExpr(args[0]).(*StrConst)
+		if isConst {
+			out.Code = code.Value
+		}
+		switch scratch := lw.lowerExpr(args[2]).(type) {
+		case *EmptySliceMake:
+		case *SliceMake:
+			regs, isArray := scratch.Base.(*ArrayMake)
+			if !isArray {
+				isConst = false
+				break
+			}
+			for _, elem := range regs.Elems {
+				reg, isInt := elem.(*IntConst)
+				if !isInt {
+					isConst = false
+					break
+				}
+				// The variants of std.asm's Reg are named as LLVM names the registers.
+				for _, v := range base.Cast[types.EnumType](reg.Type().Kind).Variants {
+					if v.Tag.Cmp(reg.Value) == 0 {
+						out.Scratch = append(out.Scratch, v.Name)
+					}
+				}
+			}
+		default:
+			isConst = false
+		}
+		problem := ""
+		if !isConst {
+			problem = "the code and the scratch registers of `asm` must be literals or module-level constants"
+		}
+		for line := range strings.SplitSeq(out.Code, "\n") {
+			// On aarch64, `;` separates instructions on Linux but starts a comment on macOS.
+			if instruction, _, _ := strings.Cut(line, "//"); strings.Contains(instruction, ";") {
+				problem = "assembly code cannot contain `;` outside of a comment, write one instruction per line"
+			}
+		}
+		if problem != "" && !lw.abstract {
+			lw.diags = append(lw.diags, *base.NewDiagnostic(e.Origin().Span, "%s", problem))
+		}
+		return out
 	case check.BuiltinEnumVariants:
 		// An enum value is its discriminant, so the variant table is an
 		// ordinary constant array of them and the result a slice over it.

@@ -126,6 +126,10 @@ func TestDescribe(t *testing.T) {
 			{reflect.TypeFor[SlicePtr](), []string{"node mir.node", "Slice mir.Expr"}},
 			{reflect.TypeFor[PtrAsSlice](), []string{"node mir.node", "Ptr mir.Expr", "Len mir.Expr"}},
 			{reflect.TypeFor[TypeLayout](), []string{"node mir.node", "Of *types.Type", "Align bool"}},
+			{
+				reflect.TypeFor[Asm](),
+				[]string{"node mir.node", "Code string", "Values mir.Expr", "Scratch []string"},
+			},
 			{reflect.TypeFor[Call](), []string{"node mir.node", "Fun *mir.Fun", "Args []mir.Expr"}},
 			{reflect.TypeFor[FunValue](), []string{"node mir.node", "Fun *mir.Fun"}},
 			{
@@ -148,6 +152,6 @@ func TestDescribe(t *testing.T) {
 		for _, s := range shapes {
 			assert.Fields(s.fields, s.typ, s.typ.Name())
 		}
-		assert.Equal(60, len(shapes), "every node type is pinned")
+		assert.Equal(61, len(shapes), "every node type is pinned")
 	})
 }

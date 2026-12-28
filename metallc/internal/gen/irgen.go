@@ -17,6 +17,7 @@ import (
 	"math"
 	"math/big"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/flunderpero/metall/metallc/internal/base"
@@ -951,6 +952,8 @@ func (f *funGen) genExpr(e mir.Expr) string { //nolint:funlen // one case per no
 			return fmt.Sprintf("%d", f.g.measureIRTypeAlign(e.Of))
 		}
 		return fmt.Sprintf("%d", f.g.measureIRTypeSize(e.Of))
+	case *mir.Asm:
+		return f.genAsm(e)
 	case *mir.Call:
 		return f.genCall(e)
 	case *mir.CallIndirect:
@@ -1079,6 +1082,72 @@ func (f *funGen) genArrayMake(e *mir.ArrayMake) string {
 		reg := f.allocReg()
 		f.writeLinef("%s = getelementptr %s, ptr %s, i64 0, i64 %d", reg, ir, slot, i)
 		f.store(value, reg, elemT)
+	}
+	return slot
+}
+
+// genAsm emits inline assembly. Each value has a register of its own that is
+// an output and also the input at the same number:
+//
+//	%5 = call {i64, i64} asm sideeffect alignstack "...", "=&r,=&r,0,1,~{x9},..."(i64 %3, i64 %4)
+//
+// alignstack is what lets the code push to the stack. Without it, LLVM can
+// keep local variables below the stack pointer on x86_64.
+func (f *funGen) genAsm(e *mir.Asm) string {
+	ir := f.g.buildTypeIR(e.Type())
+	count := int(base.Cast[types.ArrayType](e.Type().Kind).Length())
+	values := f.genExpr(e.Values)
+	args := make([]string, 0, count)
+	inputs := make([]string, 0, count)
+	resultTypes := make([]string, 0, count)
+	constraints := make([]string, 0, 2*count+len(e.Scratch)+4)
+	// In the text of LLVM, `$` starts an operand.
+	code := strings.ReplaceAll(e.Code, "$", "$$")
+	for i := range count {
+		ptr := f.allocReg()
+		f.writeLinef("%s = getelementptr %s, ptr %s, i64 0, i64 %d", ptr, ir, values, i)
+		reg := f.allocReg()
+		f.writeLinef("%s = load i64, ptr %s", reg, ptr)
+		args = append(args, "i64 "+reg)
+		constraints = append(constraints, "=&r")
+		inputs = append(inputs, strconv.Itoa(i))
+		resultTypes = append(resultTypes, "i64")
+		code = strings.ReplaceAll(code, fmt.Sprintf("{%d}", i), fmt.Sprintf("${%d}", i))
+	}
+	constraints = append(constraints, inputs...)
+	for _, name := range e.Scratch {
+		constraints = append(constraints, "~{"+name+"}")
+	}
+	constraints = append(constraints, "~{memory}")
+	dialect := ""
+	if strings.HasPrefix(f.g.opts.Triple, "x86_64") {
+		dialect = "inteldialect "
+		constraints = append(constraints, "~{dirflag}", "~{fpsr}", "~{flags}")
+	} else {
+		constraints = append(constraints, "~{cc}")
+	}
+	call := fmt.Sprintf("asm sideeffect alignstack %s\"%s\", \"%s\"(%s)",
+		dialect, escapeIR(code), strings.Join(constraints, ","), strings.Join(args, ", "))
+
+	slot := f.allocSlot(f.newLabel("asm"), ir)
+	switch count {
+	case 0:
+		f.writeLinef("call void %s", call)
+	case 1:
+		result := f.allocReg()
+		f.writeLinef("%s = call i64 %s", result, call)
+		f.writeLinef("store i64 %s, ptr %s", result, slot)
+	default:
+		resultIR := "{" + strings.Join(resultTypes, ", ") + "}"
+		result := f.allocReg()
+		f.writeLinef("%s = call %s %s", result, resultIR, call)
+		for i := range count {
+			value := f.allocReg()
+			f.writeLinef("%s = extractvalue %s %s, %d", value, resultIR, result, i)
+			ptr := f.allocReg()
+			f.writeLinef("%s = getelementptr %s, ptr %s, i64 0, i64 %d", ptr, ir, slot, i)
+			f.writeLinef("store i64 %s, ptr %s", value, ptr)
+		}
 	}
 	return slot
 }

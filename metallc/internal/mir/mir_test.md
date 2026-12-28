@@ -4666,3 +4666,124 @@ Fun(name="test.make.__fun_lit_0",return=Int,closure=true)
                 place=LocalPlace(): &__env_0
                   local=Local(name="__ctx",type=&__env_0)
 ```
+
+## Inline Assembly
+
+```metall
+```
+
+```module.std.asm
+pub enum Reg U8 = x9 | x10
+
+pub unsafe fun asm<n Int>(code Str, inout [n]U64, scratch_regs []Reg) [n]U64 {
+    panic("implemented by the compiler")
+}
+```
+
+**The code and the scratch registers can be module-level constants**
+
+```metall module
+use std.asm
+
+let code = "add {0}, {0}, 1"
+let regs = [asm.Reg.x10, asm.Reg.x9][..]
+
+fun next(a U64) U64 {
+    let out = unsafe asm.asm(code, [a], regs)
+    out[0]
+}
+```
+
+```mir
+Fun(name="test.next",return=U64)
+  params[0]=Local(name="a",type=U64)
+  locals[0]=Local(name="a",type=U64)
+  locals[1]=Local(index=1,name="out",type=[1]U64)
+  body=Block(scope=true): U64
+    exprs[0]=Store()
+      place=LocalPlace(): [1]U64
+        local=Local(index=1,name="out",type=[1]U64)
+      value=Asm(code="add {0}, {0}, 1",scratch=["x10" "x9"]): [1]U64
+        values=ArrayMake(): [1]U64
+          elems[0]=Load(): U64
+            place=LocalPlace(): U64
+              local=Local(name="a",type=U64)
+    exprs[1]=Load(): U64
+      place=IndexPlace(): U64
+        base=LocalPlace(): [1]U64
+          local=Local(index=1,name="out",type=[1]U64)
+        index=IntConst(value=0): Int
+```
+
+**Code that is not known at compile time is refused**
+
+LLVM assembles the code while it compiles the program.
+
+```metall module
+use std.asm
+
+fun run(code Str) void {
+    _ = unsafe asm.asm(code, [0 of U64(0)], [])
+}
+```
+
+```error
+test.met:4:16: the code and the scratch registers of `asm` must be literals or module-level constants
+    fun run(code Str) void {
+        _ = unsafe asm.asm(code, [0 of U64(0)], [])
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**Scratch registers that are not known at compile time are refused**
+
+```metall module
+use std.asm
+
+fun slice(regs []asm.Reg) void {
+    _ = unsafe asm.asm("nop", [0 of U64(0)], regs)
+}
+
+fun element(reg asm.Reg) void {
+    _ = unsafe asm.asm("nop", [0 of U64(0)], [reg][..])
+}
+```
+
+```error
+test.met:4:16: the code and the scratch registers of `asm` must be literals or module-level constants
+    fun slice(regs []asm.Reg) void {
+        _ = unsafe asm.asm("nop", [0 of U64(0)], regs)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+
+test.met:8:16: the code and the scratch registers of `asm` must be literals or module-level constants
+    fun element(reg asm.Reg) void {
+        _ = unsafe asm.asm("nop", [0 of U64(0)], [reg][..])
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```
+
+**A `;` outside of a comment is refused**
+
+On aarch64, `;` separates instructions on Linux but starts a comment on macOS.
+The same code would do different things.
+
+```metall module
+use std.asm
+
+fun commented(a U64) void {
+    _ = unsafe asm.asm("nop // One; two", [a], [])
+}
+
+fun separated(a U64) void {
+    _ = unsafe asm.asm("nop; nop // One", [a], [])
+}
+```
+
+```error
+test.met:8:16: assembly code cannot contain `;` outside of a comment, write one instruction per line
+    fun separated(a U64) void {
+        _ = unsafe asm.asm("nop; nop // One", [a], [])
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    }
+```

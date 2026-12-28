@@ -1,0 +1,143 @@
+use std.asm
+use std.ffi
+use std.test
+
+fun rotate_right(a U64, n U64) [2]U64 {
+    #if arch.aarch64
+    let out = unsafe asm.asm("ror {0}, {0}, {1}", [a, n], [])
+    #end
+    #if arch.x86_64
+    let out = unsafe asm.asm(m"
+        mov rcx, {1}
+        ror {0}, cl
+        ", [a, n], [asm.Reg.rcx][..])
+    #end
+    #if arch.wasm32 or arch.wasm64
+    let out = unsafe asm.asm(m"
+        local.get {0}
+        local.get {1}
+        i64.rotr
+        local.set {0}
+        ", [a, n], [])
+    #end
+    out
+}
+
+fun increment(a U64) U64 {
+    #if arch.aarch64
+    let out = unsafe asm.asm("add {0}, {0}, 1", [a], [])
+    #end
+    #if arch.x86_64
+    let out = unsafe asm.asm("add {0}, 1", [a], [])
+    #end
+    #if arch.wasm32 or arch.wasm64
+    let out = unsafe asm.asm(m"
+        local.get {0}
+        i64.const 1
+        i64.add
+        local.set {0}
+        ", [a], [])
+    #end
+    out[0]
+}
+
+fun sum(n U64) U64 {
+    #if arch.aarch64
+    let out = unsafe asm.asm(m"
+        2:
+        add {1}, {1}, {0}
+        subs {0}, {0}, 1
+        b.ne 2b
+        ", [n, 0], [])
+    #end
+    #if arch.x86_64
+    let out = unsafe asm.asm(m"
+        2:
+        add {1}, {0}
+        sub {0}, 1
+        jnz 2b
+        ", [n, 0], [])
+    #end
+    #if arch.wasm32 or arch.wasm64
+    let out = unsafe asm.asm(m"
+        loop
+        local.get {1}
+        local.get {0}
+        i64.add
+        local.set {1}
+        local.get {0}
+        i64.const 1
+        i64.sub
+        local.tee {0}
+        i64.const 0
+        i64.ne
+        br_if 0
+        end_loop
+        ", [n, 0], [])
+    #end
+    out[1]
+}
+
+fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("asm", @local)
+    suite.test("no value", fun() !void {
+        let out = unsafe asm.asm("nop", [0 of U64(0)], [])
+        try test.eq(0, out.len)
+    })
+    suite.test("one value", fun() !void {
+        try test.eq(U64(42), increment(41))
+        try test.eq(U64(0), increment(0xffff_ffff_ffff_ffff))
+    })
+    suite.test("two values, and the second one stays as it is", fun() !void {
+        let out = rotate_right(0xf1, 4)
+        try test.eq(U64(0x1000_0000_0000_000f), out[0])
+        try test.eq(U64(4), out[1])
+    })
+    -- The compiler can inline both calls. The program then has the label `2:` twice,
+    -- and this must work.
+    suite.test("a jump", fun() !void {
+        try test.eq(U64(10), sum(4))
+        try test.eq(U64(5050), sum(100))
+    })
+    #if arch.aarch64
+    suite.test("a scratch register", fun() !void {
+        let out = unsafe asm.asm(m"
+            mov x9, {1}
+            ror {0}, {0}, x9
+            ", [U64(0xf1), 4], [asm.Reg.x9][..])
+        try test.eq(U64(0x1000_0000_0000_000f), out[0])
+        try test.eq(U64(4), out[1])
+    })
+    -- Only `{0}` and `{1}` are values here. The other braces belong to the assembly.
+    suite.test("braces that are not values", fun() !void {
+        let bytes = [16 of U8(3)]
+        let address = ffi.slice_ptr(bytes[..]).as_u64()
+        let out = unsafe asm.asm(m"
+            ld1 {v0.16b}, [{0}]
+            addv b0, v0.16b
+            fmov {1}, d0
+            ", [address, 0], [asm.Reg.v0][..])
+        try test.eq(U64(48), out[1])
+    })
+    #end
+    #if arch.x86_64
+    suite.test("cpuid returns the highest leaf and the vendor", fun() !void {
+        let out = unsafe asm.asm(m"
+            mov rax, {0}
+            mov rcx, {1}
+            cpuid
+            mov {0}, rax
+            mov {1}, rcx
+            mov {2}, rdx
+            mov {3}, rbx
+            ", [4 of U64(0)], [asm.Reg.rax, asm.Reg.rbx, asm.Reg.rcx, asm.Reg.rdx][..])
+        try test.gt_u64(out[0], 0)
+        try test.gt_u64(out[1], 0)
+        try test.gt_u64(out[2], 0)
+        try test.gt_u64(out[3], 0)
+    })
+    #end
+    _ = suite.run()
+}
