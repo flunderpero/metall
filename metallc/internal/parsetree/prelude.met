@@ -1839,6 +1839,12 @@ pub fun Float.from_ascii_str(str []U8) !Float {
     if str[0] <= ' ' {
         return NumParseErr.malformed
     }
+    -- strtod also reads hex floats like `0x1p3` and words like `nan(1)`.
+    for b in str {
+        if b == 'x' or b == 'X' or b == '(' {
+            return NumParseErr.malformed
+        }
+    }
     mut consumed = 0
     let v = unsafe __strtod(&str[0], str.len, &mut consumed)
     if consumed != str.len {
