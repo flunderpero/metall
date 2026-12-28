@@ -4,12 +4,16 @@ use std.aes
 use std.ffi
 use std.crypto.Digest
 use std.crypto.Key
+#if arch.aarch64 or arch.x86_64
+use std.asm
+use std.cpu
+#end
 
 --- This is AES-GCM (NIST SP 800-38D) with a 96-bit nonce and a 16-byte tag.
 
     `key_size` is 16 for AES-128-GCM or 32 for AES-256-GCM. 24 works too.
-    GHASH multiplies in GF(2^128) without tables, so like `aes.AES` it
-    runs in constant time.
+    GHASH multiplies in GF(2^128) without lookups that depend on the data,
+    so like `aes.AES` it runs in constant time.
 
     96 bits are too few to pick nonces at random. The chance of a repeat
     grows with every message and is already too high after a few billion
@@ -24,16 +28,46 @@ pub nocopy struct AesGcm<key_size Int> {
     --- The GHASH key E(K, 0^128) is kept as two big-endian words, high
         word first. ---
     h [2]U64
+    --- These are h * x, h^2 * x and so on up to h^8 * x, for the instructions
+        of the CPU. Each one is two words, low word first. ---
+    powers [16]U64
+    --- This is true if the cipher must not use special instructions of the CPU. ---
+    portable Bool
 }
 
 --- Return a cipher that holds the round keys of `key`.
 
+    It uses special instructions if the CPU has them.
+
     Panic when `key_size` is not 16, 24 or 32. ---
 pub fun AesGcm.new(key &Key<key_size>) AesGcm<key_size> {
-    mut g = AesGcm<key_size>(aes.AES<key_size>.new(key), [U64(0), 0])
+    mut g = AesGcm<key_size>(aes.AES<key_size>.new(key), [U64(0), 0], [16 of U64(0)], false)
     let h = g.cipher.encrypt_block([16 of U8(0)])
     g.h[0] = be64(h[..], 0)
     g.h[1] = be64(h[..], 8)
+    mut power = g.h
+    for i in 0..8 {
+        -- The bits are reflected, so a multiplication by x is a shift to the right in
+        -- the specification and a shift to the left here. The bit that falls out is
+        -- x^128, which is x^7 + x^2 + x + 1.
+        let carry = U64(0) -% (power[0] >> 63)
+        g.powers[2 * i] = (power[1] << 1) ^ (carry & 1)
+        g.powers[2 * i + 1] = ((power[0] << 1) | (power[1] >> 63)) ^ (carry & 0xC200_0000_0000_0000)
+        ghash_portable(&mut power, g.h, [16 of U8(0)][..])
+    }
+    g
+}
+
+--- Return a cipher that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU.
+
+    Panic when `key_size` is not 16, 24 or 32. ---
+pub fun AesGcm.new_portable(key &Key<key_size>) AesGcm<key_size> {
+    mut g = AesGcm<key_size>.new(key)
+    g.cipher = aes.AES<key_size>.new_portable(key)
+    g.portable = true
     g
 }
 
@@ -139,12 +173,12 @@ pub fun AesGcm.decrypt_detached(
 --- Return the tag over `aad` and `ciphertext` (NIST SP 800-38D section 7.1). ---
 fun AesGcm.tag(g &AesGcm, nonce [12]U8, aad []U8, ciphertext []U8) Digest<16> {
     mut y = [U64(0), 0]
-    ghash(&mut y, g.h, aad)
-    ghash(&mut y, g.h, ciphertext)
+    g.ghash(&mut y, aad)
+    g.ghash(&mut y, ciphertext)
     mut lengths = [16 of U8(0)]
     put_be64(lengths[..], 0, aad.len.to_u64_wrapping() *% 8)
     put_be64(lengths[..], 8, ciphertext.len.to_u64_wrapping() *% 8)
-    ghash(&mut y, g.h, lengths[..])
+    g.ghash(&mut y, lengths[..])
     mut tag = [16 of U8(0)]
     put_be64(tag[..], 0, y[0])
     put_be64(tag[..], 8, y[1])
@@ -153,6 +187,187 @@ fun AesGcm.tag(g &AesGcm, nonce [12]U8, aad []U8, ciphertext []U8) Digest<16> {
 }
 
 --- Fold `data` into the GHASH state `y`: y = (y ^ block) * h per 16-byte block.
+
+    A final partial block is padded with zeros. `y` is two big-endian words,
+    high word first. ---
+fun AesGcm.ghash(g &AesGcm, y &mut [2]U64, data []U8) void {
+    #if arch.aarch64 or arch.x86_64
+    #if arch.aarch64
+    let feature = cpu.Feature.pmull
+    #end
+    #if arch.x86_64
+    let feature = cpu.Feature.pclmul
+    #end
+    if not g.portable and cpu.has(feature) {
+        let whole = data.len / 16 * 16
+        if whole > 0 {
+            g.ghash_blocks(y, data[0..whole])
+        }
+        if whole < data.len {
+            mut last = [16 of U8(0)]
+            _ = last[..].set(data[whole..])
+            g.ghash_blocks(y, last[..])
+        }
+        return void
+    }
+    #end
+    ghash_portable(y, g.h, data)
+}
+
+#if arch.aarch64 or arch.x86_64
+--- Fold `data` into `y` with the carry-less multiplication of the CPU.
+
+    `data` holds one or more whole blocks.
+
+    The slow part is the reduction of a product to 128 bits. So the code takes up to
+    8 blocks at once. It multiplies the first one by the highest power of h and the
+    last one by h itself, adds up the products and reduces only the sum.
+
+    The product of two reflected numbers comes out one bit short. The factor x in
+    `powers` makes up for that. The last number in `values` is the polynomial
+    x^7 + x^2 + x + 1, also reflected. ---
+fun AesGcm.ghash_blocks(g &AesGcm, y &mut [2]U64, data []U8) void {
+    let values = [
+        ffi.slice_ptr_mut(y[..]).as_u64(),
+        ffi.slice_ptr(g.powers[..]).as_u64(),
+        ffi.slice_ptr(data).as_u64(),
+        (data.len / 16).to_u64_wrapping(),
+        0xC200_0000_0000_0000,
+    ]
+    #if arch.aarch64
+    _ = unsafe asm.asm(m"
+        .arch_extension aes
+        // v0 holds y with the low word first.
+        ld1 {v0.2d}, [{0}]
+        ext v0.16b, v0.16b, v0.16b, 8
+        fmov d7, {4}
+        2:
+        // Take x9 blocks, at most 8. x10 points behind the power for the first one.
+        mov x9, 8
+        cmp {3}, x9
+        csel x9, {3}, x9, lo
+        sub {3}, {3}, x9
+        add x10, {1}, x9, lsl 4
+        // v4, v5 and v6 add up the low, middle and high parts of the products.
+        movi v4.16b, 0
+        movi v5.16b, 0
+        movi v6.16b, 0
+        3:
+        ld1 {v1.16b}, [{2}], 16
+        rev64 v1.16b, v1.16b
+        ext v1.16b, v1.16b, v1.16b, 8
+        // Only the first block takes y.
+        eor v1.16b, v1.16b, v0.16b
+        movi v0.16b, 0
+        ldr q2, [x10, -16]!
+        pmull v3.1q, v1.1d, v2.1d
+        eor v4.16b, v4.16b, v3.16b
+        pmull2 v3.1q, v1.2d, v2.2d
+        eor v6.16b, v6.16b, v3.16b
+        ext v2.16b, v2.16b, v2.16b, 8
+        pmull v3.1q, v1.1d, v2.1d
+        pmull2 v1.1q, v1.2d, v2.2d
+        eor v3.16b, v3.16b, v1.16b
+        eor v5.16b, v5.16b, v3.16b
+        subs x9, x9, 1
+        b.ne 3b
+        // Add the middle part to the other two.
+        movi v0.16b, 0
+        ext v1.16b, v0.16b, v5.16b, 8
+        ext v2.16b, v5.16b, v0.16b, 8
+        eor v4.16b, v4.16b, v1.16b
+        eor v6.16b, v6.16b, v2.16b
+        // Reduce the low part into the high part, 64 bits at a time.
+        pmull v1.1q, v4.1d, v7.1d
+        ext v4.16b, v4.16b, v4.16b, 8
+        eor v4.16b, v4.16b, v1.16b
+        pmull v1.1q, v4.1d, v7.1d
+        ext v4.16b, v4.16b, v4.16b, 8
+        eor v4.16b, v4.16b, v1.16b
+        eor v0.16b, v4.16b, v6.16b
+        cbnz {3}, 2b
+        ext v0.16b, v0.16b, v0.16b, 8
+        st1 {v0.2d}, [{0}]
+        ", values, [
+            asm.Reg.x9, asm.Reg.x10, asm.Reg.v0, asm.Reg.v1, asm.Reg.v2, asm.Reg.v3, asm.Reg.v4, asm.Reg.v5,
+            asm.Reg.v6, asm.Reg.v7][..])
+    #end
+    #if arch.x86_64
+    _ = unsafe asm.asm(m"
+        // xmm0 holds y with the low word first.
+        movdqu xmm0, [{0}]
+        pshufd xmm0, xmm0, 0x4e
+        movq xmm7, {4}
+        // This mask reverses the bytes of a block.
+        mov rax, 0x08090a0b0c0d0e0f
+        movq xmm8, rax
+        mov rax, 0x0001020304050607
+        movq xmm1, rax
+        punpcklqdq xmm8, xmm1
+        2:
+        // Take rax blocks, at most 8. rcx points behind the power for the first one.
+        mov eax, 8
+        cmp {3}, rax
+        cmovb rax, {3}
+        sub {3}, rax
+        mov rcx, rax
+        shl rcx, 4
+        add rcx, {1}
+        // xmm4, xmm5 and xmm6 add up the low, middle and high parts of the products.
+        pxor xmm4, xmm4
+        pxor xmm5, xmm5
+        pxor xmm6, xmm6
+        3:
+        movdqu xmm1, [{2}]
+        add {2}, 16
+        pshufb xmm1, xmm8
+        // Only the first block takes y.
+        pxor xmm1, xmm0
+        pxor xmm0, xmm0
+        sub rcx, 16
+        movdqu xmm2, [rcx]
+        movdqa xmm3, xmm1
+        pclmulqdq xmm3, xmm2, 0x00
+        pxor xmm4, xmm3
+        movdqa xmm3, xmm1
+        pclmulqdq xmm3, xmm2, 0x11
+        pxor xmm6, xmm3
+        movdqa xmm3, xmm1
+        pclmulqdq xmm3, xmm2, 0x01
+        pclmulqdq xmm1, xmm2, 0x10
+        pxor xmm3, xmm1
+        pxor xmm5, xmm3
+        sub rax, 1
+        jne 3b
+        // Add the middle part to the other two.
+        movdqa xmm1, xmm5
+        pslldq xmm1, 8
+        psrldq xmm5, 8
+        pxor xmm4, xmm1
+        pxor xmm6, xmm5
+        // Reduce the low part into the high part, 64 bits at a time.
+        movdqa xmm1, xmm4
+        pclmulqdq xmm1, xmm7, 0x00
+        pshufd xmm4, xmm4, 0x4e
+        pxor xmm4, xmm1
+        movdqa xmm1, xmm4
+        pclmulqdq xmm1, xmm7, 0x00
+        pshufd xmm4, xmm4, 0x4e
+        pxor xmm4, xmm1
+        movdqa xmm0, xmm4
+        pxor xmm0, xmm6
+        test {3}, {3}
+        jne 2b
+        pshufd xmm0, xmm0, 0x4e
+        movdqu [{0}], xmm0
+        ", values, [
+            asm.Reg.rax, asm.Reg.rcx, asm.Reg.xmm0, asm.Reg.xmm1, asm.Reg.xmm2, asm.Reg.xmm3, asm.Reg.xmm4,
+            asm.Reg.xmm5, asm.Reg.xmm6, asm.Reg.xmm7, asm.Reg.xmm8][..])
+    #end
+}
+#end
+
+--- Fold `data` into the GHASH state `y` without special instructions of the CPU.
 
     A final partial block is padded with zeros. Both `y` and `h` are two
     big-endian words, high word first.
@@ -163,7 +378,7 @@ fun AesGcm.tag(g &AesGcm, nonce [12]U8, aad []U8, ciphertext []U8) Digest<16> {
     and three on bit-reversed operands are for the high halves. The result
     is reduced modulo x^128 + x^7 + x^2 + x + 1 in GCM's reflected bit
     order. ---
-fun ghash(y &mut [2]U64, h [2]U64, data []U8) void {
+fun ghash_portable(y &mut [2]U64, h [2]U64, data []U8) void {
     let h1 = h[0]
     let h0 = h[1]
     let h0r = rev64(h0)

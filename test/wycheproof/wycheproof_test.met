@@ -165,11 +165,13 @@ fun rsa_hash(name Str) !rsa.Hash {
 
     A vector that opens must give its message, and sealing that message
     must give its ciphertext and tag back. ---
-fun aes_gcm<key_size Int>(run &mut Run, t json.Value) !void {
+fun aes_gcm<key_size Int>(
+    run &mut Run, t json.Value, new fun(&crypto.Key<key_size>) aesgcm.AesGcm<key_size>,
+) !void {
     let @local = Arena()
     let key_bytes = try bytes(t, "key", @local)
     let key = crypto.Key<key_size>.new(key_bytes)
-    let cipher = aesgcm.AesGcm<key_size>.new(&key)
+    let cipher = new(&key)
     let iv = try bytes(t, "iv", @local)
     mut nonce = [12 of U8(0)]
     _ = nonce[..].set(iv)
@@ -242,9 +244,31 @@ fun main() void {
             let key_bits = group.get("keySize").as_int().or_default(0)
             for t in items(group.get("tests")) {
                 when key_bits {
-                    case 128: try aes_gcm.<16>(&mut run, t)
-                    case 192: try aes_gcm.<24>(&mut run, t)
-                    case 256: try aes_gcm.<32>(&mut run, t)
+                    case 128: try aes_gcm.<16>(&mut run, t, aesgcm.AesGcm<16>.new)
+                    case 192: try aes_gcm.<24>(&mut run, t, aesgcm.AesGcm<24>.new)
+                    case 256: try aes_gcm.<32>(&mut run, t, aesgcm.AesGcm<32>.new)
+                    else: return VectorErr.unknown_size
+                }
+            }
+        }
+        try test.eq(197, run.checked)
+        try test.eq(0, run.wrong)
+    })
+
+    suite.test("aes-gcm(portable)", fun() {
+        let @local = Arena()
+        mut run = Run.new()
+        let file = try run.load("aes_gcm_test", @local)
+        for group in items(file.get("testGroups")) {
+            if group.get("ivSize").as_int().or_default(0) != 96 {
+                continue
+            }
+            let key_bits = group.get("keySize").as_int().or_default(0)
+            for t in items(group.get("tests")) {
+                when key_bits {
+                    case 128: try aes_gcm.<16>(&mut run, t, aesgcm.AesGcm<16>.new_portable)
+                    case 192: try aes_gcm.<24>(&mut run, t, aesgcm.AesGcm<24>.new_portable)
+                    case 256: try aes_gcm.<32>(&mut run, t, aesgcm.AesGcm<32>.new_portable)
                     else: return VectorErr.unknown_size
                 }
             }

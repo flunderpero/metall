@@ -2,11 +2,20 @@ use std.test
 use std.aead
 use std.aesgcm
 use std.hex
+use std.fmt
+use std.sha
 use std.crypto
 
 fun main() void {
+    test_aesgcm("AesGcm", aesgcm.AesGcm<16>.new, aesgcm.AesGcm<32>.new)
+    test_aesgcm("AesGcm(portable)", aesgcm.AesGcm<16>.new_portable, aesgcm.AesGcm<32>.new_portable)
+}
+
+fun test_aesgcm(
+    name Str, new16 fun(&crypto.Key<16>) aesgcm.AesGcm<16>, new32 fun(&crypto.Key<32>) aesgcm.AesGcm<32>,
+) void {
     let @local = Arena()
-    let suite = test.Suite.new("aesgcm", @local)
+    let suite = test.Suite.new(name, @local)
     let key_feffe9 = try hex.decode_arr.<16>("feffe9928665731c6d6a8f9467308308".as_bytes()) else { panic("not hex") }
     let nonce = try hex.decode_arr.<12>("cafebabefacedbaddecaf888".as_bytes()) else { panic("not hex") }
     let aad = try hex.decode_arr.<20>("feedfacedeadbeeffeedfacedeadbeefabaddad2".as_bytes()) else { panic("not hex") }
@@ -17,10 +26,10 @@ fun main() void {
     -- This is test case 4 of the GCM specification by McGrew and Viega. Its
     -- 60 bytes end in a partial block, and its associated data is no
     -- multiple of 16 bytes either.
-    suite.test("happy path", fun[key_feffe9, nonce, aad, message]() {
+    suite.test("happy path", fun[new16, key_feffe9, nonce, aad, message]() {
         let @local = Arena()
         let key = crypto.Key<16>.new(key_feffe9[..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         let plaintext = message[0..60]
         let out = aead.make_encrypt_buf(&sut, plaintext.len, @local)
         let ciphertext = sut.encrypt(nonce, aad[..], plaintext, out)
@@ -36,13 +45,13 @@ fun main() void {
 
     -- This is test case 16 of the GCM specification, which is test case 4
     -- under a 32-byte key.
-    suite.test("aes-256", fun[key_feffe9, nonce, aad, message]() {
+    suite.test("aes-256", fun[new32, key_feffe9, nonce, aad, message]() {
         let @local = Arena()
         mut key_bytes = [32 of U8(0)]
         _ = key_bytes[0..16].set(key_feffe9[..])
         _ = key_bytes[16..32].set(key_feffe9[..])
         let key = crypto.Key<32>.new(key_bytes[..])
-        let sut = aesgcm.AesGcm<32>.new(&key)
+        let sut = new32(&key)
         let plaintext = message[0..60]
         let out = aead.make_encrypt_buf(&sut, plaintext.len, @local)
         let ciphertext = sut.encrypt(nonce, aad[..], plaintext, out)
@@ -59,13 +68,13 @@ fun main() void {
     -- These are test cases 1, 2, 13 and 14 of the GCM specification:
     -- all-zero keys and nonces, with no message and with one zero block.
     -- With no message GHASH sees only the length block.
-    suite.test("zero keys", fun() {
+    suite.test("zero keys", fun[new16, new32]() {
         let @local = Arena()
         let empty []U8 = []
         let zero_block = [16 of U8(0)]
         let zero_nonce = [12 of U8(0)]
         let key16 = crypto.Key<16>.new([16 of U8(0)][..])
-        let aes128 = aesgcm.AesGcm<16>.new(&key16)
+        let aes128 = new16(&key16)
         mut out128 = [32 of U8(0)]
         let tag_only128 = aes128.encrypt(zero_nonce, empty, empty, out128[..])
         try test.eq("58e2fccefa7e3061367f1d57a4e7455a", hex.encode_str(tag_only128, @local))
@@ -74,7 +83,7 @@ fun main() void {
             "0388dace60b6a392f328c2b971b2fe78ab6e47d42cec13bdf53a67b21257bddf",
             hex.encode_str(one_block128, @local))
         let key32 = crypto.Key<32>.new([32 of U8(0)][..])
-        let aes256 = aesgcm.AesGcm<32>.new(&key32)
+        let aes256 = new32(&key32)
         mut out256 = [32 of U8(0)]
         let tag_only256 = aes256.encrypt(zero_nonce, empty, empty, out256[..])
         try test.eq("530f8afbc74536b9a963b4f1c4cb738b", hex.encode_str(tag_only256, @local))
@@ -85,11 +94,11 @@ fun main() void {
     })
 
     -- Associated data without a message still goes into the tag.
-    suite.test("associated data only", fun[key_feffe9, nonce, aad]() {
+    suite.test("associated data only", fun[new16, key_feffe9, nonce, aad]() {
         let @local = Arena()
         let empty []U8 = []
         let key = crypto.Key<16>.new(key_feffe9[..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         mut out = [16 of U8(0)]
         let tag = sut.encrypt(nonce, aad[..], empty, out[..])
         try test.eq("346434fd51d5cd0c5887ec63e39b907a", hex.encode_str(tag, @local))
@@ -97,11 +106,11 @@ fun main() void {
 
     -- This is test case 3 of the GCM specification, run through the
     -- detached forms.
-    suite.test("detached tag", fun[key_feffe9, nonce, message]() {
+    suite.test("detached tag", fun[new16, key_feffe9, nonce, message]() {
         let @local = Arena()
         let empty []U8 = []
         let key = crypto.Key<16>.new(key_feffe9[..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         mut ciphertext = [64 of U8(0)]
         let tag = sut.encrypt_detached(nonce, empty, message[..], ciphertext[..])
         try test.eq(
@@ -114,12 +123,37 @@ fun main() void {
         try test.ok(back[..].eq(message[..]))
     })
 
+    -- The CPU works on up to 8 blocks at a time, which is 128 bytes. The lengths of the
+    -- message and of the associated data go through every value from 0 to 300. The
+    -- SHA-256 over all ciphertexts and tags comes from crypto/cipher of Go.
+    suite.test("every length", fun[new16, new32]() {
+        let @local = Arena()
+        mut bytes = [300 of U8(0)]
+        for i in 0..bytes.len {
+            bytes[i] = i.to_u8_wrapping()
+        }
+        let key16 = crypto.Key<16>.new(bytes[0..16])
+        let aes128 = new16(&key16)
+        let key32 = crypto.Key<32>.new(bytes[0..32])
+        let aes256 = new32(&key32)
+        mut all128 = sha.SHA256.new()
+        mut all256 = sha.SHA256.new()
+        mut out = [316 of U8(0)]
+        for len in 0..301 {
+            let aad = bytes[0..300 - len]
+            all128.update(aes128.encrypt([12 of U8(1)], aad, bytes[0..len], out[..]))
+            all256.update(aes256.encrypt([12 of U8(1)], aad, bytes[0..len], out[..]))
+        }
+        try test.eq("89e2b8e873466f187ae79af6dde91a81d36f339fbada714696ae0acd9957ff3f", fmt.to_str(all128.digest(), @local))
+        try test.eq("d8cebe014572a48be4cb1e790ff3a46167ee8b518a3e3e12be16794e7d7c332a", fmt.to_str(all256.digest(), @local))
+    })
+
     -- Encrypting in place must give the same bytes as encrypting into a
     -- separate buffer, and decrypting in place must restore the message.
-    suite.test("in place", fun[key_feffe9, nonce, aad, message]() {
+    suite.test("in place", fun[new16, key_feffe9, nonce, aad, message]() {
         let @local = Arena()
         let key = crypto.Key<16>.new(key_feffe9[..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         mut buf = [76 of U8(0)]
         _ = buf[..].set(message[0..60])
         let ciphertext = sut.encrypt(nonce, aad[..], buf[0..60], buf[..])
@@ -133,10 +167,10 @@ fun main() void {
     })
 
     -- A ciphertext shorter than a tag cannot carry one.
-    suite.test("too short to hold a tag", fun[key_feffe9, nonce]() {
+    suite.test("too short to hold a tag", fun[new16, key_feffe9, nonce]() {
         let empty []U8 = []
         let key = crypto.Key<16>.new(key_feffe9[..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         let short = [15 of U8(0)]
         mut out = [16 of U8(0)]
         try test.err(sut.decrypt(nonce, empty, short[..], out[..]), aead.AeadErr.bad_tag)
@@ -145,10 +179,10 @@ fun main() void {
     -- Flip every single bit of the ciphertext, of the tag, of the
     -- associated data and of the nonce, one at a time. Each flip must make
     -- decryption fail, and a failed decryption must leave `out` as it was.
-    suite.test("every bit flip is caught", fun[key_feffe9, nonce, aad, message]() {
+    suite.test("every bit flip is caught", fun[new16, key_feffe9, nonce, aad, message]() {
         let @local = Arena()
         let key = crypto.Key<16>.new(key_feffe9[..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         let plaintext = message[0..60]
         let out_buf = aead.make_encrypt_buf(&sut, plaintext.len, @local)
         let ciphertext = sut.encrypt(nonce, aad[..], plaintext, out_buf)
@@ -188,9 +222,9 @@ fun main() void {
         }
     })
 
-    suite.test("out that is too small panics", fun() {
+    suite.test("out that is too small panics", fun[new16]() {
         let key = crypto.Key<16>.new([16 of U8(1)][..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut out = [20 of U8(0)]
@@ -211,9 +245,9 @@ fun main() void {
         }, "aead: out is shorter than the input", "decrypt_detached")
     })
 
-    suite.test("out that overlaps the input at another address panics", fun() {
+    suite.test("out that overlaps the input at another address panics", fun[new16]() {
         let key = crypto.Key<16>.new([16 of U8(1)][..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
@@ -234,9 +268,9 @@ fun main() void {
         }, "aead: out overlaps the input", "decrypt_detached")
     })
 
-    suite.test("out that overlaps aad panics", fun() {
+    suite.test("out that overlaps aad panics", fun[new16]() {
         let key = crypto.Key<16>.new([16 of U8(1)][..])
-        let sut = aesgcm.AesGcm<16>.new(&key)
+        let sut = new16(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]

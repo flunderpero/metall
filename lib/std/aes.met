@@ -1,21 +1,32 @@
 use std.crypto.Key
+#if arch.aarch64 or arch.x86_64
+use std.asm
+use std.cpu
+use std.ffi
+#end
 
 --- This is the AES block cipher (FIPS 197) for a key of `key_size` bytes: 16, 24 or 32.
 
-    The S-box is computed with logic operations on bit planes instead of
-    being looked up in a table, so neither the running time nor the memory
-    accesses depend on the key or the data. The implementation follows
-    BearSSL's `aes_ct`, which works on two blocks at once.
+    Neither the running time nor the memory accesses depend on the key or
+    the data. If the CPU has no AES instructions, the S-box is computed with
+    logic operations on bit planes instead of being looked up in a table.
+    That code follows BearSSL's `aes_ct`, which works on two blocks at once.
 
     A short-lived cipher should be created and used inside a
     `mem.wipe_after()` call. ---
 pub nocopy struct AES<key_size Int> {
-    --- This array holds the round keys as bit planes: 8 words for each of
-        up to 15 round keys. ---
-    round_keys [120]U32
+    --- This array holds the round keys for the instructions of the CPU: 4
+        little-endian words for each of up to 15 round keys. ---
+    round_keys [60]U32
+    --- This array holds the same round keys as bit planes, 8 words for each. ---
+    round_planes [120]U32
+    --- This is true if the cipher must not use special instructions of the CPU. ---
+    portable Bool
 }
 
 --- Return a cipher that holds the round keys of `key`.
+
+    It uses special instructions if the CPU has them.
 
     Panic when `key_size` is not 16, 24 or 32. ---
 pub fun AES.new(key &Key<key_size>) AES<key_size> {
@@ -27,14 +38,16 @@ pub fun AES.new(key &Key<key_size>) AES<key_size> {
     let nk = key_size / 4
     let words = 4 * (rounds(key_size) + 1)
     -- This is FIPS 197 section 5.2 on little-endian words, so RotWord is a
-    -- rotation right by 8 and Rcon goes into the low byte. Every word is
-    -- stored twice, once for each of the two blocks that a bit plane holds.
-    mut round_keys = [120 of U32(0)]
+    -- rotation right by 8 and Rcon goes into the low byte. The planes get
+    -- every word twice, once for each of the two blocks that a bit plane holds.
+    mut round_keys = [60 of U32(0)]
+    mut round_planes = [120 of U32(0)]
     mut tmp = U32(0)
     for i in 0..nk {
         tmp = le32(key, 4 * i)
-        round_keys[2 * i] = tmp
-        round_keys[2 * i + 1] = tmp
+        round_keys[i] = tmp
+        round_planes[2 * i] = tmp
+        round_planes[2 * i + 1] = tmp
     }
     for i in nk..words {
         let j = i % nk
@@ -45,18 +58,40 @@ pub fun AES.new(key &Key<key_size>) AES<key_size> {
         case nk > 6 and j == 4:
             tmp = sub_word(tmp)
         }
-        tmp = tmp ^ round_keys[2 * (i - nk)]
-        round_keys[2 * i] = tmp
-        round_keys[2 * i + 1] = tmp
+        tmp = tmp ^ round_keys[i - nk]
+        round_keys[i] = tmp
+        round_planes[2 * i] = tmp
+        round_planes[2 * i + 1] = tmp
     }
     for r in 0..words / 4 {
-        ortho(round_keys[8 * r..8 * r + 8])
+        ortho(round_planes[8 * r..8 * r + 8])
     }
-    AES<key_size>(round_keys)
+    AES<key_size>(round_keys, round_planes, false)
+}
+
+--- Return a cipher that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU.
+
+    Panic when `key_size` is not 16, 24 or 32. ---
+pub fun AES.new_portable(key &Key<key_size>) AES<key_size> {
+    mut a = AES<key_size>.new(key)
+    a.portable = true
+    a
 }
 
 --- Encrypt one 16-byte block. ---
 pub fun AES.encrypt_block(a &AES, block [16]U8) [16]U8 {
+    #if arch.aarch64 or arch.x86_64
+    if not a.portable and cpu.has(cpu.Feature.aes) {
+        mut stream = [64 of U8(0)]
+        a.xor_blocks(block, stream[..])
+        mut out = [16 of U8(0)]
+        _ = out[..].set(stream[0..16])
+        return out
+    }
+    #end
     mut q = [8 of U32(0)]
     for i in 0..4 {
         q[2 * i] = le32(block[..], 4 * i)
@@ -84,6 +119,26 @@ pub fun AES.xor_ctr(a &AES, nonce [12]U8, counter U32, data []mut U8) U32 {
     if counter.to_u64() + blocks > U64(1) << 32 {
         panic("aes: the block counter would wrap around")
     }
+    #if arch.aarch64 or arch.x86_64
+    if not a.portable and cpu.has(cpu.Feature.aes) {
+        mut block = [16 of U8(0)]
+        _ = block[..].set(nonce[..])
+        put_le32(block[..], 12, swap_bytes(counter))
+        let whole = data.len / 64 * 64
+        if whole > 0 {
+            a.xor_blocks(block, data[0..whole])
+        }
+        if whole < data.len {
+            let next = counter +% (whole / 16).to_u32_wrapping()
+            put_le32(block[..], 12, swap_bytes(next))
+            mut last = [64 of U8(0)]
+            _ = last[..].set(data[whole..])
+            a.xor_blocks(block, last[..])
+            _ = data[whole..].set(last[0..data.len - whole])
+        }
+        return counter +% blocks.to_u32_wrapping()
+    }
+    #end
     let n0 = le32(nonce[..], 0)
     let n1 = le32(nonce[..], 4)
     let n2 = le32(nonce[..], 8)
@@ -113,6 +168,149 @@ pub fun AES.xor_ctr(a &AES, nonce [12]U8, counter U32, data []mut U8) U32 {
     counter
 }
 
+#if arch.aarch64 or arch.x86_64
+--- XOR `data` with the counter mode keystream, using the instructions of the CPU.
+
+    `block` is the input of the first keystream block, and its last 4 bytes
+    are the counter. The code works on four blocks at a time, so the length
+    of `data` must be a multiple of 64 and not 0. ---
+fun AES.xor_blocks(a &AES, block [16]U8, data []mut U8) void {
+    let values = [
+        ffi.slice_ptr(block[..]).as_u64(),
+        ffi.slice_ptr(a.round_keys[..]).as_u64(),
+        rounds(key_size).to_u64_wrapping() - 1,
+        ffi.slice_ptr_mut(data).as_u64(),
+        (data.len / 64).to_u64_wrapping(),
+    ]
+    #if arch.aarch64
+    _ = unsafe asm.asm(m"
+        .arch_extension aes
+        ld1 {v5.16b}, [{0}]
+        ldr w9, [{0}, 12]
+        rev w9, w9
+        2:
+        rev w10, w9
+        add w9, w9, 1
+        mov v0.16b, v5.16b
+        mov v0.s[3], w10
+        rev w10, w9
+        add w9, w9, 1
+        mov v1.16b, v5.16b
+        mov v1.s[3], w10
+        rev w10, w9
+        add w9, w9, 1
+        mov v2.16b, v5.16b
+        mov v2.s[3], w10
+        rev w10, w9
+        add w9, w9, 1
+        mov v3.16b, v5.16b
+        mov v3.s[3], w10
+        mov x11, {1}
+        mov x12, {2}
+        3:
+        ld1 {v4.16b}, [x11], 16
+        aese v0.16b, v4.16b
+        aesmc v0.16b, v0.16b
+        aese v1.16b, v4.16b
+        aesmc v1.16b, v1.16b
+        aese v2.16b, v4.16b
+        aesmc v2.16b, v2.16b
+        aese v3.16b, v4.16b
+        aesmc v3.16b, v3.16b
+        subs x12, x12, 1
+        b.ne 3b
+        // The last round does not mix the columns.
+        ld1 {v6.16b, v7.16b}, [x11]
+        aese v0.16b, v6.16b
+        aese v1.16b, v6.16b
+        aese v2.16b, v6.16b
+        aese v3.16b, v6.16b
+        eor v0.16b, v0.16b, v7.16b
+        eor v1.16b, v1.16b, v7.16b
+        eor v2.16b, v2.16b, v7.16b
+        eor v3.16b, v3.16b, v7.16b
+        ld1 {v16.16b, v17.16b, v18.16b, v19.16b}, [{3}]
+        eor v0.16b, v0.16b, v16.16b
+        eor v1.16b, v1.16b, v17.16b
+        eor v2.16b, v2.16b, v18.16b
+        eor v3.16b, v3.16b, v19.16b
+        st1 {v0.16b, v1.16b, v2.16b, v3.16b}, [{3}], 64
+        subs {4}, {4}, 1
+        b.ne 2b
+        ", values, [
+            asm.Reg.x9, asm.Reg.x10, asm.Reg.x11, asm.Reg.x12, asm.Reg.v0, asm.Reg.v1, asm.Reg.v2, asm.Reg.v3,
+            asm.Reg.v4, asm.Reg.v5, asm.Reg.v6, asm.Reg.v7, asm.Reg.v16, asm.Reg.v17, asm.Reg.v18, asm.Reg.v19][..])
+    #end
+    #if arch.x86_64
+    _ = unsafe asm.asm(m"
+        movdqu xmm5, [{0}]
+        mov eax, [{0} + 12]
+        bswap eax
+        2:
+        movdqu xmm4, [{1}]
+        mov ecx, eax
+        bswap ecx
+        add eax, 1
+        movdqa xmm0, xmm5
+        pinsrd xmm0, ecx, 3
+        pxor xmm0, xmm4
+        mov ecx, eax
+        bswap ecx
+        add eax, 1
+        movdqa xmm1, xmm5
+        pinsrd xmm1, ecx, 3
+        pxor xmm1, xmm4
+        mov ecx, eax
+        bswap ecx
+        add eax, 1
+        movdqa xmm2, xmm5
+        pinsrd xmm2, ecx, 3
+        pxor xmm2, xmm4
+        mov ecx, eax
+        bswap ecx
+        add eax, 1
+        movdqa xmm3, xmm5
+        pinsrd xmm3, ecx, 3
+        pxor xmm3, xmm4
+        mov rcx, {1}
+        mov rdx, {2}
+        3:
+        add rcx, 16
+        movdqu xmm4, [rcx]
+        aesenc xmm0, xmm4
+        aesenc xmm1, xmm4
+        aesenc xmm2, xmm4
+        aesenc xmm3, xmm4
+        sub rdx, 1
+        jne 3b
+        // The last round does not mix the columns.
+        movdqu xmm4, [rcx + 16]
+        aesenclast xmm0, xmm4
+        aesenclast xmm1, xmm4
+        aesenclast xmm2, xmm4
+        aesenclast xmm3, xmm4
+        movdqu xmm4, [{3}]
+        pxor xmm0, xmm4
+        movdqu [{3}], xmm0
+        movdqu xmm4, [{3} + 16]
+        pxor xmm1, xmm4
+        movdqu [{3} + 16], xmm1
+        movdqu xmm4, [{3} + 32]
+        pxor xmm2, xmm4
+        movdqu [{3} + 32], xmm2
+        movdqu xmm4, [{3} + 48]
+        pxor xmm3, xmm4
+        movdqu [{3} + 48], xmm3
+        add {3}, 64
+        sub {4}, 1
+        jne 2b
+        ", values, [
+            asm.Reg.rax, asm.Reg.rcx, asm.Reg.rdx, asm.Reg.xmm0, asm.Reg.xmm1, asm.Reg.xmm2, asm.Reg.xmm3,
+            asm.Reg.xmm4, asm.Reg.xmm5][..])
+    #end
+}
+#end
+
 --- Return the number of rounds for a key of `key_size` bytes. ---
 fun rounds(key_size Int) Int {
     key_size / 4 + 6
@@ -121,16 +319,16 @@ fun rounds(key_size Int) Int {
 --- Run all rounds on two blocks held as bit planes. ---
 fun AES.encrypt_planes(a &AES, q &mut [8]U32) void {
     let n = rounds(key_size)
-    add_round_key(q, a.round_keys[0..8])
+    add_round_key(q, a.round_planes[0..8])
     for r in 1..n {
         sbox(q)
         shift_rows(q)
         mix_columns(q)
-        add_round_key(q, a.round_keys[8 * r..8 * r + 8])
+        add_round_key(q, a.round_planes[8 * r..8 * r + 8])
     }
     sbox(q)
     shift_rows(q)
-    add_round_key(q, a.round_keys[8 * n..8 * n + 8])
+    add_round_key(q, a.round_planes[8 * n..8 * n + 8])
 }
 
 --- Turn eight words into eight bit planes, or eight bit planes back into words.

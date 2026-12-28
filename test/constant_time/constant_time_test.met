@@ -56,6 +56,8 @@ use std.p384
 use std.bigmod
 use std.aesgcm
 use std.blake2
+use std.sha
+use std.sha3
 use local.valgrind.assert_constant_time
 use local.valgrind.mark_public
 
@@ -278,6 +280,31 @@ fun main() void {
         })
     })
 
+    suite.test("aesgcm.AesGcm.new_portable and encrypt by key", fun() {
+        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
+        let nonce = [12 of U8(1)]
+        let plaintext = [100 of U8(2)]
+        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
+            let key = crypto.Key<32>.new(bytes[..])
+            let cipher = aesgcm.AesGcm<32>.new_portable(&key)
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    suite.test("aesgcm.AesGcm.encrypt by plaintext, portable", fun() {
+        let plaintexts = [[100 of U8(0)], [100 of U8(0xFF)], [100 of U8(0x55)]]
+        let nonce = [12 of U8(1)]
+        let key = crypto.Key<32>.new([32 of U8(3)][..])
+        let cipher = aesgcm.AesGcm<32>.new_portable(&key)
+        try assert_constant_time(plaintexts, 0, fun[&cipher, nonce](plaintext [100]U8) U8 {
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
     -- A keyed BLAKE2b is a message authentication code. The message is
     -- longer than one block, so a block that is not the last one is hashed
     -- too.
@@ -301,6 +328,76 @@ fun main() void {
         try assert_constant_time(messages, 0, fun(message [200]U8) U8 {
             let digest = blake2.blake2b.<32>(message[..])
             digest.as_bytes()[0]
+        })
+    })
+
+    _ = suite.run()
+
+    test_sha(
+        "constant time, SHA", sha.SHA256.new, sha.SHA384.new, sha.SHA512.new, sha3.SHA3<32>.new, sha3.SHAKE<256>.new)
+    test_sha(
+        "constant time, SHA(portable)", sha.SHA256.new_portable, sha.SHA384.new_portable, sha.SHA512.new_portable,
+        sha3.SHA3<32>.new_portable, sha3.SHAKE<256>.new_portable)
+}
+
+-- Each message is longer than one block and comes in two parts. So a hash also has to
+-- keep the start of a block until the rest arrives.
+fun test_sha(
+    name Str, new_sha256 fun() sha.SHA256, new_sha384 fun() sha.SHA384, new_sha512 fun() sha.SHA512,
+    new_sha3 fun() sha3.SHA3<32>, new_shake fun() sha3.SHAKE<256>,
+) void {
+    let @local = Arena()
+    let suite = test.Suite.new(name, @local)
+    let messages = [[300 of U8(0)], [300 of U8(0xFF)], [300 of U8(0x55)]]
+
+    suite.test("sha.SHA256 by message", fun[new_sha256, messages]() {
+        try assert_constant_time(messages, 0, fun[new_sha256](message [300]U8) U8 {
+            mut hasher = new_sha256()
+            hasher.update(message[0..50])
+            hasher.update(message[50..])
+            let digest = hasher.digest()
+            digest.as_bytes()[0]
+        })
+    })
+
+    suite.test("sha.SHA384 by message", fun[new_sha384, messages]() {
+        try assert_constant_time(messages, 0, fun[new_sha384](message [300]U8) U8 {
+            mut hasher = new_sha384()
+            hasher.update(message[0..50])
+            hasher.update(message[50..])
+            let digest = hasher.digest()
+            digest.as_bytes()[0]
+        })
+    })
+
+    suite.test("sha.SHA512 by message", fun[new_sha512, messages]() {
+        try assert_constant_time(messages, 0, fun[new_sha512](message [300]U8) U8 {
+            mut hasher = new_sha512()
+            hasher.update(message[0..50])
+            hasher.update(message[50..])
+            let digest = hasher.digest()
+            digest.as_bytes()[0]
+        })
+    })
+
+    suite.test("sha3.SHA3 by message", fun[new_sha3, messages]() {
+        try assert_constant_time(messages, 0, fun[new_sha3](message [300]U8) U8 {
+            mut hasher = new_sha3()
+            hasher.update(message[0..50])
+            hasher.update(message[50..])
+            let digest = hasher.digest()
+            digest.as_bytes()[0]
+        })
+    })
+
+    suite.test("sha3.SHAKE by message", fun[new_shake, messages]() {
+        try assert_constant_time(messages, 0, fun[new_shake](message [300]U8) U8 {
+            mut hasher = new_shake()
+            hasher.update(message[0..50])
+            hasher.update(message[50..])
+            mut out = [200 of U8(0)]
+            hasher.read(out[..])
+            out[199]
         })
     })
 
