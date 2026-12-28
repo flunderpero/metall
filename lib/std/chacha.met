@@ -1,4 +1,12 @@
 use std.crypto.Key
+#if arch.aarch64 or arch.x86_64
+use std.asm
+use std.cmp
+use std.ffi
+#end
+#if arch.x86_64
+use std.cpu
+#end
 
 --- This is a ChaCha20 stream cipher (RFC 8439).
 
@@ -20,14 +28,18 @@ pub nocopy struct ChaCha20 {
         Every block is the rounds run over a copy of this matrix. Then the
         counter goes up by one. ---
     state [16]U32
-    --- This is the keystream of the block that was generated last. ---
-    block [64]U8
-    --- This counts the used bytes of `block`.
+    --- This is the end of the keystream that was generated last.
 
-        64 means that a fresh block is needed before the next byte. ---
-    block_pos Int
+        There is room for six blocks. A single block is at the end of it. ---
+    blocks [384]U8
+    --- This counts the used bytes of `blocks`.
+
+        384 means that a fresh block is needed before the next byte. ---
+    blocks_pos Int
     --- This is true once the block of the last counter value has been generated. ---
     ended Bool
+    --- This is true if the cipher must not use special instructions of the CPU. ---
+    portable Bool
 }
 
 --- Apply the cipher stream to the given data.
@@ -39,28 +51,62 @@ pub nocopy struct ChaCha20 {
 pub fun ChaCha20.xor(c &mut ChaCha20, data []mut U8) void {
     mut data = data
     for data.len > 0 {
-        if c.block_pos == 64 {
+        if c.blocks_pos == 384 {
+            #if arch.aarch64 or arch.x86_64
+            #if arch.aarch64
+            let fast = not c.portable
+            #end
+            #if arch.x86_64
+            let fast = not c.portable and cpu.has(cpu.Feature.avx2)
+            #end
+            -- Six blocks at once take about as long as two single ones, so they do not pay
+            -- off for one. And only `next_block` knows how to use the last counter value.
+            let left = ((U32.max_value - c.state[12]) / 6).to_int()
+            if fast and left > 0 and data.len > 64 {
+                let whole = cmp.min(data.len / 384, left) * 384
+                if whole > 0 {
+                    c.xor_blocks(data[0..whole])
+                    data = data[whole..]
+                } else {
+                    c.blocks = [384 of U8(0)]
+                    c.xor_blocks(c.blocks[..])
+                    c.blocks_pos = 0
+                }
+                continue
+            }
+            #end
             c.next_block()
         }
-        mut n = 64 - c.block_pos
+        mut n = 384 - c.blocks_pos
         if n > data.len {
             n = data.len
         }
         for i in 0..n {
-            data[i] = data[i] ^ c.block[c.block_pos + i]
+            data[i] = data[i] ^ c.blocks[c.blocks_pos + i]
         }
-        c.block_pos += n
+        c.blocks_pos += n
         data = data[n..]
     }
 }
 
+--- Return a cipher that uses special instructions if the CPU has them. ---
 pub fun ChaCha20.new(key &Key<32>, nonce [12]U8) ChaCha20 {
     -- The state's last four words are the counter followed by the nonce,
     -- and the counter starts at zero.
     mut tail = [16 of U8(0)]
     _ = tail[4..].set(nonce[..])
     let state = init_state(key, tail)
-    ChaCha20(state, [64 of U8(0)], 64, false)
+    ChaCha20(state, [384 of U8(0)], 384, false, false)
+}
+
+--- Return a cipher that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU. ---
+pub fun ChaCha20.new_portable(key &Key<32>, nonce [12]U8) ChaCha20 {
+    mut c = ChaCha20.new(key, nonce)
+    c.portable = true
+    c
 }
 
 --- Create an XChaCha20 cipher with a 192-bit nonce.
@@ -74,8 +120,250 @@ pub fun ChaCha20.new_x(key &Key<32>, nonce [24]U8) ChaCha20 {
     _ = tail[8..].set(nonce[16..])
     let subkey = hchacha20(key, nonce[0..16])
     let state = init_state(&subkey, tail)
-    ChaCha20(state, [64 of U8(0)], 64, false)
+    ChaCha20(state, [384 of U8(0)], 384, false, false)
 }
+
+--- Return an XChaCha20 cipher that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU. ---
+pub fun ChaCha20.new_x_portable(key &Key<32>, nonce [24]U8) ChaCha20 {
+    mut c = ChaCha20.new_x(key, nonce)
+    c.portable = true
+    c
+}
+
+#if arch.aarch64 or arch.x86_64
+#if arch.aarch64
+let constants = [
+    -- This table rotates each word to the left by 8.
+    U32(0x0201_0003), 0x0605_0407, 0x0a09_080b, 0x0e0d_0c0f,
+    1, 0, 0, 0]
+#end
+#if arch.x86_64
+let constants = [
+    -- These two tables rotate each word to the left by 16 and by 8.
+    U32(0x0100_0302), 0x0504_0706, 0x0908_0b0a, 0x0d0c_0f0e,
+    0x0201_0003, 0x0605_0407, 0x0a09_080b, 0x0e0d_0c0f,
+    -- The second block of a register starts one counter value later.
+    0, 0, 0, 0, 1, 0, 0, 0,
+    2, 0, 0, 0, 2, 0, 0, 0]
+#end
+
+--- XOR `data` with the keystream from the current counter on, then advance the counter.
+
+    The code works on six blocks at a time, because that is what the registers can
+    hold. So the length of `data` must be a multiple of 384 and not 0. The steps are
+    the ones of `rounds`. ---
+fun ChaCha20.xor_blocks(c &mut ChaCha20, data []mut U8) void {
+    let values = [
+        ffi.slice_ptr_mut(c.state[..]).as_u64(),
+        ffi.slice_ptr_mut(data).as_u64(),
+        (data.len / 384).to_u64_wrapping(),
+        ffi.slice_ptr(constants[..]).as_u64(),
+    ]
+    #if arch.aarch64
+    _ = unsafe asm.asm(m"
+        // The macros work on one block, with one row of the matrix in each register.
+        // This one runs four quarter rounds at once, one in each column.
+        .macro quarter_rounds a, b, c, d
+        add \\a\\().4s, \\a\\().4s, \\b\\().4s
+        eor \\d\\().16b, \\d\\().16b, \\a\\().16b
+        rev32 \\d\\().8h, \\d\\().8h
+        add \\c\\().4s, \\c\\().4s, \\d\\().4s
+        eor v24.16b, \\b\\().16b, \\c\\().16b
+        shl \\b\\().4s, v24.4s, 12
+        sri \\b\\().4s, v24.4s, 20
+        add \\a\\().4s, \\a\\().4s, \\b\\().4s
+        eor \\d\\().16b, \\d\\().16b, \\a\\().16b
+        tbl \\d\\().16b, {\\d\\().16b}, v25.16b
+        add \\c\\().4s, \\c\\().4s, \\d\\().4s
+        eor v24.16b, \\b\\().16b, \\c\\().16b
+        shl \\b\\().4s, v24.4s, 7
+        sri \\b\\().4s, v24.4s, 25
+        .endm
+        // Rotating the rows turns the diagonals into columns, and back again.
+        .macro double_round a, b, c, d
+        quarter_rounds \\a, \\b, \\c, \\d
+        ext \\b\\().16b, \\b\\().16b, \\b\\().16b, 4
+        ext \\c\\().16b, \\c\\().16b, \\c\\().16b, 8
+        ext \\d\\().16b, \\d\\().16b, \\d\\().16b, 12
+        quarter_rounds \\a, \\b, \\c, \\d
+        ext \\b\\().16b, \\b\\().16b, \\b\\().16b, 12
+        ext \\c\\().16b, \\c\\().16b, \\c\\().16b, 8
+        ext \\d\\().16b, \\d\\().16b, \\d\\().16b, 4
+        .endm
+        .macro xor_row row, start
+        add \\row\\().4s, \\row\\().4s, \\start\\().4s
+        ldr q24, [{1}]
+        eor v24.16b, v24.16b, \\row\\().16b
+        str q24, [{1}], 16
+        .endm
+        .macro xor_block a, b, c, d
+        xor_row \\a, v27
+        xor_row \\b, v28
+        xor_row \\c, v29
+        xor_row \\d, v30
+        add v30.4s, v30.4s, v26.4s
+        .endm
+        // v25 is the table for the rotation by 8, and v26 adds 1 to the counter.
+        ld1 {v25.4s, v26.4s}, [{3}]
+        ld1 {v27.4s, v28.4s, v29.4s, v30.4s}, [{0}]
+        2:
+        mov v0.16b, v27.16b
+        mov v1.16b, v28.16b
+        mov v2.16b, v29.16b
+        mov v3.16b, v30.16b
+        mov v4.16b, v27.16b
+        mov v5.16b, v28.16b
+        mov v6.16b, v29.16b
+        add v7.4s, v3.4s, v26.4s
+        mov v8.16b, v27.16b
+        mov v9.16b, v28.16b
+        mov v10.16b, v29.16b
+        add v11.4s, v7.4s, v26.4s
+        mov v12.16b, v27.16b
+        mov v13.16b, v28.16b
+        mov v14.16b, v29.16b
+        add v15.4s, v11.4s, v26.4s
+        mov v16.16b, v27.16b
+        mov v17.16b, v28.16b
+        mov v18.16b, v29.16b
+        add v19.4s, v15.4s, v26.4s
+        mov v20.16b, v27.16b
+        mov v21.16b, v28.16b
+        mov v22.16b, v29.16b
+        add v23.4s, v19.4s, v26.4s
+        mov x9, 10
+        3:
+        double_round v0, v1, v2, v3
+        double_round v4, v5, v6, v7
+        double_round v8, v9, v10, v11
+        double_round v12, v13, v14, v15
+        double_round v16, v17, v18, v19
+        double_round v20, v21, v22, v23
+        subs x9, x9, 1
+        b.ne 3b
+        xor_block v0, v1, v2, v3
+        xor_block v4, v5, v6, v7
+        xor_block v8, v9, v10, v11
+        xor_block v12, v13, v14, v15
+        xor_block v16, v17, v18, v19
+        xor_block v20, v21, v22, v23
+        subs {2}, {2}, 1
+        b.ne 2b
+        str q30, [{0}, 48]
+        .purgem quarter_rounds
+        .purgem double_round
+        .purgem xor_row
+        .purgem xor_block
+        ", values, [
+            asm.Reg.x9, asm.Reg.v0, asm.Reg.v1, asm.Reg.v2, asm.Reg.v3, asm.Reg.v4, asm.Reg.v5,
+            asm.Reg.v6, asm.Reg.v7, asm.Reg.v8, asm.Reg.v9, asm.Reg.v10, asm.Reg.v11, asm.Reg.v12,
+            asm.Reg.v13, asm.Reg.v14, asm.Reg.v15, asm.Reg.v16, asm.Reg.v17, asm.Reg.v18, asm.Reg.v19,
+            asm.Reg.v20, asm.Reg.v21, asm.Reg.v22, asm.Reg.v23, asm.Reg.v24, asm.Reg.v25, asm.Reg.v26,
+            asm.Reg.v27, asm.Reg.v28, asm.Reg.v29, asm.Reg.v30][..])
+    #end
+    #if arch.x86_64
+    _ = unsafe asm.asm(m"
+        // The macros work on two blocks. Each register holds one row of the matrix of both.
+        // This one runs the quarter rounds of all columns at once.
+        .macro quarter_rounds a, b, c, d
+        vpaddd \\a, \\a, \\b
+        vpxor \\d, \\d, \\a
+        vpshufb \\d, \\d, ymm13
+        vpaddd \\c, \\c, \\d
+        vpxor \\b, \\b, \\c
+        vpslld ymm12, \\b, 12
+        vpsrld \\b, \\b, 20
+        vpor \\b, \\b, ymm12
+        vpaddd \\a, \\a, \\b
+        vpxor \\d, \\d, \\a
+        vpshufb \\d, \\d, ymm14
+        vpaddd \\c, \\c, \\d
+        vpxor \\b, \\b, \\c
+        vpslld ymm12, \\b, 7
+        vpsrld \\b, \\b, 25
+        vpor \\b, \\b, ymm12
+        .endm
+        // Rotating the rows turns the diagonals into columns, and back again.
+        .macro double_round a, b, c, d
+        quarter_rounds \\a, \\b, \\c, \\d
+        vpshufd \\b, \\b, 0x39
+        vpshufd \\c, \\c, 0x4e
+        vpshufd \\d, \\d, 0x93
+        quarter_rounds \\a, \\b, \\c, \\d
+        vpshufd \\b, \\b, 0x93
+        vpshufd \\c, \\c, 0x4e
+        vpshufd \\d, \\d, 0x39
+        .endm
+        .macro xor_blocks a, b, c, d
+        vbroadcasti128 ymm12, [{0}]
+        vpaddd \\a, \\a, ymm12
+        vbroadcasti128 ymm12, [{0} + 16]
+        vpaddd \\b, \\b, ymm12
+        vbroadcasti128 ymm12, [{0} + 32]
+        vpaddd \\c, \\c, ymm12
+        vpaddd \\d, \\d, ymm15
+        vpaddd ymm15, ymm15, [{3} + 64]
+        // The low halves are the first block and the high halves are the second one.
+        vperm2i128 ymm12, \\a, \\b, 0x20
+        vpxor ymm12, ymm12, [{1}]
+        vmovdqu [{1}], ymm12
+        vperm2i128 ymm12, \\c, \\d, 0x20
+        vpxor ymm12, ymm12, [{1} + 32]
+        vmovdqu [{1} + 32], ymm12
+        vperm2i128 ymm12, \\a, \\b, 0x31
+        vpxor ymm12, ymm12, [{1} + 64]
+        vmovdqu [{1} + 64], ymm12
+        vperm2i128 ymm12, \\c, \\d, 0x31
+        vpxor ymm12, ymm12, [{1} + 96]
+        vmovdqu [{1} + 96], ymm12
+        add {1}, 128
+        .endm
+        // ymm13 and ymm14 are the tables for the rotations by 16 and by 8. ymm15 is the last
+        // row of the next two blocks.
+        vbroadcasti128 ymm13, [{3}]
+        vbroadcasti128 ymm14, [{3} + 16]
+        vbroadcasti128 ymm15, [{0} + 48]
+        vpaddd ymm15, ymm15, [{3} + 32]
+        2:
+        vbroadcasti128 ymm0, [{0}]
+        vbroadcasti128 ymm1, [{0} + 16]
+        vbroadcasti128 ymm2, [{0} + 32]
+        vmovdqa ymm3, ymm15
+        vbroadcasti128 ymm4, [{0}]
+        vbroadcasti128 ymm5, [{0} + 16]
+        vbroadcasti128 ymm6, [{0} + 32]
+        vpaddd ymm7, ymm3, [{3} + 64]
+        vbroadcasti128 ymm8, [{0}]
+        vbroadcasti128 ymm9, [{0} + 16]
+        vbroadcasti128 ymm10, [{0} + 32]
+        vpaddd ymm11, ymm7, [{3} + 64]
+        mov rax, 10
+        3:
+        double_round ymm0, ymm1, ymm2, ymm3
+        double_round ymm4, ymm5, ymm6, ymm7
+        double_round ymm8, ymm9, ymm10, ymm11
+        sub rax, 1
+        jne 3b
+        xor_blocks ymm0, ymm1, ymm2, ymm3
+        xor_blocks ymm4, ymm5, ymm6, ymm7
+        xor_blocks ymm8, ymm9, ymm10, ymm11
+        sub {2}, 1
+        jne 2b
+        vmovdqu [{0} + 48], xmm15
+        vzeroupper
+        .purgem quarter_rounds
+        .purgem double_round
+        .purgem xor_blocks
+        ", values, [
+            asm.Reg.rax, asm.Reg.xmm0, asm.Reg.xmm1, asm.Reg.xmm2, asm.Reg.xmm3, asm.Reg.xmm4,
+            asm.Reg.xmm5, asm.Reg.xmm6, asm.Reg.xmm7, asm.Reg.xmm8, asm.Reg.xmm9, asm.Reg.xmm10,
+            asm.Reg.xmm11, asm.Reg.xmm12, asm.Reg.xmm13, asm.Reg.xmm14, asm.Reg.xmm15][..])
+    #end
+}
+#end
 
 --- Generate the keystream block of the current counter, then advance the counter.
 
@@ -91,12 +379,13 @@ fun ChaCha20.next_block(c &mut ChaCha20) void {
     -- Adding the input state back in is what makes the block one-way. The
     -- rounds alone are invertible, so without this step the key could be
     -- read straight out of the keystream.
+    let block = c.blocks[320..]
     for i in 0..16 {
         let w = x[i] +% c.state[i]
-        c.block[4 * i] = w.to_u8_wrapping()
-        c.block[4 * i + 1] = (w >> 8).to_u8_wrapping()
-        c.block[4 * i + 2] = (w >> 16).to_u8_wrapping()
-        c.block[4 * i + 3] = (w >> 24).to_u8_wrapping()
+        block[4 * i] = w.to_u8_wrapping()
+        block[4 * i + 1] = (w >> 8).to_u8_wrapping()
+        block[4 * i + 2] = (w >> 16).to_u8_wrapping()
+        block[4 * i + 3] = (w >> 24).to_u8_wrapping()
     }
     -- The last counter value has no successor. Its block is still handed
     -- out, and `ended` records that there is none after it.
@@ -105,7 +394,7 @@ fun ChaCha20.next_block(c &mut ChaCha20) void {
     } else {
         c.state[12] +%= 1
     }
-    c.block_pos = 0
+    c.blocks_pos = 320
 }
 
 --- Derive the XChaCha20 subkey from a key and the first 16 nonce bytes.

@@ -16,15 +16,14 @@ use std.crypto.Key
     short-lived authenticator should be created and used inside a
     `mem.wipe_after()` call. ---
 pub nocopy struct Poly1305 {
-    --- This is the clamped `r` in five limbs of 26 bits. ---
-    r [5]U64
-    --- This is the second key half as four little-endian words. ---
-    s [4]U64
-    --- This is the running polynomial value in five limbs of 26 bits.
+    --- This is the clamped `r` as two little-endian words. ---
+    r [2]U64
+    --- This is the second key half as two little-endian words. ---
+    s [2]U64
+    --- This is the running polynomial value as three little-endian words.
 
-        Between blocks the carries are passed only once, so limb 1 may
-        exceed 26 bits slightly. ---
-    h [5]U64
+        Between blocks it may be above the prime, but the last word is at most 5. ---
+    h [3]U64
     --- Input bytes are parked here until a full 16-byte block is together. ---
     buf [16]U8
     --- This counts the filled bytes of `buf`. ---
@@ -35,25 +34,9 @@ pub fun Poly1305.new(key &Key<32>) Poly1305 {
     let key = key.as_bytes()
     -- Clamping (RFC 8439 section 2.5): the top four bits of bytes 3, 7, 11
     -- and 15 and the bottom two bits of bytes 4, 8 and 12 are cleared.
-    mut rk = [16 of U8(0)]
-    _ = rk[..].set(key[0..16])
-    rk[3] = rk[3] & 15
-    rk[7] = rk[7] & 15
-    rk[11] = rk[11] & 15
-    rk[15] = rk[15] & 15
-    rk[4] = rk[4] & 252
-    rk[8] = rk[8] & 252
-    rk[12] = rk[12] & 252
-    -- 128 bits cut into 26-bit limbs: each limb starts 26 bits further in,
-    -- which is a whole number of bytes plus a shift of 2, 4, 6 or 8 bits.
-    let r = [
-        le32(rk[..], 0) & 0x3ff_ffff,
-        (le32(rk[..], 3) >> 2) & 0x3ff_ffff,
-        (le32(rk[..], 6) >> 4) & 0x3ff_ffff,
-        (le32(rk[..], 9) >> 6) & 0x3ff_ffff,
-        le32(rk[..], 12) >> 8]
-    let s = [le32(key, 16), le32(key, 20), le32(key, 24), le32(key, 28)]
-    Poly1305(r, s, [5 of U64(0)], [16 of U8(0)], 0)
+    let r = [le64(key, 0) & 0x0fff_fffc_0fff_ffff, le64(key, 8) & 0x0fff_fffc_0fff_fffc]
+    let s = [le64(key, 16), le64(key, 24)]
+    Poly1305(r, s, [3 of U64(0)], [16 of U8(0)], 0)
 }
 
 pub fun poly1305(key &Key<32>, data []U8) Digest<16> {
@@ -74,13 +57,12 @@ pub fun Poly1305.update(p &mut Poly1305, data []U8) void {
         if p.buf_len < 16 {
             return void
         }
-        p.block(p.buf[..], U64(1) << 24)
+        p.blocks(p.buf[..], 1)
         p.buf_len = 0
     }
-    for data.len >= 16 {
-        p.block(data[0..16], U64(1) << 24)
-        data = data[16..]
-    }
+    let whole = data.len / 16 * 16
+    p.blocks(data[0..whole], 1)
+    data = data[whole..]
     _ = p.buf[..].set(data)
     p.buf_len = data.len
 }
@@ -99,136 +81,89 @@ pub fun Poly1305.tag(p &Poly1305) Digest<16> {
         for i in p.buf_len + 1..16 {
             p.buf[i] = 0
         }
-        p.block(p.buf[..], 0)
+        p.blocks(p.buf[..], 0)
     }
-    -- Carry fully so every limb is exactly 26 bits.
-    mut h = p.h
-    mut c = h[1] >> 26
-    h[1] = h[1] & 0x3ff_ffff
-    h[2] += c
-    c = h[2] >> 26
-    h[2] = h[2] & 0x3ff_ffff
-    h[3] += c
-    c = h[3] >> 26
-    h[3] = h[3] & 0x3ff_ffff
-    h[4] += c
-    c = h[4] >> 26
-    h[4] = h[4] & 0x3ff_ffff
-    h[0] += c * 5
-    c = h[0] >> 26
-    h[0] = h[0] & 0x3ff_ffff
-    h[1] += c
-    -- h is now below 2^130 but may still be at or above the prime. Compute
-    -- g = h - (2^130 - 5) = h + 5 - 2^130 and pick g if it did not go
-    -- negative, else keep h. The pick is a mask, not a branch, so the
+    -- h is below twice the prime but may still be at or above it. Compute
+    -- g = h + 5, which reaches 2^130 exactly when h is at or above the prime.
+    -- Without the bits from 2^130 on, g is then h - (2^130 - 5). So pick g if it
+    -- reached 2^130, else keep h. The pick is a mask, not a branch, so the
     -- running time does not depend on the value.
-    mut g = [5 of U64(0)]
-    g[0] = h[0] + 5
-    c = g[0] >> 26
-    g[0] = g[0] & 0x3ff_ffff
-    g[1] = h[1] + c
-    c = g[1] >> 26
-    g[1] = g[1] & 0x3ff_ffff
-    g[2] = h[2] + c
-    c = g[2] >> 26
-    g[2] = g[2] & 0x3ff_ffff
-    g[3] = h[3] + c
-    c = g[3] >> 26
-    g[3] = g[3] & 0x3ff_ffff
-    g[4] = (h[4] + c) -% (U64(1) << 26)
-    -- The subtraction wrapped exactly when h was below the prime. Then the
-    -- top bit of g[4] is set, and the mask becomes all zeros.
-    let mask = (g[4] >> 63) -% 1
+    mut t = p.h[0].to_u128() +% 5
+    let g0 = t.to_u64_wrapping()
+    t = p.h[1].to_u128() +% (t >> 64)
+    let g1 = t.to_u64_wrapping()
+    let g2 = p.h[2] +% (t >> 64).to_u64_wrapping()
+    let mask = U64(0) -% (g2 >> 2)
     -- `select()` hides the mask from the optimizer, which would otherwise
     -- make a branch of the pick.
-    h = bigmod.select(mask, g, h)
-    -- The value goes back from five limbs of 26 bits to four words of 32
-    -- bits. Anything above 2^128 is dropped, as is the carry out of the
-    -- final addition of s.
-    let w0 = (h[0] | h[1] << 26) & 0xffff_ffff
-    let w1 = (h[1] >> 6 | h[2] << 20) & 0xffff_ffff
-    let w2 = (h[2] >> 12 | h[3] << 14) & 0xffff_ffff
-    let w3 = (h[3] >> 18 | h[4] << 8) & 0xffff_ffff
-    mut f = w0 + p.s[0]
-    let t0 = f & 0xffff_ffff
-    f = w1 + p.s[1] + (f >> 32)
-    let t1 = f & 0xffff_ffff
-    f = w2 + p.s[2] + (f >> 32)
-    let t2 = f & 0xffff_ffff
-    f = w3 + p.s[3] + (f >> 32)
-    let t3 = f & 0xffff_ffff
+    let h = bigmod.select(mask, [g0, g1], [p.h[0], p.h[1]])
+    -- Anything above 2^128 is dropped, as is the carry out of the addition of s.
+    t = h[0].to_u128() +% p.s[0].to_u128()
+    let t0 = t.to_u64_wrapping()
+    let t1 = h[1] +% p.s[1] +% (t >> 64).to_u64_wrapping()
     mut out = [16 of U8(0)]
-    for w, i in [t0, t1, t2, t3] {
-        out[4 * i] = w.to_u8_wrapping()
-        out[4 * i + 1] = (w >> 8).to_u8_wrapping()
-        out[4 * i + 2] = (w >> 16).to_u8_wrapping()
-        out[4 * i + 3] = (w >> 24).to_u8_wrapping()
+    for i in 0..8 {
+        out[i] = (t0 >> (8 * i).to_u64_wrapping()).to_u8_wrapping()
+        out[8 + i] = (t1 >> (8 * i).to_u64_wrapping()).to_u8_wrapping()
     }
     Digest.new(out)
 }
 
---- Fold one 16-byte block into h: h = (h + block) * r mod 2^130 - 5.
+--- Fold the 16-byte blocks of `data` into h: h = (h + block) * r mod 2^130 - 5.
 
-    `hibit` is 2^24 for a full block, which sets bit 128 of the 130-bit
-    block value, and 0 for the padded final block.
+    `hibit` is 1 for full blocks, which sets bit 128 of the block value, and
+    0 for the padded final block.
 
     Nothing in here may branch on the data or use it as an index, so the
-    running time is independent of key and message. ---
-fun Poly1305.block(p &mut Poly1305, m []U8, hibit U64) void {
-    -- The block is cut into 26-bit limbs the same way r was.
-    let h0 = p.h[0] + (le32(m, 0) & 0x3ff_ffff)
-    let h1 = p.h[1] + ((le32(m, 3) >> 2) & 0x3ff_ffff)
-    let h2 = p.h[2] + ((le32(m, 6) >> 4) & 0x3ff_ffff)
-    let h3 = p.h[3] + ((le32(m, 9) >> 6) & 0x3ff_ffff)
-    let h4 = p.h[4] + (le32(m, 12) >> 8 | hibit)
-    -- This is the schoolbook multiplication of two five-limb numbers. A
-    -- product of limbs i and j lands at limb i + j. Limbs 5 and up are past
-    -- 2^130, and since 2^130 is 5 modulo the prime, they fold back to limb
-    -- i + j - 5 times 5. Every sum below stays under 2^64. The limbs of h
-    -- are below 2^28 and the limbs of r below 2^26, so a product is below
-    -- 2^54. The factor 5 and the five terms add fewer than 5 bits.
-    let r0 = p.r[0]
-    let r1 = p.r[1]
-    let r2 = p.r[2]
-    let r3 = p.r[3]
-    let r4 = p.r[4]
-    let s1 = r1 * 5
-    let s2 = r2 * 5
-    let s3 = r3 * 5
-    let s4 = r4 * 5
-    let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
-    let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
-    let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
-    let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
-    let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
-    -- One pass of carries brings every limb back to 26 bits, except that the
-    -- carry folded from the top into limb 0 may leave a small excess in
-    -- limb 1. That is fine, because the next block absorbs the excess, and
-    -- `tag` carries fully before it reads the value.
-    mut c = d0 >> 26
-    p.h[0] = d0 & 0x3ff_ffff
-    let e1 = d1 + c
-    c = e1 >> 26
-    p.h[1] = e1 & 0x3ff_ffff
-    let e2 = d2 + c
-    c = e2 >> 26
-    p.h[2] = e2 & 0x3ff_ffff
-    let e3 = d3 + c
-    c = e3 >> 26
-    p.h[3] = e3 & 0x3ff_ffff
-    let e4 = d4 + c
-    c = e4 >> 26
-    p.h[4] = e4 & 0x3ff_ffff
-    p.h[0] += c * 5
-    c = p.h[0] >> 26
-    p.h[0] = p.h[0] & 0x3ff_ffff
-    p.h[1] += c
+    running time is independent of key and message. No sum below can overflow.
+    The operators wrap all the same, because a check for an overflow is a branch. ---
+fun Poly1305.blocks(p &mut Poly1305, data []U8, hibit U64) void {
+    let r0 = p.r[0].to_u128()
+    let r1 = p.r[1].to_u128()
+    mut h0 = p.h[0]
+    mut h1 = p.h[1]
+    mut h2 = p.h[2]
+    mut data = data
+    for data.len >= 16 {
+        -- `t` always holds a word and what is carried into the next one.
+        mut t = h0.to_u128() +% le64(data, 0).to_u128()
+        h0 = t.to_u64_wrapping()
+        t = h1.to_u128() +% le64(data, 8).to_u128() +% (t >> 64)
+        h1 = t.to_u64_wrapping()
+        h2 = h2 +% (t >> 64).to_u64_wrapping() +% hibit
+        -- This is the schoolbook multiplication. h2 is at most 7, and the top four
+        -- bits of r0 and r1 are clear. So each line stays below 2^126.
+        t = h0.to_u128() *% r0
+        let m0 = t.to_u64_wrapping()
+        t = h1.to_u128() *% r0 +% h0.to_u128() *% r1 +% (t >> 64)
+        let m1 = t.to_u64_wrapping()
+        t = h2.to_u128() *% r0 +% h1.to_u128() *% r1 +% (t >> 64)
+        let m2 = t.to_u64_wrapping()
+        t = h2.to_u128() *% r1 +% (t >> 64)
+        let m3 = t.to_u64_wrapping()
+        -- 2^130 is 5 modulo the prime. So the bits from 2^130 on move down by 130
+        -- and count five times. They start at bit 2 of m2. Without a shift they
+        -- already count four times, and the shifted ones are added on top.
+        t = m0.to_u128() +% (m2 & ~U64(3)).to_u128() +% ((m2 >> 2) | (m3 << 62)).to_u128()
+        h0 = t.to_u64_wrapping()
+        t = m1.to_u128() +% m3.to_u128() +% (m3 >> 2).to_u128() +% (t >> 64)
+        h1 = t.to_u64_wrapping()
+        h2 = (m2 & 3) +% (t >> 64).to_u64_wrapping()
+        data = data[16..]
+    }
+    p.h[0] = h0
+    p.h[1] = h1
+    p.h[2] = h2
 }
 
---- Return the four bytes that start at `i` as a little-endian number. ---
-fun le32(b []U8, i Int) U64 {
+--- Return the eight bytes that start at `i` as a little-endian number. ---
+fun le64(b []U8, i Int) U64 {
     b[i].to_u64() |
         b[i + 1].to_u64() << 8 |
         b[i + 2].to_u64() << 16 |
-        b[i + 3].to_u64() << 24
+        b[i + 3].to_u64() << 24 |
+        b[i + 4].to_u64() << 32 |
+        b[i + 5].to_u64() << 40 |
+        b[i + 6].to_u64() << 48 |
+        b[i + 7].to_u64() << 56
 }

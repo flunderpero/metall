@@ -17,11 +17,23 @@ use std.crypto.Key
     `mem.wipe_after()` call. ---
 pub nocopy struct ChaCha20Poly1305 {
     key Key<32>
+    --- This is true if the cipher must not use special instructions of the CPU. ---
+    portable Bool
 }
 
---- Return a cipher that holds its own copy of `key`. ---
+--- Return a cipher that holds its own copy of `key`.
+
+    It uses special instructions if the CPU has them. ---
 pub fun ChaCha20Poly1305.new(key &Key<32>) ChaCha20Poly1305 {
-    ChaCha20Poly1305(Key<32>.new(key.as_bytes()))
+    ChaCha20Poly1305(Key<32>.new(key.as_bytes()), false)
+}
+
+--- Return a cipher that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU. ---
+pub fun ChaCha20Poly1305.new_portable(key &Key<32>) ChaCha20Poly1305 {
+    ChaCha20Poly1305(Key<32>.new(key.as_bytes()), true)
 }
 
 --- Encrypt `plaintext` into `out` and append the tag.
@@ -38,7 +50,7 @@ pub fun ChaCha20Poly1305.new(key &Key<32>) ChaCha20Poly1305 {
     Return a slice of `out` containing the ciphertext and tag. ---
 pub fun ChaCha20Poly1305.encrypt(
     c &ChaCha20Poly1305, nonce [12]U8, aad []U8, plaintext []U8, out []mut U8) []U8 {
-    mut stream = chacha.ChaCha20.new(&c.key, nonce)
+    mut stream = c.stream(nonce)
     encrypt(&mut stream, aad, plaintext, out)
 }
 
@@ -56,7 +68,7 @@ pub fun ChaCha20Poly1305.encrypt(
     is left as-is. ---
 pub fun ChaCha20Poly1305.decrypt(
     c &ChaCha20Poly1305, nonce [12]U8, aad []U8, ciphertext []U8, out []mut U8) ![]U8 {
-    mut stream = chacha.ChaCha20.new(&c.key, nonce)
+    mut stream = c.stream(nonce)
     decrypt(&mut stream, aad, ciphertext, out)
 }
 
@@ -75,7 +87,7 @@ pub fun ChaCha20Poly1305.decrypt(
     the limit of RFC 8439. ---
 pub fun ChaCha20Poly1305.encrypt_detached(
     c &ChaCha20Poly1305, nonce [12]U8, aad []U8, plaintext []U8, out []mut U8) Digest<16> {
-    mut stream = chacha.ChaCha20.new(&c.key, nonce)
+    mut stream = c.stream(nonce)
     encrypt_detached(&mut stream, aad, plaintext, out)
 }
 
@@ -92,7 +104,7 @@ pub fun ChaCha20Poly1305.encrypt_detached(
 pub fun ChaCha20Poly1305.decrypt_detached(
     c &ChaCha20Poly1305, nonce [12]U8, aad []U8, ciphertext []U8, tag &Digest<16>,
     out []mut U8) !void {
-    mut stream = chacha.ChaCha20.new(&c.key, nonce)
+    mut stream = c.stream(nonce)
     decrypt_detached(&mut stream, aad, ciphertext, tag, out)
 }
 
@@ -107,11 +119,23 @@ pub fun ChaCha20Poly1305.decrypt_detached(
     `mem.wipe_after()` call. ---
 pub nocopy struct XChaCha20Poly1305 {
     key Key<32>
+    --- This is true if the cipher must not use special instructions of the CPU. ---
+    portable Bool
 }
 
---- Return a cipher that holds its own copy of `key`. ---
+--- Return a cipher that holds its own copy of `key`.
+
+    It uses special instructions if the CPU has them. ---
 pub fun XChaCha20Poly1305.new(key &Key<32>) XChaCha20Poly1305 {
-    XChaCha20Poly1305(Key<32>.new(key.as_bytes()))
+    XChaCha20Poly1305(Key<32>.new(key.as_bytes()), false)
+}
+
+--- Return a cipher that does not use special instructions of the CPU.
+
+    The result is the same, only slower. This is public so that it can be tested on
+    every CPU. ---
+pub fun XChaCha20Poly1305.new_portable(key &Key<32>) XChaCha20Poly1305 {
+    XChaCha20Poly1305(Key<32>.new(key.as_bytes()), true)
 }
 
 --- Encrypt `plaintext` into `out` and append the tag.
@@ -128,7 +152,7 @@ pub fun XChaCha20Poly1305.new(key &Key<32>) XChaCha20Poly1305 {
     Return a slice of `out` containing the ciphertext and tag. ---
 pub fun XChaCha20Poly1305.encrypt(
     c &XChaCha20Poly1305, nonce [24]U8, aad []U8, plaintext []U8, out []mut U8) []U8 {
-    mut stream = chacha.ChaCha20.new_x(&c.key, nonce)
+    mut stream = c.stream(nonce)
     encrypt(&mut stream, aad, plaintext, out)
 }
 
@@ -146,7 +170,7 @@ pub fun XChaCha20Poly1305.encrypt(
     is left as-is. ---
 pub fun XChaCha20Poly1305.decrypt(
     c &XChaCha20Poly1305, nonce [24]U8, aad []U8, ciphertext []U8, out []mut U8) ![]U8 {
-    mut stream = chacha.ChaCha20.new_x(&c.key, nonce)
+    mut stream = c.stream(nonce)
     decrypt(&mut stream, aad, ciphertext, out)
 }
 
@@ -166,7 +190,7 @@ pub fun XChaCha20Poly1305.decrypt(
     the limit of RFC 8439. ---
 pub fun XChaCha20Poly1305.encrypt_detached(
     c &XChaCha20Poly1305, nonce [24]U8, aad []U8, plaintext []U8, out []mut U8) Digest<16> {
-    mut stream = chacha.ChaCha20.new_x(&c.key, nonce)
+    mut stream = c.stream(nonce)
     encrypt_detached(&mut stream, aad, plaintext, out)
 }
 
@@ -183,8 +207,16 @@ pub fun XChaCha20Poly1305.encrypt_detached(
 pub fun XChaCha20Poly1305.decrypt_detached(
     c &XChaCha20Poly1305, nonce [24]U8, aad []U8, ciphertext []U8, tag &Digest<16>,
     out []mut U8) !void {
-    mut stream = chacha.ChaCha20.new_x(&c.key, nonce)
+    mut stream = c.stream(nonce)
     decrypt_detached(&mut stream, aad, ciphertext, tag, out)
+}
+
+fun ChaCha20Poly1305.stream(c &ChaCha20Poly1305, nonce [12]U8) chacha.ChaCha20 {
+    if c.portable { chacha.ChaCha20.new_portable(&c.key, nonce) } else { chacha.ChaCha20.new(&c.key, nonce) }
+}
+
+fun XChaCha20Poly1305.stream(c &XChaCha20Poly1305, nonce [24]U8) chacha.ChaCha20 {
+    if c.portable { chacha.ChaCha20.new_x_portable(&c.key, nonce) } else { chacha.ChaCha20.new_x(&c.key, nonce) }
 }
 
 --- Do the work of `encrypt()` for both ciphers.

@@ -35,9 +35,8 @@
       them is accounted for.
     - Only Linux is checked. The binaries for macOS come from the same
       compiler, but nothing looks at them.
-    - X25519, Ed25519, ML-KEM, Poly1305 and ChaCha20-Poly1305 are checked
-      at opt `fast` only. They are in `constant_time_fast_only_test.met`,
-      which says why.
+    - X25519, Ed25519 and ML-KEM are checked at opt `fast` only. They are
+      in `constant_time_fast_only_test.met`, which says why.
     - Argon2 has no test. Its memory addresses depend on the password.
       The algorithm is made that way, and no implementation can avoid it.
     - An instruction that takes longer for some numbers than for others,
@@ -55,6 +54,8 @@ use std.p256
 use std.p384
 use std.bigmod
 use std.aesgcm
+use std.poly1305
+use std.chacha20poly1305
 use std.blake2
 use std.sha
 use std.sha3
@@ -299,6 +300,97 @@ fun main() void {
         let key = crypto.Key<32>.new([32 of U8(3)][..])
         let cipher = aesgcm.AesGcm<32>.new_portable(&key)
         try assert_constant_time(plaintexts, 0, fun[&cipher, nonce](plaintext [100]U8) U8 {
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    -- The last step of a tag computes the number minus the prime. A mask
+    -- then picks that difference or the number itself. LLVM makes a branch
+    -- of the pick on arm64 and on x86-64, unless the mask is hidden from
+    -- the optimizer.
+    suite.test("poly1305.poly1305 by key", fun() {
+        let keys = [[32 of U8(1)], [32 of U8(0xFF)], [32 of U8(0x55)]]
+        let message = [100 of U8(0xFF)]
+        try assert_constant_time(keys, 0, fun[message](bytes [32]U8) U8 {
+            let key = crypto.Key<32>.new(bytes[..])
+            let tag = poly1305.poly1305(&key, message[..])
+            tag.as_bytes()[0]
+        })
+    })
+
+    suite.test("chacha20poly1305.ChaCha20Poly1305.new and encrypt by key", fun() {
+        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
+        let nonce = [12 of U8(1)]
+        let plaintext = [100 of U8(2)]
+        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
+            let key = crypto.Key<32>.new(bytes[..])
+            let cipher = chacha20poly1305.ChaCha20Poly1305.new(&key)
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    suite.test("chacha20poly1305.ChaCha20Poly1305.encrypt by plaintext", fun() {
+        let plaintexts = [[100 of U8(0)], [100 of U8(0xFF)], [100 of U8(0x55)]]
+        let nonce = [12 of U8(1)]
+        let key = crypto.Key<32>.new([32 of U8(3)][..])
+        let cipher = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        try assert_constant_time(plaintexts, 0, fun[&cipher, nonce](plaintext [100]U8) U8 {
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    -- The longer nonce is mixed into the key before the cipher starts.
+    suite.test("chacha20poly1305.XChaCha20Poly1305.new and encrypt by key", fun() {
+        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
+        let nonce = [24 of U8(1)]
+        let plaintext = [100 of U8(2)]
+        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
+            let key = crypto.Key<32>.new(bytes[..])
+            let cipher = chacha20poly1305.XChaCha20Poly1305.new(&key)
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    suite.test("chacha20poly1305.ChaCha20Poly1305.new_portable and encrypt by key", fun() {
+        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
+        let nonce = [12 of U8(1)]
+        let plaintext = [100 of U8(2)]
+        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
+            let key = crypto.Key<32>.new(bytes[..])
+            let cipher = chacha20poly1305.ChaCha20Poly1305.new_portable(&key)
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    suite.test("chacha20poly1305.ChaCha20Poly1305.encrypt by plaintext, portable", fun() {
+        let plaintexts = [[100 of U8(0)], [100 of U8(0xFF)], [100 of U8(0x55)]]
+        let nonce = [12 of U8(1)]
+        let key = crypto.Key<32>.new([32 of U8(3)][..])
+        let cipher = chacha20poly1305.ChaCha20Poly1305.new_portable(&key)
+        try assert_constant_time(plaintexts, 0, fun[&cipher, nonce](plaintext [100]U8) U8 {
+            mut out = [116 of U8(0)]
+            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
+            sealed[110]
+        })
+    })
+
+    suite.test("chacha20poly1305.XChaCha20Poly1305.new_portable and encrypt by key", fun() {
+        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
+        let nonce = [24 of U8(1)]
+        let plaintext = [100 of U8(2)]
+        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
+            let key = crypto.Key<32>.new(bytes[..])
+            let cipher = chacha20poly1305.XChaCha20Poly1305.new_portable(&key)
             mut out = [116 of U8(0)]
             let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
             sealed[110]

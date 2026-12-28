@@ -193,6 +193,70 @@ fun aes_gcm<key_size Int>(
     run.check(t, true, same_output = same)
 }
 
+--- Check the ChaCha20-Poly1305 vector `t`.
+
+    A vector that opens must give its message, and sealing that message
+    must give its ciphertext and tag back. ---
+fun chacha20_poly1305(
+    run &mut Run, t json.Value, new fun(&crypto.Key<32>) chacha20poly1305.ChaCha20Poly1305,
+) !void {
+    let @local = Arena()
+    let key_bytes = try bytes(t, "key", @local)
+    let key = crypto.Key<32>.new(key_bytes)
+    let cipher = new(&key)
+    let iv = try bytes(t, "iv", @local)
+    mut nonce = [12 of U8(0)]
+    _ = nonce[..].set(iv)
+    let aad = try bytes(t, "aad", @local)
+    let msg = try bytes(t, "msg", @local)
+    let ct = try bytes(t, "ct", @local)
+    let tag = try bytes(t, "tag", @local)
+    let sealed = @local.slice.<U8>(ct.len + tag.len, 0)
+    _ = sealed[0..ct.len].set(ct)
+    _ = sealed[ct.len..].set(tag)
+    let opened = @local.slice.<U8>(ct.len, 0)
+    let plaintext = try cipher.decrypt(nonce, aad, sealed, opened) else {
+        run.check(t, false)
+        return void
+    }
+    let resealed = @local.slice.<U8>(msg.len + 16, 0)
+    let ciphertext = cipher.encrypt(nonce, aad, msg, resealed)
+    let same = plaintext.eq(msg) and ciphertext.eq(sealed)
+    run.check(t, true, same_output = same)
+}
+
+--- Check the XChaCha20-Poly1305 vector `t`.
+
+    A vector that opens must give its message, and sealing that message
+    must give its ciphertext and tag back. ---
+fun xchacha20_poly1305(
+    run &mut Run, t json.Value, new fun(&crypto.Key<32>) chacha20poly1305.XChaCha20Poly1305,
+) !void {
+    let @local = Arena()
+    let key_bytes = try bytes(t, "key", @local)
+    let key = crypto.Key<32>.new(key_bytes)
+    let cipher = new(&key)
+    let iv = try bytes(t, "iv", @local)
+    mut nonce = [24 of U8(0)]
+    _ = nonce[..].set(iv)
+    let aad = try bytes(t, "aad", @local)
+    let msg = try bytes(t, "msg", @local)
+    let ct = try bytes(t, "ct", @local)
+    let tag = try bytes(t, "tag", @local)
+    let sealed = @local.slice.<U8>(ct.len + tag.len, 0)
+    _ = sealed[0..ct.len].set(ct)
+    _ = sealed[ct.len..].set(tag)
+    let opened = @local.slice.<U8>(ct.len, 0)
+    let plaintext = try cipher.decrypt(nonce, aad, sealed, opened) else {
+        run.check(t, false)
+        return void
+    }
+    let resealed = @local.slice.<U8>(msg.len + 16, 0)
+    let ciphertext = cipher.encrypt(nonce, aad, msg, resealed)
+    let same = plaintext.eq(msg) and ciphertext.eq(sealed)
+    run.check(t, true, same_output = same)
+}
+
 --- Check the HKDF-SHA-256 vector `t`, which asks for `n` bytes of output. ---
 fun hkdf_sha256<n Int>(run &mut Run, t json.Value) !void {
     let @local = Arena()
@@ -290,29 +354,23 @@ fun main() void {
                 continue
             }
             for t in items(group.get("tests")) {
-                let @local = Arena()
-                let key_bytes = try bytes(t, "key", @local)
-                let key = crypto.Key<32>.new(key_bytes)
-                let cipher = chacha20poly1305.ChaCha20Poly1305.new(&key)
-                let iv = try bytes(t, "iv", @local)
-                mut nonce = [12 of U8(0)]
-                _ = nonce[..].set(iv)
-                let aad = try bytes(t, "aad", @local)
-                let msg = try bytes(t, "msg", @local)
-                let ct = try bytes(t, "ct", @local)
-                let tag = try bytes(t, "tag", @local)
-                let sealed = @local.slice.<U8>(ct.len + tag.len, 0)
-                _ = sealed[0..ct.len].set(ct)
-                _ = sealed[ct.len..].set(tag)
-                let opened = @local.slice.<U8>(ct.len, 0)
-                let plaintext = try cipher.decrypt(nonce, aad, sealed, opened) else {
-                    run.check(t, false)
-                    continue
-                }
-                let resealed = @local.slice.<U8>(msg.len + 16, 0)
-                let ciphertext = cipher.encrypt(nonce, aad, msg, resealed)
-                let same = plaintext.eq(msg) and ciphertext.eq(sealed)
-                run.check(t, true, same_output = same)
+                try chacha20_poly1305(&mut run, t, chacha20poly1305.ChaCha20Poly1305.new)
+            }
+        }
+        try test.eq(316, run.checked)
+        try test.eq(0, run.wrong)
+    })
+
+    suite.test("chacha20-poly1305(portable)", fun() {
+        let @local = Arena()
+        mut run = Run.new()
+        let file = try run.load("chacha20_poly1305_test", @local)
+        for group in items(file.get("testGroups")) {
+            if group.get("ivSize").as_int().or_default(0) != 96 {
+                continue
+            }
+            for t in items(group.get("tests")) {
+                try chacha20_poly1305(&mut run, t, chacha20poly1305.ChaCha20Poly1305.new_portable)
             }
         }
         try test.eq(316, run.checked)
@@ -330,29 +388,23 @@ fun main() void {
                 continue
             }
             for t in items(group.get("tests")) {
-                let @local = Arena()
-                let key_bytes = try bytes(t, "key", @local)
-                let key = crypto.Key<32>.new(key_bytes)
-                let cipher = chacha20poly1305.XChaCha20Poly1305.new(&key)
-                let iv = try bytes(t, "iv", @local)
-                mut nonce = [24 of U8(0)]
-                _ = nonce[..].set(iv)
-                let aad = try bytes(t, "aad", @local)
-                let msg = try bytes(t, "msg", @local)
-                let ct = try bytes(t, "ct", @local)
-                let tag = try bytes(t, "tag", @local)
-                let sealed = @local.slice.<U8>(ct.len + tag.len, 0)
-                _ = sealed[0..ct.len].set(ct)
-                _ = sealed[ct.len..].set(tag)
-                let opened = @local.slice.<U8>(ct.len, 0)
-                let plaintext = try cipher.decrypt(nonce, aad, sealed, opened) else {
-                    run.check(t, false)
-                    continue
-                }
-                let resealed = @local.slice.<U8>(msg.len + 16, 0)
-                let ciphertext = cipher.encrypt(nonce, aad, msg, resealed)
-                let same = plaintext.eq(msg) and ciphertext.eq(sealed)
-                run.check(t, true, same_output = same)
+                try xchacha20_poly1305(&mut run, t, chacha20poly1305.XChaCha20Poly1305.new)
+            }
+        }
+        try test.eq(306, run.checked)
+        try test.eq(0, run.wrong)
+    })
+
+    suite.test("xchacha20-poly1305(portable)", fun() {
+        let @local = Arena()
+        mut run = Run.new()
+        let file = try run.load("xchacha20_poly1305_test", @local)
+        for group in items(file.get("testGroups")) {
+            if group.get("ivSize").as_int().or_default(0) != 192 {
+                continue
+            }
+            for t in items(group.get("tests")) {
+                try xchacha20_poly1305(&mut run, t, chacha20poly1305.XChaCha20Poly1305.new_portable)
             }
         }
         try test.eq(306, run.checked)

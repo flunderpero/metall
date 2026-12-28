@@ -3,11 +3,24 @@ use std.aead
 use std.chacha
 use std.chacha20poly1305
 use std.hex
+use std.fmt
+use std.sha
 use std.crypto
 
 fun main() void {
+    test_chacha20poly1305(
+        "ChaCha20Poly1305", chacha20poly1305.ChaCha20Poly1305.new, chacha20poly1305.XChaCha20Poly1305.new)
+    test_chacha20poly1305(
+        "ChaCha20Poly1305(portable)", chacha20poly1305.ChaCha20Poly1305.new_portable,
+        chacha20poly1305.XChaCha20Poly1305.new_portable)
+}
+
+fun test_chacha20poly1305(
+    name Str, new fun(&crypto.Key<32>) chacha20poly1305.ChaCha20Poly1305,
+    new_x fun(&crypto.Key<32>) chacha20poly1305.XChaCha20Poly1305,
+) void {
     let @local = Arena()
-    let suite = test.Suite.new("chacha20poly1305", @local)
+    let suite = test.Suite.new(name, @local)
     let key_x80_to_x9f = [
         U8(0x80), 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
         0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
@@ -28,11 +41,11 @@ fun main() void {
     -- This is the example of RFC 8439 section 2.8.2. The test encrypts the
     -- sunscreen text with associated data, compares ciphertext and tag with
     -- the RFC, then decrypts again.
-    suite.test("happy path (chacha20-poly1305)", fun[key_x80_to_x9f, aad, sunscreen]() {
+    suite.test("happy path (chacha20-poly1305)", fun[new, key_x80_to_x9f, aad, sunscreen]() {
         let @local = Arena()
         let nonce = [U8(0x07), 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
         mut key = crypto.Key<32>.new(key_x80_to_x9f[..])
-        mut sut = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        mut sut = new(&key)
         let out = aead.make_encrypt_buf(&sut, sunscreen.len, @local)
         let ciphertext = sut.encrypt(nonce, aad[..], sunscreen, out)
         try test.eq(
@@ -48,14 +61,14 @@ fun main() void {
 
     -- This is the example of draft-irtf-cfrg-xchacha-03 appendix A.3.1. The
     -- example has the same message and associated data under a 24-byte nonce.
-    suite.test("happy path (xchacha20-poly1305)", fun[key_x80_to_x9f, aad, sunscreen]() {
+    suite.test("happy path (xchacha20-poly1305)", fun[new, new_x, key_x80_to_x9f, aad, sunscreen]() {
         let @local = Arena()
         let nonce = [
             U8(0x40), 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
             0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
             0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57]
         mut key = crypto.Key<32>.new(key_x80_to_x9f[..])
-        mut sut = chacha20poly1305.XChaCha20Poly1305.new(&key)
+        mut sut = new_x(&key)
         let out = aead.make_encrypt_buf(&sut, sunscreen.len, @local)
         let ciphertext = sut.encrypt(nonce, aad[..], sunscreen, out)
         try test.eq(
@@ -74,7 +87,7 @@ fun main() void {
     -- the plaintext. It is the only vector whose input we did not produce
     -- ourselves. Its 265-byte ciphertext is not a multiple of 16, so the
     -- zero padding in the tag computation is exercised as well.
-    suite.test("decrypting the RFC's message", fun[from_hex]() {
+    suite.test("decrypting the RFC's message", fun[new, from_hex]() {
         let @local = Arena()
         mut key = crypto.Key<32>.new([
             U8(0x1c), 0x92, 0x40, 0xa5, 0xeb, 0x55, 0xd3, 0x8a,
@@ -93,7 +106,7 @@ fun main() void {
             0bb2316053fa76991955ebd63159434ecebb4e466dae5a1073a6727627097a10\
             49e617d91d361094fa68f0ff77987130305beaba2eda04df997b714d6c6f2c29\
             a6ad5cb4022b02709beead9d67890cbb22392336fea1851f38")
-        mut sut = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        mut sut = new(&key)
         let out = @local.slice.<U8>(ciphertext.len, 0)
         let plaintext = try sut.decrypt(nonce, aad[..], ciphertext, out)
         try test.ok(plaintext.eq(
@@ -109,7 +122,7 @@ fun main() void {
     -- implementation that took the wrong block or the wrong half would
     -- still decrypt its own output and fail only against other
     -- implementations, so both halves of the rule are checked here.
-    suite.test("poly1305 key is the first half of block 0", fun() {
+    suite.test("poly1305 key is the first half of block 0", fun[new]() {
         let @local = Arena()
         mut zero_key = crypto.Key<32>.new([32 of U8(0)][..])
         mut zero = chacha.ChaCha20.new(&zero_key, [12 of U8(0)])
@@ -149,11 +162,11 @@ fun main() void {
     -- Flip every single bit of the ciphertext, of the tag, of the
     -- associated data and of the nonce, one at a time. Each flip must make
     -- decryption fail, and a failed decryption must leave `out` as it was.
-    suite.test("every bit flip is caught", fun[key_x80_to_x9f, aad, sunscreen]() {
+    suite.test("every bit flip is caught", fun[new, key_x80_to_x9f, aad, sunscreen]() {
         let @local = Arena()
         let nonce = [U8(0x07), 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
         mut key = crypto.Key<32>.new(key_x80_to_x9f[..])
-        mut sut = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        mut sut = new(&key)
         let out_buf = aead.make_encrypt_buf(&sut, sunscreen.len, @local)
         let ciphertext = sut.encrypt(nonce, aad[..], sunscreen, out_buf)
         let zeros = @local.slice.<U8>(sunscreen.len, 0)
@@ -192,9 +205,41 @@ fun main() void {
         }
     })
 
-    suite.test("out that is too small panics (chacha20-poly1305)", fun() {
+    -- The lengths of the message and of the associated data go through every value from
+    -- 0 to 1000. The SHA-256 over all ciphertexts and tags is from Go's
+    -- `x/crypto/chacha20poly1305`.
+    suite.test("every length", fun[new, new_x]() {
+        let @local = Arena()
+        mut bytes = [1000 of U8(0)]
+        for i in 0..bytes.len {
+            bytes[i] = i.to_u8_wrapping()
+        }
+        let key = crypto.Key<32>.new(bytes[0..32])
+        let chacha20 = new(&key)
+        let xchacha20 = new_x(&key)
+        mut nonce = [12 of U8(0)]
+        _ = nonce[..].set(bytes[0..12])
+        mut nonce_x = [24 of U8(0)]
+        _ = nonce_x[..].set(bytes[0..24])
+        mut all = sha.SHA256.new()
+        mut all_x = sha.SHA256.new()
+        mut out = [1016 of U8(0)]
+        for len in 0..1001 {
+            let aad = bytes[0..1000 - len]
+            all.update(chacha20.encrypt(nonce, aad, bytes[0..len], out[..]))
+            all_x.update(xchacha20.encrypt(nonce_x, aad, bytes[0..len], out[..]))
+        }
+        try test.eq(
+            "822b5db5d648545556fed2569a3e2e21b88b5a70bb23a1da5124c7be64d3378b",
+            fmt.to_str(all.digest(), @local))
+        try test.eq(
+            "626b2ab54a9a5b2ec709b51102e2ad4df8db52ed272c052a27a0b03f4eb5cd65",
+            fmt.to_str(all_x.digest(), @local))
+    })
+
+    suite.test("out that is too small panics (chacha20-poly1305)", fun[new]() {
         let key = crypto.Key<32>.new([32 of U8(1)][..])
-        let sut = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        let sut = new(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut out = [20 of U8(0)]
@@ -215,9 +260,9 @@ fun main() void {
         }, "aead: out is shorter than the input", "decrypt_detached")
     })
 
-    suite.test("out that is too small panics (xchacha20-poly1305)", fun() {
+    suite.test("out that is too small panics (xchacha20-poly1305)", fun[new, new_x]() {
         let key = crypto.Key<32>.new([32 of U8(1)][..])
-        let sut = chacha20poly1305.XChaCha20Poly1305.new(&key)
+        let sut = new_x(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut out = [20 of U8(0)]
@@ -238,9 +283,9 @@ fun main() void {
         }, "aead: out is shorter than the input", "decrypt_detached")
     })
 
-    suite.test("out that overlaps the input at another address panics (chacha20-poly1305)", fun() {
+    suite.test("out that overlaps the input at another address panics (chacha20-poly1305)", fun[new]() {
         let key = crypto.Key<32>.new([32 of U8(1)][..])
-        let sut = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        let sut = new(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
@@ -261,9 +306,9 @@ fun main() void {
         }, "aead: out overlaps the input", "decrypt_detached")
     })
 
-    suite.test("out that overlaps the input at another address panics (xchacha20-poly1305)", fun() {
+    suite.test("out that overlaps the input at another address panics (xchacha20-poly1305)", fun[new, new_x]() {
         let key = crypto.Key<32>.new([32 of U8(1)][..])
-        let sut = chacha20poly1305.XChaCha20Poly1305.new(&key)
+        let sut = new_x(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
@@ -284,9 +329,9 @@ fun main() void {
         }, "aead: out overlaps the input", "decrypt_detached")
     })
 
-    suite.test("out that overlaps aad panics (chacha20-poly1305)", fun() {
+    suite.test("out that overlaps aad panics (chacha20-poly1305)", fun[new]() {
         let key = crypto.Key<32>.new([32 of U8(1)][..])
-        let sut = chacha20poly1305.ChaCha20Poly1305.new(&key)
+        let sut = new(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
@@ -307,9 +352,9 @@ fun main() void {
         }, "aead: out overlaps aad", "decrypt_detached")
     })
 
-    suite.test("out that overlaps aad panics (xchacha20-poly1305)", fun() {
+    suite.test("out that overlaps aad panics (xchacha20-poly1305)", fun[new, new_x]() {
         let key = crypto.Key<32>.new([32 of U8(1)][..])
-        let sut = chacha20poly1305.XChaCha20Poly1305.new(&key)
+        let sut = new_x(&key)
         let s = &sut
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]

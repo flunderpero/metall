@@ -1,7 +1,7 @@
 --- # Constant time, opt `fast` only
 
-    This test checks whether the compiled X25519, Ed25519, ML-KEM and
-    Poly1305 of std jump on a secret or use one as a memory address.
+    This test checks whether the compiled X25519, Ed25519 and ML-KEM of
+    std jump on a secret or use one as a memory address.
 
     Valgrind can tell that at opt `fast` only. The arithmetic of these
     modules adds, subtracts and multiplies parts of secret numbers with
@@ -10,11 +10,8 @@
     are kept small enough to fit, so the jump is taken only when there is
     a bug, and then the program panics. But it is still a jump on a
     secret, and valgrind reports every one. On arm64 that is 298,449
-    reports for the X25519 test, 873,456 for Ed25519, 228,864 for ML-KEM
-    and 1,227 for Poly1305. A jump that leaks would be one more among
-    those.
-
-    ChaCha20-Poly1305 is here too, because it makes its tag with Poly1305.
+    reports for the X25519 test, 873,456 for Ed25519 and 228,864 for
+    ML-KEM. A jump that leaks would be one more among those.
 
     So nothing checks the `safe` build of these modules. ---
 use std.test
@@ -22,8 +19,6 @@ use std.crypto
 use std.x25519
 use std.ed25519
 use std.mlkem
-use std.poly1305
-use std.chacha20poly1305
 use local.valgrind.assert_constant_time
 
 fun main() void {
@@ -76,59 +71,6 @@ fun main() void {
         try assert_constant_time(ciphertexts, 0, fun[&dk](ciphertext [1088]U8) U8 {
             let shared = try dk.decapsulate(ciphertext[..]) else { panic("not a ciphertext") }
             shared.as_bytes()[0]
-        })
-    })
-
-    -- The last step of a tag computes the number minus the prime. A mask
-    -- then picks that difference or the number itself. LLVM makes a branch
-    -- of the pick on arm64 and on x86-64, unless the mask is hidden from
-    -- the optimizer.
-    suite.test("poly1305.poly1305 by key", fun() {
-        let keys = [[32 of U8(1)], [32 of U8(0xFF)], [32 of U8(0x55)]]
-        let message = [100 of U8(0xFF)]
-        try assert_constant_time(keys, 0, fun[message](bytes [32]U8) U8 {
-            let key = crypto.Key<32>.new(bytes[..])
-            let tag = poly1305.poly1305(&key, message[..])
-            tag.as_bytes()[0]
-        })
-    })
-
-    suite.test("chacha20poly1305.ChaCha20Poly1305.new and encrypt by key", fun() {
-        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
-        let nonce = [12 of U8(1)]
-        let plaintext = [100 of U8(2)]
-        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
-            let key = crypto.Key<32>.new(bytes[..])
-            let cipher = chacha20poly1305.ChaCha20Poly1305.new(&key)
-            mut out = [116 of U8(0)]
-            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
-            sealed[110]
-        })
-    })
-
-    suite.test("chacha20poly1305.ChaCha20Poly1305.encrypt by plaintext", fun() {
-        let plaintexts = [[100 of U8(0)], [100 of U8(0xFF)], [100 of U8(0x55)]]
-        let nonce = [12 of U8(1)]
-        let key = crypto.Key<32>.new([32 of U8(3)][..])
-        let cipher = chacha20poly1305.ChaCha20Poly1305.new(&key)
-        try assert_constant_time(plaintexts, 0, fun[&cipher, nonce](plaintext [100]U8) U8 {
-            mut out = [116 of U8(0)]
-            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
-            sealed[110]
-        })
-    })
-
-    -- The longer nonce is mixed into the key before the cipher starts.
-    suite.test("chacha20poly1305.XChaCha20Poly1305.new and encrypt by key", fun() {
-        let keys = [[32 of U8(0)], [32 of U8(0xFF)], [32 of U8(0x55)]]
-        let nonce = [24 of U8(1)]
-        let plaintext = [100 of U8(2)]
-        try assert_constant_time(keys, 0, fun[nonce, plaintext](bytes [32]U8) U8 {
-            let key = crypto.Key<32>.new(bytes[..])
-            let cipher = chacha20poly1305.XChaCha20Poly1305.new(&key)
-            mut out = [116 of U8(0)]
-            let sealed = cipher.encrypt(nonce, b"", plaintext[..], out[..])
-            sealed[110]
         })
     })
 
