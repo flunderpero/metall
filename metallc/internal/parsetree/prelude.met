@@ -1861,12 +1861,55 @@ pub fun Float.from_ascii_str(str []U8) !Float {
     v
 }
 
---- Like `Float.from_ascii_str`, then narrowed to F32.
+--- Like `Float.from_ascii_str`, for F32.
 
-    The two-step rounding (decimal to Float, then Float to F32) can land 
-    1 ULP from a single-step parse. ---
+    Correctly rounded to the nearest F32. ---
 pub fun F32.from_ascii_str(str []U8) !F32 {
-    (try Float.from_ascii_str(str)).to_f32()
+    let @local = Arena()
+    -- Strip digit separators so strtof never sees them, but only for reasonable
+    -- lengths (any real float literal fits) so a pathological input can't force
+    -- a large copy. Longer strings pass through untouched.
+    let str = if str.len > 256 {
+        str
+    } else {
+        mut buf = @local.slice.<U8>(str.len, 0)
+        mut n = 0
+        for b in str {
+            if b != '_' {
+                buf[n] = b
+                n += 1
+            }
+        }
+        buf[0..n]
+    }
+    if str.len == 0 {
+        return NumParseErr.empty
+    }
+    -- strtof skips leading whitespace, but a sane parser rejects it.
+    if str[0] <= ' ' {
+        return NumParseErr.malformed
+    }
+    -- strtof also reads hex floats like `0x1p3` and words like `nan(1)`.
+    for b in str {
+        if b == 'x' or b == 'X' or b == '(' {
+            return NumParseErr.malformed
+        }
+    }
+    mut consumed = 0
+    -- Reading a Float and narrowing it would round twice, and the second
+    -- rounding can go to the wrong neighbour.
+    let v = unsafe __strtof(&str[0], str.len, &mut consumed)
+    if consumed != str.len {
+        return NumParseErr.malformed
+    }
+    -- A numeric input that produced infinity overflowed; an `inf` literal is fine.
+    if v.is_inf() {
+        let first = if str[0] == '+' or str[0] == '-' { str[1] } else { str[0] }
+        if (first >= '0' and first <= '9') or first == '.' {
+            return NumParseErr.out_of_range
+        }
+    }
+    v
 }
 
 --- Format the integer value as a string and write it into `dst`.
@@ -2085,7 +2128,7 @@ pub fun F32.fmt_into(v F32, dst []mut U8, precision Int = -1, width Int = 0, fil
     f.fmt_into(dst, precision, width, fill)
 }
 
---- Return the Float with the fewest digits that is still `v` as an F32.
+--- Return the Float whose digits are the fewest that still read as `v`.
 
     `F32(0.1).to_float()` is 0.10000000149011612, and this returns 0.1. ---
 fun F32.to_shortest_float(v F32) Float {
@@ -2094,9 +2137,11 @@ fun F32.to_shortest_float(v F32) Float {
     -- 9 digits are enough for every F32.
     for digits in 1..10 {
         let len = unsafe __snprintf_float(v.to_float(), digits - 1, 'e', &mut scratch[0], scratch.len)
-        let short = unsafe __strtod(&scratch[0], len, &mut consumed)
-        if short.to_f32() == v {
-            return short
+        -- The digits are read as an F32 in one step, like `F32.from_ascii_str`
+        -- reads them. The Float of the same digits can lie halfway between two
+        -- F32 values, and `to_f32()` of it can be the neighbour of `v`.
+        if (unsafe __strtof(&scratch[0], len, &mut consumed)) == v {
+            return unsafe __strtod(&scratch[0], len, &mut consumed)
         }
     }
     -- Only NaN is not equal to itself.
@@ -2500,6 +2545,7 @@ pub fun U64.rotl(v U64, n Int) U64 { unsafe __llvm_fshl_i64(v, v, n.to_u64_wrapp
 pub fun U128.rotl(v U128, n Int) U128 { unsafe __llvm_fshl_i128(v, v, n.to_u128_wrapping()) }
 
 extern fun __strtod(buf &U8, len Int, consumed &mut Int) Float
+extern fun __strtof(buf &U8, len Int, consumed &mut Int) F32
 extern fun __snprintf_float(v Float, prec Int, mode U8, buf &mut U8, cap Int) Int
 extern("llvm.sqrt.f32") fun __llvm_sqrt_f32(x F32) F32
 extern("llvm.sqrt.f64") fun __llvm_sqrt_f64(x Float) Float

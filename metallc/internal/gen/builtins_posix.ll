@@ -67,8 +67,9 @@ exit:
 
 ; Float <-> string: thin libc wrappers. The shortest-digit loop, the parse
 ; classification, and the positional/scientific rendering all live in the
-; prelude; these just expose strtod and snprintf.
+; prelude; these just expose strtod, strtof and snprintf.
 declare double @strtod(ptr, ptr)
+declare float @strtof(ptr, ptr)
 declare i32 @snprintf(ptr, i64, ptr, ...)
 declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)
 
@@ -93,6 +94,24 @@ define double @__strtod(ptr %data, i64 %len, ptr %consumed) {
     store i64 %used, ptr %consumed
     call void @free(ptr %c)
     ret double %v
+}
+
+; Like __strtod, for a float. strtof rounds the text to a float in one step.
+define float @__strtof(ptr %data, i64 %len, ptr %consumed) {
+    %sz = add i64 %len, 1
+    %c = call ptr @malloc(i64 %sz)
+    call void @llvm.memcpy.p0.p0.i64(ptr %c, ptr %data, i64 %len, i1 false)
+    %nul = getelementptr i8, ptr %c, i64 %len
+    store i8 0, ptr %nul
+    %endpp = alloca ptr
+    %v = call float @strtof(ptr %c, ptr %endpp)
+    %endp = load ptr, ptr %endpp
+    %ei = ptrtoint ptr %endp to i64
+    %ci = ptrtoint ptr %c to i64
+    %used = sub i64 %ei, %ci
+    store i64 %used, ptr %consumed
+    call void @free(ptr %c)
+    ret float %v
 }
 
 ; snprintf("%.{prec}{mode}", v) into buf, where mode is 'e', 'f', or 'g'.

@@ -193,7 +193,7 @@ function defaultImports(
             crypto.getRandomValues(new Uint8Array(getMemory().buffer, Number(ptr), Number(len)))
             return 0
         },
-        // Thin snprintf/strtod equivalents; the prelude does the looping,
+        // Thin snprintf/strtod/strtof equivalents; the prelude does the looping,
         // classification, and rendering. The buffer arrives as a pointer and a
         // length, the two apart: a bigint means a 64-bit pointer (wasm64), a
         // number means 32-bit (wasm32).
@@ -208,6 +208,12 @@ function defaultImports(
         __strtod: (data: number | bigint, len: number | bigint, consumedPtr: number | bigint): number => {
             const s = decoder.decode(new Uint8Array(getMemory().buffer, Number(data), Number(len)))
             const [v, consumed] = strtodLike(s)
+            view().setBigInt64(Number(consumedPtr), BigInt(consumed), true)
+            return v
+        },
+        __strtof: (data: number | bigint, len: number | bigint, consumedPtr: number | bigint): number => {
+            const s = decoder.decode(new Uint8Array(getMemory().buffer, Number(data), Number(len)))
+            const [v, consumed] = strtofLike(s)
             view().setBigInt64(Number(consumedPtr), BigInt(consumed), true)
             return v
         },
@@ -346,6 +352,49 @@ function strtodLike(s: string): [number, number] {
         v = Number(tok)
     }
     return [v, tok.length]
+}
+
+/** Like `strtodLike`, but the value is the nearest F32. */
+function strtofLike(s: string): [number, number] {
+    const [d, consumed] = strtodLike(s)
+    const f = Math.fround(d)
+    // Rounding `d` again is wrong only if `d` lies exactly halfway between two
+    // F32 values and the text does not.
+    if (f === d || !Number.isFinite(d)) {
+        return [f, consumed]
+    }
+    const a = Math.abs(d)
+    const fa = Math.abs(f)
+    const cell = new Float32Array(1)
+    const bits = new Uint32Array(cell.buffer)
+    cell[0] = fa
+    bits[0] += fa < a ? 1 : -1
+    const lo = Math.min(fa, cell[0])
+    const hi = Math.max(fa, cell[0])
+    // Above the largest F32 the next step is 2^128, which rounds to infinity.
+    if ((lo + (hi === Infinity ? 2 ** 128 : hi)) / 2 !== a) {
+        return [f, consumed]
+    }
+    const m = s.slice(0, consumed).match(/^[+-]?(\d*)\.?(\d*)(?:[eE]([+-]?\d+))?$/)!
+    let digits = (m[1] + m[2]).replace(/^0+/, "")
+    let exp10 = Number(m[3] ?? 0) - m[2].length
+    // A double has at most 767 significant digits. Of the digits behind the
+    // first 800 it only matters whether one of them is not zero. Without this
+    // cut the BigInt below grows with the text, and JavaScriptCore refuses a
+    // BigInt of a million bits.
+    if (digits.length > 800) {
+        exp10 += digits.length - 801
+        digits = digits.slice(0, 800) + (/[1-9]/.test(digits.slice(800)) ? "1" : "0")
+    }
+    // The text is digits * 10^exp10. `a` is a multiple of 2^-150, which is half
+    // of the smallest F32. Both sides are multiplied until they are integers.
+    const text = (BigInt(digits) * 10n ** BigInt(Math.max(exp10, 0))) << 150n
+    const middle = BigInt(a * 2 ** 150) * 10n ** BigInt(Math.max(-exp10, 0))
+    if (text === middle) {
+        return [f, consumed]
+    }
+    const nearest = text < middle ? lo : hi
+    return [d < 0 ? -nearest : nearest, consumed]
 }
 
 function blockingSleep(ms: number): void {
