@@ -236,13 +236,16 @@ fun main() !void {
         let read = try io.read_all(&mut sut, -1, @local)
         try test.eq(n * 5, read.len)
     })
-    read_all_suite.test("capped", fun() !void {
+    read_all_suite.test("more items than the cap are an error", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<Int>.new(1000, 2.0, @local, None())
-        mut sut = io.Buffer.new(@local.slice(32, 0), &mut grower)
-        try sut.write([1, 2, 3, 4, 5][..])
-        let read = try io.read_all(&mut sut, 1, @local)
-        try test.eq([1][..], read)
+        mut exact = io.SliceReader<Int>.new([1, 2, 3, 4, 5][..])
+        try test.eq([1, 2, 3, 4, 5][..], try io.read_all(&mut exact, 5, @local))
+        mut one_more = io.SliceReader<Int>.new([1, 2, 3, 4, 5][..])
+        try test.err(io.read_all(&mut one_more, 4, @local), io.IOErr.limit_exceeded)
+        mut nothing_allowed = io.SliceReader<Int>.new([1][..])
+        try test.err(io.read_all(&mut nothing_allowed, 0, @local), io.IOErr.limit_exceeded)
+        mut empty = io.SliceReader<Int>.new([][..])
+        try test.eq(0, (try io.read_all(&mut empty, 0, @local)).len)
     })
     _ = read_all_suite.run()
 

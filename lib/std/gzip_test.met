@@ -222,7 +222,8 @@ fun main() void {
         try test.eq(b"hello", try io.read_all(&mut z, -1, @local))
         src.data = hello[..]
         z.reset()
-        try test.eq(b"he", try io.read_all(&mut z, 2, @local))
+        mut two = [2 of U8(0)]
+        try test.eq(b"he", try z.read(two[..]))
         src.data = b"hello"
         z.reset()
         try test.err(io.read_all(&mut z, -1, @local), gzip.DecompressErr.malformed)

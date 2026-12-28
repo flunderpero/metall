@@ -18,6 +18,8 @@ pub enum IOErr Err =
     | read_only_fs
     | would_block
     | out_of_memory
+    --- There is more data than the caller allows. ---
+    | limit_exceeded
     | other  
 
 pub fun IOErr.from_errno(e posix.Errno) IOErr {
@@ -216,7 +218,8 @@ pub fun SliceReader.remaining(r &SliceReader) []T {
 
 --- Read all data.
 
-    A negative `cap` reads everything. ---
+    Return `IOErr.limit_exceeded` if there are more than `cap` items. A negative
+    `cap` reads everything. ---
 pub fun read_all<T, R Reader<T>>(r &mut R, cap Int, @a Arena) ![] mut T {
     let cap = if cap < 0 { Int.max_value } else { cap }
     let @local = Arena()
@@ -224,13 +227,12 @@ pub fun read_all<T, R Reader<T>>(r &mut R, cap Int, @a Arena) ![] mut T {
     let list = List<T>.new(4096, @local)
 
     for {
-        let to_read = if list.len + buf.len > cap { cap - list.len } else { buf.len }
-        if to_read == 0 {
-            break
-        }
-        let read = try r.read(buf[0..to_read])
+        let read = try r.read(buf)
         if read.len == 0 {
             break 
+        }
+        if read.len > cap - list.len {
+            return IOErr.limit_exceeded
         }
         list.push_all(read)
     }
