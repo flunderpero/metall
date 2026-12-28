@@ -168,5 +168,45 @@ fun main() void {
         try test.not_ok(ed25519.verify(off_curve[..], message, signature[..]))
     })
 
+    -- `base_mult(k)` adds one point of `base_table` for every 4 bits of k that are not all
+    -- 0. Each k here has only one such group of 4 bits, so each checks one point, and
+    -- together they check all 8 * 15 points of `base_table`. The encoding of the base point
+    -- says that y is 4/5 and x is even (RFC 8032 section 5.1).
+    suite.test("base_table holds the multiples of the base point", fun() {
+        let b_bytes = try hex.decode_arr.<32>(
+            "5866666666666666666666666666666666666666666666666666666666666666".as_bytes())
+        let b = try ed25519.decode(b_bytes[..]) else { panic("not a point") }
+        for row in 0..8 {
+            for multiple in 1..16 {
+                let bit = 32 * row
+                mut k = [4 of U64(0)]
+                k[bit / 64] = multiple.to_u64_wrapping() << (bit % 64).to_u64_wrapping()
+                let want = ed25519.scalar_mult(b, k)
+                let got = ed25519.base_mult(k)
+                try test.ok(got.encode()[..].eq(want.encode()[..]))
+            }
+        }
+    })
+
+    -- Both functions take k in groups of 4 bits. Here are groups of only zeros, groups of
+    -- only ones, every value in between, and a k with nothing but the highest group.
+    suite.test("base_mult gives the same point as scalar_mult", fun() {
+        let b = ed25519.base_mult([U64(1), 0, 0, 0])
+        mut order_minus_1 = ed25519.order
+        order_minus_1[0] -= 1
+        let ks = [
+            [U64(0), 0, 0, 0],
+            [U64(0), 0, 0, 0xF000_0000_0000_0000],
+            [4 of U64(0x0123_4567_89AB_CDEF)],
+            [4 of U64(0xFEDC_BA98_7654_3210)],
+            [4 of U64(0x0F0F_0F0F_0F0F_0F0F)],
+            order_minus_1]
+        for k in ks {
+            let want = ed25519.scalar_mult(b, k)
+            let got = ed25519.base_mult(k)
+            try test.ok(got.encode()[..].eq(want.encode()[..]))
+        }
+    })
+
     _ = suite.run()
 }

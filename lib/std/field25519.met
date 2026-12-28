@@ -42,6 +42,16 @@ pub fun Element.from_bytes(b [32]U8) Element {
         (le64(b[..], 24) >> 12) & mask51)
 }
 
+--- Return the element with the value `w`, which has its lowest 64 bits first and is below 2^255. ---
+pub fun Element.from_words(w [4]U64) Element {
+    Element(
+        w[0] & mask51,
+        (w[0] >> 51 | w[1] << 13) & mask51,
+        (w[1] >> 38 | w[2] << 26) & mask51,
+        (w[2] >> 25 | w[3] << 39) & mask51,
+        (w[3] >> 12) & mask51)
+}
+
 --- Return the unique little-endian encoding, a number below 2^255 - 19. ---
 pub fun Element.to_bytes(a Element) [32]U8 {
     let t = a.reduce()

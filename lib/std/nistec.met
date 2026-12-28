@@ -25,8 +25,8 @@ pub struct Curve<limbs Int> {
     n Modulus<limbs>
     --- The coefficient b is kept in the Montgomery domain of `p`. ---
     b [limbs]U64
-    --- The generator is kept in the Montgomery domain of `p`. ---
-    g Point<limbs>
+    --- These are the multiples of the generator that `base_mult()` needs. ---
+    g_table []U64
 }
 
 --- This is a point (x / z, y / z) in projective coordinates.
@@ -39,16 +39,16 @@ pub struct Point<limbs Int> {
     z [limbs]U64
 }
 
---- Return the curve with field prime `p`, group order `n`, coefficient `b` and generator (`gx`, `gy`). ---
-pub fun Curve.new(p [limbs]U64, n [limbs]U64, b [limbs]U64, gx [limbs]U64, gy [limbs]U64) Curve<limbs> {
+--- Return the curve with field prime `p`, group order `n` and coefficient `b`.
+
+    `g_table` holds 8 rows of 15 multiples of the generator G. The point `j` of row `i`,
+    both counted from 0, is (j + 1) * 2^(8 * limbs * i) * G. It takes `2 * limbs` numbers,
+    first x and then y, in the Montgomery domain of `p`. ---
+pub fun Curve.new(p [limbs]U64, n [limbs]U64, b [limbs]U64, g_table []U64) Curve<limbs> {
     let field = Modulus<limbs>.new(p)
     let order = Modulus<limbs>.new(n)
     let b_mont = field.to_mont(b)
-    let gx_mont = field.to_mont(gx)
-    let gy_mont = field.to_mont(gy)
-    let one = field.one()
-    let g = Point<limbs>(gx_mont, gy_mont, one)
-    Curve<limbs>(field, order, b_mont, g)
+    Curve<limbs>(field, order, b_mont, g_table)
 }
 
 --- Write the public key of `private_key` into `out` as an uncompressed point (SEC 1 section 2.3.3).
@@ -58,7 +58,7 @@ pub fun Curve.new(p [limbs]U64, n [limbs]U64, b [limbs]U64, gx [limbs]U64, gy [l
     the group order. ---
 pub fun Curve.public_key<size Int>(c &Curve, private_key &Key<size>, out []mut U8) !void {
     let k = try c.private_scalar(private_key)
-    let point = c.scalar_mult(c.g, k)
+    let point = c.base_mult(k)
     c.encode(point, out)
 }
 
@@ -142,7 +142,7 @@ pub fun Curve.sign<size Int, hash_size Int, T hmac.Hash<hash_size>>(
         if bigmod.is_zero(nonce) or not c.n.is_reduced(nonce) {
             continue
         }
-        let point = c.scalar_mult(c.g, nonce)
+        let point = c.base_mult(nonce)
         let point_x = try c.affine_x(point) else { continue }
         -- The x-coordinate is below the field prime, which is below twice
         -- the order.
@@ -193,7 +193,7 @@ pub fun Curve.verify(c &Curve, public_key []U8, digest []U8, signature []U8) Boo
     let u2_mont = c.n.mul(r_mont, w)
     let u1 = c.n.from_mont(u1_mont)
     let u2 = c.n.from_mont(u2_mont)
-    let p1 = c.scalar_mult(c.g, u1)
+    let p1 = c.base_mult(u1)
     let p2 = c.scalar_mult(q, u2)
     let sum = c.add(p1, p2)
     let x = try c.affine_x(sum) else { return false }
@@ -397,6 +397,44 @@ pub fun Curve.scalar_mult(c &Curve, q Point<limbs>, k [limbs]U64) Point<limbs> {
                 -- while for d from 1 to 15 its top bit stays clear.
                 let mask = U64(0) -% ((d -% 1) >> 63)
                 chosen = select_point(mask, table[j - 1], chosen)
+            }
+            acc = c.add(acc, chosen)
+        }
+    }
+    acc
+}
+
+--- Return `k` times the generator, in constant time with respect to `k`.
+
+    This is `scalar_mult()` with the precomputed multiples of `g_table`. A
+    row of `g_table` serves 8 * limbs bits of `k`, which are 2 * limbs
+    windows of 4 bits. The windows at the same place in each row share
+    their doublings, so there are about 8 times fewer doublings. ---
+pub fun Curve.base_mult(c &Curve, k [limbs]U64) Point<limbs> {
+    let windows = 2 * limbs
+    let one = c.p.one()
+    mut acc = c.identity()
+    for i in 0..windows {
+        if i != 0 {
+            acc = c.double(acc)
+            acc = c.double(acc)
+            acc = c.double(acc)
+            acc = c.double(acc)
+        }
+        for row in 0..8 {
+            let digit = windows * row + windows - 1 - i
+            let window = (k[digit / 16] >> (4 * (digit % 16)).to_u64_wrapping()) & 15
+            mut chosen = c.identity()
+            for j in 1..16 {
+                let d = window ^ j.to_u64_wrapping()
+                -- All ones when d is 0, like in `scalar_mult()`.
+                let mask = U64(0) -% ((d -% 1) >> 63)
+                let at = 2 * limbs * (15 * row + j - 1)
+                mut x = [limbs of U64(0)]
+                mut y = [limbs of U64(0)]
+                _ = x[..].set(c.g_table[at..at + limbs])
+                _ = y[..].set(c.g_table[at + limbs..at + 2 * limbs])
+                chosen = select_point(mask, Point<limbs>(x, y, one), chosen)
             }
             acc = c.add(acc, chosen)
         }

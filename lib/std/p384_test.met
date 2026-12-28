@@ -157,5 +157,51 @@ fun main() void {
         }, "nistec: out is too small for the signature")
     })
 
+    -- `base_mult(k)` adds one point of `g_table` for every 4 bits of k that are not all 0.
+    -- Each k here has only one such group of 4 bits, so each checks one point, and together
+    -- they check all 8 * 15 points of `g_table`. The generator is from SEC 2 secp384r1.
+    suite.test("g_table holds the multiples of the generator", fun() {
+        let g_bytes = try hex.decode_arr.<97>(
+            "04\
+            aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7\
+            3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f".as_bytes())
+        let c = nistec.Curve<6>.new(p384.p, p384.n, p384.b, p384.g_table[..])
+        let g = try c.decode(g_bytes[..])
+        for row in 0..8 {
+            for multiple in 1..16 {
+                let bit = 48 * row
+                mut k = [6 of U64(0)]
+                k[bit / 64] = multiple.to_u64_wrapping() << (bit % 64).to_u64_wrapping()
+                mut want = [97 of U8(0)]
+                mut got = [97 of U8(0)]
+                c.encode(c.scalar_mult(g, k), want[..])
+                c.encode(c.base_mult(k), got[..])
+                try test.ok(got[..].eq(want[..]))
+            }
+        }
+    })
+
+    -- Both functions take k in groups of 4 bits. Here are groups of only zeros, groups of
+    -- only ones, every value in between, and a k with nothing but the highest group.
+    suite.test("base_mult gives the same point as scalar_mult", fun() {
+        let c = nistec.Curve<6>.new(p384.p, p384.n, p384.b, p384.g_table[..])
+        let g = c.base_mult([U64(1), 0, 0, 0, 0, 0])
+        mut n_minus_1 = p384.n
+        n_minus_1[0] -= 1
+        let ks = [
+            [U64(0), 0, 0, 0, 0, 0xF000_0000_0000_0000],
+            [6 of U64(0x0123_4567_89AB_CDEF)],
+            [6 of U64(0xFEDC_BA98_7654_3210)],
+            [6 of U64(0x0F0F_0F0F_0F0F_0F0F)],
+            n_minus_1]
+        for k in ks {
+            mut want = [97 of U8(0)]
+            mut got = [97 of U8(0)]
+            c.encode(c.scalar_mult(g, k), want[..])
+            c.encode(c.base_mult(k), got[..])
+            try test.ok(got[..].eq(want[..]))
+        }
+    })
+
     _ = suite.run()
 }

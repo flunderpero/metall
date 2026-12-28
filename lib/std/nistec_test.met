@@ -11,7 +11,7 @@ fun main() void {
     -- points, so this doesn't have to be a real curve.
     suite.test("a private key that does not have the size of the curve panics", fun() {
         try test.panics(fun() !void {
-            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(2)], [U64(3)])
+            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(0)][..])
             let key = crypto.Key<16>.new([16 of U8(1)][..])
             mut out = [17 of U8(0)]
             try sut.public_key(&key, out[..])
@@ -20,20 +20,20 @@ fun main() void {
 
     suite.test("encoding a point into an out of the wrong size panics", fun() {
         try test.panics(fun() !void {
-            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(2)], [U64(3)])
+            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(0)][..])
             mut out = [16 of U8(0)]
-            sut.encode(sut.g, out[..])
+            sut.encode(nistec.Point<1>([U64(2)], [U64(3)], [U64(1)]), out[..])
         }, "nistec: out does not fit an uncompressed point", "too short")
         try test.panics(fun() !void {
-            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(2)], [U64(3)])
+            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(0)][..])
             mut out = [18 of U8(0)]
-            sut.encode(sut.g, out[..])
+            sut.encode(nistec.Point<1>([U64(2)], [U64(3)], [U64(1)]), out[..])
         }, "nistec: out does not fit an uncompressed point", "too long")
     })
 
     suite.test("encoding the point at infinity panics", fun() {
         try test.panics(fun() !void {
-            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(2)], [U64(3)])
+            let sut = nistec.Curve<1>.new([U64(97)], [U64(89)], [U64(1)], [U64(0)][..])
             let infinity = nistec.Point<1>([U64(0)], [U64(1)], [U64(0)])
             mut out = [17 of U8(0)]
             sut.encode(infinity, out[..])

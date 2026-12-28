@@ -92,6 +92,21 @@ fun main() void {
         try test.not_ok(minus_one.eq(one))
     })
 
+    -- Each word spans two or three limbs, so every byte of the value is different.
+    suite.test("from_words", fun() {
+        mut bytes = [32 of U8(0)]
+        for i in 0..32 {
+            bytes[i] = (i + 1).to_u8_wrapping()
+        }
+        let sut = Element.from_words([
+            U64(0x0807_0605_0403_0201), 0x100F_0E0D_0C0B_0A09, 0x1817_1615_1413_1211, 0x201F_1E1D_1C1B_1A19])
+        try test.ok(sut.to_bytes()[..].eq(bytes[..]))
+        -- This is 2^255 - 20, the largest element.
+        let largest = Element.from_words([
+            U64(0xFFFF_FFFF_FFFF_FFEC), 0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF, 0x7FFF_FFFF_FFFF_FFFF])
+        try test.ok(largest.add(Element.one()).eq(Element.zero()))
+    })
+
     -- The root is always the non-negative one, which has an even encoding.
     -- The root of 4 is 2. The root of 1/4 is (p - 1) / 2 and not its
     -- negation 1/2, which is odd. The root of 4a^2 / 4 is -a, since a is
