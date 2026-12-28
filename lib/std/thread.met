@@ -5,6 +5,8 @@ use std.posix
 use std.io
 use std.enums
 use std.list.List
+use std.mem
+use std.time
 #if flags.errtrace
 use std.errors
 
@@ -218,6 +220,236 @@ pub fun Isolated.with_try_lock<sync E>(m Isolated, f fun(noescape nostore &mut T
     }
     Option(result)
 }
+
+#if os.linux or os.darwin
+
+pub enum ChannelErr Err = timeout
+
+--- Threads hand values over to each other through a channel.
+
+        let conns = thread.Channel<net.Stream>.new(16, @local)
+        try workers.spawn(fun[conns]() void {
+            for {
+                let conn = try conns.receive() else { return void }
+                serve(conn)
+            }
+        })
+        let conn = try listener.accept()
+        conns.send(conn)
+
+    Any number of threads can send and receive. Each value goes to exactly one
+    receiver, and the values are received in the order they were sent. ---
+pub unsafe sync struct Channel<sync T> {
+    state Mutex<ChannelState<T>>
+    not_empty Cond
+    not_full Cond
+}
+
+--- The `Mutex` of the channel protects all fields. ---
+unsafe sync struct ChannelState<T> {
+    --- This ring holds `len` values, and the oldest one is at `first`. ---
+    ring []mut ?T
+    first Int
+    len Int
+    is_closed Bool
+}
+
+--- Create a channel with room for `capacity` values.
+
+    This function panics if `capacity` is less than 1. ---
+pub fun Channel.new(capacity Int, @a Arena) Channel {
+    if capacity < 1 {
+        panic("Channel.new: `capacity` must be at least 1")
+    }
+    let ring = unsafe @a.slice_uninit.<?T>(capacity)
+    for i in 0..capacity {
+        ring[i] = None()
+    }
+    let state = Mutex<ChannelState<T>>.new(ChannelState<T>(ring, 0, 0, false), @a)
+    let not_empty = Cond.new(state, @a)
+    let not_full = Cond.new(state, @a)
+    Channel<T>(state, not_empty, not_full)
+}
+
+--- Put `value` into the channel and wait for room if the channel is full.
+
+    This function panics if the channel is closed. This function also panics if
+    another thread closes the channel while `send()` waits. ---
+pub fun Channel.send(c Channel, value T) void {
+    let s = c.state.value
+    check(unsafe pthread_mutex_lock(c.state.lock_ptr))
+    defer { check(unsafe pthread_mutex_unlock(c.state.lock_ptr)) }
+    for s.len == s.ring.len and not s.is_closed {
+        c.not_full.wait()
+    }
+    if s.is_closed {
+        panic("Channel.send: the channel is closed")
+    }
+    s.ring[(s.first + s.len) % s.ring.len] = Option<T>(value)
+    s.len += 1
+    c.not_empty.signal()
+}
+
+--- Take the oldest value out of the channel and wait for one if there is none.
+
+    Return `None` if the channel is closed and all values were received. ---
+pub fun Channel.receive(c Channel) ?T {
+    let s = c.state.value
+    check(unsafe pthread_mutex_lock(c.state.lock_ptr))
+    defer { check(unsafe pthread_mutex_unlock(c.state.lock_ptr)) }
+    for s.len == 0 and not s.is_closed {
+        c.not_empty.wait()
+    }
+    c.take()
+}
+
+--- Take the oldest value out of the channel and wait at most `timeout` for one.
+
+    Return `ChannelErr.timeout` if no value came in time. Return `None` if the
+    channel is closed and all values were received. ---
+pub fun Channel.receive_timeout(c Channel, timeout time.Duration) !?T {
+    let start = time.Instant.new()
+    let s = c.state.value
+    check(unsafe pthread_mutex_lock(c.state.lock_ptr))
+    defer { check(unsafe pthread_mutex_unlock(c.state.lock_ptr)) }
+    let timeout_nsec = timeout.to(time.nanosecond)
+    for s.len == 0 and not s.is_closed {
+        let waited_nsec = start.elapsed().to(time.nanosecond)
+        if waited_nsec >= timeout_nsec {
+            return ChannelErr.timeout
+        }
+        let left = time.nanosecond.times(timeout_nsec - waited_nsec)
+        c.not_empty.wait_timeout(left)
+    }
+    c.take()
+}
+
+--- Tell all receivers that no more values will come.
+
+    Call this function only after the last `send()`. Values that are still in the
+    channel can be received. A second call does nothing. ---
+pub fun Channel.close(c Channel) void {
+    let s = c.state.value
+    check(unsafe pthread_mutex_lock(c.state.lock_ptr))
+    defer { check(unsafe pthread_mutex_unlock(c.state.lock_ptr)) }
+    s.is_closed = true
+    c.not_empty.broadcast()
+    c.not_full.broadcast()
+}
+
+--- Take the oldest value out of the ring.
+
+    The caller must hold the lock. ---
+fun Channel.take(c Channel) ?T {
+    let s = c.state.value
+    if s.len == 0 {
+        return None()
+    }
+    let value = mem.replace(&mut s.ring[s.first], None())
+    s.first = (s.first + 1) % s.ring.len
+    s.len -= 1
+    c.not_full.signal()
+    value
+}
+
+--- Threads wait on a condition variable until another thread signals it.
+
+    This struct is private because `wait()` needs a locked mutex and nothing
+    checks that. ---
+struct Cond {
+    ptr PtrMut<void>
+    lock_ptr PtrMut<void>
+}
+
+fun Cond.new<sync T>(m Mutex<T>, @a Arena) Cond {
+    -- todo: The size of pthread_cond_t is platform dependent.
+    let bytes = unsafe @a.slice_uninit.<U8>(64)
+    let ptr = unsafe ffi.slice_ptr_mut(bytes).cast_ptr.<void>()
+    #if os.darwin
+    check(unsafe pthread_cond_init(ptr, Ptr<void>.null()))
+    #end
+    #if os.linux
+    -- The default is the wall clock, and a timeout is wrong when that clock is set.
+    mut attr = [8 of U64(0)]
+    let attr_ptr = unsafe ffi.ref_ptr_mut(&mut attr).cast_ptr.<void>()
+    check(unsafe pthread_condattr_init(attr_ptr))
+    check(unsafe pthread_condattr_setclock(attr_ptr, clock_monotonic))
+    check(unsafe pthread_cond_init(ptr, attr_ptr.as_ptr()))
+    check(unsafe pthread_condattr_destroy(attr_ptr))
+    #end
+    Cond(ptr, m.lock_ptr)
+}
+
+--- Unlock the mutex, wait for a signal and lock the mutex again.
+
+    This function can also return without a signal. ---
+fun Cond.wait(c Cond) void {
+    check(unsafe pthread_cond_wait(c.ptr, c.lock_ptr))
+}
+
+--- Unlock the mutex, wait at most `timeout` for a signal and lock the mutex again.
+
+    This function can also return early without a signal. ---
+fun Cond.wait_timeout(c Cond, timeout time.Duration) void {
+    let nsec_per_sec = 1000000000
+    let nsec = timeout.to(time.nanosecond)
+    #if os.darwin
+    let ts = TimeSpec(nsec / nsec_per_sec, nsec % nsec_per_sec)
+    let res = unsafe pthread_cond_timedwait_relative_np(c.ptr, c.lock_ptr, ffi.ref_ptr(&ts))
+    #end
+    #if os.linux
+    mut now = TimeSpec(0, 0)
+    check(unsafe clock_gettime(clock_monotonic, ffi.ref_ptr_mut(&mut now)))
+    let sum = now.nsec + nsec % nsec_per_sec
+    let ts = TimeSpec(now.sec + nsec / nsec_per_sec + sum / nsec_per_sec, sum % nsec_per_sec)
+    let res = unsafe pthread_cond_timedwait(c.ptr, c.lock_ptr, ffi.ref_ptr(&ts))
+    #end
+    if res != posix.ErrnoKind.etimedout.tag {
+        check(res)
+    }
+}
+
+--- Wake one of the threads that wait. ---
+fun Cond.signal(c Cond) void {
+    check(unsafe pthread_cond_signal(c.ptr))
+}
+
+--- Wake all threads that wait. ---
+fun Cond.broadcast(c Cond) void {
+    check(unsafe pthread_cond_broadcast(c.ptr))
+}
+
+--- Panic if a pthread function returned an error. ---
+fun check(res I32) void {
+    if res != 0 {
+        panic(posix.Errno(res).to_str())
+    }
+}
+
+struct TimeSpec {
+    sec Int
+    nsec Int
+}
+
+extern fun pthread_cond_init(cond PtrMut<void>, attr Ptr<void>) I32
+extern fun pthread_cond_wait(cond PtrMut<void>, mutex PtrMut<void>) I32
+extern fun pthread_cond_signal(cond PtrMut<void>) I32
+extern fun pthread_cond_broadcast(cond PtrMut<void>) I32
+#if os.darwin
+extern fun pthread_cond_timedwait_relative_np(
+    cond PtrMut<void>, mutex PtrMut<void>, timeout Ptr<TimeSpec>) I32
+#end
+#if os.linux
+let clock_monotonic = I32(1)
+
+extern fun clock_gettime(clock_id I32, ts PtrMut<TimeSpec>) I32
+extern fun pthread_cond_timedwait(cond PtrMut<void>, mutex PtrMut<void>, until Ptr<TimeSpec>) I32
+extern fun pthread_condattr_init(attr PtrMut<void>) I32
+extern fun pthread_condattr_setclock(attr PtrMut<void>, clock_id I32) I32
+extern fun pthread_condattr_destroy(attr PtrMut<void>) I32
+#end
+
+#end
 
 extern fun pthread_mutex_init(mutex PtrMut<void>, attr Ptr<void>) I32
 extern fun pthread_mutex_lock(mutex PtrMut<void>) I32

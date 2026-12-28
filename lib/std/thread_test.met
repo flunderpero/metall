@@ -19,6 +19,10 @@ struct Rows {
     rows &mut List<&mut List<Int>>
 }
 
+nocopy struct Ticket {
+    n Int
+}
+
 fun main() void {
     let @local = Arena()
 
@@ -346,4 +350,183 @@ fun main() void {
         try test.eq(16000, sum_of_twos)
     })
     _ = isolated_suite.run()
+
+    let channel_suite = test.Suite.new("Channel", @local)
+    channel_suite.test("values are received in the order they were sent", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(3, @local)
+        sut.send(1)
+        sut.send(2)
+        sut.send(3)
+        try test.eq(Option(1), sut.receive())
+        try test.eq(Option(2), sut.receive())
+        -- The value 3 is in the last place of the ring, so these two values go to the front.
+        sut.send(4)
+        sut.send(5)
+        try test.eq(Option(3), sut.receive())
+        try test.eq(Option(4), sut.receive())
+        try test.eq(Option(5), sut.receive())
+    })
+    channel_suite.test("send moves a nocopy value to another thread", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Ticket>.new(1, @local)
+        let t = try thread.spawn(@local, fun[sut]() Int {
+            let ticket = try sut.receive() else { return -1 }
+            ticket.n
+        })
+        let ticket = Ticket(7)
+        sut.send(ticket)
+        try test.eq(7, try t.join())
+    })
+    channel_suite.test("receive waits for a value", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let t = try thread.spawn(@local, fun[sut]() ?Int { sut.receive() })
+        time.sleep(time.millisecond.times(20))
+        sut.send(1)
+        try test.eq(Option(1), try t.join())
+    })
+    channel_suite.test("send waits for room", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let has_sent = thread.Mutex<Bool>.new(false, @local)
+        sut.send(1)
+        let t = try thread.spawn(@local, fun[sut, has_sent]() !void {
+            sut.send(2)
+            has_sent.with_lock(fun(b) { b.* = true })
+        })
+        time.sleep(time.millisecond.times(20))
+        try test.eq(false, try has_sent.lock_and_copy_value())
+        try test.eq(Option(1), sut.receive())
+        try test.eq(Option(2), sut.receive())
+        try (try t.join())
+        try test.eq(true, try has_sent.lock_and_copy_value())
+    })
+    channel_suite.test("receive returns the values that are left after close, then None", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(2, @local)
+        sut.send(1)
+        sut.close()
+        sut.close()
+        try test.eq(Option(1), sut.receive())
+        try test.eq(Option<Int>(None()), sut.receive())
+        try test.eq(Option<Int>(None()), sut.receive())
+    })
+    channel_suite.test("close wakes all receivers that wait", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let first = try thread.spawn(@local, fun[sut]() ?Int { sut.receive() })
+        let second = try thread.spawn(@local, fun[sut]() ?Int { sut.receive() })
+        let timed = try thread.spawn(@local, fun[sut]() !?Int { sut.receive_timeout(time.minute) })
+        time.sleep(time.millisecond.times(20))
+        sut.close()
+        try test.eq(Option<Int>(None()), try first.join())
+        try test.eq(Option<Int>(None()), try second.join())
+        try test.eq(Option<Int>(None()), try (try timed.join()))
+    })
+    channel_suite.test("send panics after close", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = thread.Channel<Int>.new(1, @local)
+            sut.close()
+            sut.send(1)
+        }, "Channel.send: the channel is closed")
+    })
+    channel_suite.test("send panics if the channel is closed while it waits", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = thread.Channel<Int>.new(1, @local)
+            sut.send(1)
+            let t = try thread.spawn(@local, fun[sut]() void {
+                time.sleep(time.millisecond.times(20))
+                sut.close()
+            })
+            sut.send(2)
+            try t.join()
+        }, "Channel.send: the channel is closed")
+    })
+    channel_suite.test("new panics if the capacity is 0", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            _ = thread.Channel<Int>.new(0, @local)
+        }, "Channel.new: `capacity` must be at least 1")
+    })
+    channel_suite.test("receive_timeout returns an error if no value came in time", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let start = time.Instant.new()
+        let got = sut.receive_timeout(time.millisecond.times(20))
+        let waited = start.elapsed().to(time.millisecond)
+        try test.err(got, thread.ChannelErr.timeout)
+        try test.ok(waited >= 20)
+        try test.ok(waited < 10000)
+    })
+    channel_suite.test("receive_timeout returns a value that comes in time", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let t = try thread.spawn(@local, fun[sut]() !?Int { sut.receive_timeout(time.minute) })
+        time.sleep(time.millisecond.times(20))
+        sut.send(1)
+        try test.eq(Option(1), try (try t.join()))
+    })
+    channel_suite.test("receive_timeout returns None after close", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        sut.close()
+        try test.eq(Option<Int>(None()), try sut.receive_timeout(time.minute))
+    })
+    channel_suite.test("receive_timeout does not wait if the timeout is zero or negative", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let zero = sut.receive_timeout(time.second.times(0))
+        try test.err(zero, thread.ChannelErr.timeout)
+        let negative = sut.receive_timeout(time.second.times(-1))
+        try test.err(negative, thread.ChannelErr.timeout)
+        -- The time that is left to wait must not overflow with the lowest duration there is.
+        let lowest = sut.receive_timeout(time.nanosecond.times(Int.min_value))
+        try test.err(lowest, thread.ChannelErr.timeout)
+        -- A value that is already in the channel needs no time to come.
+        sut.send(1)
+        try test.eq(Option(1), try sut.receive_timeout(time.second.times(0)))
+    })
+    channel_suite.test("receive_timeout waits with the longest timeout there is", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(1, @local)
+        let t = try thread.spawn(@local, fun[sut]() !?Int {
+            -- This timeout is about 292 years. The end of the wait must not overflow with it.
+            let longest = time.nanosecond.times(Int.max_value)
+            sut.receive_timeout(longest)
+        })
+        time.sleep(time.millisecond.times(20))
+        sut.send(1)
+        try test.eq(Option(1), try (try t.join()))
+    })
+    channel_suite.test("each value goes to exactly one receiver", fun() !void {
+        let @local = Arena()
+        let sut = thread.Channel<Int>.new(4, @local)
+        let senders = thread.ThreadGroup<void>.new(@local)
+        let receivers = thread.ThreadGroup<Int>.new(@local)
+        let send_all = fun[sut]() void {
+            for i in 0..10000 { sut.send(i) }
+        }
+        let sum_all = fun[sut]() Int {
+            mut sum = 0
+            for {
+                let n = try sut.receive() else { break }
+                sum += n
+            }
+            sum
+        }
+        for _ in 0..4 {
+            try senders.spawn(send_all)
+            try receivers.spawn(sum_all)
+        }
+        for res in senders.join(@local) { try res }
+        sut.close()
+        mut total = 0
+        for res in receivers.join(@local) { total += try res }
+        -- Each of the 4 senders sent the numbers from 0 to 9999.
+        try test.eq(4 * 49995000, total)
+    })
+    _ = channel_suite.run()
 }
