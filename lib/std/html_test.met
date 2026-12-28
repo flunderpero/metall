@@ -1,8 +1,32 @@
+use std.fmt
 use std.test
 use std.html
 
 fun main() void {
     let @local = Arena()
+
+    let escape_suite = test.Suite.new("escape", @local)
+    escape_suite.test("happy path", fun() {
+        let @a = Arena()
+        let s = fmt.to_str(html.escape(#"<script>alert("it's me")</script> & co"#), @a)
+        try test.eq("&lt;script&gt;alert(&quot;it&#39;s me&quot;)&lt;/script&gt; &amp; co", s)
+    })
+    escape_suite.test("text without special characters stays the same", fun() {
+        let @a = Arena()
+        try test.eq("", fmt.to_str(html.escape(""), @a))
+        try test.eq("Grüße, 世界 😀", fmt.to_str(html.escape("Grüße, 世界 😀"), @a))
+    })
+    -- The text is shown as it is, so a reader sees `&lt;` and not `<`.
+    escape_suite.test("text that is already escaped is escaped again", fun() {
+        let @a = Arena()
+        try test.eq("&amp;lt;", fmt.to_str(html.escape("&lt;"), @a))
+    })
+    escape_suite.test("an f-string escapes only the interpolated text", fun() {
+        let @a = Arena()
+        let name = "<b>"
+        try test.eq("<p>&lt;b&gt;</p>", f"<p>{html.escape(name)}</p>".build(@a))
+    })
+    _ = escape_suite.run()
 
     let entity_suite = test.Suite.new("lookup_entity", @local)
     entity_suite.test("happy path", fun() {

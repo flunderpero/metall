@@ -1,3 +1,32 @@
+--- Escape the characters `&`, `<`, `>`, `"` and `'`, so that HTML shows the text as it is.
+
+    Use the result in an f-string, as in `f"<p>{html.escape(name)}</p>"`.
+
+    These are the same characters that `html.EscapeString` of Go and `html.escape` of Python
+    escape. ---
+pub fun escape(s Str) Escaped {
+    Escaped(s)
+}
+
+--- A text that is escaped when it is formatted. ---
+pub struct Escaped {
+    s Str
+}
+
+pub fun Escaped.fmt(e Escaped, sw &mut StrWriter) void {
+    for r in e.s.iter() {
+        when r {
+            case '&': sw.write("&amp;")
+            case '<': sw.write("&lt;")
+            case '>': sw.write("&gt;")
+            case '"': sw.write("&quot;")
+            -- HTML 4 does not know `&apos;`.
+            case '\'': sw.write("&#39;")
+            else: sw.write(r)
+        }
+    }
+}
+
 --- Return the text that a named character reference of HTML stands for.
 
     The name comes without the `&` and the `;`, and case matters. So `lookup_entity("ouml")` is
