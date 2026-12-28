@@ -224,4 +224,36 @@ fun main() void {
         try test.err(os.chdir(fs.Path.from_str("a\x00b")), io.IOErr.invalid_path)
     })
     _ = chdir_suite.run()
+
+    let cwd_suite = test.Suite.new("cwd", @local)
+    cwd_suite.test("happy path", fun() !void {
+        let @local = Arena()
+        try os.chdir(fs.Path.from_str("/"))
+        try test.eq(fs.Path.from_str("/"), try os.cwd(@local))
+        try os.chdir(fs.Path.from_str("/usr/bin"))
+        try test.eq(fs.Path.from_str("/usr/bin"), try os.cwd(@local))
+    })
+    -- The first buffer has room for 512 bytes.
+    cwd_suite.test("a path that is longer than the first buffer", fun() !void {
+        let @local = Arena()
+        let tempdir = (try os.shell_output(["mktemp", "-d"][..], @local)).rtrim_utf8()
+        try os.chdir(fs.Path.new(tempdir))
+        let name = "d".repeat(200, @local)
+        let nested = f"{name}/{name}/{name}".build(@local)
+        try os.shell_checked(["mkdir", "-p", nested][..], @local)
+        try os.chdir(fs.Path.from_str(nested))
+        let got = try os.cwd(@local)
+        try test.ok(got.as_bytes().ends_with(nested.as_bytes()))
+        try os.chdir(fs.Path.from_str("/"))
+        try os.chdir(got)
+    })
+    cwd_suite.test("a deleted directory is an error", fun() !void {
+        let @local = Arena()
+        let tempdir = (try os.shell_output(["mktemp", "-d"][..], @local)).rtrim_utf8()
+        try os.chdir(fs.Path.new(tempdir))
+        try os.shell_checked(["rmdir", Str.from_utf8_lossy(tempdir, @local)][..], @local)
+        try test.err(os.cwd(@local), io.IOErr.not_found)
+        try os.chdir(fs.Path.from_str("/"))
+    })
+    _ = cwd_suite.run()
 }

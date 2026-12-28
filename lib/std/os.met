@@ -20,6 +20,7 @@ extern fun popen(filename Ptr<U8>, mode Ptr<U8>) Ptr<void>
 extern fun fread(buf PtrMut<U8>, sizeof Int, len Int, file Ptr<void>) Int
 extern fun pclose(file Ptr<void>) I32
 extern("chdir") fun c_chdir(dir Ptr<U8>) I32
+extern fun getcwd(buf PtrMut<U8>, len Int) PtrMut<U8>
 extern("fork") fun c_fork() I32
 extern("_exit") fun c_exit(code I32) never
 extern fun waitpid(pid I32, status PtrMut<I32>, options I32) I32
@@ -373,6 +374,27 @@ pub fun chdir(dir fs.Path) !void {
     let res = unsafe c_chdir(c_dir)
     if res != 0 {
         return io.IOErr.from_errno(posix.errno())
+    }
+}
+
+--- Return the absolute path of the current working directory of this process.
+
+    Return `IOErr.not_found` if the directory has been deleted. ---
+pub fun cwd(@a Arena) !fs.Path {
+    let @local = Arena()
+    mut len = 512
+    for {
+        let buf = ffi.slice_ptr_mut(unsafe @local.slice_uninit.<U8>(len))
+        posix.reset_errno()
+        if not (unsafe getcwd(buf, len)).is_null() {
+            let path = unsafe ffi.from_cstr(buf.as_ptr())
+            return fs.Path.new(path.copy(@a))
+        }
+        let errno = posix.errno()
+        if errno.value != posix.ErrnoKind.erange.tag {
+            return io.IOErr.from_errno(errno)
+        }
+        len *= 2
     }
 }
 
