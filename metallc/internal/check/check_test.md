@@ -21243,6 +21243,62 @@ fun main() void {
 ```error
 ```
 
+**A generic struct may satisfy a shape with a function that has no parameters**
+
+```metall module
+shape Maker {
+    fun new() Maker
+}
+struct Box<T> { v ?T }
+fun Box.new() Box<T> { Box<T>(None()) }
+fun make<M Maker>() M { M.new() }
+fun foo() void {
+    _ = make.<Box<Int>>()
+}
+```
+
+```error
+```
+
+**A struct with a value parameter may satisfy a shape with a function that has no parameters**
+
+```metall module
+shape Maker {
+    fun new() Maker
+}
+struct Box<n Int> { v [n]U8 }
+fun Box.new() Box<n> { Box<n>([n of 0]) }
+fun make<M Maker>() M { M.new() }
+fun foo() void {
+    _ = make.<Box<4>>()
+}
+```
+
+```error
+```
+
+**A shape function without a receiver is held against the type arguments of the generic struct**
+
+```metall module
+shape FromInt {
+    fun of(v Int) FromInt
+}
+struct Box<T> { v T }
+fun Box.of(v T) Box<T> { Box<T>(v) }
+fun make<F FromInt>() F { F.of(7) }
+fun foo() void {
+    _ = make.<Box<Str>>()
+}
+```
+
+```error
+test.met:8:9: type test.Box<Str> does not satisfy shape FromInt: method of has signature fun(Str) test.Box<Str>, expected fun(Int) test.Box<Str>
+    fun foo() void {
+        _ = make.<Box<Str>>()
+            ^^^^^^^^^^^^^^^
+    }
+```
+
 **A generic struct may satisfy a shape**
 
 ```metall

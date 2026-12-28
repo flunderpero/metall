@@ -2642,7 +2642,7 @@ func (lw *mirLowerer) resolveShapeTarget(ref hir.Expr, name string) (target *hir
 	}
 	member := base.Cast[*hir.Fun](b.Decl)
 	// Satisfaction accepted this member, so every one of its params is pinned.
-	args, unpinned := lw.info.BuildShapeMemberTypeArgs(lw.reg, member, lw.substType(shapeMember.Type))
+	args, unpinned := lw.info.BuildShapeMemberTypeArgs(lw.reg, member, concrete, lw.substType(shapeMember.Type))
 	if unpinned != nil {
 		panic(base.Errorf("shape member %s.%s leaves %s unbound", member.Owner, member.Name, unpinned))
 	}

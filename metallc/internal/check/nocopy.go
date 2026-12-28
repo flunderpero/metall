@@ -398,7 +398,7 @@ func (c *Checker) completeTypeParamCopies() {
 				}
 				// A member of no generic declaration was checked as written.
 				member := base.Cast[*hir.Fun](b.Decl)
-				args, _ := c.info.BuildShapeMemberTypeArgs(c.reg, member, sig)
+				args, _ := c.info.BuildShapeMemberTypeArgs(c.reg, member, self, sig)
 				// A body that names one member twice, or on two params bound
 				// to one type, reaches one member instance, which is one use.
 				known := slices.ContainsFunc(c.genericUses, func(u GenericUse) bool {

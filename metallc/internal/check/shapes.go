@@ -329,7 +329,7 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 		// never mentions that param is unaffected and is still compared.
 		return false, true
 	}
-	if !c.isShapeSignatureProviding(expected, memberType) && !c.isGenericMemberProviding(memberFun, expected) {
+	if !c.isShapeSignatureProviding(expected, memberType) && !c.isGenericMemberProviding(memberFun, lookup, expected) {
 		// Both sides are shown as they apply to THIS type, so the only thing
 		// that differs between them is the thing that is wrong. Rendering the
 		// contract with the shape as its own self type would show a second
@@ -349,7 +349,7 @@ func (c *Checker) satisfiesFun( //nolint:gocognit,funlen // linear per-rule chec
 	// checked them.
 	if own := len(memberFun.TypeParams); own > 0 {
 		memberParams := c.info.FunTypeParams[memberFun]
-		memberArgs, unpinned := c.info.BuildShapeMemberTypeArgs(c.reg, memberFun, expected)
+		memberArgs, unpinned := c.info.BuildShapeMemberTypeArgs(c.reg, memberFun, lookup, expected)
 		if unpinned != nil {
 			c.errorf(at, "type %s does not satisfy shape %s: method %s has a type parameter %s "+
 				"the contract does not determine",
@@ -390,8 +390,12 @@ func (c *Checker) resolveAsContractShows(member *types.Type, contract *types.Typ
 // the receiver does not determine keeps them open, which is what
 // isGenericMemberProviding then resolves.
 func (c *Checker) resolveConcreteMemberType(member *hir.Fun, memberType *types.Type, lookup *types.Type) *types.Type {
-	if len(c.info.FunTypeParams[member]) == 0 {
+	typeParams := c.info.FunTypeParams[member]
+	if len(typeParams) == 0 {
 		return memberType
+	}
+	if bindings := bindInstanceArgs(c.reg, typeParams, lookup); len(bindings) > 0 {
+		return c.reg.Substitute(memberType, bindings)
 	}
 	sig, isFun := memberType.Kind.(types.FunType)
 	if !isFun || len(sig.Params) == 0 {
@@ -402,6 +406,22 @@ func (c *Checker) resolveConcreteMemberType(member *hir.Fun, memberType *types.T
 		return memberType
 	}
 	return c.reg.Substitute(memberType, bindings)
+}
+
+// bindInstanceArgs binds the params of a member's owner to the arguments of the
+// instance `t`. The result is empty if `t` is not an instance.
+//
+// They are read off the type and not off the receiver, because
+// `fun Box.new() Box<T>` has none. The params of the owner lead `typeParams`.
+func bindInstanceArgs(
+	reg *types.Registry, typeParams []*types.Type, t *types.Type,
+) map[*types.Type]*types.Type {
+	bindings := map[*types.Type]*types.Type{}
+	_, args, _ := reg.InstanceArgs(t)
+	for i, arg := range args {
+		bindings[typeParams[i]] = arg
+	}
+	return bindings
 }
 
 // isShapeSignatureProviding reports whether a concrete method signature can
@@ -454,13 +474,13 @@ func (c *Checker) isShapeSignatureProviding(expected *types.Type, member *types.
 // come out bound, and the self parameter may differ by the coercions a
 // method call performs. MIR lowering redoes this binding per instantiation
 // (Info.ShapeMemberTypeArgs) to pick the concrete instance.
-func (c *Checker) isGenericMemberProviding(member *hir.Fun, expected *types.Type) bool {
+func (c *Checker) isGenericMemberProviding(member *hir.Fun, owner *types.Type, expected *types.Type) bool {
 	params := c.info.FunTypeParams[member]
 	if len(params) == 0 {
 		return false
 	}
-	bindings := buildShapeMemberBindings(c.reg, c.info.Funs[member], expected)
-	if bindings == nil {
+	bindings := bindInstanceArgs(c.reg, params, owner)
+	if !unifyShapeMember(c.reg, c.info.Funs[member], expected, bindings) {
 		return false
 	}
 	for _, p := range params {
@@ -474,25 +494,25 @@ func (c *Checker) isGenericMemberProviding(member *hir.Fun, expected *types.Type
 	return c.isShapeSignatureProviding(expected, c.reg.Substitute(c.info.Funs[member], bindings))
 }
 
-// buildShapeMemberBindings unifies a member's declared signature against the
-// signature a shape fun demands, returning the member's type-param bindings
-// or nil when the two cannot match.
+// unifyShapeMember unifies a member's declared signature against the signature a
+// shape fun demands and adds the member's type-param bindings to `bindings`. It
+// returns false when the two cannot match.
 //
 // Every parameter is first coerced the way a call site would coerce an
 // argument to that parameter, because satisfaction tolerates the same
 // differences: `fun Slice.eq(s []U, other []U) Bool` must bind U to Int for
 // an eq demanded of `[]mut Int`.
-func buildShapeMemberBindings(
+func unifyShapeMember(
 	reg *types.Registry,
 	member *types.Type,
 	expected *types.Type,
-) map[*types.Type]*types.Type {
+	bindings map[*types.Type]*types.Type,
+) bool {
 	want, isFun := expected.Kind.(types.FunType)
 	got, memberIsFun := member.Kind.(types.FunType)
-	if !isFun || !memberIsFun || len(want.Params) != len(got.Params) || len(want.Params) == 0 {
-		return nil
+	if !isFun || !memberIsFun || len(want.Params) != len(got.Params) {
+		return false
 	}
-	bindings := map[*types.Type]*types.Type{}
 	for i, param := range got.Params {
 		promised := want.Params[i]
 		// If `T` is a `&Box<Int>`, a `&T` in the shape is a `&&Box<Int>`. The call
@@ -503,34 +523,35 @@ func buildShapeMemberBindings(
 			}
 		}
 		if !unifyTypeArg(reg, param, coerceReceiver(reg, param, promised), bindings) {
-			return nil
+			return false
 		}
 	}
-	if !unifyTypeArg(reg, got.Return, want.Return, bindings) {
-		return nil
-	}
-	return bindings
+	return unifyTypeArg(reg, got.Return, want.Return, bindings)
 }
 
 // BuildShapeMemberTypeArgs resolves the type arguments of a generic member that
 // implements a shape fun for one concrete type.
 //
 // MIR lowering calls this once per instantiation, with `required` the shape
-// fun's signature after the instance's substitution, so it can intern the
-// member instance the call must reach. Satisfaction already verified that the
-// member provides the shape fun (isGenericMemberProviding).
+// fun's signature after the instance's substitution and `owner` the concrete
+// type, so it can intern the member instance the call must reach. Satisfaction
+// already verified that the member provides the shape fun
+// (isGenericMemberProviding).
 //
 // The second result names a param the required signature does not pin, which
 // happens for a method whose param appears nowhere in its own signature. That
 // program is reported during checking, so only the checker ever sees one.
 func (i *Info) BuildShapeMemberTypeArgs(
-	reg *types.Registry, member *hir.Fun, required *types.Type,
+	reg *types.Registry, member *hir.Fun, owner *types.Type, required *types.Type,
 ) ([]*types.Type, *types.Type) {
 	params := i.FunTypeParams[member]
 	if len(params) == 0 {
 		return nil, nil
 	}
-	bindings := buildShapeMemberBindings(reg, i.Funs[member], required)
+	bindings := bindInstanceArgs(reg, params, owner)
+	if !unifyShapeMember(reg, i.Funs[member], required, bindings) {
+		return nil, params[0]
+	}
 	args := make([]*types.Type, 0, len(params))
 	for _, p := range params {
 		bound, ok := bindings[p]

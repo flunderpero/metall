@@ -398,6 +398,37 @@ Fun(name="test.make",return=Foo)
       value=IntConst(value=42): Int
 ```
 
+**A shape function without parameters calls the one of the instance**
+
+```metall module
+shape Maker {
+    fun new() Maker
+}
+struct Box<n Int> { v [n]U8 }
+fun Box.new() Box<n> { Box<n>([n of 0]) }
+fun make<M Maker>() M { M.new() }
+fun main() void {
+    _ = make.<Box<4>>()
+}
+```
+
+```mir
+Fun(name="test.main",return=void,main=true)
+  body=Block(scope=true)
+    exprs[0]=Block()
+      exprs[0]=Call(fun=test.make<Box<4>>): Box<4>
+
+Fun(name="test.make<Box<4>>",return=Box<4>)
+  body=Block(scope=true): Box<4>
+    exprs[0]=Call(fun=test.Box.new<4>): Box<4>
+
+Fun(name="test.Box.new<4>",return=Box<4>)
+  body=Block(scope=true): Box<4>
+    exprs[0]=StructMake(): Box<4>
+      fields[0]=ArrayFill(len=4): [4]U8
+        value=IntConst(value=0): U8
+```
+
 **A rune literal stays a Rune if the union has both a Rune and an integer**
 
 ```metall module
