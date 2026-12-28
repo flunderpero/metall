@@ -1651,9 +1651,10 @@ pub fun Float.fmt_ext(v Float, sw &mut StrWriter, precision Int = -1, width Int 
 }
 pub fun Float.fmt(f Float, sw &mut StrWriter) void { f.fmt_ext(sw) }
 pub fun F32.fmt_ext(v F32, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
-    v.to_float().fmt_ext(sw, precision, width, fill)
+    let f = if precision < 0 { v.to_shortest_float() } else { v.to_float() }
+    f.fmt_ext(sw, precision, width, fill)
 }
-pub fun F32.fmt(f F32, sw &mut StrWriter) void { sw.write(f.to_float()) }
+pub fun F32.fmt(f F32, sw &mut StrWriter) void { f.fmt_ext(sw) }
 
 pub fun Float.is_finite(f Float) Bool { not f.is_nan() and not f.is_inf() }
 pub fun F32.is_finite(f F32) Bool { not f.is_nan() and not f.is_inf() }
@@ -2080,7 +2081,26 @@ pub fun Float.fmt_into(v Float, dst []mut U8, precision Int = -1, width Int = 0,
 }
 
 pub fun F32.fmt_into(v F32, dst []mut U8, precision Int = -1, width Int = 0, fill U8 = 32) ?Int {
-    v.to_float().fmt_into(dst, precision, width, fill)
+    let f = if precision < 0 { v.to_shortest_float() } else { v.to_float() }
+    f.fmt_into(dst, precision, width, fill)
+}
+
+--- Return the Float with the fewest digits that is still `v` as an F32.
+
+    `F32(0.1).to_float()` is 0.10000000149011612, and this returns 0.1. ---
+fun F32.to_shortest_float(v F32) Float {
+    mut scratch = [48 of U8(0)][..]
+    mut consumed = 0
+    -- 9 digits are enough for every F32.
+    for digits in 1..10 {
+        let len = unsafe __snprintf_float(v.to_float(), digits - 1, 'e', &mut scratch[0], scratch.len)
+        let short = unsafe __strtod(&scratch[0], len, &mut consumed)
+        if short.to_f32() == v {
+            return short
+        }
+    }
+    -- Only NaN is not equal to itself.
+    v.to_float()
 }
 
 pub fun Float.sqrt(f Float) Float { unsafe __llvm_sqrt_f64(f) }

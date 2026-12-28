@@ -26,9 +26,9 @@ fun main() void {
         try test.eq("1.5", fmt_f32(1.5, @local))
         try test.eq("0.5", fmt_f32(0.5, @local))
         try test.eq("2", fmt_f32(2.0, @local))
-        -- F32 formatting forwards to the Float path, so an inexact value prints
-        -- its full f64 widening. It still round-trips back to the same F32.
-        try test.ok(F32(0.1).eq(try F32.from_ascii_str(fmt_f32(0.1, @local).as_bytes())))
+        try test.eq("0.1", fmt_f32(0.1, @local))
+        -- With a precision, the digits are those of the exact value.
+        try test.eq("0.1000000015", f"{F32(0.1):precision=10}".build(@local))
     })
     fmt_suite.test("Float.fmt_ext", fun() !void {
         let @local = Arena()
@@ -43,6 +43,15 @@ fun main() void {
         try test.eq("  2.500", sw3.as_str())
         try test.eq("00003.14", f"{Float(3.14):width=8, fill='0'}".build(@local))
         try test.eq("002.500", f"{F32(2.5):precision=3, width=7, fill='0'}".build(@local))
+    })
+    fmt_suite.test("Float.fmt_ext rounds a number in the middle to the even digit", fun() !void {
+        let @local = Arena()
+        try test.eq("0.12", f"{0.125:precision=2}".build(@local))
+        try test.eq("0.38", f"{0.375:precision=2}".build(@local))
+        try test.eq("2", f"{2.5:precision=0}".build(@local))
+        try test.eq("4", f"{3.5:precision=0}".build(@local))
+        -- This is a little less than 1.005, so it is not in the middle.
+        try test.eq("1.00", f"{1.005:precision=2}".build(@local))
     })
     fmt_suite.test("Float.fmt_ext prints all digits of a large number with a precision", fun() !void {
         let @local = Arena()
@@ -135,6 +144,8 @@ fun main() void {
     fmt_into_suite.test("F32.fmt_into precision and width", fun() !void {
         let @local = Arena()
         mut buf = @local.slice.<U8>(32, 0)
+        try test.eq(Option(3), F32(0.1).fmt_into(buf))
+        try test.eq("0.1".as_bytes(), buf[0..3])
         try test.eq(Option(3), F32(2.5).fmt_into(buf, 1))
         try test.eq("2.5", Str.from_utf8_lossy(buf[0..3], @local))
         try test.eq(Option(7), F32(2.5).fmt_into(buf, 3, 7))
@@ -268,6 +279,13 @@ fun main() void {
                 let back = try Float.from_ascii_str(fmt_float(v, @local).as_bytes())
                 try test.eq(c.bits, back.to_bits())
             }
+        }
+    })
+    fmt_edge_suite.test("F32 formats with the fewest digits that read back to it", fun() !void {
+        let @local = Arena()
+        for c in fmt_f32_cases() {
+            let v = F32.from_bits(c.bits.to_u32_wrapping())
+            try test.eq(c.want, fmt_f32(v, @local))
         }
     })
     fmt_edge_suite.test("F32 format round-trips", fun() !void {

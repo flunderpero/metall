@@ -265,16 +265,29 @@ function snprintfFloat(v: number, prec: number, mode: number): string {
         if (a >= 1e21) {
             return sign + BigInt(a).toString() + (prec > 0 ? "." + "0".repeat(prec) : "")
         }
-        return sign + a.toFixed(prec)
+        return sign + toEven(a.toFixed(prec), a.toFixed(100), prec)
     }
     if (mode === 101) {
         return sign + toExpFixed(a, prec)
     }
     return sign + toG(a, prec)
 
+    /** Correct `rounded` if the number lies exactly in the middle between two
+     * results. C takes the one with the even last digit, and JavaScript always
+     * rounds up. `exact` is the same number with as many digits as possible. */
+    function toEven(rounded: string, exact: string, prec: number): string {
+        const [, int, frac, exp] = exact.match(/^(\d+)\.(\d+)(.*)$/)!
+        const kept = frac.slice(0, prec)
+        const isMiddle = /^50*$/.test(frac.slice(prec))
+        if (!isMiddle || Number((int + kept).slice(-1)) % 2 === 1) {
+            return rounded
+        }
+        return int + (prec > 0 ? "." + kept : "") + exp
+    }
+
     /** "%.{prec}e" of a non-negative value: at least two exponent digits, like C. */
     function toExpFixed(a: number, prec: number): string {
-        const s = a.toExponential(prec)
+        const s = toEven(a.toExponential(prec), a.toExponential(100), prec)
         const e = s.indexOf("e")
         const exp = parseInt(s.slice(e + 1), 10)
         let ed = Math.abs(exp).toString()
@@ -290,7 +303,7 @@ function snprintfFloat(v: number, prec: number, mode: number): string {
         if (a === 0) {
             return "0"
         }
-        const es = a.toExponential(p - 1)
+        const es = toEven(a.toExponential(p - 1), a.toExponential(100), p - 1)
         const e = es.indexOf("e")
         const exp = parseInt(es.slice(e + 1), 10)
         let mant = es.slice(0, e).replace(".", "").replace(/0+$/, "")
