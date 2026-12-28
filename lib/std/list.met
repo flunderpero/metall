@@ -178,18 +178,10 @@ pub fun List.to_slice(l &List, @a Arena) []mut T {
     This needs temporary memory for a copy of all elements. ---
 pub fun List.sort_in_place(l &mut List, cmp fun(T, T) Ordering) void {
     let @local = Arena()
-    let sorted = unsafe @local.slice_uninit.<T>(l.len)
-    mut pos = 0
-    for s in l.segments() {
-        _ = sorted[pos..].set(s)
-        pos += s.len
-    }
+    let sorted = l.to_slice(@local)
     sorted.sort_in_place(cmp)
-    pos = 0
-    for s in l.segments() {
-        _ = s.set(sorted[pos..pos + s.len])
-        pos += s.len
-    }
+    l.reset()
+    l.push_all(sorted)
 }
 
 --- An iterator over the elements of the list.
@@ -260,7 +252,7 @@ pub struct ListSegments<T> {
     bases PtrMut<PtrMut<T>>
 }
 
-pub fun ListSegments.next(it &mut ListSegments) ?[]mut T {
+pub fun ListSegments.next(it &mut ListSegments) ?[]T {
     if it.start >= it.len {
         return None()
     }

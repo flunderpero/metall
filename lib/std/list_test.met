@@ -301,8 +301,8 @@ fun list_tests(suite &mut test.Suite) void {
         try test.eq(true, segments.next().is_none())
 
         -- The slices are the memory of the list, not a copy.
-        second[0] = 42
-        try test.eq(42, sut.get(2))
+        sut.set(2, 42)
+        try test.eq(42, second[0])
     })
     suite.test("to_slice", fun() !void {
         let @local = Arena()
