@@ -159,17 +159,17 @@ Running 5 loops
     Rust      74.578792ms       0.99 / 0.95    PASSED
     Go        78.520834ms       1.04 / 1.00    PASSED
 [xchacha20poly1305/bulk]
-    Metall    608.384042ms
-    Rust      325.2445ms        0.53 / 0.45    PASSED
-    Go        332.375333ms      0.55 / 0.45    PASSED
+    Metall    240.129958ms
+    Rust      276.590834ms      1.15 / 1.10    PASSED
+    Go        330.172416ms      1.37 / 1.20    PASSED
 [xchacha20poly1305/small]
-    Metall    379.60325ms
-    Rust      501.579416ms      1.32 / 1.15    PASSED
-    Go        332.808625ms      0.88 / 0.75    PASSED
+    Metall    371.471916ms
+    Rust      297.568708ms      0.80 / 0.75    PASSED
+    Go        326.876792ms      0.88 / 0.80    PASSED
 [xchacha20poly1305/open]
-    Metall    1.183399458s
-    Rust      590.808417ms      0.50 / 0.45    PASSED
-    Go        531.62ms          0.45 / 0.40    PASSED
+    Metall    446.167375ms
+    Rust      508.811584ms      1.14 / 1.10    PASSED
+    Go        546.559625ms      1.23 / 1.05    PASSED
 [base64/encode]
     Metall    221.99ms
     Rust      192.619375ms      0.87 / 0.85    PASSED

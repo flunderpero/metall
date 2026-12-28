@@ -1,5 +1,4 @@
-use chacha20poly1305::aead::{AeadInOut, KeyInit};
-use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
+use graviola::aead::XChaCha20Poly1305;
 use std::env;
 
 const BULK_LEN: usize = 256 * 1024 * 1024;
@@ -18,7 +17,7 @@ fn main() {
     for (i, b) in key.iter_mut().enumerate() {
         *b = i as u8;
     }
-    let c = XChaCha20Poly1305::new(&Key::from(key));
+    let c = XChaCha20Poly1305::new(key);
     let mut nonce = [0u8; 24];
     for (i, b) in nonce.iter_mut().enumerate() {
         *b = (0x40 + i) as u8;
@@ -31,9 +30,8 @@ fn main() {
             for i in 0..BULK_LEN {
                 data[i] = (i % 256) as u8;
             }
-            let tag = c
-                .encrypt_inout_detached(&XNonce::from(nonce), aad, (&mut data[..BULK_LEN]).into())
-                .unwrap();
+            let mut tag = [0u8; 16];
+            c.encrypt(&nonce, aad, &mut data[..BULK_LEN], &mut tag);
             data[BULK_LEN..].copy_from_slice(&tag);
             hex(&data[BULK_LEN..])
         }
@@ -49,9 +47,8 @@ fn main() {
                 for j in 8..SMALL_LEN {
                     buf[j] = 0;
                 }
-                let tag = c
-                    .encrypt_inout_detached(&XNonce::from(nonce), aad, (&mut buf[..SMALL_LEN]).into())
-                    .unwrap();
+                let mut tag = [0u8; 16];
+                c.encrypt(&nonce, aad, &mut buf[..SMALL_LEN], &mut tag);
                 buf[SMALL_LEN..].copy_from_slice(&tag);
                 for j in 0..16 {
                     acc[j] ^= buf[SMALL_LEN + j];
@@ -64,12 +61,11 @@ fn main() {
             for i in 0..BULK_LEN {
                 data[i] = (i % 256) as u8;
             }
-            let n = XNonce::from(nonce);
-            let tag = c.encrypt_inout_detached(&n, aad, (&mut data[..BULK_LEN]).into()).unwrap();
+            let mut tag = [0u8; 16];
+            c.encrypt(&nonce, aad, &mut data[..BULK_LEN], &mut tag);
             data[BULK_LEN..].copy_from_slice(&tag);
             let tag_hex = hex(&data[BULK_LEN..]);
-            c.decrypt_inout_detached(&n, aad, (&mut data[..BULK_LEN]).into(), &tag)
-                .expect("bad tag");
+            c.decrypt(&nonce, aad, &mut data[..BULK_LEN], &tag).expect("bad tag");
             format!("{} {}", tag_hex, hex(&data[BULK_LEN - 16..BULK_LEN]))
         }
         _ => {

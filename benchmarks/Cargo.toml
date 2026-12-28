@@ -52,7 +52,7 @@ path = "lang_comp/xchacha20poly1305.rs"
 
 [dependencies]
 base64 = "0.22.1"
-chacha20poly1305 = { version = "0.11.0", default-features = false }
+graviola = "0.4.6"
 miniz_oxide = "0.8.9"
 quick-protobuf = "0.8.1"
 

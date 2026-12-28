@@ -94,14 +94,14 @@ let benchmarks = [
     Benchmark("sha256", "chunked", 0.95, 0.95, 1.00),
 
     --- Encrypt 256MB in place in one call: cipher and MAC throughput. Rust
-        and Go use the RustCrypto crate and golang.org/x/crypto. C takes no
+        and Go use the graviola crate and golang.org/x/crypto. C takes no
         part. ---
-    Benchmark("xchacha20poly1305", "bulk", None(), 0.45, 0.45),
+    Benchmark("xchacha20poly1305", "bulk", None(), 1.10, 1.20),
     --- Seal 1M 64-byte messages, each under its own nonce: the
         per-message cost of the subkey, the one-time key and the tag. ---
-    Benchmark("xchacha20poly1305", "small", None(), 1.15, 0.75),
+    Benchmark("xchacha20poly1305", "small", None(), 0.75, 0.80),
     --- Encrypt 256MB, then check the tag and decrypt it in place. ---
-    Benchmark("xchacha20poly1305", "open", None(), 0.45, 0.40),
+    Benchmark("xchacha20poly1305", "open", None(), 1.10, 1.05),
 
     --- Encode 24MB to padded base64, 32 times: encoder throughput. Rust uses
         the base64 crate and Go its encoding/base64. C takes no part. ---
