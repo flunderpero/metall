@@ -1,0 +1,2366 @@
+--- # JPEG
+
+    Decode baseline and progressive JPEG images from ITU-T T.81 with
+    `decode()` and write baseline ones with `encode()`. `Info.parse()` reads
+    the size, the EXIF data, the color profile and the comments without
+    decoding the pixels.
+
+    The encoder follows jpegli. Its files are smaller than those of a usual
+    encoder at the same visual quality, and every decoder can read them. ---
+use std.cmp
+use std.io
+use std.list.List
+
+extern("llvm.ctlz.i64") fun ctlz(v U64, zero_is_poison Bool) U64
+extern("llvm.cttz.i64") fun cttz(v U64, zero_is_poison Bool) U64
+
+--- How the pixels of an `Image` are stored.
+
+    Every channel is one byte, and `size` is the number of bytes of a pixel. ---
+pub enum PixelFormat(size Int) U8 =
+    --- One byte of brightness, 0 is black. ---
+    | gray(1) = 1
+    --- Red, green, blue. ---
+    | rgb(3) = 2
+    --- Red, green, blue, alpha. JPEG has no alpha, so `decode()` sets it to 255 and `encode()` ignores it. ---
+    | rgba(4) = 3
+
+--- An image in memory.
+
+    The rows follow each other from top to bottom without a gap. The pixel in
+    column `x` and row `y` starts at `(y * width + x) * format.size`. ---
+pub struct Image {
+    pub width Int
+    pub height Int
+    pub format PixelFormat
+    pub pixels []mut U8
+}
+
+pub enum DecodeErr Err =
+    --- The data is not a JPEG image, it is damaged, or it is cut off. ---
+    | malformed
+    --- The image uses a feature that is not supported, like 12 bits per channel, or it has more than 500 scans. ---
+    | unsupported
+
+pub enum EncodeErr Err =
+    --- The width or the height is not in the range from 1 to 65535. ---
+    | invalid_size
+    --- The EXIF data is longer than 65527 bytes. ---
+    | exif_too_long
+    --- The color profile is longer than 16707345 bytes. ---
+    | icc_profile_too_long
+    --- A comment is longer than 65533 bytes. ---
+    | comment_too_long
+
+let sof0 = 0xC0
+let sof1 = 0xC1
+let sof2 = 0xC2
+let dht = 0xC4
+let jpg = 0xC8
+let dac = 0xCC
+let sof15 = 0xCF
+let rst0 = 0xD0
+let rst7 = 0xD7
+let soi = 0xD8
+let eoi = 0xD9
+let sos = 0xDA
+let dqt = 0xDB
+let dri = 0xDD
+let app0 = 0xE0
+let app1 = 0xE1
+let app2 = 0xE2
+let app14 = 0xEE
+let app15 = 0xEF
+let com = 0xFE
+
+let exif_header = b"Exif\0\0"
+let icc_header = b"ICC_PROFILE\0"
+let max_segment = 65533
+-- A profile is split into at most 255 segments. Each one starts with the
+-- header, its number and the number of all segments.
+let max_icc_profile = 255 * (65533 - 14)
+
+-- `decode()` refuses an image with more scans. A scan of a progressive image
+-- can be a few bytes that go over all blocks, so a small file with
+-- thousands of them would take minutes. A usual image has about 10 scans.
+-- libjpeg-turbo has no limit unless the caller sets one, and uses this
+-- number where it sets one itself.
+let max_scans = 500
+
+--- The position in a block of the coefficient at each place of the zigzag order. ---
+let zigzag = [
+    U8(0), 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+fun be16(b []U8, at Int) Int {
+    (b[at].to_int() << 8) | b[at + 1].to_int()
+}
+
+fun div_ceil(a Int, b Int) Int {
+    (a + b - 1) / b
+}
+
+--- What a JPEG file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself, `gray` or `rgb`. ---
+    pub format PixelFormat
+    --- The EXIF data, which is a TIFF file without pixels. ---
+    pub exif ?[]U8
+    --- The comments in the order of the file. JPEG does not say how their text is encoded. ---
+    pub comments [][]U8
+    icc_chunks [][]U8
+}
+
+--- Read everything in front of the pixels.
+
+    The EXIF data and the comments are slices of `data`. ---
+pub fun Info.parse(data []U8, @a Arena) !Info {
+    let @local = Arena()
+    let comments = List<[]U8>.new(4, @local)
+    let icc_chunks = List<[]U8>.new(4, @local)
+    mut exif ?[]U8 = None()
+    mut frame ?Frame = None()
+    mut markers = try Markers.new(data)
+    for {
+        let marker = try markers.next()
+        if marker == sos {
+            break
+        }
+        if marker == eoi {
+            return DecodeErr.malformed
+        }
+        -- These markers have no segment.
+        if marker >= rst0 and marker <= soi {
+            continue
+        }
+        let segment = try markers.segment()
+        when {
+        case is_frame(marker):
+            frame = try Frame.parse(marker, segment)
+        case marker == com:
+            comments.push(segment)
+        case marker == app1 and segment.starts_with(exif_header):
+            match exif {
+                -- Only the first one counts, as in libjpeg-turbo and image-rs.
+                case None: exif = segment[exif_header.len..]
+                else:
+            }
+        case marker == app2 and segment.starts_with(icc_header):
+            icc_chunks.push(segment[icc_header.len..])
+        else:
+        }
+    }
+    match frame {
+        case None: DecodeErr.malformed
+        else f:
+            let format = if f.count == 1 { PixelFormat.gray } else { PixelFormat.rgb }
+            Info(f.width, f.height, format, exif, comments.to_slice(@a), icc_chunks.to_slice(@a))
+    }
+}
+
+--- Return the ICC color profile, or `None` if the file has none.
+
+    The colors of an image without a profile are sRGB. `decode()` does not
+    convert the colors, so an image with another profile looks wrong if it is
+    shown as sRGB.
+
+    Return `DecodeErr.malformed` if a part of the profile is missing. ---
+pub fun Info.icc_profile(i &Info, @a Arena) !?[]U8 {
+    if i.icc_chunks.len == 0 {
+        let none ?[]U8 = None()
+        return none
+    }
+    -- Every part starts with its number, counted from 1, and the number of
+    -- all parts. They can be in any order.
+    let count = i.icc_chunks.len
+    mut len = 0
+    for chunk in i.icc_chunks {
+        if chunk.len < 2 or chunk[1].to_int() != count {
+            return DecodeErr.malformed
+        }
+        len += chunk.len - 2
+    }
+    mut profile = @a.slice.<U8>(len, 0)
+    mut at = 0
+    for number in 1..count + 1 {
+        mut found = false
+        for chunk in i.icc_chunks {
+            if not found and chunk[0].to_int() == number {
+                at += profile[at..].set(chunk[2..])
+                found = true
+            }
+        }
+        if not found {
+            return DecodeErr.malformed
+        }
+    }
+    let result ?[]U8 = profile
+    result
+}
+
+--- Return how the image has to be turned for viewing, a number from 1 to 8 as EXIF defines it.
+
+    1 means that the pixels are upright already. 3, 6 and 8 mean that they
+    have to be turned clockwise by 180, 90 and 270 degrees. 2, 4, 5 and 7 are
+    mirrored as well. Cameras turn a photo this way instead of moving its
+    pixels, and `decode()` leaves the pixels as they are.
+
+    Return `None` if the EXIF data has no valid orientation. ---
+pub fun Info.orientation(i &Info) ?Int {
+    let tiff = match i.exif {
+        case None: return None()
+        else e: e
+    }
+    if tiff.len < 8 {
+        return None()
+    }
+    let little = tiff.starts_with(b"II")
+    if not little and not tiff.starts_with(b"MM") {
+        return None()
+    }
+    let number = fun[tiff, little](at Int, len Int) Int {
+        mut n = 0
+        for k in 0..len {
+            let b = if little { tiff[at + len - 1 - k] } else { tiff[at + k] }
+            n = (n << 8) | b.to_int()
+        }
+        n
+    }
+    let directory = number(4, 4)
+    if number(2, 2) != 42 or directory + 2 > tiff.len {
+        return None()
+    }
+    for k in 0..number(directory, 2) {
+        let entry = directory + 2 + k * 12
+        if entry + 12 > tiff.len {
+            return None()
+        }
+        -- The tag 0x0112 with one value of the type 3, a 16-bit number.
+        if number(entry, 2) == 0x0112 {
+            let value = number(entry + 8, 2)
+            if number(entry + 2, 2) != 3 or number(entry + 4, 4) != 1 or value < 1 or value > 8 {
+                return None()
+            }
+            return value
+        }
+    }
+    None()
+}
+
+--- The markers of a file and the segments behind them. ---
+struct Markers {
+    data []U8
+    pos Int
+}
+
+fun Markers.new(data []U8) !Markers {
+    if not data.starts_with(b"\xFF\xD8") {
+        return DecodeErr.malformed
+    }
+    Markers(data, 2)
+}
+
+--- Move behind the next marker and return it.
+
+    Bytes in front of the marker are skipped. Go and libjpeg-turbo agree. ---
+fun Markers.next(m &mut Markers) !Int {
+    for m.pos + 1 < m.data.len {
+        let marker = m.data[m.pos + 1].to_int()
+        if m.data[m.pos] == 0xFF and marker != 0 and marker != 0xFF {
+            m.pos += 2
+            return marker
+        }
+        m.pos += 1
+    }
+    DecodeErr.malformed
+}
+
+--- Return the segment of the marker that was just read, and move behind it. ---
+fun Markers.segment(m &mut Markers) ![]U8 {
+    if m.pos + 2 > m.data.len {
+        return DecodeErr.malformed
+    }
+    let len = be16(m.data, m.pos)
+    if len < 2 or m.pos + len > m.data.len {
+        return DecodeErr.malformed
+    }
+    let segment = m.data[m.pos + 2..m.pos + len]
+    m.pos += len
+    segment
+}
+
+--- Return whether `marker` can follow the last block of a scan.
+
+    In a damaged scan any two bytes can look like a marker, and most of the
+    markers cannot come at this place. ---
+fun ends_scan(marker Int) Bool {
+    marker == eoi or marker == sos or marker == dht or marker == dqt or marker == dri
+}
+
+--- Move in front of the next restart marker of a damaged scan and return it.
+
+    Return `eoi` if the scan ends first. ---
+fun Markers.find_restart(m &mut Markers) Int {
+    for {
+        let marker = try m.next() else {
+            return eoi
+        }
+        if ends_scan(marker) {
+            m.pos -= 2
+            return eoi
+        }
+        if marker >= rst0 and marker <= rst7 {
+            m.pos -= 2
+            return marker
+        }
+    }
+}
+
+--- Find the restart marker `number` in a damaged scan and move behind it.
+
+    Return `false` if it is missing. The position is in front of a later
+    restart marker or at the end of the scan then. ---
+fun Markers.resync(m &mut Markers, number Int) Bool {
+    for {
+        let marker = m.find_restart()
+        if marker == eoi {
+            return false
+        }
+        if marker == rst0 + number {
+            m.pos += 2
+            return true
+        }
+        -- Damaged bytes can look like a restart marker too. A real one is
+        -- followed by the one with the next number.
+        mut rest = Markers(m.data, m.pos + 2)
+        let following = rest.find_restart()
+        if following == eoi or following == rst0 + ((marker - rst0 + 1) & 7) {
+            return false
+        }
+        m.pos += 2
+    }
+}
+
+fun is_frame(marker Int) Bool {
+    marker >= sof0 and marker <= sof15 and marker != dht and marker != jpg and marker != dac
+}
+
+--- One of the planes that an image is stored as, for example its brightness. ---
+struct Component {
+    id Int
+    -- How many blocks an MCU has of this component in each direction.
+    h Int
+    v Int
+    quant Int
+    -- The size without the padding that fills up the last blocks.
+    width Int
+    height Int
+    -- The pixels with the padding. Empty until the first scan.
+    stride Int
+    plane []mut U8
+    -- The component has its first scan. `table` is the quantization table
+    -- from this time.
+    done Bool
+    table [64]I32
+    -- The coefficients of all blocks in zigzag order, one for every pixel of
+    -- `plane`. Only a progressive image has them.
+    coefficients []mut I16
+}
+
+--- The header of an image. ---
+struct Frame {
+    -- The coefficients of a block are spread over several scans.
+    progressive Bool
+    width Int
+    height Int
+    count Int
+    components [4]Component
+    -- An MCU is a group of blocks that covers the same area in all
+    -- components. These are its size in blocks and the number of MCUs in the
+    -- image.
+    max_h Int
+    max_v Int
+    mcus_x Int
+    mcus_y Int
+}
+
+fun Frame.parse(marker Int, segment []U8) !Frame {
+    -- SOF1 allows more Huffman tables and larger quantization values than
+    -- baseline and is the same otherwise. Go and libjpeg-turbo read it too.
+    if marker != sof0 and marker != sof1 and marker != sof2 {
+        return DecodeErr.unsupported
+    }
+    if segment.len < 6 or segment.len != 6 + 3 * segment[5].to_int() {
+        return DecodeErr.malformed
+    }
+    let height = be16(segment, 1)
+    let width = be16(segment, 3)
+    let count = segment[5].to_int()
+    if width == 0 or count == 0 {
+        return DecodeErr.malformed
+    }
+    -- A height of 0 means that it follows behind the pixels. Go and
+    -- libjpeg-turbo do not read such an image either.
+    if segment[0] != 8 or height == 0 or count == 2 or count > 4 {
+        return DecodeErr.unsupported
+    }
+    mut components = [4 of Component(0, 1, 1, 0, 0, 0, 0, [], false, [64 of I32(0)], [])]
+    mut max_h = 1
+    mut max_v = 1
+    for i in 0..count {
+        let id = segment[6 + 3 * i].to_int()
+        let h = segment[7 + 3 * i].to_int() >> 4
+        let v = segment[7 + 3 * i].to_int() & 15
+        let quant = segment[8 + 3 * i].to_int()
+        if h < 1 or h > 4 or v < 1 or v > 4 or quant > 3 {
+            return DecodeErr.malformed
+        }
+        for k in 0..i {
+            if components[k].id == id {
+                return DecodeErr.malformed
+            }
+        }
+        components[i].id = id
+        components[i].quant = quant
+        -- A single component has one block per MCU, whatever the header says.
+        if count > 1 {
+            components[i].h = h
+            components[i].v = v
+            max_h = if h > max_h { h } else { max_h }
+            max_v = if v > max_v { v } else { max_v }
+        }
+    }
+    for i in 0..count {
+        let c = &mut components[i]
+        if max_h % c.h != 0 or max_v % c.v != 0 {
+            return DecodeErr.unsupported
+        }
+        c.width = div_ceil(width * c.h, max_h)
+        c.height = div_ceil(height * c.v, max_v)
+    }
+    let mcus_x = div_ceil(width, 8 * max_h)
+    let mcus_y = div_ceil(height, 8 * max_v)
+    Frame(marker == sof2, width, height, count, components, max_h, max_v, mcus_x, mcus_y)
+}
+
+--- Return how many components have their first scan. ---
+fun Frame.scanned(f &Frame) Int {
+    mut n = 0
+    for i in 0..f.count {
+        if f.components[i].done {
+            n += 1
+        }
+    }
+    n
+}
+
+-- Codes up to this many bits are decoded with one lookup in `Huffman.fast`.
+let fast_bits = 9
+
+--- A prefix code for decoding. ---
+struct Huffman {
+    -- Indexed by the next `fast_bits` input bits: the symbol shifted left by
+    -- 8 with the length of its code below, or 0 for a longer code and for
+    -- bits that no code starts with.
+    fast [512]U16
+    -- The next 16 input bits are below `limits[len]` if their code has at
+    -- most `len` bits.
+    limits [17]Int
+    -- What to add to a code of `len` bits to get its place in `symbols`.
+    offsets [17]Int
+    symbols [256]U8
+    -- What `lookup()` returns if no code matches.
+    no_match Int
+}
+
+--- Return a code without any symbol, so that `lookup()` always returns `no_match`. ---
+fun Huffman.new(no_match Int) Huffman {
+    Huffman([512 of U16(0)], [17 of 0], [17 of 0], [256 of U8(0)], no_match)
+}
+
+--- Build the code from the number of codes of each length and the symbols in the order of their codes. ---
+fun Huffman.build(h &mut Huffman, counts []U8, symbols []U8) !void {
+    -- Check this first, because with `allow_damage` the code is used even
+    -- after an error.
+    mut codes = 0
+    for len in 1..17 {
+        codes = codes * 2 + counts[len - 1].to_int()
+        if codes > 1 << len {
+            return DecodeErr.malformed
+        }
+    }
+    h.fast = [512 of U16(0)]
+    _ = h.symbols[..].set(symbols)
+    mut code = 0
+    mut k = 0
+    for len in 1..17 {
+        let count = counts[len - 1].to_int()
+        h.offsets[len] = k - code
+        if len <= fast_bits {
+            let span = 1 << (fast_bits - len)
+            for i in 0..count {
+                let entry = ((symbols[k + i].to_int() << 8) | len).to_u16_wrapping()
+                for j in (code + i) * span..(code + i + 1) * span {
+                    h.fast[j] = entry
+                }
+            }
+        }
+        code += count
+        k += count
+        h.limits[len] = code << (16 - len)
+        code = code * 2
+    }
+}
+
+--- Return the symbol that `bits` start with, shifted left by 8, and the length of its code below.
+
+    Return `no_match` if no code matches. ---
+fun Huffman.lookup(h &Huffman, bits U64) Int {
+    let entry = h.fast[(bits >> 55).to_int_wrapping()]
+    if entry != 0 {
+        return entry.to_int()
+    }
+    let next = (bits >> 48).to_int_wrapping()
+    for len in fast_bits + 1..17 {
+        if next < h.limits[len] {
+            let symbol = h.symbols[h.offsets[len] + (next >> (16 - len))]
+            return (symbol.to_int() << 8) | len
+        }
+    }
+    h.no_match
+}
+
+--- Reads the bits of a scan. ---
+struct BitReader {
+    data []U8
+    pos Int
+    -- The next `count` bits, the first one highest. The bits below them are
+    -- zero or already hold the input that follows.
+    bits U64
+    count Int
+    -- How many of the last bits in `bits` are zeros that do not come from the
+    -- input, because a marker or the end of the data was reached.
+    padding Int
+}
+
+--- Fill `bits` up to at least 56 bits.
+
+    The caller asks first if fewer than 32 bits are left, because this
+    function is too large to become part of the caller. ---
+fun BitReader.fill(r &mut BitReader) void {
+    if r.pos + 8 <= r.data.len {
+        let b = r.data[r.pos..r.pos + 8]
+        let next = (b[0].to_u64() << 56) | (b[1].to_u64() << 48) | (b[2].to_u64() << 40) | (b[3].to_u64() << 32) |
+            (b[4].to_u64() << 24) | (b[5].to_u64() << 16) | (b[6].to_u64() << 8) | b[7].to_u64()
+        -- The highest bit of a byte in `has_ff` is set if that byte is 0xFF.
+        -- A byte above it can have a wrong bit, but then the lower one is
+        -- right, so the whole value is 0 only without any 0xFF.
+        let has_ff = ((next ^ U64.max_value) -% 0x0101010101010101) & next & 0x8080808080808080
+        if has_ff == 0 {
+            let bytes = (63 - r.count) >> 3
+            r.bits = r.bits | (next >> r.count.to_u64_wrapping())
+            r.pos += bytes
+            r.count += bytes * 8
+            return void
+        }
+    }
+    r.fill_slow()
+}
+
+--- Fill `bits` byte by byte, and with zeros from the next marker on. ---
+fun BitReader.fill_slow(r &mut BitReader) void {
+    for r.count <= 56 {
+        mut byte = U64(0)
+        when {
+        case r.pos < r.data.len and r.data[r.pos] != 0xFF:
+            byte = r.data[r.pos].to_u64()
+            r.pos += 1
+        case r.pos + 1 < r.data.len and r.data[r.pos] == 0xFF and r.data[r.pos + 1] == 0:
+            -- A 0xFF in the data is written as 0xFF 0x00.
+            byte = 0xFF
+            r.pos += 2
+        else:
+            r.padding += 8
+        }
+        r.bits = r.bits | (byte << (56 - r.count).to_u64_wrapping())
+        r.count += 8
+    }
+}
+
+--- Drop the next `n` bits. ---
+fun BitReader.skip(r &mut BitReader, n Int) void {
+    r.bits = r.bits << n.to_u64_wrapping()
+    r.count -= n
+}
+
+--- Take the next `n` bits, from 0 to 15, as a number. ---
+fun BitReader.take(r &mut BitReader, n Int) Int {
+    -- Two shifts, because `n` can be 0.
+    let value = (r.bits >> 1 >> (63 - n).to_u64_wrapping()).to_int_wrapping()
+    r.skip(n)
+    value
+}
+
+--- Take the next `n` bits, from 1 to 15, as a signed number.
+
+    Half of the values are negative: with 2 bits they are -3, -2, 2 and 3. ---
+fun BitReader.take_signed(r &mut BitReader, n Int) Int {
+    let value = (r.bits >> (64 - n).to_u64_wrapping()).to_int_wrapping()
+    r.skip(n)
+    if value < 1 << (n - 1) { value - (1 << n) + 1 } else { value }
+}
+
+enum ColorModel U8 =
+    | gray = 1
+    | ycbcr = 2
+    | rgb = 3
+    -- Both store the inverse of the ink, so 255 is no ink. This is what every
+    -- program of Adobe writes.
+    | cmyk = 4
+    | ycck = 5
+
+--- The state of `decode()`. ---
+struct Decoder {
+    markers Markers
+    frame Frame
+    has_frame Bool
+    quant [4]?[64]I32
+    dc [4]Huffman
+    ac [4]Huffman
+    restart_interval Int
+    jfif Bool
+    adobe_transform ?Int
+    scans Int
+    allow_damage Bool
+}
+
+--- Decode an image.
+
+    Without a `format` the pixels are `gray` for an image without colors and
+    `rgb` for every other. The colors are not converted from the profile of
+    the image, see `Info.icc_profile()`, and the image is not turned, see
+    `Info.orientation()`.
+
+    The pixels can take more than 1000 times as much memory as the file. If
+    the file comes from a stranger, check the size with `Info.parse()` first.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you
+    get what is left of it. Nothing says how much that is, so try it without
+    `allow_damage` first:
+
+        let image = match jpeg.decode(data, @a) {
+            case Err: try jpeg.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts are gray, and in a progressive image they can also be less
+    sharp. Parts behind the damage can be shifted and have wrong colors.
+    Damage in front of the pixels is still an error, because the size and the
+    tables are there.
+
+    With `allow_damage` even a file of a few bytes can ask for 65535 by 65535
+    pixels, and the memory for them is allocated. ---
+pub fun decode(data []U8, @a Arena, format ?PixelFormat = None(), allow_damage Bool = false) !Image {
+    let @local = Arena()
+    let markers = try Markers.new(data)
+    let no_component = Component(0, 1, 1, 0, 0, 0, 0, [], false, [64 of I32(0)], [])
+    let no_frame = Frame(false, 0, 0, 0, [4 of no_component], 1, 1, 0, 0)
+    let no_quant ?[64]I32 = None()
+    -- In a damaged image, bits that are no code count as the symbol 0 with a
+    -- length of 17 bits, as in libjpeg.
+    let no_code = Huffman.new(if allow_damage { 17 } else { -1 })
+    let d = @local.new(Decoder(
+        markers, no_frame, false, [4 of no_quant], [4 of no_code], [4 of no_code], 0, false, None(), 0, allow_damage))
+    for {
+        -- From the first scan on, damage costs only a part of the image.
+        let scanned = d.frame.scanned()
+        let go_on = allow_damage and scanned > 0
+        let marker = try d.markers.next() else e {
+            if not go_on {
+                return e
+            }
+            break
+        }
+        if marker == eoi {
+            -- The scans of a progressive image behind the first one of each
+            -- component add detail, and they can be missing. The image is
+            -- not smoothed then. Go does not do that either, libjpeg-turbo
+            -- does.
+            if not go_on and (scanned == 0 or scanned < d.frame.count) {
+                return DecodeErr.malformed
+            }
+            break
+        }
+        let start = d.markers.pos
+        try d.read_segment(marker, @local) else e {
+            if not go_on {
+                return e
+            }
+            -- This was perhaps no marker, but a part of a damaged scan. So
+            -- the next marker can be right behind it.
+            d.markers.pos = start
+            continue
+        }
+        if marker == sos and not d.frame.progressive and d.frame.scanned() == d.frame.count {
+            break
+        }
+    }
+    if d.frame.progressive {
+        d.transform_coefficients()
+    }
+    d.to_image(format, @a)
+}
+
+--- Read what belongs to `marker`, which was just read. ---
+fun Decoder.read_segment(d &mut Decoder, marker Int, @a Arena) !void {
+    -- These markers have no segment. A restart marker behind a scan has no
+    -- meaning, and Go ignores it too.
+    if marker >= rst0 and marker <= soi {
+        return void
+    }
+    let segment = try d.markers.segment()
+    when {
+    case is_frame(marker):
+        if d.has_frame {
+            return DecodeErr.malformed
+        }
+        d.frame = try Frame.parse(marker, segment)
+        d.has_frame = true
+    case marker == dht:
+        try d.read_huffman_tables(segment)
+    case marker == dqt:
+        try d.read_quant_tables(segment)
+    case marker == dri:
+        if segment.len != 2 {
+            return DecodeErr.malformed
+        }
+        d.restart_interval = be16(segment, 0)
+    case marker == app0:
+        d.jfif = d.jfif or segment.starts_with(b"JFIF\0")
+    case marker == app14:
+        if segment.len >= 12 and segment.starts_with(b"Adobe") {
+            d.adobe_transform = segment[11].to_int()
+        }
+    case marker == sos:
+        if not d.has_frame {
+            return DecodeErr.malformed
+        }
+        d.scans += 1
+        if d.scans > max_scans {
+            return DecodeErr.unsupported
+        }
+        if d.frame.components[0].stride == 0 {
+            try d.allocate_planes(@a)
+        }
+        try d.read_scan(segment)
+    case marker == com or (marker > app0 and marker <= app15):
+    else:
+        return DecodeErr.unsupported
+    }
+}
+
+fun Decoder.read_huffman_tables(d &mut Decoder, segment []U8) !void {
+    mut rest = segment
+    for rest.len > 0 {
+        if rest.len < 17 {
+            return DecodeErr.malformed
+        }
+        let kind = rest[0].to_int() >> 4
+        let id = rest[0].to_int() & 15
+        mut count = 0
+        for n in rest[1..17] {
+            count += n.to_int()
+        }
+        if kind > 1 or id > 3 or count > 256 or rest.len < 17 + count {
+            return DecodeErr.malformed
+        }
+        let table = if kind == 0 { &mut d.dc[id] } else { &mut d.ac[id] }
+        try table.build(rest[1..17], rest[17..17 + count])
+        rest = rest[17 + count..]
+    }
+}
+
+fun Decoder.read_quant_tables(d &mut Decoder, segment []U8) !void {
+    mut rest = segment
+    for rest.len > 0 {
+        let size = (rest[0].to_int() >> 4) + 1
+        let id = rest[0].to_int() & 15
+        if size > 2 or id > 3 or rest.len < 1 + 64 * size {
+            return DecodeErr.malformed
+        }
+        mut table = [64 of I32(0)]
+        for k in 0..64 {
+            let value = if size == 1 { rest[1 + k].to_int() } else { be16(rest, 1 + 2 * k) }
+            table[k] = value.to_i32_wrapping()
+        }
+        d.quant[id] = table
+        rest = rest[1 + 64 * size..]
+    }
+}
+
+fun Decoder.allocate_planes(d &mut Decoder, @a Arena) !void {
+    -- Every block takes at least 2 bits, or 1 bit in the first scan of a
+    -- progressive image. Check this before the header of a tiny file makes us
+    -- allocate gigabytes. The scan would fail anyway, unless the image is
+    -- allowed to be cut off.
+    mut blocks = 0
+    for i in 0..d.frame.count {
+        let c = &d.frame.components[i]
+        blocks += div_ceil(c.width, 8) * div_ceil(c.height, 8)
+    }
+    let bits = if d.frame.progressive { 1 } else { 2 }
+    if not d.allow_damage and blocks * bits > (d.markers.data.len - d.markers.pos) * 8 {
+        return DecodeErr.malformed
+    }
+    for i in 0..d.frame.count {
+        let c = &mut d.frame.components[i]
+        c.stride = d.frame.mcus_x * c.h * 8
+        -- Blocks that are lost stay gray, as in libjpeg.
+        c.plane = @a.slice.<U8>(c.stride * d.frame.mcus_y * c.v * 8, 128)
+        if d.frame.progressive {
+            c.coefficients = @a.slice.<I16>(c.plane.len, 0)
+        }
+    }
+}
+
+--- Decode the blocks of one scan.
+
+    They go into the planes of the components, or into their coefficients if
+    the image is progressive. ---
+fun Decoder.read_scan(d &mut Decoder, header []U8) !void {
+    if header.len < 1 or header.len != 4 + 2 * header[0].to_int() {
+        return DecodeErr.malformed
+    }
+    let count = header[0].to_int()
+    if count < 1 or count > d.frame.count {
+        return DecodeErr.malformed
+    }
+    -- The last three bytes say what a scan of a progressive image holds.
+    let progressive = d.frame.progressive
+    let start = header[1 + 2 * count].to_int()
+    let end = header[2 + 2 * count].to_int()
+    let high = header[3 + 2 * count].to_int() >> 4
+    let low = header[3 + 2 * count].to_int() & 15
+    mut band = Band(start, end, high > 0, low, 0)
+    if progressive {
+        -- A scan has the DC coefficients, or a band of the others for one
+        -- component. A scan that refines adds the bit below the bits that
+        -- are there. The order of the scans is not checked, and neither do
+        -- Go or libjpeg-turbo refuse a wrong one.
+        let bad_band = if start == 0 { end != 0 } else { start > end or end > 63 or count > 1 }
+        if bad_band or low > 13 or (high > 0 and high != low + 1) {
+            return DecodeErr.malformed
+        }
+    }
+    mut indexes = [4 of 0]
+    mut blocks = 0
+    for i in 0..count {
+        let id = header[1 + 2 * i].to_int()
+        mut index = -1
+        for k in 0..d.frame.count {
+            index = if d.frame.components[k].id == id { k } else { index }
+        }
+        for k in 0..i {
+            index = if indexes[k] == index { -1 } else { index }
+        }
+        let tables = header[2 + 2 * i].to_int()
+        if index < 0 or tables >> 4 > 3 or tables & 15 > 3 {
+            return DecodeErr.malformed
+        }
+        indexes[i] = index
+        let c = &mut d.frame.components[index]
+        blocks += c.h * c.v
+        -- The first scan of a component in a progressive image is the one
+        -- that starts its DC coefficients.
+        if not progressive or (start == 0 and high == 0) {
+            c.table = match d.quant[c.quant] {
+                case None: return DecodeErr.malformed
+                else table: table
+            }
+            c.done = true
+        }
+    }
+    if count > 1 and blocks > 10 {
+        return DecodeErr.malformed
+    }
+    -- A scan with one component has one block per MCU and leaves out the
+    -- blocks that hold only padding.
+    let single = count == 1
+    let first = &d.frame.components[indexes[0]]
+    let mcus_x = if single { div_ceil(first.width, 8) } else { d.frame.mcus_x }
+    let mcus_y = if single { div_ceil(first.height, 8) } else { d.frame.mcus_y }
+
+    mut r = BitReader(d.markers.data, d.markers.pos, 0, 0, 0)
+    mut last_dc = [4 of 0]
+    mut left = d.restart_interval
+    mut restart = 0
+    -- The blocks up to the next restart marker are missing.
+    mut lost = false
+    for mcu_y in 0..mcus_y {
+        for mcu_x in 0..mcus_x {
+            if d.restart_interval > 0 {
+                if left == 0 {
+                    -- Bytes in front of the marker are skipped, as in Go.
+                    d.markers.pos = r.pos
+                    if d.allow_damage {
+                        lost = not d.markers.resync(restart)
+                    } else {
+                        let marker = try d.markers.next()
+                        if marker != rst0 + restart {
+                            return DecodeErr.malformed
+                        }
+                    }
+                    r = BitReader(d.markers.data, d.markers.pos, 0, 0, 0)
+                    last_dc = [4 of 0]
+                    band.eob_run = 0
+                    left = d.restart_interval
+                    restart = (restart + 1) % 8
+                }
+                left -= 1
+            }
+            if lost {
+                continue
+            }
+            for i in 0..count {
+                let c = &mut d.frame.components[indexes[i]]
+                let tables = header[2 + 2 * i].to_int()
+                let h = if single { 1 } else { c.h }
+                let v = if single { 1 } else { c.v }
+                for by in mcu_y * v..(mcu_y + 1) * v {
+                    for bx in mcu_x * h..(mcu_x + 1) * h {
+                        let dc = &d.dc[tables >> 4]
+                        let ac = &d.ac[tables & 15]
+                        let result = if progressive {
+                            let block = c.coefficients[by * c.stride * 8 + bx * 64..][0..64]
+                            band.read_block(&mut r, dc, ac, last_dc[i], block)
+                        } else {
+                            let at = (by * c.stride + bx) * 8
+                            read_block(&mut r, dc, ac, &c.table, last_dc[i], c.plane[at..], c.stride)
+                        }
+                        last_dc[i] = try result else e {
+                            if not d.allow_damage {
+                                return e
+                            }
+                            lost = true
+                            break
+                        }
+                    }
+                }
+            }
+            if r.padding > r.count {
+                if not d.allow_damage {
+                    return DecodeErr.malformed
+                }
+                lost = true
+                -- Damaged bytes can look like a marker that stops the reader.
+                -- Without restart markers all other blocks would be lost, so
+                -- go on behind it. The image is shifted then and has wrong
+                -- colors, but one can still see what it shows. A scan without
+                -- DC coefficients would only add noise.
+                if d.restart_interval == 0 and band.start == 0 {
+                    d.markers.pos = r.pos
+                    let marker = try d.markers.next() else {
+                        continue
+                    }
+                    if not ends_scan(marker) {
+                        r = BitReader(d.markers.data, d.markers.pos, 0, 0, 0)
+                        lost = false
+                    }
+                }
+            }
+        }
+    }
+    d.markers.pos = r.pos
+}
+
+--- Decode one block, write its pixels to `out` and return its DC coefficient. ---
+fun read_block(r &mut BitReader, dc &Huffman, ac &Huffman, quant &[64]I32, last_dc Int, out []mut U8, stride Int) !Int {
+    if r.count < 32 {
+        r.fill()
+    }
+    let first = dc.lookup(r.bits)
+    if first < 0 or first >> 8 > 15 {
+        return DecodeErr.malformed
+    }
+    r.skip(first & 255)
+    let delta = if first >> 8 > 0 { r.take_signed(first >> 8) } else { 0 }
+    -- A damaged file can add up any number here. 16 bits are enough for every
+    -- real one, and libjpeg-turbo stores as many.
+    let value = (last_dc + delta).to_i16_wrapping()
+
+    -- All of the arithmetic wraps, because the coefficients of a damaged file
+    -- can have any size.
+    mut block = [64 of I32(0)]
+    block[0] = value.to_i32() *% quant[0]
+    mut last = 0
+    mut k = 1
+    for k < 64 {
+        if r.count < 32 {
+            r.fill()
+        }
+        let entry = ac.lookup(r.bits)
+        if entry < 0 {
+            return DecodeErr.malformed
+        }
+        r.skip(entry & 255)
+        let run = entry >> 12
+        let size = (entry >> 8) & 15
+        if size == 0 {
+            -- Either 16 zeros or the end of the block.
+            if run != 15 {
+                break
+            }
+            k += 16
+            continue
+        }
+        -- A damaged block can go past the last coefficient. libjpeg and stb
+        -- put the value there too.
+        k = cmp.min(k + run, 63)
+        block[zigzag[k].to_int()] = r.take_signed(size).to_i32_wrapping() *% quant[k]
+        last = k
+        k += 1
+    }
+    inverse_dct(&mut block, last, out, stride)
+    value.to_int()
+}
+
+--- The part of the coefficients that one scan of a progressive image holds. ---
+struct Band {
+    -- The first and the last coefficient in zigzag order. 0 is the DC
+    -- coefficient.
+    start Int
+    end Int
+    -- The first scan of a band holds its coefficients without their lowest
+    -- `low` bits. Every scan with `refine` adds bit `low` to them.
+    refine Bool
+    low Int
+    -- How many of the next blocks have nothing more in this band.
+    eob_run Int
+}
+
+--- Read the part of one block that the scan holds into `block`, which is in zigzag order.
+
+    Return the DC coefficient without its lowest bits if the scan starts the
+    DC coefficients, and `last_dc` otherwise. ---
+fun Band.read_block(b &mut Band, r &mut BitReader, dc &Huffman, ac &Huffman, last_dc Int, block []mut I16) !Int {
+    if r.count < 32 {
+        r.fill()
+    }
+    let bit = (1 << b.low).to_i16_wrapping()
+    when {
+    case b.start == 0 and b.refine:
+        if r.take(1) == 1 {
+            block[0] = block[0] | bit
+        }
+    case b.start == 0:
+        let first = dc.lookup(r.bits)
+        if first < 0 or first >> 8 > 15 {
+            return DecodeErr.malformed
+        }
+        r.skip(first & 255)
+        let delta = if first >> 8 > 0 { r.take_signed(first >> 8) } else { 0 }
+        block[0] = ((last_dc + delta) << b.low).to_i16_wrapping()
+        return last_dc + delta
+    case b.eob_run > 0 and not b.refine:
+        b.eob_run -= 1
+    case not b.refine:
+        mut k = b.start
+        for k <= b.end {
+            if r.count < 32 {
+                r.fill()
+            }
+            let entry = ac.lookup(r.bits)
+            if entry < 0 {
+                return DecodeErr.malformed
+            }
+            r.skip(entry & 255)
+            let run = entry >> 12
+            let size = (entry >> 8) & 15
+            if size == 0 and run < 15 {
+                b.eob_run = (1 << run) + r.take(run) - 1
+                break
+            }
+            k += run
+            if size > 0 {
+                block[cmp.min(k, 63)] = (r.take_signed(size) << b.low).to_i16_wrapping()
+            }
+            k += 1
+        }
+    else:
+        -- Most blocks in a run have nothing in the band yet, and then the
+        -- scan has no bits for them. Finding this out first is much faster
+        -- than the loop below.
+        mut any = I16(0)
+        for value in block[b.start..b.end + 1] {
+            any = any | value
+        }
+        if any == 0 and b.eob_run > 0 {
+            b.eob_run -= 1
+            return last_dc
+        }
+        mut k = b.start
+        for k <= b.end {
+            -- The next coefficient that becomes `value` follows after `run`
+            -- coefficients that are 0 and stay so. In a run of blocks
+            -- without such a coefficient, `run` is larger than the band.
+            mut run = 64
+            mut value = I16(0)
+            if b.eob_run == 0 {
+                if r.count < 32 {
+                    r.fill()
+                }
+                let entry = ac.lookup(r.bits)
+                if entry < 0 or (entry >> 8) & 15 > 1 {
+                    return DecodeErr.malformed
+                }
+                r.skip(entry & 255)
+                run = entry >> 12
+                when {
+                case (entry >> 8) & 15 == 1:
+                    value = if r.take(1) == 1 { bit } else { -bit }
+                case run < 15:
+                    b.eob_run = (1 << run) + r.take(run)
+                    run = 64
+                else:
+                    -- 16 zeros. The last one of them gets a `value` of 0.
+                }
+            }
+            -- Every coefficient that is not 0 has one bit here, which says
+            -- whether it grows by `bit`. One that has this bit already stays
+            -- as it is, so that a scan that comes twice does no harm.
+            for k <= b.end {
+                if r.count < 32 {
+                    r.fill()
+                }
+                let old = block[k]
+                when {
+                case old != 0:
+                    if r.take(1) == 1 and old & bit == 0 {
+                        block[k] = old +% (if old > 0 { bit } else { -bit })
+                    }
+                case run == 0:
+                    break
+                else:
+                    run -= 1
+                }
+                k += 1
+            }
+            if value != 0 {
+                block[cmp.min(k, 63)] = value
+            }
+            k += 1
+        }
+        if b.eob_run > 0 {
+            b.eob_run -= 1
+        }
+    }
+    last_dc
+}
+
+--- Turn the coefficients of a progressive image into the pixels of its planes. ---
+fun Decoder.transform_coefficients(d &mut Decoder) void {
+    for i in 0..d.frame.count {
+        let c = &mut d.frame.components[i]
+        for by in 0..div_ceil(c.height, 8) {
+            for bx in 0..div_ceil(c.width, 8) {
+                let coefficients = c.coefficients[by * c.stride * 8 + bx * 64..][0..64]
+                mut block = [64 of I32(0)]
+                mut last = 0
+                for k in 0..64 {
+                    last = if coefficients[k] != 0 { k } else { last }
+                    block[zigzag[k].to_int()] = coefficients[k].to_i32() *% c.table[k]
+                }
+                inverse_dct(&mut block, last, c.plane[(by * c.stride + bx) * 8..], c.stride)
+            }
+        }
+    }
+}
+
+--- Turn the coefficients of a block into pixels.
+
+    This is the accurate integer method of libjpeg, and it returns exactly
+    the same pixels. The constants have 13 bits behind the point, and the
+    values between the two passes have 2. ---
+fun inverse_dct(block &mut [64]I32, last Int, out []mut U8, stride Int) void {
+    if last == 0 {
+        let gray = (((block[0] +% 4) >> 3) +% 128).to_u8_clamped()
+        for y in 0..8 {
+            let row = out[y * stride..y * stride + 8]
+            for x in 0..8 {
+                row[x] = gray
+            }
+        }
+        return void
+    }
+    mut tmp = [64 of I32(0)]
+    for i in 0..8 {
+        let o = idct_8([
+            block[i], block[8 + i], block[16 + i], block[24 + i],
+            block[32 + i], block[40 + i], block[48 + i], block[56 + i],
+        ])
+        for k in 0..8 {
+            tmp[k * 8 + i] = (o[k] +% 1024) >> 11
+        }
+    }
+    for i in 0..8 {
+        let t = tmp[i * 8..i * 8 + 8]
+        let o = idct_8([t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]])
+        let row = out[i * stride..i * stride + 8]
+        for k in 0..8 {
+            row[k] = (((o[k] +% 131072) >> 18) +% 128).to_u8_clamped()
+        }
+    }
+}
+
+--- The one-dimensional inverse DCT of 8 values. ---
+fun idct_8(s [8]I32) [8]I32 {
+    let z1 = (s[2] +% s[6]) *% 4433
+    let a2 = z1 -% s[6] *% 15137
+    let a3 = z1 +% s[2] *% 6270
+    let a0 = (s[0] +% s[4]) *% 8192
+    let a1 = (s[0] -% s[4]) *% 8192
+    let e0 = a0 +% a3
+    let e1 = a1 +% a2
+    let e2 = a1 -% a2
+    let e3 = a0 -% a3
+
+    let z5 = (s[7] +% s[3] +% s[5] +% s[1]) *% 9633
+    let y1 = (s[7] +% s[1]) *% -7373
+    let y2 = (s[5] +% s[3]) *% -20995
+    let y3 = (s[7] +% s[3]) *% -16069 +% z5
+    let y4 = (s[5] +% s[1]) *% -3196 +% z5
+    let o0 = s[7] *% 2446 +% y1 +% y3
+    let o1 = s[5] *% 16819 +% y2 +% y4
+    let o2 = s[3] *% 25172 +% y2 +% y3
+    let o3 = s[1] *% 12299 +% y1 +% y4
+    [
+        e0 +% o3, e1 +% o2, e2 +% o1, e3 +% o0,
+        e3 -% o0, e2 -% o1, e1 -% o2, e0 -% o3,
+    ]
+}
+
+--- Find out what the components mean, in the same way as Go and libjpeg-turbo. ---
+fun Decoder.color_model(d &Decoder) !ColorModel {
+    let c = &d.frame.components
+    when {
+    case d.frame.count == 1:
+        ColorModel.gray
+    case d.frame.count == 4:
+        match d.adobe_transform {
+            -- Nothing says whether the inks are inverted. Go refuses it too.
+            case None: DecodeErr.unsupported
+            else t: if t == 0 { ColorModel.cmyk } else { ColorModel.ycck }
+        }
+    case d.jfif:
+        ColorModel.ycbcr
+    else:
+        match d.adobe_transform {
+            case Int t if t == 0: ColorModel.rgb
+            case Int: ColorModel.ycbcr
+            case None:
+                if c[0].id == 'R' and c[1].id == 'G' and c[2].id == 'B' { ColorModel.rgb } else { ColorModel.ycbcr }
+        }
+    }
+}
+
+--- Join the planes to the pixels of an image. ---
+fun Decoder.to_image(d &Decoder, format ?PixelFormat, @a Arena) !Image {
+    let @local = Arena()
+    let model = try d.color_model()
+    let f = &d.frame
+    let format = match format {
+        case None: if model == ColorModel.gray { PixelFormat.gray } else { PixelFormat.rgb }
+        else p: p
+    }
+    let size = format.size
+    let width = f.width
+    let pixels = @a.slice.<U8>(width * f.height * size, 255)
+    -- One row of each component in the full width. The rounding up of the
+    -- width makes a component up to 3 pixels wider than the image.
+    let space = @local.slice.<U8>((width + 3) * 4, 0)
+    let sums = @local.slice.<I32>(width + 2, 0)
+    -- The channels of one row, and the row with its pixels joined. Both are
+    -- rounded up to groups of 16 pixels.
+    let groups = div_ceil(width, 16)
+    let red = @local.slice.<U8>(groups * 16, 0)
+    let green = @local.slice.<U8>(groups * 16, 0)
+    let blue = @local.slice.<U8>(groups * 16, 0)
+    let packed = @local.slice.<U8>(groups * 64, 0)
+    for y in 0..f.height {
+        let out = pixels[y * width * size..(y + 1) * width * size]
+        let no_row []U8 = space[0..0]
+        mut rows = [4 of no_row]
+        for i in 0..f.count {
+            let buffer = space[i * (width + 3)..(i + 1) * (width + 3)]
+            rows[i] = f.components[i].full_row(y, f.max_h, f.max_v, sums, buffer)[0..width]
+        }
+        when {
+        case format == PixelFormat.gray and (model == ColorModel.gray or model == ColorModel.ycbcr):
+            _ = out.set(rows[0])
+        case model == ColorModel.gray:
+            for value, x in rows[0] {
+                let pixel = out[x * size..x * size + 3]
+                pixel[0] = value
+                pixel[1] = value
+                pixel[2] = value
+            }
+        case model == ColorModel.ycbcr:
+            -- LLVM turns these loops into vector instructions. For the ones that
+            -- join the channels, the number of pixels and their size have to
+            -- be constants.
+            let luma = rows[0][0..width]
+            let cb = rows[1][0..width]
+            let cr = rows[2][0..width]
+            for x in 0..width {
+                let rgb = ycbcr_to_rgb(luma[x], cb[x], cr[x])
+                red[x] = rgb[0]
+                green[x] = rgb[1]
+                blue[x] = rgb[2]
+            }
+            for group in 0..groups {
+                let r = red[group * 16..group * 16 + 16]
+                let g = green[group * 16..group * 16 + 16]
+                let b = blue[group * 16..group * 16 + 16]
+                if size == 3 {
+                    let target = packed[group * 48..group * 48 + 48]
+                    for x in 0..16 {
+                        target[x * 3] = r[x]
+                        target[x * 3 + 1] = g[x]
+                        target[x * 3 + 2] = b[x]
+                    }
+                } else {
+                    let target = packed[group * 64..group * 64 + 64]
+                    for x in 0..16 {
+                        target[x * 4] = r[x]
+                        target[x * 4 + 1] = g[x]
+                        target[x * 4 + 2] = b[x]
+                        target[x * 4 + 3] = 255
+                    }
+                }
+            }
+            _ = out.set(packed[0..width * size])
+        else:
+            for x in 0..width {
+                mut rgb = [rows[0][x], rows[1][x], rows[2][x]]
+                if model == ColorModel.ycck {
+                    let inks = ycbcr_to_rgb(rgb[0], rgb[1], rgb[2])
+                    rgb = [255 - inks[0], 255 - inks[1], 255 - inks[2]]
+                }
+                if model != ColorModel.rgb {
+                    -- The black ink darkens the other three.
+                    let black = rows[3][x].to_int()
+                    for k in 0..3 {
+                        rgb[k] = ((rgb[k].to_int() * black + 127) / 255).to_u8_wrapping()
+                    }
+                }
+                if format == PixelFormat.gray {
+                    let luma = rgb[0].to_int() * 19595 + rgb[1].to_int() * 38470 + rgb[2].to_int() * 7471
+                    out[x] = ((luma + 32768) >> 16).to_u8_wrapping()
+                } else {
+                    _ = out[x * size..].set(rgb[..])
+                }
+            }
+        }
+    }
+    Image(width, f.height, format, pixels)
+}
+
+--- Convert a color, with 16 bits behind the point like libjpeg. ---
+fun ycbcr_to_rgb(luma U8, cb U8, cr U8) [3]U8 {
+    let y = luma.to_i32()
+    let b = cb.to_i32() - 128
+    let r = cr.to_i32() - 128
+    [
+        (y + ((r * 91881 + 32768) >> 16)).to_u8_clamped(),
+        (y + ((32768 - b * 22554 - r * 46802) >> 16)).to_u8_clamped(),
+        (y + ((b * 116130 + 32768) >> 16)).to_u8_clamped(),
+    ]
+}
+
+--- Return row `y` of the image from a component that can have fewer pixels than the image.
+
+    The result is a part of the plane or of `out`. `sums` is memory for one
+    row and two more columns. Between the pixels of a
+    component with half the size it is interpolated, in the same way as in
+    libjpeg-turbo. Every other component repeats its pixels. ---
+fun Component.full_row(c &Component, y Int, max_h Int, max_v Int, sums []mut I32, out []mut U8) []U8 {
+    let scale_x = max_h / c.h
+    let scale_y = max_v / c.v
+    let near = c.plane[y / scale_y * c.stride..][0..c.stride]
+    if scale_x == 1 and scale_y == 1 {
+        return near
+    }
+    let smooth = scale_x <= 2 and scale_y <= 2 and (scale_x == 1 or c.width > 2)
+    if not smooth {
+        for x in 0..c.width {
+            for k in 0..scale_x {
+                out[x * scale_x + k] = near[x]
+            }
+        }
+        return out
+    }
+    let above = y % scale_y == 0
+    mut far = near
+    if scale_y == 2 {
+        let far_y = if above { y / 2 - 1 } else { y / 2 + 1 }
+        if far_y >= 0 and far_y < c.height {
+            far = c.plane[far_y * c.stride..][0..c.stride]
+        }
+    }
+    -- The nearer pixel counts three times as much in each direction. Where
+    -- the sum is halfway between two values, it is rounded up and down in
+    -- turns.
+    let width = c.width
+    let near_row = near[0..width]
+    let far_row = far[0..width]
+    if scale_x == 1 {
+        let round = if above { I32(1) } else { I32(2) }
+        for x in 0..width {
+            out[x] = ((near_row[x].to_i32() * 3 + far_row[x].to_i32() + round) >> 2).to_u8_wrapping()
+        }
+        return out
+    }
+    -- `sums` has the first and the last column twice, so that the loop behind
+    -- it needs no special case for them.
+    sums[0] = near_row[0].to_i32() * 3 + far_row[0].to_i32()
+    sums[width + 1] = near_row[width - 1].to_i32() * 3 + far_row[width - 1].to_i32()
+    let middle = sums[1..width + 1]
+    for x in 0..width {
+        middle[x] = near_row[x].to_i32() * 3 + far_row[x].to_i32()
+    }
+    -- Without a second row, `far` is `near` and a sum is 4 times the pixel. So
+    -- the rounding is 4 times the one of a single direction.
+    let round_left = if scale_y == 1 { I32(4) } else { I32(8) }
+    let round_right = if scale_y == 1 { I32(8) } else { I32(7) }
+    let left = sums[0..width]
+    let right = sums[2..width + 2]
+    let out_pairs = out[0..width * 2]
+    for x in 0..width {
+        let center = middle[x] * 3
+        out_pairs[x * 2] = ((center + left[x] + round_left) >> 4).to_u8_wrapping()
+        out_pairs[x * 2 + 1] = ((center + right[x] + round_right) >> 4).to_u8_wrapping()
+    }
+    out
+}
+
+--- How many pixels share one color. Brightness is always stored for every pixel. ---
+pub enum Subsampling U8 =
+    --- Every pixel has its own color (4:4:4). ---
+    | yuv444 = 1
+    --- 2 by 2 pixels share one color (4:2:0). ---
+    | yuv420 = 2
+
+--- Write an image as a baseline JPEG to `w`.
+
+    `quality` goes from 1 to 100, and a number outside is moved to the nearest
+    of the two. Without a `subsampling` it is `yuv444` from a quality of 90 on
+    and `yuv420` below. This gives the smaller file for the same visual
+    quality.
+
+    `exif`, `icc_profile` and `comments` are written as they are, in the form
+    that `Info` returns them. If you turned the pixels upright, do not pass on
+    EXIF data that says how to turn them.
+
+    Panics if `image.pixels` does not have the length that its size and format
+    ask for. ---
+pub fun encode<W io.Writer<U8>>(
+    w &mut W,
+    image &Image,
+    quality Int = 75,
+    subsampling ?Subsampling = None(),
+    exif ?[]U8 = None(),
+    icc_profile ?[]U8 = None(),
+    comments ?[][]U8 = None(),
+) !void {
+    if image.width < 1 or image.width > 65535 or image.height < 1 or image.height > 65535 {
+        return EncodeErr.invalid_size
+    }
+    if image.pixels.len != image.width * image.height * image.format.size {
+        panic("jpeg.encode: pixels does not match the size and the format of the image")
+    }
+    match exif {
+        case []U8 e if e.len > max_segment - exif_header.len: return EncodeErr.exif_too_long
+        else:
+    }
+    match icc_profile {
+        case []U8 p if p.len > max_icc_profile: return EncodeErr.icc_profile_too_long
+        else:
+    }
+    match comments {
+        case None:
+        else all:
+            for comment in all {
+                if comment.len > max_segment {
+                    return EncodeErr.comment_too_long
+                }
+            }
+    }
+    let @local = Arena()
+    let quality = cmp.max(1, cmp.min(100, quality))
+    let half = match subsampling {
+        case None: quality < 90
+        else s: s == Subsampling.yuv420
+    }
+    let planes = Planes.new(image, half, @local)
+
+    -- The distance is how far the result may be from the original in the eyes
+    -- of a viewer. At 1.0 the difference is just visible.
+    let distance = when {
+    case quality == 100: F32(0.01)
+    case quality >= 30: 0.1 + (100 - quality).to_f32() * 0.09
+    else: 53.0 / 3000.0 * (quality * quality).to_f32() - 23.0 / 20.0 * quality.to_f32() + 25.0
+    }
+    let half_colors = half and planes.count == 3
+    let quant = quant_tables(distance, half_colors)
+    let detail = planes.y.measure_detail(quant[1], @local)
+    let bias_distance = if half_colors { distance * luma_420_scale } else { distance }
+    mut coefficients = [3 of [0 of I16(0)][..]]
+    for c in 0..planes.count {
+        coefficients[c] = planes.quantize(c, &quant, detail, bias_distance, @local)
+    }
+
+    mut counter = SymbolCounter([4 of [257 of 0]])
+    try planes.write_scan(&coefficients, &mut counter)
+    mut codes = [4 of Code([256 of U16(0)], [256 of U8(0)], [16 of U8(0)], [256 of U8(0)], 0)]
+    for t in 0..4 {
+        codes[t] = Code.new(&mut counter.counts[t])
+    }
+
+    try w.write(b"\xFF\xD8")
+    -- Version 1.1, and pixels that are as wide as high.
+    try write_segment(w, app0, b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0", b"")
+    match exif {
+        case None:
+        else e: try write_segment(w, app1, exif_header, e)
+    }
+    match icc_profile {
+        case None:
+        else p: try write_icc_profile(w, p)
+    }
+    match comments {
+        case None:
+        else all:
+            for comment in all {
+                try write_segment(w, com, comment, b"")
+            }
+    }
+
+    mut frame = [15 of U8(0)]
+    frame[0] = 8
+    frame[1] = (image.height >> 8).to_u8_wrapping()
+    frame[2] = image.height.to_u8_wrapping()
+    frame[3] = (image.width >> 8).to_u8_wrapping()
+    frame[4] = image.width.to_u8_wrapping()
+    frame[5] = planes.count.to_u8_wrapping()
+    mut scan = [10 of U8(0)]
+    scan[0] = frame[5]
+    for c in 0..planes.count {
+        mut table = [65 of U8(0)]
+        table[0] = c.to_u8_wrapping()
+        for k in 0..64 {
+            table[1 + k] = quant[c * 64 + zigzag[k].to_int()].to_int_clamped().to_u8_wrapping()
+        }
+        try write_segment(w, dqt, table[..], b"")
+        frame[6 + 3 * c] = (c + 1).to_u8_wrapping()
+        frame[7 + 3 * c] = if c == 0 and half_colors { 0x22 } else { 0x11 }
+        frame[8 + 3 * c] = c.to_u8_wrapping()
+        scan[1 + 2 * c] = (c + 1).to_u8_wrapping()
+        scan[2 + 2 * c] = if c == 0 { 0x00 } else { 0x11 }
+    }
+    try write_segment(w, sof0, frame[..6 + 3 * planes.count], b"")
+    for t in 0..(if planes.count == 1 { 2 } else { 4 }) {
+        -- The tables are DC and AC of the brightness, then DC and AC of the colors.
+        mut head = [17 of U8(0)]
+        head[0] = (((t % 2) << 4) | (t / 2)).to_u8_wrapping()
+        _ = head[1..].set(codes[t].counts[..])
+        try write_segment(w, dht, head[..], codes[t].symbols[..codes[t].symbol_count])
+    }
+    scan[1 + 2 * planes.count + 1] = 63
+    try write_segment(w, sos, scan[..4 + 2 * planes.count], b"")
+
+    mut bits = BitWriter(w, &codes, 0, 0, [4096 of U8(0)], 0)
+    try planes.write_scan(&coefficients, &mut bits)
+    try bits.finish()
+    try w.write(b"\xFF\xD9")
+}
+
+--- Write a marker with a segment that consists of two parts. ---
+fun write_segment<W io.Writer<U8>>(w &mut W, marker Int, first []U8, second []U8) !void {
+    let len = 2 + first.len + second.len
+    let head = [U8(0xFF), marker.to_u8_wrapping(), (len >> 8).to_u8_wrapping(), len.to_u8_wrapping()]
+    try w.write(head[..])
+    try w.write(first)
+    try w.write(second)
+}
+
+fun write_icc_profile<W io.Writer<U8>>(w &mut W, profile []U8) !void {
+    let part_len = max_icc_profile / 255
+    let count = div_ceil(profile.len, part_len)
+    for i in 0..count {
+        mut head = [14 of U8(0)]
+        _ = head[..].set(icc_header)
+        head[12] = (i + 1).to_u8_wrapping()
+        head[13] = count.to_u8_wrapping()
+        let end = if i == count - 1 { profile.len } else { (i + 1) * part_len }
+        try write_segment(w, app2, head[..], profile[i * part_len..end])
+    }
+}
+
+--- One channel of the image that is encoded, with values from 0 to 255.
+
+    The last column and the last row are repeated until the blocks are full. ---
+struct Plane {
+    pixels []mut F32
+    blocks_x Int
+    blocks_y Int
+}
+
+fun Plane.new(width Int, height Int, @a Arena) Plane {
+    let blocks_x = div_ceil(width, 8)
+    let blocks_y = div_ceil(height, 8)
+    Plane(@a.slice.<F32>(blocks_x * blocks_y * 64, 0.0), blocks_x, blocks_y)
+}
+
+fun Plane.pad(p &mut Plane, width Int, height Int) void {
+    let stride = p.blocks_x * 8
+    for y in 0..height {
+        let row = p.pixels[y * stride..(y + 1) * stride]
+        for x in width..stride {
+            row[x] = row[width - 1]
+        }
+    }
+    for y in height..p.blocks_y * 8 {
+        _ = p.pixels[y * stride..].set(p.pixels[(height - 1) * stride..height * stride])
+    }
+}
+
+--- The image as brightness and two colors. A gray image has only the brightness. ---
+struct Planes {
+    y Plane
+    cb Plane
+    cr Plane
+    count Int
+    -- 1 if 2 by 2 pixels share one color, 0 otherwise.
+    shift Int
+}
+
+fun Planes.new(image &Image, half Bool, @a Arena) Planes {
+    let @local = Arena()
+    let width = image.width
+    let height = image.height
+    let size = image.format.size
+    mut luma = Plane.new(width, height, @a)
+    if image.format == PixelFormat.gray {
+        for y in 0..height {
+            let row = luma.pixels[y * luma.blocks_x * 8..][0..width]
+            for value, x in image.pixels[y * width..(y + 1) * width] {
+                row[x] = value.to_int().to_f32()
+            }
+        }
+        luma.pad(width, height)
+        return Planes(luma, luma, luma, 1, 0)
+    }
+    let shift = if half { 1 } else { 0 }
+    let color_width = (width + shift) >> shift
+    let color_height = (height + shift) >> shift
+    mut cb = Plane.new(color_width, color_height, @a)
+    mut cr = Plane.new(color_width, color_height, @a)
+    let red = @local.slice.<F32>(width, 0.0)
+    let green = @local.slice.<F32>(width, 0.0)
+    let blue = @local.slice.<F32>(width, 0.0)
+    -- One more column repeats the last one, for a width that is odd.
+    let row_cb = @local.slice.<F32>(width + 1, 0.0)
+    let row_cr = @local.slice.<F32>(width + 1, 0.0)
+    for y in 0..height {
+        let row = image.pixels[y * width * size..(y + 1) * width * size]
+        -- LLVM turns these loops into vector instructions only if the size of
+        -- a pixel is a constant and it sees that no index is too large. It
+        -- sees that for a count that comes from a division.
+        if size == 3 {
+            let count = row.len / 3
+            let pixels = row[0..count * 3]
+            let r = red[0..count]
+            let g = green[0..count]
+            let b = blue[0..count]
+            for x in 0..count {
+                r[x] = pixels[x * 3].to_int().to_f32()
+                g[x] = pixels[x * 3 + 1].to_int().to_f32()
+                b[x] = pixels[x * 3 + 2].to_int().to_f32()
+            }
+        } else {
+            let count = row.len / 4
+            let pixels = row[0..count * 4]
+            let r = red[0..count]
+            let g = green[0..count]
+            let b = blue[0..count]
+            for x in 0..count {
+                r[x] = pixels[x * 4].to_int().to_f32()
+                g[x] = pixels[x * 4 + 1].to_int().to_f32()
+                b[x] = pixels[x * 4 + 2].to_int().to_f32()
+            }
+        }
+        let luma_row = luma.pixels[y * luma.blocks_x * 8..][0..width]
+        for x in 0..width {
+            let value = red[x] * 0.299 + green[x] * 0.587 + blue[x] * 0.114
+            luma_row[x] = value
+            row_cb[x] = (blue[x] - value) * 0.5643341 + 128.0
+            row_cr[x] = (red[x] - value) * 0.71326673 + 128.0
+        }
+        let color_start = (y >> shift) * cb.blocks_x * 8
+        let cb_row = cb.pixels[color_start..][0..color_width]
+        let cr_row = cr.pixels[color_start..][0..color_width]
+        if not half {
+            _ = cb_row.set(row_cb[0..width])
+            _ = cr_row.set(row_cr[0..width])
+            continue
+        }
+        -- Each color is the mean of the pixels that share it. A last row
+        -- without a partner counts twice, and so does a last column.
+        row_cb[width] = row_cb[width - 1]
+        row_cr[width] = row_cr[width - 1]
+        let weight = if y == height - 1 and y % 2 == 0 { F32(0.5) } else { F32(0.25) }
+        for x in 0..color_width {
+            cb_row[x] += (row_cb[x * 2] + row_cb[x * 2 + 1]) * weight
+            cr_row[x] += (row_cr[x * 2] + row_cr[x * 2 + 1]) * weight
+        }
+    }
+    luma.pad(width, height)
+    cb.pad(color_width, color_height)
+    cr.pad(color_width, color_height)
+    Planes(luma, cb, cr, 3, shift)
+}
+
+fun Planes.get(p &Planes, c Int) &Plane {
+    when c {
+        case 0: &p.y
+        case 1: &p.cb
+        else: &p.cr
+    }
+}
+
+--- Return the quantization tables of the brightness and the two colors, one behind the other.
+
+    A table holds the step for each of the 64 coefficients of a block. ---
+fun quant_tables(distance F32, half_colors Bool) [192]F32 {
+    -- From this distance on, the steps of the more important coefficients
+    -- grow slower.
+    let linear = F32(1.5)
+    mut tables = [192 of F32(0.0)]
+    for i in 0..192 {
+        let k = i % 64
+        mut scale = distance
+        if distance >= linear {
+            let slow = linear.pow(1.0 - quant_exponent[k]) * distance.pow(quant_exponent[k])
+            scale = cmp.max(slow, distance * 0.5)
+        }
+        scale = scale * 1.7396601
+        if half_colors {
+            scale = scale * luma_420_scale
+            if i >= 64 {
+                scale = scale * chroma_420_scale[k]
+            }
+        }
+        let step = (scale * base_quant[i]).round()
+        tables[i] = cmp.max(F32(1.0), cmp.min(F32(255.0), step))
+    }
+    tables
+}
+
+--- Return for each block how well its details hide small errors, 0 for a smooth block.
+
+    `quantize()` drops more small coefficients in a block with a high number.
+    This is the adaptive quantization of jpegli, which models how the eye
+    masks errors. Its constants were found by optimization, so most of them
+    have no meaning of their own.
+
+    `step` is the second one of the quantization table. ---
+fun Plane.measure_detail(p &Plane, step F32, @a Arena) []F32 {
+    let @local = Arena()
+    let width = p.blocks_x * 8
+    let height = p.blocks_y * 8
+
+    -- The loops below are kept simple, without a special case for the edges,
+    -- because LLVM turns those into vector instructions.
+
+    -- How much each pixel differs from its four neighbors, summed up over
+    -- areas of 4 by 4 pixels. A border repeats the first and the last column.
+    let small_width = width / 4
+    let small_height = height / 4
+    let small_stride = small_width + 2
+    let contrast = @local.slice.<F32>(small_stride * small_height, 0.0)
+    let padded = @local.slice.<F32>(width + 2, 0.0)
+    let strength = @local.slice.<F32>(width, 0.0)
+    for y in 0..height {
+        let row = p.pixels[y * width..(y + 1) * width]
+        let above = if y > 0 { p.pixels[(y - 1) * width..y * width] } else { row }
+        let below = if y < height - 1 { p.pixels[(y + 1) * width..(y + 2) * width] } else { row }
+        padded[0] = row[0]
+        _ = padded[1..].set(row)
+        padded[width + 1] = row[width - 1]
+        let left = padded[0..width]
+        let right = padded[2..width + 2]
+        for x in 0..width {
+            let mean = (left[x] + right[x] + above[x] + below[x]) * 0.25
+            let difference = (row[x] - mean) / brightness_response(row[x] + 4.845)
+            let square = difference * difference
+            let limited = if square < 0.2 { square } else { F32(0.2) }
+            strength[x] = (limited * 145433.01 + 28.0).sqrt() * 0.0625
+        }
+        let out = contrast[y / 4 * small_stride..(y / 4 + 1) * small_stride]
+        for x in 0..small_width {
+            out[1 + x] += strength[x * 4] + strength[x * 4 + 1] + strength[x * 4 + 2] + strength[x * 4 + 3]
+        }
+    }
+    for y in 0..small_height {
+        let row = contrast[y * small_stride..(y + 1) * small_stride]
+        row[0] = row[1]
+        row[small_width + 1] = row[small_width]
+    }
+
+    -- An area next to a smooth one hides less, so take a mean of the four
+    -- lowest numbers around each area.
+    let eroded = @a.slice.<F32>(p.blocks_x * p.blocks_y, 0.0)
+    let lowest = @local.slice.<F32>(small_width, 0.0)
+    for y in 0..small_height {
+        let above_y = if y > 0 { y - 1 } else { y }
+        let below_y = if y < small_height - 1 { y + 1 } else { y }
+        let above = contrast[above_y * small_stride..(above_y + 1) * small_stride]
+        let row = contrast[y * small_stride..(y + 1) * small_stride]
+        let below = contrast[below_y * small_stride..(below_y + 1) * small_stride]
+        for x in 0..small_width {
+            mut a = F32(1e30)
+            mut b = F32(1e30)
+            mut c = F32(1e30)
+            mut d = F32(1e30)
+            for value in [
+                above[x], above[x + 1], above[x + 2],
+                row[x], row[x + 1], row[x + 2],
+                below[x], below[x + 1], below[x + 2],
+            ] {
+                let from_a = if value > a { value } else { a }
+                let from_b = if from_a > b { from_a } else { b }
+                let from_c = if from_b > c { from_b } else { c }
+                a = if value < a { value } else { a }
+                b = if from_a < b { from_a } else { b }
+                c = if from_b < c { from_b } else { c }
+                d = if from_c < d { from_c } else { d }
+            }
+            lowest[x] = a * 0.125 + b * 0.075 + c * 0.06 + d * 0.05
+        }
+        let out = eroded[y / 2 * p.blocks_x..(y / 2 + 1) * p.blocks_x]
+        for x in 0..p.blocks_x {
+            out[x] += lowest[x * 2] + lowest[x * 2 + 1]
+        }
+    }
+
+    -- At a low quality the steps are so large that dropping more would show.
+    let damping = when {
+    case step < 9.0: F32(1.0)
+    case step > 65.0: F32(0.0)
+    else: 1.0 - (step - 9.0) / 56.0
+    }
+    for by in 0..p.blocks_y {
+        for bx in 0..p.blocks_x {
+            mut changes = [8 of F32(0.0)]
+            mut responses = [8 of F32(0.0)]
+            for y in 0..8 {
+                let start = (by * 8 + y) * width + bx * 8
+                let row = p.pixels[start..start + 8]
+                let below = if y < 7 { p.pixels[start + width..start + width + 8] } else { row }
+                for x in 0..8 {
+                    changes[x] += (row[x] - below[x]).abs()
+                    responses[x] += brightness_response(row[x] + 40.8)
+                }
+                for x in 0..7 {
+                    changes[x] += (row[x] - row[x + 1]).abs()
+                }
+            }
+            mut change = F32(0.0)
+            mut response = F32(0.0)
+            for x in 0..8 {
+                change += changes[x]
+                response += responses[x]
+            }
+            let at = by * p.blocks_x + bx
+            let scaled = eroded[at] * 0.7476042
+            let v = cmp.max(scaled, F32(0.001))
+            let masking = -0.74174993 + 3.2353257 / (v * v + 0.5481435) + 12.906028 / (v + 305.04036) +
+                5.0220313 / (v * v + 2.192574)
+            let exponent = masking - change * 0.000070210761 - 0.15526878 * (response / 16320.0).log()
+            let precision = exponent.exp() * 0.841 * damping + (1.0 - damping) * 0.40368
+            let detail = 0.6 / precision - 1.0
+            eroded[at] = cmp.max(F32(0.0), detail)
+        }
+    }
+    eroded
+}
+
+--- Return how strong the eye reacts to a change at the brightness `v`, from jpegli. ---
+fun brightness_response(v F32) F32 {
+    (v * v * 119.52369 + 650.25) / (v * v * v * 0.002409605 + 1265.7517)
+}
+
+--- Return the coefficients of all blocks of channel `c` in zigzag order. ---
+fun Planes.quantize(p &Planes, c Int, quant &[192]F32, detail []F32, distance F32, @a Arena) []mut I16 {
+    let plane = p.get(c)
+    let stride = plane.blocks_x * 8
+    let shift = if c == 0 { 0 } else { p.shift }
+    -- A coefficient becomes 0 if it is below `bias + detail * factor` steps.
+    -- Plain rounding would be a bias of 0.5 and a factor of 0.
+    mut bias = F32(0.5)
+    mut factors = [64 of F32(0.5)]
+    if p.count == 3 {
+        bias = [F32(0.59082), 0.58146, 0.57988][c]
+        let ramp = (distance - 1.0) * 0.5
+        let low = cmp.max(F32(0.0), cmp.min(F32(1.0), ramp))
+        for k in 0..64 {
+            factors[k] = zero_bias_low_quality[c * 64 + k] * low + zero_bias_high_quality[c * 64 + k] * (1.0 - low)
+        }
+    }
+    mut inverse = [64 of F32(0.0)]
+    for k in 0..64 {
+        inverse[k] = 0.125 / quant[c * 64 + k]
+    }
+    let out = @a.slice.<I16>(plane.blocks_x * plane.blocks_y * 64, 0)
+    for by in 0..plane.blocks_y {
+        for bx in 0..plane.blocks_x {
+            mut block = [64 of F32(0.0)]
+            for y in 0..8 {
+                let start = (by * 8 + y) * stride + bx * 8
+                let row = plane.pixels[start..start + 8]
+                for x in 0..8 {
+                    block[y * 8 + x] = row[x] - 128.0
+                }
+            }
+            let half_done = forward_dct_pass(&block)
+            let dct = forward_dct_pass(&half_done)
+            let block_detail = detail[(by << shift) * p.y.blocks_x + (bx << shift)]
+            let target = out[(by * plane.blocks_x + bx) * 64..][0..64]
+            mut steps = [64 of I32(0)]
+            for k in 0..64 {
+                let value = dct[k] * inverse[k]
+                let rounded = value.round()
+                let kept = if value.abs() >= bias + block_detail * factors[k] { rounded } else { F32(0.0) }
+                steps[k] = kept.to_int_clamped().to_i32_wrapping()
+            }
+            for k in 0..64 {
+                target[k] = steps[zigzag[k].to_int()].to_i16_wrapping()
+            }
+            -- The brightness of the whole block is never dropped.
+            target[0] = (dct[0] * inverse[0]).round().to_int_clamped().to_i16_wrapping()
+        }
+    }
+    out
+}
+
+--- Transform the columns of a block and return them as rows.
+
+    Two passes give all coefficients in their right places. The result is 8
+    times too large after both. ---
+fun forward_dct_pass(s &[64]F32) [64]F32 {
+    mut out = [64 of F32(0.0)]
+    for i in 0..8 {
+        let a0 = s[i] + s[56 + i]
+        let a1 = s[8 + i] + s[48 + i]
+        let a2 = s[16 + i] + s[40 + i]
+        let a3 = s[24 + i] + s[32 + i]
+        let b0 = (s[i] - s[56 + i]) * 0.5097956
+        let b1 = (s[8 + i] - s[48 + i]) * 0.6013449
+        let b2 = (s[16 + i] - s[40 + i]) * 0.8999762
+        let b3 = (s[24 + i] - s[32 + i]) * 2.5629154
+        let even = forward_dct_4(a0, a1, a2, a3)
+        let odd = forward_dct_4(b0, b1, b2, b3)
+        out[i * 8] = even[0]
+        out[i * 8 + 1] = odd[0] * 1.4142135 + odd[1]
+        out[i * 8 + 2] = even[1]
+        out[i * 8 + 3] = odd[1] + odd[2]
+        out[i * 8 + 4] = even[2]
+        out[i * 8 + 5] = odd[2] + odd[3]
+        out[i * 8 + 6] = even[3]
+        out[i * 8 + 7] = odd[3]
+    }
+    out
+}
+
+--- The one-dimensional DCT of 4 values. ---
+fun forward_dct_4(a F32, b F32, c F32, d F32) [4]F32 {
+    let e = (a - d) * 0.5411961
+    let f = (b - c) * 1.306563
+    [a + d + b + c, (e + f) * 1.4142135 + (e - f), a + d - (b + c), e - f]
+}
+
+--- Receives the symbols of a scan one by one.
+
+    `table` is 0 or 1 for DC and AC of the brightness and 2 or 3 for DC and AC
+    of the colors. Behind the symbol follow the lowest `size` bits of `bits`. ---
+shape SymbolSink {
+    fun SymbolSink.put(s &mut SymbolSink, table Int, symbol Int, bits Int, size Int) !void
+}
+
+--- Pass on the symbols of all blocks in the order of the file. ---
+fun Planes.write_scan<S SymbolSink>(p &Planes, coefficients &[3][]I16, sink &mut S) !void {
+    let mcus_x = div_ceil(p.y.blocks_x, 1 << p.shift)
+    let mcus_y = div_ceil(p.y.blocks_y, 1 << p.shift)
+    mut last_dc = [3 of 0]
+    for mcu in 0..mcus_x * mcus_y {
+        for c in 0..p.count {
+            let plane = p.get(c)
+            let size = if c == 0 { 1 << p.shift } else { 1 }
+            for i in 0..size * size {
+                let bx = mcu % mcus_x * size + i % size
+                let by = mcu / mcus_x * size + i / size
+                let table = if c == 0 { 0 } else { 2 }
+                -- A block outside of the image only fills up the MCU, so give
+                -- it the fewest bits.
+                if bx >= plane.blocks_x or by >= plane.blocks_y {
+                    try sink.put(table, 0, 0, 0)
+                    try sink.put(table + 1, 0, 0, 0)
+                    continue
+                }
+                let block = coefficients[c][(by * plane.blocks_x + bx) * 64..][0..64]
+                let dc = block[0].to_int()
+                try put_number(sink, table, 0, dc - last_dc[c])
+                last_dc[c] = dc
+                -- Bit `k` is set if coefficient `k` is not 0. Most of them are
+                -- 0, and the loop below does not look at those.
+                mut nonzero = U64(0)
+                for k in 1..64 {
+                    nonzero = nonzero | (if block[k] != 0 { U64(1) << k.to_u64_wrapping() } else { 0 })
+                }
+                mut last = 0
+                for nonzero != 0 {
+                    let k = (unsafe cttz(nonzero, true)).to_int_wrapping()
+                    -- Clear the lowest bit that is set.
+                    nonzero = nonzero & (nonzero - 1)
+                    mut run = k - last - 1
+                    for run > 15 {
+                        try sink.put(table + 1, 0xF0, 0, 0)
+                        run -= 16
+                    }
+                    try put_number(sink, table + 1, run, block[k].to_int())
+                    last = k
+                }
+                if last < 63 {
+                    try sink.put(table + 1, 0, 0, 0)
+                }
+            }
+        }
+    }
+}
+
+--- Pass on a coefficient with `run` zeros in front of it. ---
+fun put_number<S SymbolSink>(sink &mut S, table Int, run Int, value Int) !void {
+    let zeros = unsafe ctlz(value.abs_unsigned(), false)
+    let size = 64 - zeros.to_int_wrapping()
+    -- A negative number is stored as one less.
+    let bits = if value < 0 { value - 1 } else { value }
+    try sink.put(table, (run << 4) | size, bits & ((1 << size) - 1), size)
+}
+
+--- Counts how often each symbol occurs. ---
+struct SymbolCounter {
+    counts [4][257]Int
+}
+
+fun SymbolCounter.put(s &mut SymbolCounter, table Int, symbol Int, bits Int, size Int) !void {
+    s.counts[table][symbol] += 1
+}
+
+--- A prefix code for encoding. ---
+struct Code {
+    -- Indexed by the symbol.
+    codes [256]U16
+    lens [256]U8
+    -- How the file stores the code: the number of codes of each length, and
+    -- the symbols in the order of their codes.
+    counts [16]U8
+    symbols [256]U8
+    symbol_count Int
+}
+
+--- Build the shortest code for symbols that occur `counts[symbol]` times.
+
+    This is the method from annex K.2 of the standard. `counts` has one more
+    place at the end and is overwritten. ---
+fun Code.new(counts &mut [257]Int) Code {
+    -- No code may consist of ones only. The last place stands for a symbol
+    -- that never occurs and gets this code.
+    counts[256] = 1
+    -- Every group of symbols goes by one of its symbols. These are the
+    -- groups that are left, in rising order.
+    mut groups = [257 of 0]
+    mut group_count = 0
+    for n, symbol in counts[..] {
+        if n > 0 {
+            groups[group_count] = symbol
+            group_count += 1
+        }
+    }
+    mut lens = [257 of 0]
+    mut next_in_group = [257 of -1]
+    for group_count > 1 {
+        -- Join the two groups that occur the least. On a tie take the higher
+        -- symbol, so that the additional one gets the longest code.
+        mut a = 0
+        mut b = -1
+        for k in 1..group_count {
+            let n = counts[groups[k]]
+            when {
+            case n <= counts[groups[a]]:
+                b = a
+                a = k
+            case b < 0 or n <= counts[groups[b]]:
+                b = k
+            else:
+            }
+        }
+        let first = groups[a]
+        let second = groups[b]
+        counts[first] += counts[second]
+        group_count -= 1
+        for k in b..group_count {
+            groups[k] = groups[k + 1]
+        }
+        mut i = first
+        lens[i] += 1
+        for next_in_group[i] >= 0 {
+            i = next_in_group[i]
+            lens[i] += 1
+        }
+        next_in_group[i] = second
+        i = second
+        lens[i] += 1
+        for next_in_group[i] >= 0 {
+            i = next_in_group[i]
+            lens[i] += 1
+        }
+    }
+
+    mut len_counts = [257 of 0]
+    for len in lens[..] {
+        len_counts[len] += 1
+    }
+    -- Sort the symbols by the length of their codes. `places[len]` is where
+    -- the next symbol with a code of `len` bits goes.
+    mut code = Code([256 of U16(0)], [256 of U8(0)], [16 of U8(0)], [256 of U8(0)], 0)
+    mut places = [258 of 0]
+    for len in 1..257 {
+        places[len + 1] = places[len] + len_counts[len]
+    }
+    for symbol in 0..256 {
+        let len = lens[symbol]
+        if len > 0 {
+            code.symbols[places[len]] = symbol.to_u8_wrapping()
+            places[len] += 1
+            code.symbol_count += 1
+        }
+    }
+
+    -- Codes can have at most 16 bits. Take two codes that are too long, use
+    -- the place of their common start for one of them, and put the other one
+    -- next to a shorter code that gets one bit longer.
+    mut longest = 256
+    for longest > 16 {
+        if len_counts[longest] == 0 {
+            longest -= 1
+            continue
+        }
+        mut shorter = longest - 2
+        for len_counts[shorter] == 0 {
+            shorter -= 1
+        }
+        len_counts[longest] -= 2
+        len_counts[longest - 1] += 1
+        len_counts[shorter + 1] += 2
+        len_counts[shorter] -= 1
+    }
+    for len_counts[longest] == 0 {
+        longest -= 1
+    }
+    -- This is the code of the additional symbol.
+    len_counts[longest] -= 1
+
+    mut next = 0
+    mut k = 0
+    for len in 1..17 {
+        code.counts[len - 1] = len_counts[len].to_u8_wrapping()
+        for _ in 0..len_counts[len] {
+            let symbol = code.symbols[k].to_int()
+            code.codes[symbol] = next.to_u16_wrapping()
+            code.lens[symbol] = len.to_u8_wrapping()
+            next += 1
+            k += 1
+        }
+        next = next * 2
+    }
+    code
+}
+
+--- Writes the symbols of a scan as bits. ---
+struct BitWriter<W io.Writer<U8>> {
+    w &mut W
+    codes &[4]Code
+    -- The lowest `count` bits are not in `buffer` yet.
+    bits U64
+    count Int
+    buffer [4096]U8
+    len Int
+}
+
+fun BitWriter.put(b &mut BitWriter, table Int, symbol Int, bits Int, size Int) !void {
+    let code = &b.codes[table]
+    let next = (code.codes[symbol].to_int() << size) | bits
+    try b.write_bits(next, code.lens[symbol].to_int() + size)
+}
+
+--- Append the lowest `count` bits of `bits`. ---
+fun BitWriter.write_bits(b &mut BitWriter, bits Int, count Int) !void {
+    b.bits = (b.bits << count.to_u64_wrapping()) | bits.to_u64_wrapping()
+    b.count += count
+    for b.count >= 8 {
+        b.count -= 8
+        let byte = (b.bits >> b.count.to_u64_wrapping()).to_u8_wrapping()
+        if b.len + 2 > b.buffer.len {
+            try b.w.write(b.buffer[..b.len])
+            b.len = 0
+        }
+        b.buffer[b.len] = byte
+        b.len += 1
+        -- A 0xFF would look like a marker without a 0 behind it.
+        if byte == 0xFF {
+            b.buffer[b.len] = 0
+            b.len += 1
+        }
+    }
+}
+
+--- Fill the last byte with ones and write everything that is left. ---
+fun BitWriter.finish(b &mut BitWriter) !void {
+    -- Seven ones complete a byte that has bits already and are too few for
+    -- another one.
+    try b.write_bits(0x7F, 7)
+    try b.w.write(b.buffer[..b.len])
+}
+
+-- The numbers below are from jpegli, which found them by optimization.
+
+--- How much larger the steps are if 2 by 2 pixels share one color. ---
+let luma_420_scale = F32(1.22)
+
+let base_quant = [
+    -- Y
+    F32(1.2397), 1.7227, 2.9212, 2.8127, 3.3398, 3.4636, 3.8409, 3.8696,
+    1.7227, 2.0929, 2.8457, 2.7045, 3.4408, 3.1662, 4.0252, 4.0353,
+    2.9212, 2.8457, 2.9587, 3.3863, 3.6195, 3.9046, 3.7578, 4.2374,
+    2.8127, 2.7045, 3.3863, 3.3801, 4.1680, 4.8055, 4.7843, 4.6059,
+    3.3398, 3.4408, 3.6195, 4.1680, 4.5799, 4.9232, 5.5741, 5.4853,
+    3.4636, 3.1662, 3.9046, 4.8055, 4.9232, 5.4394, 5.0939, 6.0872,
+    3.8409, 4.0252, 3.7578, 4.7843, 5.5741, 5.0939, 5.4385, 5.4037,
+    3.8696, 4.0353, 4.2374, 4.6059, 5.4853, 6.0872, 5.4037, 4.3779,
+    -- Cb
+    2.8236, 6.4956, 9.3105, 10.6475, 11.0742, 17.1464, 18.4640, 29.0870,
+    6.4956, 8.8901, 8.9769, 13.6663, 16.5471, 16.6387, 26.7784, 21.3303,
+    9.3105, 8.9769, 11.0874, 18.2055, 19.7525, 23.9857, 102.6457, 24.4510,
+    10.6475, 13.6663, 18.2055, 18.6280, 16.0425, 25.0492, 25.0171, 35.7979,
+    11.0742, 16.5471, 19.7525, 16.0425, 19.3735, 14.6775, 19.9470, 51.0941,
+    17.1464, 16.6387, 23.9857, 25.0492, 14.6775, 31.3204, 46.3572, 67.4811,
+    18.4640, 26.7784, 102.6457, 25.0171, 19.9470, 46.3572, 61.3158, 88.3467,
+    29.0870, 21.3303, 24.4510, 35.7979, 51.0941, 67.4811, 88.3467, 112.1610,
+    -- Cr
+    2.9217, 4.4977, 7.3563, 6.5839, 8.5356, 8.7994, 9.1883, 9.4827,
+    4.4977, 6.3095, 7.0246, 7.1564, 8.0491, 7.0124, 6.7119, 8.3803,
+    7.3563, 7.0246, 6.8921, 6.8828, 8.7822, 6.8775, 7.8858, 8.6791,
+    6.5839, 7.1564, 6.8828, 7.0031, 7.7223, 7.9554, 7.4734, 8.3629,
+    8.5356, 8.0491, 8.7822, 7.7223, 6.7780, 9.4849, 9.0437, 8.0532,
+    8.7994, 7.0124, 6.8775, 7.9554, 9.4849, 8.6076, 9.9227, 64.2514,
+    9.1883, 6.7119, 7.8858, 7.4734, 9.0437, 9.9227, 63.1849, 83.3529,
+    9.4827, 8.3803, 8.6791, 8.3629, 8.0532, 64.2514, 83.3529, 114.8920,
+]
+
+let quant_exponent = [
+    F32(1.00), 0.51, 0.67, 0.74, 1.00, 1.00, 1.00, 1.00,
+    0.51, 0.66, 0.69, 0.87, 1.00, 1.00, 1.00, 1.00,
+    0.67, 0.69, 0.84, 0.83, 0.96, 1.00, 1.00, 1.00,
+    0.74, 0.87, 0.83, 1.00, 1.00, 0.91, 0.91, 1.00,
+    1.00, 1.00, 0.96, 1.00, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 0.91, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 0.91, 1.00, 1.00, 1.00, 1.00,
+    1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00, 1.00,
+]
+
+let chroma_420_scale = [
+    F32(0.4093), 0.3209, 0.3477, 0.3333, 0.3144, 0.2823, 0.3214, 0.3354,
+    0.3209, 0.3111, 0.3489, 0.2801, 0.3059, 0.3119, 0.4135, 0.3445,
+    0.3477, 0.3489, 0.3586, 0.3257, 0.2727, 0.3754, 0.3369, 0.3484,
+    0.3333, 0.2801, 0.3257, 0.3020, 0.3515, 0.3410, 0.3971, 0.3839,
+    0.3144, 0.3059, 0.2727, 0.3515, 0.3105, 0.3397, 0.2716, 0.3836,
+    0.2823, 0.3119, 0.3754, 0.3410, 0.3397, 0.3212, 0.3203, 0.0726,
+    0.3214, 0.4135, 0.3369, 0.3971, 0.2716, 0.3203, 0.0798, 0.0553,
+    0.3354, 0.3445, 0.3484, 0.3839, 0.3836, 0.0726, 0.0553, 0.3368,
+]
+
+let zero_bias_low_quality = [
+    -- Y
+    F32(0.0000), 0.0568, 0.3880, 0.6190, 0.6190, 0.4490, 0.4490, 0.6187,
+    0.0568, 0.5829, 0.6189, 0.6190, 0.6190, 0.7190, 0.6190, 0.6189,
+    0.3880, 0.6189, 0.6190, 0.6190, 0.6190, 0.6190, 0.6187, 0.6100,
+    0.6190, 0.6190, 0.6190, 0.6190, 0.5890, 0.3839, 0.7160, 0.6190,
+    0.6190, 0.6190, 0.6190, 0.5890, 0.6190, 0.3880, 0.5860, 0.4790,
+    0.4490, 0.7190, 0.6190, 0.3839, 0.3880, 0.6190, 0.6190, 0.6190,
+    0.4490, 0.6190, 0.6187, 0.7160, 0.5860, 0.6190, 0.6204, 0.6190,
+    0.6187, 0.6189, 0.6100, 0.6190, 0.4790, 0.6190, 0.6190, 0.3480,
+    -- Cb
+    0.0000, 1.1640, 0.9373, 1.1319, 0.8016, 0.9136, 1.1530, 0.9430,
+    1.1640, 0.9188, 0.9160, 1.1980, 1.1830, 0.9758, 0.9430, 0.9430,
+    0.9373, 0.9160, 0.8430, 1.1720, 0.7083, 0.9430, 0.9430, 0.9430,
+    1.1319, 1.1980, 1.1720, 1.1490, 0.8547, 0.9430, 0.9430, 0.9430,
+    0.8016, 1.1830, 0.7083, 0.8547, 0.9430, 0.9430, 0.9430, 0.9430,
+    0.9136, 0.9758, 0.9430, 0.9430, 0.9430, 0.9430, 0.9430, 0.9430,
+    1.1530, 0.9430, 0.9430, 0.9430, 0.9430, 0.9430, 0.9430, 0.9480,
+    0.9430, 0.9430, 0.9430, 0.9430, 0.9430, 0.9430, 0.9480, 0.9430,
+    -- Cr
+    0.0000, 1.3190, 0.4308, 0.4460, 0.0661, 0.0660, 0.2660, 0.2960,
+    1.3190, 0.3280, 0.3093, 0.0750, 0.0505, 0.1594, 0.3060, 0.2113,
+    0.4308, 0.3093, 0.3060, 0.1182, 0.0500, 0.3060, 0.3915, 0.2426,
+    0.4460, 0.0750, 0.1182, 0.0512, 0.0500, 0.2130, 0.3930, 0.1590,
+    0.0661, 0.0505, 0.0500, 0.0500, 0.3055, 0.3360, 0.5148, 0.5403,
+    0.0660, 0.1594, 0.3060, 0.2130, 0.3360, 0.5060, 0.5874, 0.3060,
+    0.2660, 0.3060, 0.3915, 0.3930, 0.5148, 0.5874, 0.3060, 0.3060,
+    0.2960, 0.2113, 0.2426, 0.1590, 0.5403, 0.3060, 0.3060, 0.3060,
+]
+
+let zero_bias_high_quality = [
+    -- Y
+    F32(0.0000), 0.0044, 0.2521, 0.6547, 0.8161, 0.6130, 0.8841, 0.8155,
+    0.0044, 0.6831, 0.6553, 0.6295, 0.7848, 0.7843, 0.8474, 0.7836,
+    0.2521, 0.6553, 0.7834, 0.7829, 0.8161, 0.8072, 0.7743, 0.9242,
+    0.6547, 0.6295, 0.7829, 0.8654, 0.7829, 0.6986, 0.7818, 0.7726,
+    0.8161, 0.7848, 0.8161, 0.7829, 0.7471, 0.7827, 0.7843, 0.7653,
+    0.6130, 0.7843, 0.8072, 0.6986, 0.7827, 0.7848, 0.9508, 0.7653,
+    0.8841, 0.8474, 0.7743, 0.7818, 0.7843, 0.9508, 0.7839, 0.8437,
+    0.8155, 0.7836, 0.9242, 0.7726, 0.7653, 0.7653, 0.8437, 0.7819,
+    -- Cb
+    0.0000, 1.0816, 1.0556, 1.2876, 1.1554, 1.1567, 1.8851, 0.5488,
+    1.0816, 1.1537, 1.1850, 1.0712, 1.1671, 2.0719, 1.0544, 1.4764,
+    1.0556, 1.1850, 1.2870, 1.1981, 1.8181, 1.2618, 1.0564, 1.1191,
+    1.2876, 1.0712, 1.1981, 1.4753, 2.0609, 1.0564, 1.2645, 1.0564,
+    1.1554, 1.1671, 1.8181, 2.0609, 0.7324, 1.1163, 0.8464, 1.0564,
+    1.1567, 2.0719, 1.2618, 1.0564, 1.1163, 1.0040, 1.0564, 1.0564,
+    1.8851, 1.0544, 1.0564, 1.2645, 0.8464, 1.0564, 1.0564, 1.0564,
+    0.5488, 1.4764, 1.1191, 1.0564, 1.0564, 1.0564, 1.0564, 1.0564,
+    -- Cr
+    0.0000, 0.5392, 0.6659, 0.8968, 0.6829, 0.6328, 0.5802, 0.4836,
+    0.5392, 0.6746, 0.6760, 0.6102, 0.6015, 0.6958, 0.7327, 0.4897,
+    0.6659, 0.6760, 0.6957, 0.6543, 0.4396, 0.6330, 0.7081, 0.2583,
+    0.8968, 0.6102, 0.6543, 0.5913, 0.6457, 0.5828, 0.5139, 0.3565,
+    0.6829, 0.6015, 0.4396, 0.6457, 0.5633, 0.4263, 0.6371, 0.5949,
+    0.6328, 0.6958, 0.6330, 0.5828, 0.4263, 0.2847, 0.2909, 0.6629,
+    0.5802, 0.7327, 0.7081, 0.5139, 0.6371, 0.2909, 0.6644, 0.6644,
+    0.4836, 0.4897, 0.2583, 0.3565, 0.5949, 0.6629, 0.6644, 0.6644,
+]
+

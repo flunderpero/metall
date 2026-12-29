@@ -1,0 +1,900 @@
+use std.base64
+use std.crc32
+use std.io
+use std.jpeg
+use std.mem
+use std.rand
+use std.test
+
+-- These images were written by cjpeg of libjpeg-turbo, and the checksums of
+-- their pixels come from its djpeg. So the decoder is checked against a
+-- program that was not written alongside it. All of them show the same
+-- colorful pattern of 17 by 13 pixels.
+
+let yuv444 = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDAREAAhEBAxEB/8QAGAAAAgMAAAAAAAAAAAAAAAAAAQMEBQb/xAAkEAACAQMDAwUAAAAAAAAAAAAB
+    AgMABAUREiETFHEVMTNi8P/EABYBAAMAAAAAAAAAAAAAAAAAAAMEBf/EACcRAAIABAQFBQAAAAAAAAAAAAECAAMEERMUUfASITFB
+    kTJhcbHB/9oADAMBAAIRAxEAPwBlplsktpKWtLrqGMj4m0XjxRssuOOJgZp9xZRveqtNRUwpXJdQLHuNIrJceZrWeV1KvK+47hoS
+    S2pFW6ecEYIhuB1OsUFnLLoeC+gHkQr0j609mYFjwBl7lce8YPvtLHXk8ioYoElVC0yn1c2Pc9d7N2chKNEzfH2I2FvbRz4a0lYc
+    tsY+SppdJhE90HILcDzEOtYpKCjs34Yk9jF+FGxWgeIY/9k=
+    "
+
+let yuv422 = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDASEAAhEBAxEB/8QAGQAAAgMBAAAAAAAAAAAAAAAAAAMBBAUG/8QAJBAAAQQBAwMFAAAAAAAAAAAA
+    AQACAwQFERIhExRxFTEzYvD/xAAXAQEBAQEAAAAAAAAAAAAAAAACBQMG/8QAIxEAAQMCBQUAAAAAAAAAAAAAAQACAwQREyExQZEF
+    FFGBwf/aAAwDAQACEQMRAD8AZUy2SbUlLqlrqGMj4naN48LMlx5mqzyvaWvlfuO4aEku1IVOhAheSCCb5286u40RpY4qdl2OGbDu
+    PSV6R9UK53KeOoGXstx74wffaXHXk8hdhXrRz4apK4cu2OPktK590Ip7Nbs63ABPJWXUIWwRgt3b9Ks9jF+CEsVym4hX/9k=
+    "
+
+let yuv440 = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDARIAAhEBAxEB/8QAFgABAQEAAAAAAAAAAAAAAAAABgMF/8QAJBAAAgEDAwMFAAAAAAAAAAAAAQID
+    AAQFERIhExRxFTEzYvD/xAAWAQEBAQAAAAAAAAAAAAAAAAAEAwD/xAAmEQABAgMGBwAAAAAAAAAAAAABAAIDBDEREyFRkcEUFSJB
+    QnGB/9oADAMBAAIRAxEAPwClplsktpKWtLrqGMj4m0XjxWMMvcrj3jB99pY68nkUwSjhHaxzeo41tP11BSjVoUhdyj3BgpZrhurS
+    48zWs8rqVeV9x3DQkltSKVW9tHPhrSVhy2xj5KmlQZwsilg8cqZeyoxZ0wJW6s7gaY7Ih6R9acdjF+FK5iVLjSv/2Q==
+    "
+
+let yuv420 = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAMGBf/EACQQAAEEAQMDBQAAAAAAAAAAAAEA
+    AgMEBRESIRMUcRUxM2Lw/8QAFgEBAQEAAAAAAAAAAAAAAAAABAIF/8QAIREAAQMDBAMAAAAAAAAAAAAAAQACEQMEMRQVIUFhgfH/
+    2gAMAwEAAhEDEQA/AGVMtkm1JS6pa6hjI+J2jePCzJceZqs8r2lr5X7juGhJLtSEkZey3HvjB99pcdeTyFYV60c+GqSuHLtjj5LS
+    tGjNs6SIMx7z9PeBwoeDZUwQ0CW9eZCkPSPqhXHYxfghP3Eo+tK//9k=
+    "
+
+let yuv411 = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDAUEAAhEBAxEB/8QAGQAAAgMBAAAAAAAAAAAAAAAAAAMBBAUG/8QAJBAAAQQBAwMFAAAAAAAAAAAA
+    AQACAwQFERIhExRxFTEzYvD/xAAXAQADAQAAAAAAAAAAAAAAAAAABAUG/8QAHhEAAgICAgMAAAAAAAAAAAAAAQIAAwQREjETM1H/
+    2gAMAwEAAhEDEQA/AGVMtkm1JS6pa6hjI+J2jePCzJceZqs8r2lr5X7juGhJLtSEr0j6oWhwLBVVwB3BGSmtUQ7A+SBl7Lce+MH3
+    2lx15PIXYV60c+GqSuHLtjj5LSrPYxfghTvSSi9CJZY8VvBetCf/2Q==
+    "
+
+let restart_markers = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAMFBv/EACQQAAEEAQMDBQAAAAAAAAAAAAEA
+    AgMEBRESIRMUcRUxM2Lw/8QAFwEAAwEAAAAAAAAAAAAAAAAAAgQFBv/EACERAAEDAwQDAAAAAAAAAAAAAAEAAhEDBDEUFSFBYYHx
+    /90ABAAB/9oADAMBAAIRAxEAPwBlTLZJtSUuqWuoYyPido3jwpkuPM1WeV7S18r9x3DQkl2pCSMvZbj3xg++0uOvJ5C2FetHPhqk
+    rhy7Y4+S0qjRm2dJEGY95+nvA4QPBsqYIaBLevMhf//Ql+kfVC3HYxfghaDcSlNaV//Z
+    "
+
+let separate_scans = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wAARCAANABEDASIAAhEBAxEB/8QAFwABAAMAAAAAAAAAAAAAAAAABQEDBP/EACQQAAIBAwMDBQAAAAAAAAAAAAEC
+    AwAEBRESIRMUcRUxM2Lw/90ABAAC/9oACAEBAAA/ALLTLZJbSUtaXXUMZHxNovHijJceZrWeV1KvK+47hoSS2pFf/9Av0j61Ay9y
+    uPeMH32ljryeRX//0W7e2jnw1pKw5bYx8lTWnsYvwr//xAAVAQEBAAAAAAAAAAAAAAAAAAAEBf/EAB8RAAIBAgcAAAAAAAAAAAAA
+    AAERAAIxAwQVIUGB8f/aAAgBAhEAPwCjgvLVMhFru/p5sNo/UTP/xAAVAQEBAAAAAAAAAAAAAAAAAAACBP/EABwRAQACAQUAAAAA
+    AAAAAAAAAAEAAhEDBBRBYf/aAAgBAxEAPwAXHZaYlQzXr3JJ+az/2Q==
+    "
+
+let gray = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//wAALCAANABEBAREA/8QAGAAAAgMAAAAAAAAAAAAAAAAAAQMEBQb/xAAkEAACAQMDAwUAAAAAAAAAAAAB
+    AgMABAUREiETFHEVMTNi8P/aAAgBAQAAPwBlplsktpKWtLrqGMj4m0XjxVZLjzNazyupV5X3HcNCSW1IpXpH1oDL3K494wffaWOv
+    J5FbC3to58NaSsOW2MfJU1J7GL8K/9k=
+    "
+
+-- This is `gray` with a restart marker behind each of its blocks. There are
+-- 2 rows of 3 blocks, and the last block of a row has 1 column of pixels.
+let gray_restart = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//wAALCAANABEBAREA/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUF
+    BAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVW
+    V1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi
+    4+Tl5ufo6erx8vP09fb3+Pn6/90ABAAB/9oACAEBAAA/AJLTVtSW0lLWl15hjI/1TYXj6V//0KEunma1nldSryvuO4YJJbJFf//R
+    y/7I/wBmv//Syhq9yunvGD12ljnk8iv/09u3to59GtJWHLbGP1Kmv//U6T7DF/kV/9k=
+    "
+
+let rgb = m"
+    /9j/7gAOQWRvYmUAZAAAAAAA/9sAQwANCQoLCggNCwoLDg4NDxMgFRMSEhMnHB4XIC4pMTAuKS0sMzpKPjM2RjcsLUBXQUZMTlJT
+    UjI+WmFaUGBKUVJP/8AAEQgADQARA1IRAEcRAEIRAP/EABkAAAMBAQEAAAAAAAAAAAAAAAMEBgUCB//EADcQAAIBAQMHBg8BAAAA
+    AAAAAAECAwQABREGFiExQVFhEhMUInGhFSMyVWJ0gYOUorGys9Hw4f/aAAwDUgBHAEIAAD8AVuCKOLJO8WldUU0cigscBiVIA7SS
+    AOJs1nPf3mu8vhpP1Z+j6al5Y1LJVZSVK4sq6YruiOzaMcDx17ceuQxRpkNUq7qrSNEqAnAsecU4DecAT2A2lay5pK2tnq5omWSe
+    RpHVlwILHEgjfptQXaIwrR0zmSNT46pbXK3D+/1Lo3Cwc3PQ7ra1nliXMSs91+VLdZ23jv8AmtFR0Iu28qXJuCZ+VWIZ66tbTLUH
+    rYjTqHVO/Xt08ot6RLmrQeup9j29Juqiiq7po6qXy5oEkbtKgn62oaArJNNEiCOCkPISNdRwJ0k+z+2k5pbNeCqfd3W1Lf/Z
+    "
+
+let cmyk = m"
+    /9j/7gAOQWRvYmUAZAAAAAAA/9sAQwANCQoLCggNCwoLDg4NDxMgFRMSEhMnHB4XIC4pMTAuKS0sMzpKPjM2RjcsLUBXQUZMTlJT
+    UjI+WmFaUGBKUVJP/9sAQwEODg4TERMmFRUmTzUtNU9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09P/8AAFAgADQARBAEiAAIRAQMRAQQiAP/EABoAAAICAwAAAAAAAAAAAAAAAAAGAgUBAwT/xAAsEAACAQIEAwYHAAAAAAAA
+    AAABAgMABBESITEFE0EUUWFx0fAGFSMyQmKB/8QAFQEBAQAAAAAAAAAAAAAAAAAAAwX/xAAfEQEAAQQBBQAAAAAAAAAAAAABEQAC
+    IVEEAxQVMUH/2gAOBAEAAhEDEQQAAD8Aqn4XA8see+tFlZswQTLgvnrr41a8O4skd2lvDJzEtlMbSjYkDDTw9aknw1b84RNO/MIJ
+    aUDU6a4d3velWWU2vGLy3j0jhzqg8mqdyS3l+mQJMQQsYPho1lzSWNvP6jNyxfrQU62svEGtyLg5byRCwUfZEcNAT1OO+/riwEQ5
+    6RknK/1ZiMM746geHvzhHYsts1h2mTmMivLcfk5za4d2gI679evakKKuVRgkRGVR/d++nj5x+1FIfb5fZoqd40p+yK30UUV//9k=
+    "
+
+let ycck = m"
+    /9j/7gAOQWRvYmUAZAAAAAAC/9sAQwANCQoLCggNCwoLDg4NDxMgFRMSEhMnHB4XIC4pMTAuKS0sMzpKPjM2RjcsLUBXQUZMTlJT
+    UjI+WmFaUGBKUVJP/9sAQwEODg4TERMmFRUmTzUtNU9PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09P/8AAFAgADQARBAEiAAIRAQMRAQQiAP/EABoAAAICAwAAAAAAAAAAAAAAAAAGAgUBAwT/xAAsEAACAQIEAwYHAAAAAAAA
+    AAABAgMABBESITEFE0EUUWFx0fAGFSMyQmKB/8QAFQEBAQAAAAAAAAAAAAAAAAAAAwX/xAAfEQEAAQQBBQAAAAAAAAAAAAABEQAC
+    IVEEAxQVMUH/2gAOBAEAAhEDEQQAAD8Aqn4XA8see+tFlZswQTLgvnrr41a8O4skd2lvDJzEtlMbSjYkDDTw9aknw1b84RNO/MIJ
+    aUDU6a4d3velWWU2vGLy3j0jhzqg8mqdyS3l+mQJMQQsYPho1lzSWNvP6jNyxfrQU62svEGtyLg5byRCwUfZEcNAT1OO+/riwEQ5
+    6RknK/1ZiMM746geHvzhHYsts1h2mTmMivLcfk5za4d2gI679evakKKuVRgkRGVR/d++nj5x+1FIfb5fZoqd40p+yK30UUV//9k=
+    "
+
+let progressive = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wgARCAANABEDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAIFBP/EABYBAQEBAAAAAAAAAAAAAAAAAAQC
+    A//aAAwDAQACEAMQAAABbKlhEyC4Iz//xAAaEAACAwEBAAAAAAAAAAAAAAABAgADExIR/9oACAEBAAEFAlts5Nfq5TVs1UGngT//
+    xAAaEQABBQEAAAAAAAAAAAAAAAAAAQITIzFB/9oACAEDAQE/AVpbnCY//8QAGBEAAgMAAAAAAAAAAAAAAAAAAAECFCP/2gAIAQIB
+    AT8Bhmywf//EABoQAAEFAQAAAAAAAAAAAAAAAAEAAhARUSL/2gAIAQEABj8CPLrrETsUmmP/xAAbEAACAwADAAAAAAAAAAAAAAAB
+    EQAhcRBBof/aAAgBAQABPyEd24qM4Ik72Ziiw4RXaPnF/9oADAMBAAIAAwAAABB8H//EABgRAQEBAQEAAAAAAAAAAAAAAAERAEFh
+    /9oACAEDAQE/ECkgLx7TXv/EABsRAAICAwEAAAAAAAAAAAAAAAERADEhQYHx/9oACAECAQE/EGcQi12/TuhiPP/EABwQAQEAAgID
+    AAAAAAAAAAAAAAERACEQcTFB8P/aAAgBAQABPxBjqI9WnWMnV0RVpOIMnzSu3Zgvbq7VnzM//9k=
+    "
+
+-- jpegtran of libjpeg-turbo made these three from `yuv444`, `gray` and
+-- `yuv420`, so their pixels are the same.
+
+let progressive_444 = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wgARCAANABEDAREAAhEBAxEB/8QAGAAAAgMAAAAAAAAAAAAAAAAAAQIDBAX/xAAWAQADAAAAAAAAAAAAAAAAAAAC
+    AwT/2gAMAwEAAhADEAAAAWNVW2hXgIW7C4ZTH//EABoQAAIDAQEAAAAAAAAAAAAAAAECAAMTEhH/2gAIAQEAAQUCW2zk1+rlNWzV
+    QaeBP//EABwRAAICAwEBAAAAAAAAAAAAAAABAgMREhMhYf/aAAgBAwEBPwGumvk/UKajRg3OEeLZc8Rx9Nj/xAAgEQABAgUFAAAA
+    AAAAAAAAAAABAAIDERITIiExQVGx/9oACAECAQE/AbYr1OXihvkZBXFYDYghjndB2ZHSqK//xAAaEAABBQEAAAAAAAAAAAAAAAAB
+    AAIQEVEi/9oACAEBAAY/Ajy66xE7FJpj/8QAGxAAAgMAAwAAAAAAAAAAAAAAAREAIXEQQaH/2gAIAQEAAT8hHduKjOCJO9mYosOE
+    V2j5xf/aAAwDAQACAAMAAAAQGey//8QAHhEBAAEDBQEAAAAAAAAAAAAAAQARQVEQIXGRscH/2gAIAQMBAT8QOqRRuYm4OA7NNfie
+    kYxb4ZVP/8QAHREBAAEFAAMAAAAAAAAAAAAAAREQITFR8EFhkf/aAAgBAgEBPxC1gX7IHdsCeQy7pHlsvLnuZYPYkH2l/8QAHBAB
+    AQACAgMAAAAAAAAAAAAAAREAIRBxMUHw/9oACAEBAAE/EGOoj1adYydXRFWk4gyfNK7dmC9urtWfMz//2Q==
+    "
+
+let progressive_gray = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//wgALCAANABEBAREA/8QAGAAAAgMAAAAAAAAAAAAAAAAAAQIDBAX/2gAIAQEAAAABaqo2Jf/EABoQAAID
+    AQEAAAAAAAAAAAAAAAECAAMTEhH/2gAIAQEAAQUCW2zk1+rlNWzVQaeBP//EABoQAAEFAQAAAAAAAAAAAAAAAAEAAhARUSL/2gAI
+    AQEABj8CPLrrETsUmmP/xAAbEAACAwADAAAAAAAAAAAAAAABEQAhcRBBof/aAAgBAQABPyEd24qM4Ik72Ziiw4RXaPnF/9oACAEB
+    AAAAEFv/xAAcEAEBAAICAwAAAAAAAAAAAAABEQAhEHExQfD/2gAIAQEAAT8QY6iPVp1jJ1dEVaTiDJ80rt2YL26u1Z8zP//Z
+    "
+
+let progressive_restart = m"
+    /9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAA0JCgsKCA0LCgsODg0PEyAVExISEyccHhcgLikxMC4pLSwzOko+MzZGNywtQFdBRkxO
+    UlNSMj5aYVpQYEpRUk//2wBDAQ4ODhMREyYVFSZPNS01T09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09PT09P
+    T09PT09PT0//wgARCAANABEDASIAAhEBAxEB/8QAFwAAAwEAAAAAAAAAAAAAAAAAAAIFBP/EABYBAQEBAAAAAAAAAAAAAAAAAAQC
+    A//dAAQAAv/aAAwDAQACEAMQAAABbKlhEyC4Iz//xAAaEAACAwEBAAAAAAAAAAAAAAABAgADExIR/9oACAEBAAEFAlts5Nfq/wD/
+    0Mpq2f8A/9FVBp4E/8QAGhEAAQUBAAAAAAAAAAAAAAAAAAECEyMxQf/aAAgBAwEBPwFaW5wmP//EABgRAAIDAAAAAAAAAAAAAAAA
+    AAABAhQj/9oACAECAQE/AYZssH//xAAaEAACAwEBAAAAAAAAAAAAAAAAAQIRURAi/9oACAEBAAY/An5ldYN6f//QKP/Ri+f/xAAb
+    EAACAwADAAAAAAAAAAAAAAABEQAhcRBBof/aAAgBAQABPyEd24qM4Ik72f/QzFFhz//RIrtHzi//2gAMAwEAAgADAAAAEHwf/8QA
+    GBEBAQEBAQAAAAAAAAAAAAAAAREAQWH/2gAIAQMBAT8QKSAvHtNe/8QAGxEAAgIDAQAAAAAAAAAAAAAAAREAMSFBgfH/2gAIAQIB
+    AT8QZxCLXb9O6GI8/8QAGxABAAMAAwEAAAAAAAAAAAAAAQARITFBcfD/2gAIAQEAAT8QY7RHVjyMnW6lKtkn/9CQZPNleuk//9EX
+    tteqnzU//9k=
+    "
+
+-- The start of a progressive image of 8 by 8 pixels that was written by
+-- hand. It has a quantization table of ones, three components and three
+-- Huffman tables with one code of 1 bit each. The DC table 0 has a difference
+-- of 0. The AC table 0 has the end of the band, and the AC table 1 has a
+-- coefficient of 2 bits.
+
+let progressive_head = m"
+    /9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/wgAR
+    CAAIAAgDAREAAhEAAxEA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAUEQEAAAAAAAAAAAAA
+    AAAAAAAC
+    "
+
+-- Scans for `progressive_head`. All of their coefficients are 0, so the
+-- pixels are gray. The first one has the DC coefficients of all components.
+-- The second one has the other coefficients of the first component without
+-- their lowest bit, and the third one has this bit.
+let dc_scan = b"\xFF\xDA\x00\x0C\x03\x01\x00\x02\x00\x03\x00\x00\x00\x00\x1F"
+let ac_scan = b"\xFF\xDA\x00\x08\x01\x01\x00\x01\x3F\x01\x7F"
+let refining_scan = b"\xFF\xDA\x00\x08\x01\x01\x00\x01\x3F\x10\x7F"
+let end_of_image = b"\xFF\xD9"
+
+--- Return the bytes of one of the images above. ---
+fun load(text Str, @a Arena) []mut U8 {
+    let @local = Arena()
+    let packed = @local.slice.<U8>(text.data.len, 0)
+    mut len = 0
+    for c in text.data {
+        if c != '\n' {
+            packed[len] = c
+            len += 1
+        }
+    }
+    let out = @a.slice.<U8>(len, 0)
+    let data = try base64.std.decode(packed[0..len], out) else {
+        panic("a test image is not base64")
+    }
+    out[0..data.len]
+}
+
+--- Return where the first marker `marker` is. ---
+fun find_marker(data []U8, marker U8) Int {
+    match data.lfind([U8(0xFF), marker][..]) {
+        case None: panic("the marker is not in the test image")
+        else r: r.start
+    }
+}
+
+--- Return where the segment of the first marker `marker` starts. ---
+fun find_segment(data []U8, marker U8) Int {
+    find_marker(data, marker) + 4
+}
+
+--- Decode `progressive_head` with `scans` behind it. ---
+fun decode_scans(scans [][]U8, @a Arena, allow_damage Bool = false) !jpeg.Image {
+    let @local = Arena()
+    let data = load(progressive_head, @local).concat(scans, @local)
+    jpeg.decode(data, @a, allow_damage = allow_damage)
+}
+
+--- Check that `data` is an error, and that `allow_damage` gives pixels with the checksum `want`. ---
+fun check_damaged(data []U8, want U32) !void {
+    let @local = Arena()
+    try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+    let image = try jpeg.decode(data, @local, allow_damage = true)
+    try test.eq(want, crc32.crc32(image.pixels))
+}
+
+--- Decode one of the images above and check the format and the checksum of its pixels. ---
+fun check_pixels(text Str, format jpeg.PixelFormat, want U32, allow_damage Bool = false) !void {
+    let @local = Arena()
+    let image = try jpeg.decode(load(text, @local), @local, allow_damage = allow_damage)
+    try test.eq(17, image.width)
+    try test.eq(13, image.height)
+    try test.ok(format == image.format)
+    try test.eq(17 * 13 * format.size, image.pixels.len)
+    try test.eq(want, crc32.crc32(image.pixels))
+}
+
+--- Encode an image into memory. ---
+fun encode(
+    image &jpeg.Image,
+    @a Arena,
+    quality Int = 75,
+    subsampling ?jpeg.Subsampling = None(),
+    exif ?[]U8 = None(),
+    icc_profile ?[]U8 = None(),
+    comments ?[][]U8 = None(),
+) ![]U8 {
+    mut grower = mem.ArenaGrower<U8>.new(100_000_000, 2.0, @a, U8(0))
+    mut out = io.Buffer.new(@a.slice(1024, U8(0)), &mut grower)
+    try jpeg.encode(&mut out, image, quality, subsampling, exif, icc_profile, comments)
+    out.as_slice().copy(@a)
+}
+
+--- Return an image with soft waves in every channel. ---
+fun waves(width Int, height Int, format jpeg.PixelFormat, @a Arena) jpeg.Image {
+    let pixels = @a.slice.<U8>(width * height * format.size, 0)
+    for i in 0..pixels.len {
+        let pixel = i / format.size
+        let x = (pixel % width).to_float()
+        let y = (pixel / width).to_float()
+        let channel = (i % format.size).to_float()
+        let wave = (x * 0.11 + channel).sin() * 60.0 + (y * 0.07 - channel).cos() * 50.0
+        pixels[i] = (128.0 + wave).to_int_clamped().to_u8_clamped()
+    }
+    jpeg.Image(width, height, format, pixels)
+}
+
+--- Return an image that does not compress. ---
+fun noise(width Int, height Int, format jpeg.PixelFormat, @a Arena) jpeg.Image {
+    mut random = rand.PCG.new(1, 2)
+    let pixels = @a.slice.<U8>(width * height * format.size, 0)
+    for i in 0..pixels.len {
+        pixels[i] = (random.u64() >> 56).to_u8_wrapping()
+    }
+    jpeg.Image(width, height, format, pixels)
+}
+
+--- Fail unless the channels of the two images differ by at most `limit` on average. ---
+fun check_similar(want &jpeg.Image, got &jpeg.Image, limit Float) !void {
+    try test.eq(want.width, got.width)
+    try test.eq(want.height, got.height)
+    try test.ok(want.format == got.format)
+    try test.eq(want.pixels.len, got.pixels.len)
+    mut sum = 0
+    for value, i in want.pixels {
+        sum += (value.to_int() - got.pixels[i].to_int()).abs()
+    }
+    let mean = sum.to_float() / want.pixels.len.to_float()
+    try test.ok(mean <= limit, "the images differ too much")
+}
+
+--- Return the orientation of an image that has `exif` as its EXIF data. ---
+fun orientation_of(exif []U8) !?Int {
+    let @local = Arena()
+    let image = waves(8, 8, jpeg.PixelFormat.gray, @local)
+    let data = try encode(&image, @local, exif = exif)
+    let info = try jpeg.Info.parse(data, @local)
+    let orientation ?Int = info.orientation()
+    orientation
+}
+
+pub fun main() void {
+    let @local = Arena()
+
+    let decode_suite = test.Suite.new("decode", @local)
+    decode_suite.test("subsampling 4:4:4", fun() {
+        try check_pixels(yuv444, jpeg.PixelFormat.rgb, 0xdeafe4e0)
+    })
+    decode_suite.test("subsampling 4:2:2", fun() {
+        try check_pixels(yuv422, jpeg.PixelFormat.rgb, 0x1981b7a1)
+    })
+    decode_suite.test("subsampling 4:4:0", fun() {
+        try check_pixels(yuv440, jpeg.PixelFormat.rgb, 0x47634e58)
+    })
+    decode_suite.test("subsampling 4:2:0", fun() {
+        try check_pixels(yuv420, jpeg.PixelFormat.rgb, 0xf6436ec7)
+    })
+    decode_suite.test("subsampling 4:1:1", fun() {
+        try check_pixels(yuv411, jpeg.PixelFormat.rgb, 0xf0276d42)
+    })
+    decode_suite.test("restart markers", fun() {
+        try check_pixels(restart_markers, jpeg.PixelFormat.rgb, 0xf6436ec7)
+    })
+    decode_suite.test("one scan per component", fun() {
+        try check_pixels(separate_scans, jpeg.PixelFormat.rgb, 0xf6436ec7)
+    })
+    decode_suite.test("gray", fun() {
+        try check_pixels(gray, jpeg.PixelFormat.gray, 0x2e197d38)
+    })
+    decode_suite.test("progressive 4:2:0", fun() {
+        try check_pixels(progressive, jpeg.PixelFormat.rgb, 0xf6436ec7)
+    })
+    decode_suite.test("progressive 4:4:4", fun() {
+        try check_pixels(progressive_444, jpeg.PixelFormat.rgb, 0xdeafe4e0)
+    })
+    decode_suite.test("progressive gray", fun() {
+        try check_pixels(progressive_gray, jpeg.PixelFormat.gray, 0x2e197d38)
+    })
+    decode_suite.test("progressive with restart markers", fun() {
+        try check_pixels(progressive_restart, jpeg.PixelFormat.rgb, 0xf6436ec7)
+    })
+    decode_suite.test("progressive scans that were written by hand", fun() {
+        let @local = Arena()
+        let image = try decode_scans([dc_scan, ac_scan, refining_scan, end_of_image][..], @local)
+        try test.eq(8, image.width)
+        try test.eq(8, image.height)
+        try test.eq(U32(0x4eeffbf4), crc32.crc32(image.pixels))
+    })
+    -- The scans behind the first one of each component only add detail.
+    decode_suite.test("a progressive image is complete without its last scans", fun() {
+        let @local = Arena()
+        let image = try decode_scans([dc_scan, end_of_image][..], @local)
+        try test.eq(U32(0x4eeffbf4), crc32.crc32(image.pixels))
+    })
+    decode_suite.test("RGB without YCbCr", fun() {
+        try check_pixels(rgb, jpeg.PixelFormat.rgb, 0xaaf7c22c)
+    })
+    decode_suite.test("CMYK", fun() {
+        try check_pixels(cmyk, jpeg.PixelFormat.rgb, 0x3c1f6a8c)
+    })
+    decode_suite.test("YCCK", fun() {
+        try check_pixels(ycck, jpeg.PixelFormat.rgb, 0xba742c8e)
+    })
+    decode_suite.test("a color image as gray is its brightness", fun() {
+        let @local = Arena()
+        let image = try jpeg.decode(load(yuv420, @local), @local, format = jpeg.PixelFormat.gray)
+        try test.eq(17 * 13, image.pixels.len)
+        try test.eq(U32(0x2e197d38), crc32.crc32(image.pixels))
+    })
+    decode_suite.test("a color image as RGBA is opaque", fun() {
+        let @local = Arena()
+        let want = try jpeg.decode(load(yuv420, @local), @local)
+        let image = try jpeg.decode(load(yuv420, @local), @local, format = jpeg.PixelFormat.rgba)
+        try test.eq(17 * 13 * 4, image.pixels.len)
+        for i in 0..17 * 13 {
+            try test.eq(want.pixels[i * 3..i * 3 + 3], image.pixels[i * 4..i * 4 + 3])
+            try test.eq(U8(255), image.pixels[i * 4 + 3])
+        }
+    })
+    decode_suite.test("a gray image as RGB repeats its brightness", fun() {
+        let @local = Arena()
+        let image = try jpeg.decode(load(gray, @local), @local, format = jpeg.PixelFormat.rgb)
+        try test.eq([U8(167), 167, 167, 195, 195, 195][..], image.pixels[0..6])
+    })
+    decode_suite.test("the image is complete without its last marker", fun() {
+        let @local = Arena()
+        let data = load(yuv420, @local)
+        let image = try jpeg.decode(data[0..data.len - 2], @local)
+        try test.eq(U32(0xf6436ec7), crc32.crc32(image.pixels))
+    })
+    _ = decode_suite.run()
+
+    let errors_suite = test.Suite.new("decode errors", @local)
+    errors_suite.test("no JPEG", fun() {
+        let @local = Arena()
+        try test.err(jpeg.decode(b"", @local), jpeg.DecodeErr.malformed)
+        try test.err(jpeg.decode(b"\x89PNG\r\n\x1A\n", @local), jpeg.DecodeErr.malformed)
+        try test.err(jpeg.decode(b"\xFF\xD8", @local), jpeg.DecodeErr.malformed)
+        try test.err(jpeg.decode(b"\xFF\xD8\xFF\xD9", @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("cut off anywhere", fun() {
+        let @local = Arena()
+        let data = load(restart_markers, @local)
+        for len in 0..data.len - 2 {
+            try test.err(jpeg.decode(data[0..len], @local), jpeg.DecodeErr.malformed)
+        }
+    })
+    errors_suite.test("a progressive image that is cut off anywhere", fun() {
+        let @local = Arena()
+        let data = load(progressive_restart, @local)
+        for len in 0..data.len {
+            try test.err(jpeg.decode(data[0..len], @local), jpeg.DecodeErr.malformed)
+        }
+    })
+    errors_suite.test("a progressive image without the first scan of a component", fun() {
+        let @local = Arena()
+        let one_component = b"\xFF\xDA\x00\x08\x01\x01\x00\x00\x00\x00\x7F"
+        try test.err(decode_scans([one_component, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+        try test.err(decode_scans([ac_scan, refining_scan, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a scan with the DC coefficients and others", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x0C\x03\x01\x00\x02\x00\x03\x00\x00\x01\x00\x1F"
+        try test.err(decode_scans([bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a scan with other coefficients of several components", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x0C\x03\x01\x00\x02\x00\x03\x00\x01\x01\x00\x1F"
+        try test.err(decode_scans([dc_scan, bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a scan that ends in front of its first coefficient", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x08\x01\x01\x00\x02\x01\x00\x7F"
+        try test.err(decode_scans([dc_scan, bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a scan that ends behind the last coefficient", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x08\x01\x01\x00\x01\x40\x00\x7F"
+        try test.err(decode_scans([dc_scan, bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a scan without the lowest 14 bits", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x08\x01\x01\x00\x01\x3F\x0E\x7F"
+        try test.err(decode_scans([dc_scan, bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a refining scan that leaves out a bit", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x08\x01\x01\x00\x01\x3F\x20\x7F"
+        try test.err(decode_scans([dc_scan, bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    -- This scan uses the AC table 1.
+    errors_suite.test("a refining scan with a coefficient of 2 bits", fun() {
+        let @local = Arena()
+        let bad = b"\xFF\xDA\x00\x08\x01\x01\x01\x01\x3F\x10\x7F"
+        try test.err(decode_scans([dc_scan, bad, end_of_image][..], @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("more than 500 scans", fun() {
+        let @local = Arena()
+        let allowed = @local.slice.<[]U8>(501, refining_scan)
+        allowed[0] = dc_scan
+        allowed[500] = end_of_image
+        let image = try decode_scans(allowed, @local)
+        try test.eq(U32(0x4eeffbf4), crc32.crc32(image.pixels))
+        let too_many = @local.slice.<[]U8>(502, refining_scan)
+        too_many[0] = dc_scan
+        too_many[501] = end_of_image
+        try test.err(decode_scans(too_many, @local), jpeg.DecodeErr.unsupported)
+    })
+    errors_suite.test("arithmetic coding", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        data[find_segment(data, 0xC0) - 3] = 0xC9
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.unsupported)
+    })
+    errors_suite.test("12 bits per channel", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        data[find_segment(data, 0xC0)] = 12
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.unsupported)
+    })
+    errors_suite.test("a width of 0", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        data[find_segment(data, 0xC0) + 4] = 0
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+    })
+    -- This image would take 13 GB.
+    errors_suite.test("a size that the data cannot fill", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        let frame = find_segment(data, 0xC0)
+        _ = data[frame + 1..].set(b"\xFF\xFF\xFF\xFF")
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a quantization table that is missing", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        data[find_segment(data, 0xC0) + 8] = 3
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a Huffman table that is missing", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        data[find_segment(data, 0xDA) + 2] = 0x33
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a Huffman table with too many codes of one length", fun() {
+        let @local = Arena()
+        let data = load(yuv420, @local)
+        -- The table with the number 3 is not used, so nothing else can fail.
+        let table = b"\xFF\xC4\x00\x16\x03\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x02\x03"
+        let joined = b"\xFF\xD8".concat([table, data[2..]][..], @local)
+        try test.err(jpeg.decode(joined, @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("a restart marker with the wrong number", fun() {
+        let @local = Arena()
+        mut data = load(restart_markers, @local)
+        data[find_segment(data, 0xD0) - 3] = 0xD1
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+    })
+    errors_suite.test("4 components without the marker of Adobe", fun() {
+        let @local = Arena()
+        mut data = load(cmyk, @local)
+        data[find_segment(data, 0xEE)] = 'a'
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.unsupported)
+    })
+    _ = errors_suite.run()
+
+    -- The checksums in this suite come from libjpeg-turbo with
+    -- `do_block_smoothing` turned off, unless a comment says something else.
+    let damage_suite = test.Suite.new("decode with allow_damage", @local)
+    damage_suite.test("images without damage are the same", fun() {
+        try check_pixels(yuv444, jpeg.PixelFormat.rgb, 0xdeafe4e0, allow_damage = true)
+        try check_pixels(yuv420, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(restart_markers, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(separate_scans, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(gray, jpeg.PixelFormat.gray, 0x2e197d38, allow_damage = true)
+        try check_pixels(gray_restart, jpeg.PixelFormat.gray, 0x2e197d38, allow_damage = true)
+        try check_pixels(cmyk, jpeg.PixelFormat.rgb, 0x3c1f6a8c, allow_damage = true)
+        try check_pixels(progressive, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(progressive_restart, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+    })
+    damage_suite.test("an image that is cut off keeps its first blocks", fun() {
+        let @local = Arena()
+        try check_damaged(load(yuv444, @local)[0..400], 0x5cca2008)
+        try check_damaged(load(yuv420, @local)[0..360], 0xf8c5c1fe)
+        try check_damaged(load(gray, @local)[0..210], 0x5e19f6a4)
+    })
+    damage_suite.test("blocks that are cut off are gray", fun() {
+        let @local = Arena()
+        let data = load(gray_restart, @local)
+        let want = try jpeg.decode(data, @local)
+        -- The first row of blocks is complete here.
+        let image = try jpeg.decode(data[0..find_marker(data, 0xD2)], @local, allow_damage = true)
+        try test.eq(want.pixels[0..8 * 17], image.pixels[0..8 * 17])
+        try test.eq(@local.slice.<U8>(5 * 17, 128), image.pixels[8 * 17..])
+    })
+    damage_suite.test("an image is without colors if their scans are cut off", fun() {
+        let @local = Arena()
+        try check_damaged(load(separate_scans, @local)[0..400], 0xcfc0ace9)
+        try check_damaged(load(separate_scans, @local)[0..480], 0xfd222499)
+    })
+    -- The last cut is inside of a table. libjpeg gives up there, so this is
+    -- its checksum for a cut in front of the table.
+    damage_suite.test("a progressive image that is cut off is less sharp", fun() {
+        let @local = Arena()
+        try check_damaged(load(progressive, @local)[0..244], 0x52f0c3fb)
+        try check_damaged(load(progressive, @local)[0..290], 0x6a6be48e)
+        try check_damaged(load(progressive, @local)[0..600], 0xdcae6aa7)
+    })
+    damage_suite.test("a restart marker that is missing costs the blocks behind it", fun() {
+        let @local = Arena()
+        mut data = load(gray_restart, @local)
+        let want = try jpeg.decode(data, @local)
+        data[find_marker(data, 0xD0) + 1] = 0
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+        let image = try jpeg.decode(data, @local, allow_damage = true)
+        for y in 0..8 {
+            let row = y * 17
+            try test.eq(want.pixels[row..row + 8], image.pixels[row..row + 8])
+            try test.eq([8 of U8(128)][..], image.pixels[row + 8..row + 16])
+            try test.eq(want.pixels[row + 16], image.pixels[row + 16])
+        }
+        try test.eq(want.pixels[8 * 17..], image.pixels[8 * 17..])
+    })
+    -- libjpeg only finds its way back if at most 2 markers are missing.
+    damage_suite.test("the block behind many missing restart markers is right", fun() {
+        let @local = Arena()
+        mut data = load(gray_restart, @local)
+        let want = try jpeg.decode(data, @local)
+        data[find_marker(data, 0xD0) + 1] = 0
+        data[find_marker(data, 0xD1) + 1] = 0
+        data[find_marker(data, 0xD2) + 1] = 0
+        data[find_marker(data, 0xD3) + 1] = 0
+        let image = try jpeg.decode(data, @local, allow_damage = true)
+        for y in 8..13 {
+            let row = y * 17
+            try test.eq([16 of U8(128)][..], image.pixels[row..row + 16])
+            try test.eq(want.pixels[row + 16], image.pixels[row + 16])
+        }
+    })
+    -- libjpeg takes the wrong marker for a real one and loses other blocks.
+    damage_suite.test("damage that looks like a restart marker costs only its own block", fun() {
+        let @local = Arena()
+        mut data = load(gray_restart, @local)
+        let want = try jpeg.decode(data, @local)
+        let first_marker = find_marker(data, 0xD0)
+        _ = data[first_marker - 8..].set(b"\xFF\xD2")
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+        let image = try jpeg.decode(data, @local, allow_damage = true)
+        for y in 0..8 {
+            let row = y * 17
+            try test.eq(want.pixels[row + 8..row + 17], image.pixels[row + 8..row + 17])
+        }
+        try test.eq(want.pixels[8 * 17..], image.pixels[8 * 17..])
+    })
+    damage_suite.test("bits that are no Huffman code", fun() {
+        let @local = Arena()
+        mut data = load(yuv444, @local)
+        _ = data[400..].set(b"\xFF\x00\xFF\x00\xFF\x00")
+        try check_damaged(data, 0x30750b89)
+    })
+    -- libjpeg stops at any marker. Our image goes on behind a marker that
+    -- cannot come here, so the second checksum is from our own decoder.
+    damage_suite.test("damage that looks like a marker does not end the image", fun() {
+        let @local = Arena()
+        mut data = load(yuv444, @local)
+        _ = data[400..].set(b"\xFF\xD9")
+        try check_damaged(data, 0x5cca2008)
+        _ = data[400..].set(b"\xFF\x01")
+        try check_damaged(data, 0xb6cf43fd)
+    })
+    -- One changed byte in a baseline scan, in the first scan of a band and in
+    -- a scan that refines it.
+    damage_suite.test("a value behind the last coefficient of a block", fun() {
+        let @local = Arena()
+        mut baseline = load(gray, @local)
+        baseline[209] = 0xF7
+        try check_damaged(baseline, 0xc2a96b6e)
+        mut first = load(progressive_gray, @local)
+        first[187] = 0x71
+        try check_damaged(first, 0xf90c813c)
+        mut refining = load(progressive_gray, @local)
+        refining[292] = 0x22
+        try check_damaged(refining, 0xca8b412c)
+    })
+    damage_suite.test("a damaged scan of a progressive image is left out", fun() {
+        let @local = Arena()
+        let data = load(progressive, @local)
+        -- This scan ends in front of its first coefficient. All of the others
+        -- are there, so the image is complete.
+        let bad = b"\xFF\xDA\x00\x08\x01\x01\x00\x02\x01\x00\x7F"
+        let second_scan = find_marker(data[250..], 0xDA) + 250
+        let joined = data[0..second_scan].concat([bad, data[second_scan..]][..], @local)
+        try check_damaged(joined, 0xf6436ec7)
+    })
+    -- The scan behind the damaged table still finds the one from before.
+    damage_suite.test("a damaged Huffman table does not replace a good one", fun() {
+        let @local = Arena()
+        let data = load(progressive, @local)
+        let second_scan = find_marker(data[250..], 0xDA) + 250
+        let number = data[find_marker(data[240..], 0xC4) + 240 + 4]
+        -- There cannot be 3 codes of 1 bit.
+        let start = b"\xFF\xC4\x00\x16"
+        let counts = b"\x03\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\x02\x03"
+        let joined = data[0..second_scan].concat([start, [number][..], counts, data[second_scan..]][..], @local)
+        try check_damaged(joined, 0xf6436ec7)
+    })
+    -- Without `allow_damage` this is an error before the memory is allocated.
+    damage_suite.test("an image that is much larger than its data", fun() {
+        let @local = Arena()
+        mut data = load(gray, @local)
+        let want = try jpeg.decode(data, @local)
+        let frame = find_segment(data, 0xC0)
+        _ = data[frame + 1..].set(b"\x10\x00")
+        try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
+        let image = try jpeg.decode(data, @local, allow_damage = true)
+        try test.eq(4096, image.height)
+        try test.eq(want.pixels, image.pixels[0..want.pixels.len])
+        try test.eq(U8(128), image.pixels[image.pixels.len - 1])
+    })
+    damage_suite.test("damage in front of the pixels is an error", fun() {
+        let @local = Arena()
+        let data = load(yuv444, @local)
+        for len in 0..find_segment(data, 0xDA) + 10 {
+            try test.err(jpeg.decode(data[0..len], @local, allow_damage = true), jpeg.DecodeErr.malformed)
+        }
+    })
+    damage_suite.test("what the decoder does not support is an error", fun() {
+        let @local = Arena()
+        mut data = load(yuv420, @local)
+        data[find_segment(data, 0xC0) - 3] = 0xC9
+        try test.err(jpeg.decode(data, @local, allow_damage = true), jpeg.DecodeErr.unsupported)
+    })
+    damage_suite.test("the example of the documentation", fun() {
+        let @local = Arena()
+        let data = load(yuv444, @local)[0..400]
+        let image = match jpeg.decode(data, @local) {
+            case Err: try jpeg.decode(data, @local, allow_damage = true)
+            else image: image
+        }
+        try test.eq(U32(0x5cca2008), crc32.crc32(image.pixels))
+    })
+    _ = damage_suite.run()
+
+    let encode_suite = test.Suite.new("encode", @local)
+    encode_suite.test("every format", fun() {
+        for format in [jpeg.PixelFormat.gray, jpeg.PixelFormat.rgb, jpeg.PixelFormat.rgba][..] {
+            let @local = Arena()
+            mut image = waves(100, 75, format, @local)
+            if format == jpeg.PixelFormat.rgba {
+                for i in 0..100 * 75 {
+                    image.pixels[i * 4 + 3] = 255
+                }
+            }
+            let data = try encode(&image, @local, quality = 90)
+            let got = try jpeg.decode(data, @local, format = format)
+            try check_similar(&image, &got, 2.0)
+        }
+    })
+    encode_suite.test("every subsampling", fun() {
+        let @local = Arena()
+        let image = waves(100, 75, jpeg.PixelFormat.rgb, @local)
+        let full = try encode(&image, @local, quality = 85, subsampling = jpeg.Subsampling.yuv444)
+        let half = try encode(&image, @local, quality = 85, subsampling = jpeg.Subsampling.yuv420)
+        let full_image = try jpeg.decode(full, @local)
+        let half_image = try jpeg.decode(half, @local)
+        try check_similar(&image, &full_image, 2.0)
+        try check_similar(&image, &half_image, 2.5)
+        try test.lt_int(half.len, full.len)
+    })
+    encode_suite.test("the subsampling follows the quality", fun() {
+        let @local = Arena()
+        let image = waves(40, 40, jpeg.PixelFormat.rgb, @local)
+        let half = try encode(&image, @local, quality = 89, subsampling = jpeg.Subsampling.yuv420)
+        let full = try encode(&image, @local, quality = 90, subsampling = jpeg.Subsampling.yuv444)
+        try test.eq(half, try encode(&image, @local, quality = 89))
+        try test.eq(full, try encode(&image, @local, quality = 90))
+    })
+    -- These sizes fill the last block or MCU in every possible way.
+    encode_suite.test("every size up to 18 by 18", fun() {
+        for width in 1..19 {
+            for height in 1..19 {
+                let @local = Arena()
+                let image = waves(width, height, jpeg.PixelFormat.rgb, @local)
+                let data = try encode(&image, @local, quality = 95, subsampling = jpeg.Subsampling.yuv420)
+                let got = try jpeg.decode(data, @local)
+                try check_similar(&image, &got, 6.0)
+            }
+        }
+    })
+    encode_suite.test("a higher quality is closer and larger", fun() {
+        let @local = Arena()
+        let image = noise(64, 64, jpeg.PixelFormat.gray, @local)
+        let low = try encode(&image, @local, quality = 1)
+        let middle = try encode(&image, @local, quality = 75)
+        let high = try encode(&image, @local, quality = 100)
+        try test.lt_int(low.len, middle.len)
+        try test.lt_int(middle.len, high.len)
+        let got = try jpeg.decode(high, @local)
+        try check_similar(&image, &got, 0.6)
+    })
+    encode_suite.test("a quality out of range is the nearest one", fun() {
+        let @local = Arena()
+        let image = waves(20, 20, jpeg.PixelFormat.rgb, @local)
+        try test.eq(try encode(&image, @local, quality = 1), try encode(&image, @local, quality = -5))
+        try test.eq(try encode(&image, @local, quality = 100), try encode(&image, @local, quality = 101))
+    })
+    encode_suite.test("a size that JPEG cannot store", fun() {
+        let @local = Arena()
+        let empty = jpeg.Image(0, 0, jpeg.PixelFormat.gray, @local.slice.<U8>(0, 0))
+        let wide = jpeg.Image(65536, 1, jpeg.PixelFormat.gray, @local.slice.<U8>(65536, 0))
+        try test.err(encode(&empty, @local), jpeg.EncodeErr.invalid_size)
+        try test.err(encode(&wide, @local), jpeg.EncodeErr.invalid_size)
+    })
+    encode_suite.test("pixels that do not match the size panic", fun() {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let image = jpeg.Image(2, 2, jpeg.PixelFormat.rgb, @local.slice.<U8>(11, 0))
+            _ = try encode(&image, @local)
+        }, "jpeg.encode: pixels does not match")
+    })
+    _ = encode_suite.run()
+
+    let info_suite = test.Suite.new("Info", @local)
+    info_suite.test("size and format", fun() {
+        let @local = Arena()
+        let color = try jpeg.Info.parse(load(yuv420, @local), @local)
+        try test.eq(17, color.width)
+        try test.eq(13, color.height)
+        try test.ok(color.format == jpeg.PixelFormat.rgb)
+        let no_color = try jpeg.Info.parse(load(gray, @local), @local)
+        try test.ok(no_color.format == jpeg.PixelFormat.gray)
+    })
+    info_suite.test("a progressive image", fun() {
+        let @local = Arena()
+        let info = try jpeg.Info.parse(load(progressive, @local), @local)
+        try test.eq(17, info.width)
+        try test.eq(13, info.height)
+        try test.ok(info.format == jpeg.PixelFormat.rgb)
+    })
+    -- Such a marker has no segment. `decode()` skips it, and so do Go and libjpeg.
+    info_suite.test("a restart marker in front of the frame", fun() {
+        let @local = Arena()
+        let data = load(yuv420, @local)
+        let joined = b"\xFF\xD8\xFF\xD0".concat([data[2..]][..], @local)
+        let info = try jpeg.Info.parse(joined, @local)
+        try test.eq(17, info.width)
+        try test.eq(13, info.height)
+        let image = try jpeg.decode(joined, @local)
+        try test.eq(U32(0xf6436ec7), crc32.crc32(image.pixels))
+    })
+    info_suite.test("nothing but pixels", fun() {
+        let @local = Arena()
+        let info = try jpeg.Info.parse(load(yuv420, @local), @local)
+        let no_bytes ?[]U8 = None()
+        let no_number ?Int = None()
+        try test.eq(no_bytes, info.exif)
+        try test.eq(no_number, info.orientation())
+        try test.eq(no_bytes, try info.icc_profile(@local))
+        try test.eq(0, info.comments.len)
+    })
+    info_suite.test("everything that encode() writes", fun() {
+        let @local = Arena()
+        let image = waves(20, 20, jpeg.PixelFormat.rgb, @local)
+        let exif = b"II*\0\x08\0\0\0\0\0"
+        let comments = [b"first", b"", b"third"]
+        -- This needs three segments.
+        let profile []U8 = noise(150_000, 1, jpeg.PixelFormat.gray, @local).pixels
+        let data = try encode(&image, @local, exif = exif, icc_profile = profile, comments = comments[..])
+        let info = try jpeg.Info.parse(data, @local)
+        try test.eq(20, info.width)
+        try test.eq(Option(exif), info.exif)
+        try test.eq(comments[..], info.comments)
+        try test.eq(Option(profile), try info.icc_profile(@local))
+        _ = try jpeg.decode(data, @local)
+    })
+    info_suite.test("the longest metadata", fun() {
+        let @local = Arena()
+        let image = waves(8, 8, jpeg.PixelFormat.gray, @local)
+        let bytes []U8 = @local.slice.<U8>(16_707_346, 7)
+        let data = try encode(
+            &image, @local, exif = bytes[0..65527], icc_profile = bytes[0..16_707_345], comments = [bytes[0..65533]][..])
+        let info = try jpeg.Info.parse(data, @local)
+        try test.eq(Option(bytes[0..65527]), info.exif)
+        try test.eq(65533, info.comments[0].len)
+        match try info.icc_profile(@local) {
+            case None: return test.AssertErr.mismatch
+            else p: try test.eq(16_707_345, p.len)
+        }
+        try test.err(encode(&image, @local, exif = bytes[0..65528]), jpeg.EncodeErr.exif_too_long)
+        try test.err(encode(&image, @local, icc_profile = bytes), jpeg.EncodeErr.icc_profile_too_long)
+        try test.err(encode(&image, @local, comments = [bytes[0..65534]][..]), jpeg.EncodeErr.comment_too_long)
+    })
+    info_suite.test("a color profile with a missing part", fun() {
+        let @local = Arena()
+        let image = waves(8, 8, jpeg.PixelFormat.gray, @local)
+        mut data = (try encode(&image, @local, icc_profile = b"profile")).copy(@local)
+        -- Say that this is part 1 of 2.
+        data[find_segment(data, 0xE2) + 13] = 2
+        let info = try jpeg.Info.parse(data, @local)
+        try test.err(info.icc_profile(@local), jpeg.DecodeErr.malformed)
+    })
+    info_suite.test("orientation", fun() {
+        -- A tag for the maker of the camera stands in front of the orientation.
+        let little = b"II*\0\x08\0\0\0\x02\0\x0F\x01\x02\0\x02\0\0\0A\0\0\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0"
+        let big = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0"
+        try test.eq(Option(6), try orientation_of(little))
+        try test.eq(Option(8), try orientation_of(big))
+    })
+    info_suite.test("no valid orientation", fun() {
+        -- The value is 9.
+        let too_large = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x09\0\0"
+        -- The directory says that it has 2 entries, but the data ends before the first one does.
+        let cut_off = b"MM\0*\0\0\0\x08\0\x02\x01\x12\0\x03\0\0\0\x01\0"
+        let directory_outside = b"MM\0*\xFF\xFF\xFF\xFF\0\x01"
+        let none ?Int = None()
+        try test.eq(none, try orientation_of(too_large))
+        try test.eq(none, try orientation_of(cut_off))
+        try test.eq(none, try orientation_of(directory_outside))
+        try test.eq(none, try orientation_of(b"no TIFF data"))
+        try test.eq(none, try orientation_of(b""))
+    })
+    _ = info_suite.run()
+}
