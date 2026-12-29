@@ -80,9 +80,8 @@ struct PqNode {
     index Int
 }
 
---- Reversed so the max-heap surfaces the smallest cost first. ---
 pub fun PqNode.cmp(a PqNode, b PqNode) Ordering {
-    b.cost.cmp(a.cost)
+    a.cost.cmp(b.cost)
 }
 
 --- Recompute every tile's next waypoint toward the nearest exit with Theta*, so
@@ -96,7 +95,7 @@ pub fun Grid.update_pathing(g &mut Grid) void {
         g.dist[i] = F32(100000000000.0)
     }
     -- Tiles still to expand, cheapest distance first.
-    let frontier = Heap<PqNode>.new(tile_count, @local)
+    let frontier = Heap.new_min.<PqNode>(tile_count, @local)
 
     -- Seed every exit as a source. Towers and walled-off tiles keep pointing at
     -- themselves, which leaves any enemy standing on them stopped.

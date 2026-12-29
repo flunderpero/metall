@@ -14,11 +14,10 @@ pub fun Node.cmp(a Node, b Node) Ordering { Int.cmp(a.cost, b.cost) }
 
 fun main() void {
     let @local = Arena()
-    let suite = test.Suite.new("Heap", @local)
-
-    suite.test("happy path", fun() !void {
+    let max_suite = test.Suite.new("Max heap", @local)
+    max_suite.test("happy path", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(32, @local)
+        let sut = Heap.new_max.<Int>(32, @local)
         sut.push(7)
         try test.eq(1, sut.len())
         try test.eq(Option(7), sut.peek())
@@ -27,18 +26,16 @@ fun main() void {
         try test.eq(0, sut.len())
         try test.eq(Option<Int>(None()), sut.pop())
     })
-
-    suite.test("empty", fun() !void {
+    max_suite.test("empty", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(32, @local)
+        let sut = Heap.new_max.<Int>(32, @local)
         try test.eq(0, sut.len())
         try test.eq(Option<Int>(None()), sut.peek())
         try test.eq(Option<Int>(None()), sut.pop())
     })
-
-    suite.test("pops greatest", fun() !void {
+    max_suite.test("pops greatest", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(32, @local)
+        let sut = Heap.new_max.<Int>(32, @local)
         for v in [3, 1, 4, 1, 5, 9, 2, 6] {
             sut.push(v)
         }
@@ -53,10 +50,9 @@ fun main() void {
         try test.eq(Option(1), sut.pop())
         try test.eq(Option<Int>(None()), sut.pop())
     })
-
-    suite.test("duplicates", fun() !void {
+    max_suite.test("duplicates", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(32, @local)
+        let sut = Heap.new_max.<Int>(32, @local)
         let vals = [5, 3, 5, 1, 3, 5][..]
         for v in vals { sut.push(v) }
         try test.eq(Option(5), sut.pop())
@@ -67,10 +63,9 @@ fun main() void {
         try test.eq(Option(1), sut.pop())
         try test.eq(Option<Int>(None()), sut.pop())
     })
-
-    suite.test("push and pop", fun() !void {
+    max_suite.test("push and pop", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(32, @local)
+        let sut = Heap.new_max.<Int>(32, @local)
         sut.push(5)
         sut.push(3)
         try test.eq(Option(5), sut.pop())
@@ -83,10 +78,9 @@ fun main() void {
         try test.eq(Option(1), sut.pop())
         try test.eq(Option<Int>(None()), sut.pop())
     })
-
-    suite.test("struct", fun() !void {
+    max_suite.test("struct", fun() !void {
         let @local = Arena()
-        let sut = Heap<Node>.new(32, @local)
+        let sut = Heap.new_max.<Node>(32, @local)
         sut.push(Node(5, 50))
         sut.push(Node(2, 20))
         sut.push(Node(8, 80))
@@ -98,11 +92,10 @@ fun main() void {
         try test.eq(Option(Node(1, 10)), sut.pop())
         try test.eq(Option<Node>(None()), sut.pop())
     })
-
-    suite.test("stress", fun() !void {
+    max_suite.test("stress", fun() !void {
         let @local = Arena()
         -- Start at capacity 0 to also cover the growth story.
-        let sut = Heap<Int>.new(0, @local)
+        let sut = Heap.new_max.<Int>(0, @local)
         -- (i * 37) % 1000 is a permutation of 0..999 (gcd(37, 1000) == 1).
         for i in 0..1000 {
             sut.push((i * 37) % 1000)
@@ -113,10 +106,9 @@ fun main() void {
         }
         try test.eq(0, sut.len())
     })
-
-    suite.test("fmt", fun() !void {
+    max_suite.test("fmt", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(8, @local)
+        let sut = Heap.new_max.<Int>(8, @local)
 
         try test.eq("[]", f"{sut}".build(@local))
         sut.push(5)
@@ -126,9 +118,9 @@ fun main() void {
         -- The internal max-heap array order after these pushes.
         try test.eq("[8, 3, 5, 1]", f"{sut}".build(@local))
     })
-    suite.test("fmt_ext cuts off after max_width", fun() !void {
+    max_suite.test("fmt_ext cuts off after max_width", fun() !void {
         let @local = Arena()
-        let sut = Heap<Int>.new(8, @local)
+        let sut = Heap.new_max.<Int>(8, @local)
         sut.push(30)
         sut.push(20)
         sut.push(10)
@@ -147,6 +139,72 @@ fun main() void {
             [30, 20, 10]\n\
             [30, 20, 10]", sw.as_str())
     })
+    _ = max_suite.run()
 
-    _ = suite.run()
+    let min_suite = test.Suite.new("Min heap", @local)
+    min_suite.test("pops smallest", fun() !void {
+        let @local = Arena()
+        let sut = Heap.new_min.<Int>(32, @local)
+        for v in [3, 1, 4, 1, 5, 9, 2, 6] {
+            sut.push(v)
+        }
+        try test.eq(8, sut.len())
+        try test.eq(Option(1), sut.peek())
+        try test.eq(Option(1), sut.pop())
+        try test.eq(Option(1), sut.pop())
+        try test.eq(Option(2), sut.pop())
+        try test.eq(Option(3), sut.pop())
+        try test.eq(Option(4), sut.pop())
+        try test.eq(Option(5), sut.pop())
+        try test.eq(Option(6), sut.pop())
+        try test.eq(Option(9), sut.pop())
+        try test.eq(Option<Int>(None()), sut.pop())
+    })
+    min_suite.test("push and pop", fun() !void {
+        let @local = Arena()
+        let sut = Heap.new_min.<Int>(32, @local)
+        sut.push(3)
+        sut.push(5)
+        try test.eq(Option(3), sut.pop())
+        sut.push(1)
+        sut.push(8)
+        try test.eq(Option(1), sut.pop())
+        sut.push(6)
+        try test.eq(Option(5), sut.pop())
+        try test.eq(Option(6), sut.pop())
+        try test.eq(Option(8), sut.pop())
+        try test.eq(Option<Int>(None()), sut.pop())
+    })
+    min_suite.test("struct", fun() !void {
+        let @local = Arena()
+        let sut = Heap.new_min.<Node>(32, @local)
+        sut.push(Node(5, 50))
+        sut.push(Node(2, 20))
+        sut.push(Node(8, 80))
+        try test.eq(Option(Node(2, 20)), sut.pop())
+        try test.eq(Option(Node(5, 50)), sut.pop())
+        try test.eq(Option(Node(8, 80)), sut.pop())
+    })
+    min_suite.test("stress", fun() !void {
+        let @local = Arena()
+        let sut = Heap.new_min.<Int>(0, @local)
+        for i in 0..1000 {
+            sut.push((i * 37) % 1000)
+        }
+        for i in 0..1000 {
+            try test.eq(Option(i), sut.pop())
+        }
+        try test.eq(0, sut.len())
+    })
+    min_suite.test("fmt", fun() !void {
+        let @local = Arena()
+        let sut = Heap.new_min.<Int>(8, @local)
+        sut.push(5)
+        sut.push(3)
+        sut.push(8)
+        sut.push(1)
+        -- The internal min-heap array order after these pushes.
+        try test.eq("[1, 3, 8, 5]", f"{sut}".build(@local))
+    })
+    _ = min_suite.run()
 }

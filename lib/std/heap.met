@@ -1,16 +1,29 @@
 use std.cmp
 
---- A max heap. ---
-pub struct Heap<T HasCmp> {
+--- A heap. `Heap.pop()` returns the smallest or the greatest element first.
+
+    `order` says which one. With 0 or less it is a min heap, with 1 or greater it is a max heap.
+    `Heap.new_min()` and `Heap.new_max()` choose it for you, so you only need it to write the type:
+
+        struct Scheduler {
+            timers &mut Heap<Timer, 0>
+        } ---
+pub struct Heap<T HasCmp, order Int> {
     data []mut T
     len_ Int
     @a Arena
 }
 
---- Create a new max heap. ---
-pub fun Heap.new(initial_capacity Int, @a Arena) &mut Heap {
-    let data = unsafe @a.slice_uninit.<T>(initial_capacity)
-    @a.new(Heap(data, 0, @a))
+--- Create a heap that returns the smallest element first. ---
+pub fun Heap.new_min<U HasCmp>(initial_capacity Int, @a Arena) &mut Heap<U, 0> {
+    let data = unsafe @a.slice_uninit.<U>(initial_capacity)
+    @a.new(Heap<U, 0>(data, 0, @a))
+}
+
+--- Create a heap that returns the greatest element first. ---
+pub fun Heap.new_max<U HasCmp>(initial_capacity Int, @a Arena) &mut Heap<U, 1> {
+    let data = unsafe @a.slice_uninit.<U>(initial_capacity)
+    @a.new(Heap<U, 1>(data, 0, @a))
 }
 
 pub fun Heap.push(h &mut Heap, v T) void {
@@ -28,7 +41,7 @@ pub fun Heap.push(h &mut Heap, v T) void {
     mut i = h.len_ - 1
     for i > 0 {
         let parent_index = (i - 1) / 2
-        if v.cmp(data[parent_index]) != Ordering.greater {
+        if h.cmp(v, data[parent_index]) != Ordering.greater {
             -- We bubbled all the way up to the right position.
             break
         }
@@ -59,29 +72,27 @@ pub fun Heap.pop(h &mut Heap) ?T {
     mut i = 0
     for (i * 2 + 1) < h.len_ {
          
-        -- Select the largest child.
+        -- Select the child that has to be popped first.
         let c1_index = i * 2 + 1
         let c1 = data[c1_index]
-        mut clargest_index = c1_index
-        mut clargest = c1
+        mut cfirst_index = c1_index
 
         let c2_index = i * 2 + 2
         if c2_index < h.len_ {
             let c2 = data[c2_index]
-            if c2.cmp(c1) != Ordering.less {
-                clargest_index = c2_index
-                clargest = c2
+            if h.cmp(c2, c1) != Ordering.less {
+                cfirst_index = c2_index
             }
         }
 
-        data.swap(i, clargest_index)
-        i = clargest_index
+        data.swap(i, cfirst_index)
+        i = cfirst_index
     }
 
     -- Now, let the value bubble up again.
     for i > 0 {
         let parent_index = (i - 1) / 2
-        if v.cmp(data[parent_index]) != Ordering.greater {
+        if h.cmp(v, data[parent_index]) != Ordering.greater {
             -- We bubbled all the way up to the right position.
             break
         }
@@ -103,6 +114,11 @@ pub fun Heap.len(h &Heap) Int {
     h.len_ 
 }
 
+--- Compare two elements. The greater one is popped first. ---
+fun Heap.cmp(h &Heap, a T, b T) Ordering {
+    if order <= 0 { b.cmp(a) } else { a.cmp(b) }
+}
+
 -- todo: We need to be able to compose shapes
 shape HasCmpFmt {
     pub fun HasCmpFmt.cmp(c HasCmpFmt, other HasCmpFmt) Ordering
@@ -110,8 +126,8 @@ shape HasCmpFmt {
 }
 
 --- Write the heap for a person to read, see `Slice.fmt_ext()`. ---
-pub fun Heap.fmt_ext<U HasCmpFmt>(h &Heap<U>, sw &mut StrWriter, max_width Int = 240) void {
+pub fun Heap.fmt_ext<U HasCmpFmt, o Int>(h &Heap<U, o>, sw &mut StrWriter, max_width Int = 240) void {
     h.data[0..h.len_].fmt_ext(sw, max_width)
 }
 
-pub fun Heap.fmt<U HasCmpFmt>(h &Heap<U>, sw &mut StrWriter) void { h.fmt_ext(sw) }
+pub fun Heap.fmt<U HasCmpFmt, o Int>(h &Heap<U, o>, sw &mut StrWriter) void { h.fmt_ext(sw) }
