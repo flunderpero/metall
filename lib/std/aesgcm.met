@@ -87,6 +87,14 @@ pub fun AesGcm.encrypt(g &AesGcm, nonce [12]U8, aad []U8, plaintext []U8, out []
     if out.len < plaintext.len + 16 {
         panic("aead: out is too small for the ciphertext and the tag")
     }
+    -- `encrypt_detached()` checks the bytes of the ciphertext. The tag is written behind them.
+    let tag_out []U8 = out[plaintext.len..plaintext.len + 16]
+    if ffi.are_overlapping(plaintext, tag_out) {
+        panic("aead: out overlaps the input without starting at the same address")
+    }
+    if ffi.are_overlapping(aad, tag_out) {
+        panic("aead: out overlaps aad")
+    }
     let tag = g.encrypt_detached(nonce, aad, plaintext, out[0..plaintext.len])
     _ = out[plaintext.len..plaintext.len + 16].set(tag.as_bytes())
     out[0..plaintext.len + 16]
@@ -113,6 +121,11 @@ pub fun AesGcm.decrypt(g &AesGcm, nonce [12]U8, aad []U8, ciphertext []U8, out [
     mut tag_bytes = [16 of U8(0)]
     _ = tag_bytes[..].set(ciphertext[len..])
     let tag = Digest.new(tag_bytes)
+    -- `decrypt_detached()` does not get the tag at the end of `ciphertext`, so it cannot check it.
+    let written []U8 = out[0..len]
+    if ffi.are_overlapping(ciphertext[len..], written) {
+        panic("aead: out overlaps the input without starting at the same address")
+    }
     try g.decrypt_detached(nonce, aad, ciphertext[0..len], &tag, out[0..len])
     out[0..len]
 }

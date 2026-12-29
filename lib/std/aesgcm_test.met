@@ -253,10 +253,20 @@ fun test_aesgcm(
             mut buf = [64 of U8(0)]
             _ = s.encrypt([12 of U8(0)], b"", buf[0..16], buf[1..64])
         }, "aead: out overlaps the input", "encrypt")
+        -- The ciphertext ends where the input starts. Only the tag is written over the input.
+        try test.panics(fun[s]() !void {
+            mut buf = [64 of U8(0)]
+            _ = s.encrypt([12 of U8(0)], b"", buf[16..32], buf[0..32])
+        }, "aead: out overlaps the input", "encrypt, only the tag")
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
             _ = s.decrypt([12 of U8(0)], b"", buf[0..32], buf[1..64])
         }, "aead: out overlaps the input", "decrypt")
+        -- The plaintext is written behind the encrypted bytes, where the tag still is.
+        try test.panics(fun[s]() !void {
+            mut buf = [64 of U8(0)]
+            _ = s.decrypt([12 of U8(0)], b"", buf[0..32], buf[16..32])
+        }, "aead: out overlaps the input", "decrypt, only the tag")
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
             _ = s.encrypt_detached([12 of U8(0)], b"", buf[0..16], buf[1..64])
@@ -276,6 +286,11 @@ fun test_aesgcm(
             mut buf = [64 of U8(0)]
             _ = s.encrypt([12 of U8(0)], buf[0..4], b"hello", buf[..])
         }, "aead: out overlaps aad", "encrypt")
+        -- The ciphertext ends where `aad` starts. Only the tag is written over `aad`.
+        try test.panics(fun[s]() !void {
+            mut buf = [64 of U8(0)]
+            _ = s.encrypt([12 of U8(0)], buf[16..20], buf[0..16], buf[0..32])
+        }, "aead: out overlaps aad", "encrypt, only the tag")
         try test.panics(fun[s]() !void {
             mut buf = [64 of U8(0)]
             _ = s.decrypt([12 of U8(0)], buf[0..4], [21 of U8(0)][..], buf[..])
