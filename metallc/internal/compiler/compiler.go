@@ -407,18 +407,13 @@ func Compile(ctx context.Context, source *base.Source, opts CompileOpts) error {
 		passes = "default<O3>,default<O3>"
 		codegen = backend.CodeGenAggressive
 	}
-	if slices.Contains(opts.Sanitizers, SanitizerAddress) {
-		if passes != "" {
-			passes += ","
-		}
-		passes += "asan"
-	}
 	objectPath := output
 	if !opts.EmitObject {
 		objectPath = filepath.Join(artifact_dir, filebase+".o")
 	}
 	if err := backend.EmitObject(
-		ir, targetTriple, opts.TargetCPU, passes, codegen, objectPath,
+		ir, targetTriple, opts.TargetCPU, passes, slices.Contains(opts.Sanitizers, SanitizerAddress),
+		codegen, objectPath,
 	); err != nil {
 		return base.WrapErrorf(err, "failed to compile to object")
 	}

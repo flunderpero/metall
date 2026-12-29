@@ -83,12 +83,23 @@ func IsCPUValid(triple, cpu string) bool {
 
 // EmitObject parses LLVM IR text, runs the middle-end pass pipeline, and writes
 // a native or wasm object to objPath. passes is a new-PM pipeline string.
-func EmitObject(ir []byte, triple, cpu, passes string, codegenLevel int, objPath string) error {
+// sanitizeAddress adds the address sanitizer to it.
+func EmitObject(
+	ir []byte, triple, cpu, passes string, sanitizeAddress bool, codegenLevel int, objPath string,
+) error {
 	mu.Lock()
 	defer mu.Unlock()
 	var irPtr *C.char
 	if len(ir) > 0 {
 		irPtr = (*C.char)(unsafe.Pointer(&ir[0]))
+	}
+	var sanitize C.int
+	if sanitizeAddress {
+		sanitize = 1
+		if passes != "" {
+			passes += ","
+		}
+		passes += "asan"
 	}
 	ct, cc, cp, co := C.CString(triple), C.CString(cpu), C.CString(passes), C.CString(objPath)
 	defer C.free(unsafe.Pointer(ct))
@@ -97,7 +108,7 @@ func EmitObject(ir []byte, triple, cpu, passes string, codegenLevel int, objPath
 	defer C.free(unsafe.Pointer(co))
 	var cerr *C.char
 	//nolint:gocritic // dupSubExpr false positive on the cgo-expanded call
-	rc := C.metall_emit_object(irPtr, C.size_t(len(ir)), ct, cc, C.int(codegenLevel), cp, co, &cerr)
+	rc := C.metall_emit_object(irPtr, C.size_t(len(ir)), ct, cc, C.int(codegenLevel), cp, sanitize, co, &cerr)
 	if rc != 0 {
 		return takeErr(cerr, "emit object")
 	}

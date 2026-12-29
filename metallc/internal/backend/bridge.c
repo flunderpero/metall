@@ -90,7 +90,7 @@ static void handle_diagnostic(LLVMDiagnosticInfoRef info, void *err) {
 }
 
 int metall_emit_object(const char *ir, size_t ir_len, const char *triple,
-                       const char *cpu, int codegen_level, const char *passes,
+                       const char *cpu, int codegen_level, const char *passes, int sanitize_address,
                        const char *out_path, char **err) {
     init_once();
     LLVMContextRef ctx = LLVMContextCreate();
@@ -141,6 +141,16 @@ int metall_emit_object(const char *ir, size_t ir_len, const char *triple,
     LLVMSetTarget(mod, triple);
     LLVMDisposeMessage(host_cpu);
     LLVMDisposeMessage(host_feat);
+
+    if (sanitize_address) {
+        // The `asan` pass skips every function without this attribute.
+        const char *name = "sanitize_address";
+        unsigned kind = LLVMGetEnumAttributeKindForName(name, strlen(name));
+        LLVMAttributeRef attr = LLVMCreateEnumAttribute(ctx, kind, 0);
+        for (LLVMValueRef f = LLVMGetFirstFunction(mod); f; f = LLVMGetNextFunction(f)) {
+            if (!LLVMIsDeclaration(f)) LLVMAddAttributeAtIndex(f, LLVMAttributeFunctionIndex, attr);
+        }
+    }
 
     if (passes && passes[0]) {
         LLVMPassBuilderOptionsRef opts = LLVMCreatePassBuilderOptions();

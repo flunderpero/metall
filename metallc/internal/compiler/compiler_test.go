@@ -31,6 +31,35 @@ func TestCompileAndRunHello(t *testing.T) {
 	}
 }
 
+// The end-to-end cases run with the address sanitizer, but none of them makes a
+// mistake. They would also pass if it checked nothing.
+func TestAddressSanitizerChecksMetallCode(t *testing.T) {
+	src := "use std.ffi.PtrMut\n\n" +
+		"extern fun malloc(size Int) PtrMut<Int>\n" +
+		"extern fun free(p PtrMut<Int>) void\n\n" +
+		"fun main() void {\n" +
+		"    let p = unsafe malloc(64)\n" +
+		"    unsafe p.write(42)\n" +
+		"    unsafe free(p)\n" +
+		"    DebugIntern.print_int(unsafe p.read())\n" +
+		"}\n"
+	source := base.NewSource("test.met", "test", true, []rune(src))
+	opts := NewCompileOptsWithDefaults()
+	opts.MinimalPrelude = true
+	opts.OptLevel = OptLevelNone
+	opts.LLVMPasses = DefaultLLVMPasses
+	opts.IncludePaths = []string{"../../../lib"}
+	opts.Sanitizers = []Sanitizer{SanitizerAddress}
+	opts.Output = filepath.Join(t.TempDir(), "use_after_free")
+	exitCode, output, err := CompileAndRun(t.Context(), source, opts, true)
+	if err != nil {
+		t.Fatalf("CompileAndRun failed: %s", err)
+	}
+	if exitCode == 0 || !strings.Contains(output, "heap-use-after-free") {
+		t.Fatalf("exit code = %d, want a heap-use-after-free report, output:\n%s", exitCode, output)
+	}
+}
+
 // Error traces are recorded into std.errors. A program built with no include
 // path that holds it still compiles, and its failing main reports the error
 // without a trace.

@@ -30,9 +30,10 @@ int metall_cpu_valid(const char *triple, const char *cpu);
 
 // Parse LLVM IR text, run the middle-end pass pipeline, and emit a native or
 // wasm object to out_path. codegen_level is an LLVMCodeGenOptLevel (0..3).
-// passes is a new-PM pipeline string ("" runs none).
+// passes is a new-PM pipeline string ("" runs none). sanitize_address marks
+// every function for the `asan` pass, which skips all others.
 int metall_emit_object(const char *ir, size_t ir_len, const char *triple,
-                       const char *cpu, int codegen_level, const char *passes,
+                       const char *cpu, int codegen_level, const char *passes, int sanitize_address,
                        const char *out_path, char **err);
 
 // In-process lld drivers (the only part that must be C++: lld has no C API).
