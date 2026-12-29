@@ -419,16 +419,13 @@ pub fun read_head<R io.Reader<U8>, G mem.HasGrow<U8>>(r &mut R, b &mut io.Buffer
         }
         searched = unread.len
         let left = max_len - skipped - unread.len
-        let spare = b.spare()
-        let room = if spare.len > 0 { spare } else { try b.reserve(cmp.min(4096, left)) }
-        let read = try r.read(room[0..cmp.min(room.len, left)])
-        if read.len == 0 {
+        let n = try b.fill_from(r, left)
+        if n == 0 {
             if unread.len == 0 {
                 return ParseErr.closed
             }
             return ParseErr.incomplete
         }
-        b.advance(read.len)
     }
 }
 
@@ -1879,7 +1876,7 @@ fun ServerConn.wait_for_request(
     -- worker is needed elsewhere.
     try c.stream.set_read_timeout(time.millisecond.times(100))
     for start.elapsed().to(time.nanosecond) < timeout.to(time.nanosecond) {
-        let got = try c.stream.read(buf.spare()) else e {
+        let n = try buf.fill_from(&mut c.stream, default_max_request_head_len) else e {
             if e != net.NetErr.would_block {
                 return e
             }
@@ -1892,8 +1889,7 @@ fun ServerConn.wait_for_request(
             }
             continue
         }
-        buf.advance(got.len)
-        return got.len > 0
+        return n > 0
     }
     false
 }

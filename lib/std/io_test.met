@@ -5,6 +5,15 @@ use std.mem
 use std.os
 #end
 
+--- This reader breaks the contract and returns more than fits into `buf`. ---
+struct TooMuchReader {
+    data [4]U8
+}
+
+pub fun TooMuchReader.read(r &mut TooMuchReader, buf []mut U8) ![]mut U8 {
+    r.data[..]
+}
+
 fun main() !void {
     let @local = Arena()
     let buffer_suite = test.Suite.new("Buffer", @local)
@@ -105,51 +114,63 @@ fun main() !void {
         try sut.write([5, 6][..])
         try test.eq([5, 6][..], try sut.read(read_buf[..]), "it can be used again")
     })
-    buffer_suite.test("reserve and advance write straight into the buffer", fun() !void {
-        let @local = Arena()
-        mut grower = mem.ArenaGrower<Int>.new(1000, 2.0, @local, None())
-        mut sut = io.Buffer.new(@local.slice(8, 0), &mut grower)
-        try sut.write([1, 2][..])
-        let room = try sut.reserve(3)
-        try test.eq(3, room.len)
-        _ = room.set([3, 4, 5][..])
-        sut.advance(3)
-
-        mut read_buf = [10 of 0]
-        try test.eq([1, 2, 3, 4, 5][..], try sut.read(read_buf[..]))
-    })
-    buffer_suite.test("only what advance counts was written", fun() !void {
-        let @local = Arena()
-        mut grower = mem.ArenaGrower<Int>.new(1000, 2.0, @local, None())
-        mut sut = io.Buffer.new(@local.slice(8, 0), &mut grower)
-        try sut.write([1, 2][..])
-        let room = try sut.reserve(4)
-        _ = room.set([3, 4][..])
-        try test.eq([1, 2][..], sut.peek(), "nothing before advance")
-        sut.advance(2)
-
-        mut read_buf = [10 of 0]
-        try test.eq([1, 2, 3, 4][..], try sut.read(read_buf[..]), "not the rest of the room")
-    })
-    buffer_suite.test("reserve grows the buffer", fun() !void {
-        let @local = Arena()
-        mut grower = mem.ArenaGrower<Int>.new(1000, 2.0, @local, None())
-        mut sut = io.Buffer.new(@local.slice(2, 0), &mut grower)
-        try sut.write([1, 2][..])
-        let room = try sut.reserve(3)
-        _ = room.set([3, 4, 5][..])
-        sut.advance(3)
-
-        mut read_buf = [10 of 0]
-        try test.eq([1, 2, 3, 4, 5][..], try sut.read(read_buf[..]))
-    })
-    buffer_suite.test("the error of the grower comes through reserve", fun() !void {
-        mut grower = mem.NoGrower<Int>()
-        mut initial = [4 of 0]
+    buffer_suite.test("fill_from appends the data of a reader", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut initial = [8 of U8(0)]
         mut sut = io.Buffer.new(initial[..], &mut grower)
-        try sut.write([1, 2, 3][..])
-        try test.err(sut.reserve(2), mem.GrowErr.refused)
-        try test.eq(1, (try sut.reserve(1)).len, "what is left can still be reserved")
+        mut r = io.SliceReader.new(b"cde")
+        try sut.write(b"ab")
+        try test.eq(3, try sut.fill_from(&mut r, 100))
+        try test.eq(b"abcde", sut.peek())
+        try test.eq(0, try sut.fill_from(&mut r, 100), "the reader has no more data")
+        try test.eq(b"abcde", sut.peek())
+    })
+    buffer_suite.test("fill_from reads at most max bytes", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut initial = [8 of U8(0)]
+        mut sut = io.Buffer.new(initial[..], &mut grower)
+        mut r = io.SliceReader.new(b"abcde")
+        try test.eq(2, try sut.fill_from(&mut r, 2))
+        try test.eq(b"ab", sut.peek())
+        try test.eq(b"cde", r.remaining())
+    })
+    buffer_suite.test("fill_from grows the buffer only if it is full", fun() !void {
+        let @local = Arena()
+        mut grower = mem.ArenaGrower<U8>.new(1000, 2.0, @local, None())
+        mut sut = io.Buffer.new(@local.slice(4, U8(0)), &mut grower)
+        mut r = io.SliceReader.new(b"cdefg")
+        try sut.write(b"ab")
+        try test.eq(2, try sut.fill_from(&mut r, 5), "there is room for 2 bytes")
+        try test.eq(3, try sut.fill_from(&mut r, 5))
+        try test.eq(b"abcdefg", sut.peek())
+    })
+    buffer_suite.test("the error of the grower comes through fill_from", fun() !void {
+        mut grower = mem.NoGrower<U8>()
+        mut initial = [2 of U8(0)]
+        mut sut = io.Buffer.new(initial[..], &mut grower)
+        mut r = io.SliceReader.new(b"abc")
+        try test.eq(2, try sut.fill_from(&mut r, 3))
+        try test.err(sut.fill_from(&mut r, 1), mem.GrowErr.refused)
+        try test.eq(b"ab", sut.peek())
+        try test.eq(b"c", r.remaining(), "nothing was read")
+    })
+    buffer_suite.test("fill_from panics if max is less than 1", fun() !void {
+        try test.panics(fun() !void {
+            mut grower = mem.NoGrower<U8>()
+            mut initial = [2 of U8(0)]
+            mut sut = io.Buffer.new(initial[..], &mut grower)
+            mut r = io.SliceReader.new(b"abc")
+            _ = try sut.fill_from(&mut r, 0)
+        }, "Buffer.fill_from: `max` must be at least 1")
+    })
+    buffer_suite.test("fill_from panics if the reader returns more than it was asked for", fun() !void {
+        try test.panics(fun() !void {
+            mut grower = mem.NoGrower<U8>()
+            mut initial = [8 of U8(0)]
+            mut sut = io.Buffer.new(initial[..], &mut grower)
+            mut r = TooMuchReader([4 of U8(0)])
+            _ = try sut.fill_from(&mut r, 3)
+        }, "Buffer.fill_from: the reader returned more data than it was asked for")
     })
     buffer_suite.test("as_slice returns everything written, read or not", fun() !void {
         let @local = Arena()
@@ -170,20 +191,6 @@ fun main() !void {
         try test.eq([2, 3][..], sut.peek(), "the first peek moved nothing")
         try test.eq([2, 3][..], try sut.take(5))
         try test.eq(0, sut.peek().len, "everything is taken")
-    })
-    buffer_suite.test("spare returns the free space and never grows", fun() !void {
-        mut grower = mem.NoGrower<Int>()
-        mut initial = [4 of 0]
-        mut sut = io.Buffer.new(initial[..], &mut grower)
-        try sut.write([1][..])
-        let room = sut.spare()
-        try test.eq(3, room.len)
-        _ = room.set([2, 3][..])
-        try test.eq([1][..], sut.peek(), "nothing before advance")
-        sut.advance(2)
-        try test.eq([1, 2, 3][..], sut.peek())
-        sut.advance(1)
-        try test.eq(0, sut.spare().len, "the buffer is full")
     })
     buffer_suite.test("compact keeps the unread data and frees the rest", fun() !void {
         mut grower = mem.NoGrower<Int>()
@@ -206,7 +213,8 @@ fun main() !void {
         _ = try sut.take(2)
         sut.compact()
         try test.eq(0, sut.as_slice().len)
-        try test.eq(2, sut.spare().len)
+        try sut.write([3, 4][..])
+        try test.eq([3, 4][..], sut.peek())
     })
     buffer_suite.test("compact without read data changes nothing", fun() !void {
         mut grower = mem.NoGrower<Int>()
@@ -215,15 +223,8 @@ fun main() !void {
         try sut.write([1, 2][..])
         sut.compact()
         try test.eq([1, 2][..], sut.peek())
-        try test.eq(2, sut.spare().len)
-    })
-    buffer_suite.test("advance beyond the backing buffer panics", fun() !void {
-        try test.panics(fun() !void {
-            mut grower = mem.NoGrower<Int>()
-            mut initial = [4 of 0]
-            mut sut = io.Buffer.new(initial[..], &mut grower)
-            sut.advance(5)
-        }, "Buffer.advance() beyond the backing buffer")
+        try sut.write([3, 4][..])
+        try test.eq([1, 2, 3, 4][..], sut.peek())
     })
     _ = buffer_suite.run()
 

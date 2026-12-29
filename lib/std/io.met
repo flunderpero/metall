@@ -118,27 +118,27 @@ pub fun Buffer.as_slice(b &Buffer) noescape []T {
     b.data[0..b.write_pos]
 }
 
---- Ensure the backing slice has at lest the given capacity and 
-    then return a slice into it.
+--- Read once from `r` and append the data to the buffer.
 
-    This allows you to write directly to the backing buffer.
-    You must call `advance(n)` with the number of bytes written
-    to the backing buffer.
+    Return the number of bytes read. This is at most `max`, and 0 if `r` has no
+    more data. The buffer grows only if it is full, by up to 4096 bytes.
 
-    Important: Don't call other mutating methods like `write()` and
-    `reserve()` itself until you are done and called `advance()`. ---
-pub fun Buffer.reserve(b &mut Buffer, n Int) ![]mut T {
-    if b.write_pos + n > b.data.len {
-        b.data = try b.grow.grow(b.data, b.write_pos + n)
+    This function panics if `max` is less than 1. ---
+pub fun Buffer.fill_from<R Reader<U8>, H mem.HasGrow<U8>>(b &mut Buffer<U8, H>, r &mut R, max Int) !Int {
+    if max < 1 {
+        panic("Buffer.fill_from: `max` must be at least 1")
     }
-    b.data[b.write_pos..b.write_pos + n]
-}
-
---- Return the free space behind the data, which can be empty.
-
-    Use it like `reserve()`, but without growing the buffer. ---
-pub fun Buffer.spare(b &mut Buffer) []mut T {
-    b.data[b.write_pos..]
+    if b.write_pos == b.data.len {
+        b.data = try b.grow.grow(b.data, b.write_pos + cmp.min(4096, max))
+    }
+    let spare = b.data[b.write_pos..]
+    let room = spare[..cmp.min(spare.len, max)]
+    let read = try r.read(room)
+    if read.len > room.len {
+        panic("Buffer.fill_from: the reader returned more data than it was asked for")
+    }
+    b.write_pos += read.len
+    read.len
 }
 
 --- Move the unread data to the front, so that the space of what was read is free again.
@@ -150,17 +150,6 @@ pub fun Buffer.compact(b &mut Buffer) void {
     let n = b.data.set(b.data[b.read_pos..b.write_pos])
     b.read_pos = 0
     b.write_pos = n
-}
-
---- Advance the length of the backing buffer by `n` number of bytes.
-
-    This is the counterpart to `reserve()` and `spare()`. 
-    Panics if `n` is larger than the underlying buffer. ---
-pub fun Buffer.advance(b &mut Buffer, n Int) void {
-    if b.write_pos + n > b.data.len {
-        panic("Buffer.advance() beyond the backing buffer")
-    }
-    b.write_pos += n
 }
 
 --- Implementation of `io.Closer`. ---
