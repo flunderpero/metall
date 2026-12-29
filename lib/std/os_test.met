@@ -4,57 +4,103 @@ use std.test
 use std.fs
 use std.io
 use std.os
+use std.thread
 
 fun main() void {
     let @local = Arena()
-    let shell_suite = test.Suite.new("shell", @local)
-    shell_suite.test("happy path", fun() !void {
+    let run_suite = test.Suite.new("run", @local)
+    run_suite.test("happy path", fun() !void {
         let @local = Arena()
-        let res = try os.shell(["printf", "hello"][..], @local)
-        try test.eq(0, res.status)
-        try test.eq("hello".as_bytes(), res.output)
+        let output = try os.run(["sh", "-c", "echo out; echo err >&2"][..], @local)
+        try test.eq(b"out\n", output)
     })
-    shell_suite.test("not existing program", fun() !void {
+    run_suite.test("run_unchecked returns stdout, stderr and the exit code", fun() !void {
         let @local = Arena()
-        let res = try os.shell(["this_does_not_exist"][..], @local)
-        let text = Str.from_utf8_lossy(res.output, @local)
-        try test.neq(0, res.status)
-        try test.contains_str(text, "not found")
+        let res = try os.run_unchecked(["sh", "-c", "echo out; echo err >&2"][..], @local)
+        try test.eq(b"out\n", res.stdout)
+        try test.eq(b"err\n", res.stderr)
+        try test.eq(0, try exit_code(res.status))
     })
-    shell_suite.test("output that is not valid utf8 is returned unchanged", fun() !void {
+    run_suite.test("a program that fails is an error", fun() !void {
         let @local = Arena()
-        let res = try os.shell(["printf", "'\\377\\000a'"][..], @local)
-        try test.eq([U8(0xFF), 0, 'a'][..], res.output)
+        try test.err(os.run(["sh", "-c", "exit 3"][..], @local), os.RunErr.failed)
+        try test.err(os.run(["sh", "-c", "kill -9 $$"][..], @local), os.RunErr.failed)
     })
-    -- The output is read in chunks of 4096 bytes, and the two bytes of the "ä" are in different ones.
-    shell_suite.test("a rune on the border of two chunks is returned unchanged", fun() !void {
+    run_suite.test("run_unchecked returns the result of a program that fails", fun() !void {
         let @local = Arena()
-        let res = try os.shell(["printf", "'%4095s\\303\\244'", "x"][..], @local)
-        try test.eq(4097, res.output.len)
-        try test.eq("ä".as_bytes(), res.output[4095..])
-    })
-    shell_suite.test("shell_output", fun() !void {
-        let @local = Arena()
-        {
-            let res = try os.shell_output(["printf", "hello"][..], @local)
-            try test.eq("hello".as_bytes(), res)
-        }
-        {
-            let res = os.shell_output(["this_does_not_exist"][..], @local)
-            try test.err(res, os.ShellErr.failed)
+        let res = try os.run_unchecked(["sh", "-c", "echo out; echo err >&2; exit 3"][..], @local)
+        try test.eq(b"out\n", res.stdout)
+        try test.eq(b"err\n", res.stderr)
+        try test.eq(3, try exit_code(res.status))
+        let killed = try os.run_unchecked(["sh", "-c", "kill -9 $$"][..], @local)
+        match killed.status {
+            case os.Signaled s: try test.eq(9, s.signal)
+            case os.Exited: try test.ok(false, "expected the program to be killed")
         }
     })
-    shell_suite.test("shell_checked", fun() !void {
+    run_suite.test("a program that cannot be started is an error", fun() !void {
         let @local = Arena()
-        {
-            try os.shell_checked(["printf", "hello"][..], @local)
+        try test.err(os.run(["this_does_not_exist"][..], @local), io.IOErr.not_found)
+        try test.err(os.run_unchecked(["this_does_not_exist"][..], @local), io.IOErr.not_found)
+        try test.err(os.run_unchecked(["/etc/passwd"][..], @local), io.IOErr.permission_denied)
+    })
+    run_suite.test("an argument is passed exactly as it is", fun() !void {
+        let @local = Arena()
+        let output = try os.run(["printf", "[%s]", "a b", "$(echo c)", "; echo d", "'e'", "*", ""][..], @local)
+        try test.eq(b"[a b][$(echo c)][; echo d]['e'][*][]", output)
+    })
+    run_suite.test("an argument with a NUL byte is an error", fun() !void {
+        let @local = Arena()
+        try test.err(os.run(["echo", "a\0b"][..], @local), os.RunErr.invalid_argument)
+    })
+    run_suite.test("an empty command panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let cmd = ["echo"]
+            _ = try os.run(cmd[0..0], @local)
+        }, "os: `cmd` is empty")
+    })
+    run_suite.test("stdin is empty", fun() !void {
+        let @local = Arena()
+        let output = try os.run(["cat"][..], @local)
+        try test.eq(b"", output)
+    })
+    run_suite.test("output that is not valid utf8 is returned unchanged", fun() !void {
+        let @local = Arena()
+        let output = try os.run(["printf", "\\377\\000a"][..], @local)
+        try test.eq([U8(0xFF), 0, 'a'][..], output)
+    })
+    -- A pipe holds 64 KiB. The program waits forever if we do not read both of them.
+    run_suite.test("a lot of output on stdout and on stderr", fun() !void {
+        let @local = Arena()
+        let res = try os.run_unchecked(
+            ["sh", "-c", "head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero; head -c 300000 /dev/zero >&2"][..],
+            @local)
+        try test.eq(300000, res.stdout.len)
+        try test.eq(600000, res.stderr.len)
+    })
+    run_suite.test("several threads run programs while others allocate", fun() !void {
+        let @local = Arena()
+        let threads = @local.slice.<?thread.Thread<Int>>(8, None())
+        for i in 0..threads.len {
+            threads[i] = try thread.spawn(@local, fun() Int {
+                mut count = 0
+                for _ in 0..25 {
+                    let @a = Arena()
+                    let output = try os.run(["echo", "hello"][..], @a) else { continue }
+                    if output == b"hello\n" {
+                        count += 1
+                    }
+                }
+                count
+            })
         }
-        {
-            let res = os.shell_checked(["this_does_not_exist"][..], @local)
-            try test.err(res, os.ShellErr.failed)
+        for t in threads {
+            let t = try t else { panic("no thread") }
+            try test.eq(25, try t.join())
         }
     })
-    _ = shell_suite.run()
+    _ = run_suite.run()
 
     let fork_suite = test.Suite.new("fork", @local)
     fork_suite.test("happy path", fun() !void {
@@ -68,7 +114,7 @@ fun main() void {
         }
     })
     fork_suite.test("a function that returns an error exits with code 1", fun() !void {
-        let child = try os.fork(fun() !void { return os.ShellErr.failed })
+        let child = try os.fork(fun() !void { return os.RunErr.failed })
         match try child.wait() {
             case os.Exited e: try test.eq(1, e.code)
             case os.Signaled: try test.ok(false, "the child was killed by a signal")
@@ -173,9 +219,9 @@ fun main() void {
     })
     fork_output_suite.test("a function that returns an error exits with code 1 and prints the error", fun() !void {
         let @local = Arena()
-        let res = try os.fork_output(fun() !void { return os.ShellErr.failed }, @local)
+        let res = try os.fork_output(fun() !void { return os.RunErr.failed }, @local)
         let text = Str.from_utf8_lossy(res.output, @local)
-        try test.contains_str(text, "ShellErr.failed")
+        try test.contains_str(text, "RunErr.failed")
         match res.status {
             case os.Exited e: try test.eq(1, e.code)
             case os.Signaled: try test.ok(false, "the child was killed by a signal")
@@ -217,9 +263,7 @@ fun main() void {
     let chdir_suite = test.Suite.new("chdir", @local)
     chdir_suite.test("happy path", fun() !void {
         let @local = Arena()
-        let mktemp = try os.shell(["mktemp", "-d"][..], @local)
-        try test.eq(0, mktemp.status)
-        let tempdir = mktemp.output.rtrim_utf8()
+        let tempdir = (try os.run(["mktemp", "-d"][..], @local)).rtrim_utf8()
         try os.chdir(fs.Path.new(tempdir))
     })
     chdir_suite.test("path with a NUL byte", fun() !void {
@@ -238,11 +282,11 @@ fun main() void {
     -- The first buffer has room for 512 bytes.
     cwd_suite.test("a path that is longer than the first buffer", fun() !void {
         let @local = Arena()
-        let tempdir = (try os.shell_output(["mktemp", "-d"][..], @local)).rtrim_utf8()
+        let tempdir = (try os.run(["mktemp", "-d"][..], @local)).rtrim_utf8()
         try os.chdir(fs.Path.new(tempdir))
         let name = "d".repeat(200, @local)
         let nested = f"{name}/{name}/{name}".build(@local)
-        try os.shell_checked(["mkdir", "-p", nested][..], @local)
+        _ = try os.run(["mkdir", "-p", nested][..], @local)
         try os.chdir(fs.Path.from_str(nested))
         let got = try os.cwd(@local)
         try test.ok(got.as_bytes().ends_with(nested.as_bytes()))
@@ -251,9 +295,9 @@ fun main() void {
     })
     cwd_suite.test("a deleted directory is an error", fun() !void {
         let @local = Arena()
-        let tempdir = (try os.shell_output(["mktemp", "-d"][..], @local)).rtrim_utf8()
+        let tempdir = (try os.run(["mktemp", "-d"][..], @local)).rtrim_utf8()
         try os.chdir(fs.Path.new(tempdir))
-        try os.shell_checked(["rmdir", Str.from_utf8_lossy(tempdir, @local)][..], @local)
+        _ = try os.run(["rmdir", Str.from_utf8_lossy(tempdir, @local)][..], @local)
         try test.err(os.cwd(@local), io.IOErr.not_found)
         try os.chdir(fs.Path.from_str("/"))
     })
@@ -301,5 +345,12 @@ fun set_env(name Str, value []U8) void {
     let @local = Arena()
     if (unsafe setenv(ffi.cstr(name.as_bytes(), @local), ffi.cstr(value, @local), 1)) != 0 {
         panic("setenv failed")
+    }
+}
+
+fun exit_code(status os.ExitStatus) !Int {
+    match status {
+        case os.Exited e: e.code
+        case os.Signaled: os.RunErr.failed
     }
 }

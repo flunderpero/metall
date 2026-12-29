@@ -9,119 +9,189 @@ use std.list.List
 use std.errors
 #end
 
-pub struct RunResult {
-    pub status Int
-    pub output []U8
-}
-
-let popen_mode = [U8('r'), 0][..]
-
-extern fun popen(filename Ptr<U8>, mode Ptr<U8>) Ptr<void>
-extern fun fread(buf PtrMut<U8>, sizeof Int, len Int, file Ptr<void>) Int
-extern fun pclose(file Ptr<void>) I32
 extern("chdir") fun c_chdir(dir Ptr<U8>) I32
 extern fun getcwd(buf PtrMut<U8>, len Int) PtrMut<U8>
 extern fun getenv(name Ptr<U8>) Ptr<U8>
 extern("fork") fun c_fork() I32
 extern("_exit") fun c_exit(code I32) never
+extern fun execvp(program Ptr<U8>, args Ptr<Ptr<U8>>) I32
 extern fun waitpid(pid I32, status PtrMut<I32>, options I32) I32
+#if os.linux
+extern("pipe2") fun c_pipe2(fds PtrMut<I32>, flags I32) I32
+#end
+#if not os.linux
 extern("pipe") fun c_pipe(fds PtrMut<I32>) I32
+#end
 extern fun dup2(old_fd I32, new_fd I32) I32
 extern("fcntl") fun fcntl_set(fd I32, cmd I32, ... flags I32) I32
 extern("read") fun c_read(fd I32, buf PtrMut<U8>, len Int) Int
 extern("write") fun c_write(fd I32, buf Ptr<U8>, len Int) Int
 extern("close") fun c_close(fd I32) I32
+extern("open") fun c_open(path Ptr<U8>, flags I32) I32
+#if os.linux
+extern fun poll(fds PtrMut<PollFd>, count U64, timeout_ms I32) I32
+#end
+#if os.darwin
+extern fun poll(fds PtrMut<PollFd>, count U32, timeout_ms I32) I32
+#end
 
 -- These have the same values on macOS and Linux.
 let f_setfd = I32(2)
 let fd_cloexec = I32(1)
+let o_rdonly = I32(0)
+#if os.linux
+let o_cloexec = I32(0x80000)
+#end
+let pollin = I16(1)
 
---- Run a program in the system's shell to completion and capture its stdout/stderr.
+-- Wasm cannot start a program.
+#if not os.wasm
 
-    Return an `Err` only if we fail to start the program not if the
-    program exits with a non-zero status code.
----
-pub fun shell(cmd []Str, @a Arena) !RunResult {
-    let @local = Arena()
-    let sw = StrWriter.new(256, @local)
-    -- todo: This is so not cool. We need to quote every cmd part to prevent shell injection.
-    for x, i in cmd {
-        if i > 0 {
-            sw.write(" ")
-        }
-        sw.write(x)
+struct PollFd {
+    fd I32
+    events I16
+    revents I16
+}
+
+--- This is how a program ended and what it printed. ---
+pub struct RunResult {
+    pub status ExitStatus
+    pub stdout []U8
+    pub stderr []U8
+}
+
+pub enum RunErr Err =
+    --- The program exited with a code other than 0 or was killed by a signal. ---
+    | failed
+    --- An argument contains a NUL byte. ---
+    | invalid_argument
+
+--- Run a program to completion and return what it printed to stdout.
+
+    The first item of `cmd` is the program, and the others are its arguments. The program gets
+    each argument exactly as it is, because no shell is involved. It is looked up in `$PATH`
+    unless its name contains a `/`. Its stdin is empty.
+
+    This returns once the program has ended and nobody can write to its stdout and stderr any
+    more. A process that it leaves running in the background can delay that. On macOS another
+    program can delay it too, if a different thread starts it at the same moment. The output is
+    correct in any case.
+
+    Return `RunErr.failed` if the program exits with a code other than 0 or is killed by a
+    signal. Use `run_unchecked()` to get stderr or the exit code. ---
+pub fun run(cmd []Str, @a Arena) ![]U8 {
+    let result = try run_unchecked(cmd, @a)
+    match result.status {
+        case Exited e if e.code == 0: result.stdout
+        else: RunErr.failed
     }
-    sw.write(" 2>&1")
-    unsafe sw.write_utf8_unchecked(b"\0") -- Make it a C string.
-    posix.reset_errno()
-    let f = unsafe popen(
-        ffi.slice_ptr(sw.as_str().as_bytes()),
-        ffi.slice_ptr(popen_mode),
-    )
-    if f.is_null() {
-        let errno = posix.errno()
-        if errno.value == posix.ErrnoKind.einval.tag {
-            -- This should never happen.
-            panic("popen returned einval")
+}
+
+--- Same as `run()`, but a program that fails is not an error.
+
+    The result also holds stderr and how the program ended. Return an `Err` only if the program
+    cannot be started or its output cannot be read. ---
+pub fun run_unchecked(cmd []Str, @a Arena) !RunResult {
+    if cmd.len == 0 {
+        panic("os: `cmd` is empty")
+    }
+    let @local = Arena()
+    -- Another thread can hold the lock of malloc during the fork, and then it stays locked in
+    -- the child forever. So the child must not allocate, and everything it needs is made here.
+    let args = @local.slice.<Ptr<U8>>(cmd.len + 1, Ptr<U8>.null())
+    for arg, i in cmd {
+        if arg.contains("\0") {
+            return RunErr.invalid_argument
         }
-        return io.IOErr.from_errno(errno)
+        args[i] = ffi.cstr(arg.as_bytes(), @local)
+    }
+    let dev_null = ffi.cstr(b"/dev/null", @local)
+    mut stdout = try pipe()
+    defer { _ = stdout.reader.close() }
+    defer { _ = stdout.writer.close() }
+    mut stderr = try pipe()
+    defer { _ = stderr.reader.close() }
+    defer { _ = stderr.writer.close() }
+    -- The child sends the errno through this pipe if it cannot start the program. If it can, the
+    -- pipe closes by itself and stays empty.
+    mut failure = try pipe()
+    defer { _ = failure.reader.close() }
+    defer { _ = failure.writer.close() }
+    mut errno_buf = [1 of U8(0)]
+    let pid = unsafe c_fork()
+    if pid < 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    if pid == 0 {
+        let stdin = unsafe c_open(dev_null, o_rdonly)
+        if stdin >= 0 and (unsafe dup2(stdin, 0)) >= 0 and (unsafe dup2(stdout.writer.fd, 1)) >= 0 and
+            (unsafe dup2(stderr.writer.fd, 2)) >= 0 {
+            -- The program would inherit this descriptor. It is 0 if our own stdin is closed.
+            if stdin != 0 {
+                _ = unsafe c_close(stdin)
+            }
+            _ = unsafe execvp(args[0], ffi.slice_ptr(args))
+        }
+        -- Every errno of macOS and Linux fits into a byte.
+        errno_buf[0] = posix.errno().value.to_u8_wrapping()
+        _ = unsafe c_write(failure.writer.fd, ffi.slice_ptr(errno_buf[..]), 1)
+        unsafe c_exit(127)
+    }
+    let child = Process(pid)
+    _ = stdout.writer.close()
+    _ = stderr.writer.close()
+    _ = failure.writer.close()
+    let failed = try failure.reader.read(errno_buf[..])
+    if failed.len > 0 {
+        _ = try child.wait()
+        return io.IOErr.from_errno(posix.Errno(failed[0].to_i32()))
     }
     let out = List<U8>.new(4096, @local)
-    let buf = unsafe @local.slice_uninit.<U8>(4096)
-    let buf_ptr = ffi.slice_ptr_mut(buf)
-    for {
-        posix.reset_errno()
-        let bytes_read = unsafe fread(buf_ptr, 1, buf.len, f)
-        if bytes_read <= 0 {
+    let err = List<U8>.new(256, @local)
+    let read_result = read_both(&mut stdout.reader, &mut stderr.reader, out, err)
+    -- A program that still prints gets SIGPIPE now, so `wait` cannot wait forever.
+    _ = stdout.reader.close()
+    _ = stderr.reader.close()
+    let status = try child.wait()
+    try read_result
+    RunResult(status, out.to_slice(@a), err.to_slice(@a))
+}
+
+--- Read two pipes to the end at the same time.
+
+    One after the other does not work. The writer waits forever if it fills the pipe that is not
+    read yet. ---
+fun read_both(a &mut PipeReader, b &mut PipeReader, out_a &mut List<U8>, out_b &mut List<U8>) !void {
+    mut buf = unsafe [4096 uninit U8]
+    -- `poll` skips an entry with a negative descriptor.
+    mut fds = [PollFd(a.fd, pollin, 0), PollFd(b.fd, pollin, 0)]
+    for fds[0].fd >= 0 or fds[1].fd >= 0 {
+        let ready = unsafe poll(ffi.slice_ptr_mut(fds[..]), 2, -1)
+        if ready < 0 {
             let errno = posix.errno()
-            if errno.value == 0 {
-                break
+            if errno.value == posix.ErrnoKind.eintr.tag {
+                continue
             }
             return io.IOErr.from_errno(errno)
         }
-        out.push_all(buf[0..bytes_read])
-    }
-    posix.reset_errno()
-    let raw_status = unsafe pclose(f)
-    if raw_status < 0 {
-        return io.IOErr.from_errno(posix.errno())
-    }
-    let sig = raw_status & 0x7F
-    let status = if sig != 0 {
-        -- Killed by signal: 128+N is the shell convention.
-        128 + sig.to_int()
-    } else {
-        ((raw_status >> 8) & 0xFF).to_int()
-    }
-    RunResult(status, out.to_slice(@a))
-}
-
-pub enum ShellErr Err = failed
-
---- Run a program in the system's shell to completion and capture its stdout/stderr.
-
-    Return an `Err` if we fail to start the program or if the program exits with
-    a non-zero status code.
----
-pub fun shell_output(cmd []Str, @a Arena) ![]U8 {
-    let result = try shell(cmd, @a)
-    if result.status != 0 {
-        return ShellErr.failed
-    }
-    result.output
-}
-
---- Run a program in the system's shell to completion without capturing its output.
-
-    Return an `Err` if we fail to start the program or if the program exits with
-    a non-zero status code.
----
-pub fun shell_checked(cmd []Str, @a Arena) !void {
-    let result = try shell(cmd, @a)
-    if result.status != 0 {
-        return ShellErr.failed
+        if fds[0].revents != 0 {
+            let data = try a.read(buf[..])
+            out_a.push_all(data)
+            if data.len == 0 {
+                fds[0].fd = -1
+            }
+        }
+        if fds[1].revents != 0 {
+            let data = try b.read(buf[..])
+            out_b.push_all(data)
+            if data.len == 0 {
+                fds[1].fd = -1
+            }
+        }
     }
 }
+
+#end
 
 --- A child process that was started by `fork()`. ---
 pub struct Process {
@@ -232,13 +302,26 @@ pub nocopy struct PipeWriter {
     - A pipe holds a limited amount of data, often 64 KiB, and a write to a full pipe waits. A
       parent has to read everything before it calls `Process.wait()`.
 
-    `fork_output()` takes care of both. Programs started with exec do not inherit the pipe. ---
+    `fork_output()` takes care of both.
+
+    Programs started with exec do not inherit the pipe. macOS has a small gap: a program that
+    another thread starts while `pipe()` runs can inherit it, and then keeps it open until it
+    ends. ---
 pub fun pipe() !Pipe {
     mut fds = [2 of I32(0)]
+    #if os.linux
+    let res = unsafe c_pipe2(ffi.slice_ptr_mut(fds[..]), o_cloexec)
+    if res < 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    #end
+    #if not os.linux
     let res = unsafe c_pipe(ffi.slice_ptr_mut(fds[..]))
     if res < 0 {
         return io.IOErr.from_errno(posix.errno())
     }
+    -- We accept that a program started by another thread right here inherits the pipe. macOS has
+    -- no `pipe2`, and a lock would have to be global. Rust's std has the same gap on macOS.
     for fd in fds {
         let set = unsafe fcntl_set(fd, f_setfd, fd_cloexec)
         if set < 0 {
@@ -248,6 +331,7 @@ pub fun pipe() !Pipe {
             return io.IOErr.from_errno(errno)
         }
     }
+    #end
     Pipe(PipeReader(fds[0]), PipeWriter(fds[1]))
 }
 

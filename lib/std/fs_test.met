@@ -304,9 +304,9 @@ fun main() void {
     let file_suite = test.Suite.new("File", @local)
     file_suite.test("happy path", fun() !void {
         let @local = Arena()
-        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let mktemp = try os.run(["mktemp"][..], @local)
         let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
-        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        defer { _ = os.run(["rm", temp_file][..], @local) }
         let path = fs.Path.from_str(temp_file)
         let content = "this is a test"
 
@@ -338,9 +338,9 @@ fun main() void {
     file_suite.test("read_file and write_file", fun() !void {
         let @local = Arena()
         let content = "hello".as_bytes()
-        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let mktemp = try os.run(["mktemp"][..], @local)
         let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
-        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        defer { _ = os.run(["rm", temp_file][..], @local) }
         let path = fs.Path.from_str(temp_file)
 
         try fs.write_file(path, content)
@@ -353,9 +353,9 @@ fun main() void {
         for i in 0..content.len {
             content[i] = (i % 255).to_u8_wrapping()
         }
-        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let mktemp = try os.run(["mktemp"][..], @local)
         let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
-        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        defer { _ = os.run(["rm", temp_file][..], @local) }
         let path = fs.Path.from_str(temp_file)
 
         try fs.write_file(path, content)
@@ -382,18 +382,18 @@ fun main() void {
     let read_dir_suite = test.Suite.new("read_dir", @local)
     read_dir_suite.test("happy path", fun[@local]() !void {
         let dir = { 
-            let mktemp = try os.shell_output(["mktemp", "-d"][..], @local) 
+            let mktemp = try os.run(["mktemp", "-d"][..], @local)
             fs.Path.new(mktemp.rtrim_utf8())
         }
         -- todo: Once we figured out how the relationship between Str and []U8 look like
         --       (i.e. does Str "auto decay" to []U8?) we should optimize this monster.
-        try os.shell_checked(
+        _ = try os.run(
             ["touch", Str.from_utf8_lossy(dir.join(fs.Path.from_str("a.txt"), @local).as_bytes(), @local),][..],
             @local)
-        try os.shell_checked(
+        _ = try os.run(
             ["touch", Str.from_utf8_lossy(dir.join(fs.Path.from_str("b.txt"), @local).as_bytes(), @local),][..],
             @local)
-        try os.shell_checked(
+        _ = try os.run(
             ["mkdir", Str.from_utf8_lossy(dir.join(fs.Path.from_str("dir"), @local).as_bytes(), @local),][..],
             @local)
         mut it = try fs.read_dir(dir, @local)

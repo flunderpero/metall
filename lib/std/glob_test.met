@@ -143,10 +143,7 @@ fun GitSut.check(g GitSut, pattern Str, paths []Str, @a Arena) ![]Str {
 --- Create a Git repository holding the test paths, or return None if Git is not installed. ---
 fun new_git_sut_if_available(@a Arena) ?GitSut {
     let @local = Arena()
-    let git_installed = match os.shell(["git", "--version"][..], @local) {
-        case Err: false
-        else result: result.status == 0
-    }
+    let git_installed = os.run(["git", "--version"][..], @local).is_ok()
     if not git_installed {
         io.println("Git not installed, skipping the comparison with Git")
         return None()
@@ -156,29 +153,21 @@ fun new_git_sut_if_available(@a Arena) ?GitSut {
     }
 }
 
---- Wrap `s` in single quotes for the shell.
-
-    Every path used by the tests is free of single quotes, so quoting cannot break. ---
-fun quote(s Str, @a Arena) Str {
-    f"'{s}'".build(@a)
-}
-
 --- Create a repository in a new temporary directory and fill it with the test paths. ---
 fun GitSut.new(@a Arena) !GitSut {
     let @local = Arena()
-    let mktemp = try os.shell_output(["mktemp", "-d"][..], @local)
+    let mktemp = try os.run(["mktemp", "-d"][..], @local)
     let dir = Str.from_utf8_lossy(mktemp, @a).trim()
-    let quoted_dir = quote(dir, @local)
-    try os.shell_checked(["git", "-C", quoted_dir, "init"][..], @local)
+    _ = try os.run(["git", "-C", dir, "init"][..], @local)
     -- Tell Git to treat paths as case-sensitive.
-    try os.shell_checked(["git", "-C", quoted_dir, "config", "core.ignorecase", "false"][..], @local)
+    _ = try os.run(["git", "-C", dir, "config", "core.ignorecase", "false"][..], @local)
     -- Tell Git to print unicode characters as-is.
-    try os.shell_checked(["git", "-C", quoted_dir, "config", "core.quotepath", "false"][..], @local)
+    _ = try os.run(["git", "-C", dir, "config", "core.quotepath", "false"][..], @local)
     for path in paths {
         let @local = Arena()
         let file = fs.Path.from_str(dir).join(fs.Path.from_str(path), @local)
         let parent = Str.from_utf8_lossy(file.dir().as_bytes(), @local)
-        try os.shell_checked(["mkdir", "-p", quote(parent, @local)][..], @local)
+        _ = try os.run(["mkdir", "-p", parent][..], @local)
         try fs.write_file(file, b"test content")
     }
     GitSut(dir)
@@ -186,7 +175,7 @@ fun GitSut.new(@a Arena) !GitSut {
 
 fun GitSut.close(g GitSut) !void {
     let @local = Arena()
-    try os.shell_checked(["rm", "-rf", quote(g.dir, @local)][..], @local)
+    _ = try os.run(["rm", "-rf", g.dir][..], @local)
 }
 
 fun GitSut.yes(g GitSut, pattern Str, paths []Str) !void {
@@ -214,18 +203,20 @@ fun GitSut.check(g GitSut, pattern Str, paths []Str, @a Arena) ![]Str {
     -- Inside `.git` the file cannot be ignored or matched itself.
     let stdin_file = dir.join(fs.Path.new(b".git/check-ignore-paths"), @local)
     try fs.write_file(stdin_file, stdin.as_str().as_bytes())
-    let quoted_stdin_file = quote(Str.from_utf8_lossy(stdin_file.as_bytes(), @local), @local)
+    let stdin_path = Str.from_utf8_lossy(stdin_file.as_bytes(), @local)
     -- `-z` passes the paths raw, unquoted, but Git only takes it with `--stdin`.
-    let result = try os.shell(["git", "-C", quote(g.dir, @local), "check-ignore", "-z", "--stdin", "<", quoted_stdin_file][..], @local)
+    let command = "git -C \"$1\" check-ignore -z --stdin < \"$2\""
+    let result = try os.run_unchecked(["sh", "-c", command, "sh", g.dir, stdin_path][..], @local)
     -- Exit status 1 means that no path is ignored.
-    if result.status != 0 and result.status != 1 {
-        let output = Str.from_utf8_lossy(result.output, @local)
-        io.println(f"git check-ignore failed: expected no error, got exit status {result.status}: {output}")
-        return os.ShellErr.failed
+    match result.status {
+        case os.Exited e if e.code == 0 or e.code == 1: {}
+        else:
+            io.println(f"git check-ignore failed: {Str.from_utf8_lossy(result.stderr, @local)}")
+            return os.RunErr.failed
     }
     mut n = 0
     for path in paths {
-        for ignored in result.output.lsplit(b"\0") {
+        for ignored in result.stdout.lsplit(b"\0") {
             if ignored == path.as_bytes() {
                 matches[n] = path
                 n += 1

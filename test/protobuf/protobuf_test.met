@@ -33,23 +33,19 @@ use std.os
 fun check_protoc(file Str, message Str, text Str, want []U8) !void {
     #if not os.wasm
     let @local = Arena()
-    let is_installed = match os.shell(["protoc", "--version"][..], @local) {
-        case Err: false
-        else result: result.status == 0
-    }
+    let is_installed = os.run(["protoc", "--version"][..], @local).is_ok()
     if not is_installed {
         io.println("protoc not installed, skipping the comparison with protoc")
         return void
     }
-    let mktemp = try os.shell_output(["mktemp"][..], @local)
+    let mktemp = try os.run(["mktemp"][..], @local)
     let text_file = Str.from_utf8_lossy(mktemp, @local).trim()
-    defer { _ = os.shell_checked(["rm", text_file][..], @local) }
+    defer { _ = os.run(["rm", text_file][..], @local) }
     try fs.write_file(fs.Path.from_str(text_file), text.as_bytes())
     let encode = f"--encode={message}".build(@local)
-    let result = try os.shell(["protoc", "-I", "test/protobuf/google", "-I", "test/protobuf/cling_sync", "-I", "test/protobuf/imports", encode, file, "<", text_file][..], @local)
-    let output = Str.from_utf8_lossy(result.output, @local)
-    try test.eq(0, result.status, output)
-    try test.eq(want, result.output, "protoc")
+    let command = "protoc -I test/protobuf/google -I test/protobuf/cling_sync -I test/protobuf/imports \"$1\" \"$2\" < \"$3\""
+    let output = try os.run(["sh", "-c", command, "sh", encode, file, text_file][..], @local)
+    try test.eq(want, output, "protoc")
     #end
 }
 

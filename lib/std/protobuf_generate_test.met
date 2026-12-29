@@ -395,28 +395,24 @@ fun check_protoc(message Str, text Str, want []U8) !void {
         return void
     }
     let @local = Arena()
-    let mktemp = try os.shell_output(["mktemp", "-d"][..], @local)
+    let mktemp = try os.run(["mktemp", "-d"][..], @local)
     let dir = Str.from_utf8_lossy(mktemp, @local).trim()
-    defer { _ = os.shell_checked(["rm", "-rf", dir][..], @local) }
+    defer { _ = os.run(["rm", "-rf", dir][..], @local) }
     let source_file = f"{dir}/test.proto".build(@local)
     let text_file = f"{dir}/message.txt".build(@local)
     try fs.write_file(fs.Path.from_str(source_file), proto_source.as_bytes())
     try fs.write_file(fs.Path.from_str(text_file), text.as_bytes())
     let encode = f"--encode=shop.v1.{message}".build(@local)
-    let result = try os.shell(["protoc", "-I", dir, encode, source_file, "<", text_file][..], @local)
-    let output = Str.from_utf8_lossy(result.output, @local)
-    try test.eq(0, result.status, output)
-    try test.eq(want, result.output, "protoc")
+    let command = "protoc -I \"$1\" \"$2\" \"$3\" < \"$4\""
+    let output = try os.run(["sh", "-c", command, "sh", dir, encode, source_file, text_file][..], @local)
+    try test.eq(want, output, "protoc")
     #end
 }
 
 #if not os.wasm
 fun is_protoc_installed() Bool {
     let @local = Arena()
-    match os.shell(["protoc", "--version"][..], @local) {
-        case Err: false
-        else result: result.status == 0
-    }
+    os.run(["protoc", "--version"][..], @local).is_ok()
 }
 #end
 

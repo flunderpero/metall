@@ -37,9 +37,9 @@ fun main() void {
     })
     thread_suite.test("spawn with void fun", fun() !void {
         let @local = Arena()
-        let mktemp = try os.shell_output(["mktemp"][..], @local)
+        let mktemp = try os.run(["mktemp"][..], @local)
         let temp_file = Str.from_utf8_lossy(mktemp, @local).trim()
-        defer { _ = os.shell_checked(["rm", temp_file][..], @local) }
+        defer { _ = os.run(["rm", temp_file][..], @local) }
 
         let sut = try thread.spawn(@local, fun[temp_file]() {
             try fs.write_file(fs.Path.from_str(temp_file), "hello".as_bytes()) else { return void }

@@ -56,29 +56,22 @@ shape Sut {
     fun Sut.walk_dir_ignore(s Sut, expected []Str) !void
 }
 
---- Wrap `s` in single quotes for the shell.
-
-    Every path used by the tests is free of single quotes, so quoting cannot break. ---
-fun quote(s Str, @a Arena) Str {
-    f"'{s}'".build(@a)
-}
-
 fun new_temp_dir(@a Arena) !Str {
     let @local = Arena()
-    let mktemp = try os.shell_output(["mktemp", "-d"][..], @local)
+    let mktemp = try os.run(["mktemp", "-d"][..], @local)
     Str.from_utf8_lossy(mktemp, @a).trim()
 }
 
 fun remove_all(dir Str) !void {
     let @local = Arena()
-    try os.shell_checked(["rm", "-rf", quote(dir, @local)][..], @local)
+    _ = try os.run(["rm", "-rf", dir][..], @local)
 }
 
 fun write_file(dir Str, path Str, content []U8) !void {
     let @local = Arena()
     let file = fs.Path.from_str(dir).join(fs.Path.from_str(path), @local)
     let parent = Str.from_utf8_lossy(file.dir().as_bytes(), @local)
-    try os.shell_checked(["mkdir", "-p", quote(parent, @local)][..], @local)
+    _ = try os.run(["mkdir", "-p", parent][..], @local)
     try fs.write_file(file, content)
 }
 
@@ -111,7 +104,7 @@ fun ignore(dir Str, path Str, patterns []Str) !void {
 fun clean_ignore_files(dir Str) !void {
     let @local = Arena()
     for name in [".gitignore", ".clingignore"] {
-        try os.shell_checked(["find", quote(dir, @local), "-name", name, "-delete"][..], @local)
+        _ = try os.run(["find", dir, "-name", name, "-delete"][..], @local)
     }
 }
 
@@ -159,12 +152,11 @@ struct GitSut {
 fun GitSut.new(@a Arena) !GitSut {
     let @local = Arena()
     let dir = try new_temp_dir(@a)
-    let quoted_dir = quote(dir, @local)
-    try os.shell_checked(["git", "-C", quoted_dir, "init"][..], @local)
+    _ = try os.run(["git", "-C", dir, "init"][..], @local)
     -- Tell Git to treat paths as case-sensitive.
-    try os.shell_checked(["git", "-C", quoted_dir, "config", "core.ignorecase", "false"][..], @local)
+    _ = try os.run(["git", "-C", dir, "config", "core.ignorecase", "false"][..], @local)
     -- Tell Git to print unicode characters as-is.
-    try os.shell_checked(["git", "-C", quoted_dir, "config", "core.quotepath", "false"][..], @local)
+    _ = try os.run(["git", "-C", dir, "config", "core.quotepath", "false"][..], @local)
     try create_test_paths(dir)
     GitSut(dir)
 }
@@ -177,7 +169,7 @@ fun GitSut.walk_dir_ignore(g GitSut, expected []Str) !void {
     let @local = Arena()
     defer { _ = clean_ignore_files(g.dir) }
     -- `-z` prints the paths raw instead of quoting the ones with tabs or backslashes.
-    let output = try os.shell_output(["git", "-C", quote(g.dir, @local), "ls-files", "-z", "--others", "--exclude-standard"][..], @local)
+    let output = try os.run(["git", "-C", g.dir, "ls-files", "-z", "--others", "--exclude-standard"][..], @local)
     let out = Str.from_utf8_lossy(output, @local)
     let actual = List<Str>.new(64, @local)
     for path in out.lsplit("\x00") {
@@ -343,8 +335,8 @@ fun main() void {
         try write_file(dir, ".gitignore", b"vendor/")
         try write_file(dir, "sub/.gitignore", b"*.log\nbuild/")
         try write_file(dir, "sub/keep.txt", b"k")
-        let build_dir = f"'{dir}/sub/build'".build(@local)
-        try os.shell_checked(["mkdir", "-p", build_dir][..], @local)
+        let build_dir = f"{dir}/sub/build".build(@local)
+        _ = try os.run(["mkdir", "-p", build_dir][..], @local)
         -- `vendor` is ignored at the root, so its own ignore file must not be
         -- collected. Nothing below an excluded directory can be re-included.
         try write_file(dir, "vendor/.clingignore", b"!*.png")
@@ -410,10 +402,7 @@ fun main() void {
     })
     _ = lib_suite.run()
 
-    let git_installed = match os.shell(["git", "--version"][..], @local) {
-        case Err: false
-        else result: result.status == 0
-    }
+    let git_installed = os.run(["git", "--version"][..], @local).is_ok()
     if git_installed {
         let git = try GitSut.new(@local) else e {
             io.println("failed to create the Git repository")

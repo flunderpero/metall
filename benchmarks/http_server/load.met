@@ -182,7 +182,7 @@ fun measure(
                 try listener_ref.close()
                 let port = f"{address.port}".build(@local)
                 let query = f"{query_ms}".build(@local)
-                os.shell_checked([".build/http_server_go", port, query][..], @local)
+                _ = try os.run([".build/http_server_go", port, query][..], @local)
         }
     })
     try listener.close()

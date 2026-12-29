@@ -154,7 +154,7 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
     if recompile {
         -- On arm64, clang's -march=native turns OFF features the default target
         -- has (crypto, FP16). -mcpu=native is the spelling that keeps them.
-        let uname = try os.shell_output(["uname", "-m"][..], @local)
+        let uname = try os.run(["uname", "-m"][..], @local)
         let arch = Str.from_utf8_lossy(uname, @local).trim()
         let native = if arch.eq("arm64") or arch.eq("aarch64") { "-mcpu=native" } else { "-march=native" }
         match b.ratio_rust {
@@ -250,13 +250,14 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
 
 fun run(cmd []Str, @a Arena) !Str {
     let @local = Arena()
-    let res = try os.shell(cmd , @local)
-    let output = Str.from_utf8_lossy(res.output, @a)
-    if res.status != 0 {
-        io.println(f"Compilation failed with exit code {res.status}: {output}".build(@local))
-        return io.IOErr.other
+    let res = try os.run_unchecked(cmd, @local)
+    match res.status {
+        case os.Exited e if e.code == 0: Str.from_utf8_lossy(res.stdout, @a)
+        else:
+            io.print(Str.from_utf8_lossy(res.stdout, @local))
+            io.println(f"{cmd[0]} failed: {Str.from_utf8_lossy(res.stderr, @local)}")
+            return io.IOErr.other
     }
-    output
 }
 
 fun main() !void {

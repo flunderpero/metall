@@ -31,16 +31,16 @@ struct Sut {
 }
 
 fun Sut.new(@a Arena) !Sut {
-    let mktemp = try os.shell_output(["mktemp", "-d"][..], @a)
+    let mktemp = try os.run(["mktemp", "-d"][..], @a)
     let dir = Str.from_utf8_lossy(mktemp, @a).trim()
     let source_dir = f"{dir}/proto".build(@a)
     let target_dir = f"{dir}/gen".build(@a)
-    try os.shell_checked(["mkdir", source_dir, target_dir][..], @a)
+    _ = try os.run(["mkdir", source_dir, target_dir][..], @a)
     Sut(dir, source_dir, target_dir, @a)
 }
 
 fun Sut.close(s Sut) void {
-    _ = os.shell_checked(["rm", "-rf", s.dir][..], s.@a)
+    _ = os.run(["rm", "-rf", s.dir][..], s.@a)
 }
 
 --- Write a file. `path` is relative to the temporary directory. ---
@@ -56,7 +56,7 @@ fun Sut.read(s Sut, path Str) !Str {
 }
 
 fun Sut.mkdir(s Sut, path Str) !void {
-    try os.shell_checked(["mkdir", "-p", f"{s.dir}/{path}".build(s.@a)][..], s.@a)
+    _ = try os.run(["mkdir", "-p", f"{s.dir}/{path}".build(s.@a)][..], s.@a)
 }
 
 fun Sut.generate(s Sut) !void {

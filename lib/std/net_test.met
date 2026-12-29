@@ -819,7 +819,7 @@ fun main() void {
     stream_suite.test("sockets stay out of child processes", fun() !void {
         let @local = Arena()
         -- The child lists its own open descriptors.
-        let before = try os.shell_output(["ls", "/dev/fd"][..], @local)
+        let before = try os.run(["ls", "/dev/fd"][..], @local)
         mut listener = try net.Listener.listen(net.Address(net.IP4([127, 0, 0, 1]), 0))
         defer { _ = listener.close() }
         let addr = try listener.local_address()
@@ -828,7 +828,7 @@ fun main() void {
         mut server = try listener.accept()
         defer { _ = server.close() }
 
-        let after = try os.shell_output(["ls", "/dev/fd"][..], @local)
+        let after = try os.run(["ls", "/dev/fd"][..], @local)
         try test.eq(before, after)
     })
     stream_suite.test("close twice", fun() !void {
