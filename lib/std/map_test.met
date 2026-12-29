@@ -40,6 +40,31 @@ fun main() void {
         try test.eq(Option<Str>(None()), sut.get(1))
         try test.eq(0, sut.len)
     })
+    suite.test("add only adds a key that is not there yet", fun() !void {
+        let @local = Arena()
+        let sut = Map<Str, Int>.new(4, @local)
+        try test.eq(true, sut.add("a", 1))
+        try test.eq(Option(1), sut.get("a"))
+        try test.eq(false, sut.add("a", 2))
+        try test.eq(Option(1), sut.get("a"), "the value is not overwritten")
+        try test.eq(1, sut.len)
+        _ = sut.del("a")
+        try test.eq(true, sut.add("a", 3))
+        try test.eq(Option(3), sut.get("a"))
+        try test.eq(1, sut.len)
+    })
+    suite.test("add to a map that has to grow", fun() !void {
+        let @local = Arena()
+        let sut = Map<Int, Int>.new(1, @local)
+        for i in 0..5000 {
+            try test.eq(true, sut.add(i, i))
+        }
+        for i in 0..5000 {
+            try test.eq(false, sut.add(i, -1))
+            try test.eq(Option(i), sut.get(i))
+        }
+        try test.eq(5000, sut.len)
+    })
     suite.test("get_ref and get_ref_mut point to the place, also after set", fun() !void {
         let @local = Arena()
         let sut = Map<Str, Int>.new(4, @local)

@@ -498,7 +498,7 @@ pub fun Protobuf.generate_module(p Protobuf, sw &mut StrWriter, prefix Str = "",
     mut has_map = false
     for message in messages.iter() {
         for field in message.fields.iter() {
-            used.add(field.type_path)
+            _ = used.add(field.type_path)
             has_list = has_list or field.is_repeated
             has_map = has_map or field.key_type_name != ""
         }
@@ -551,10 +551,9 @@ pub fun generate_files(source_dir Str, target_dir Str, prefix Str = "", reserved
     for file in files.iter() {
         let names = Names.new(file.symbols, file.imported, reserved_words, @local)
         let module = names.module_path(file, @local)
-        if modules.has(module) {
+        if not modules.add(module) {
             return GenerateErr.duplicate_module
         }
-        modules.add(module)
         let sw = StrWriter.new(4096, @local)
         try file.generate_module(sw, prefix, reserved_words)
         let source = sw.as_str()
@@ -1686,10 +1685,9 @@ fun Parser.declare(p &mut Parser, kind SymbolKind, owner Str, name Str) !Str {
 
 --- Return `error` if `name` is there already. ---
 fun Parser.claim(p &mut Parser, name Str, error ParseErr) !void {
-    if p.names.has(name) {
+    if not p.names.add(name) {
         return error
     }
-    p.names.add(name)
 }
 
 fun SymbolKind.duplicate_err(k SymbolKind) ParseErr {
@@ -1974,10 +1972,9 @@ fun check_names(files &List<Protobuf>) !void {
     for file in files.iter() {
         for symbol in file.symbols.iter() {
             let name = in_package(file.package, symbol.full_name, @local)
-            if packages.has(name) or names.has(name) {
+            if packages.has(name) or not names.add(name) {
                 return symbol.kind.duplicate_err()
             }
-            names.add(name)
         }
     }
 }
@@ -1986,7 +1983,7 @@ fun check_names(files &List<Protobuf>) !void {
 fun add_packages(package Str, packages &mut Set<Str>) void {
     mut rest = package
     for rest != "" {
-        packages.add(rest)
+        _ = packages.add(rest)
         rest = without_last_part(rest)
     }
 }
@@ -2024,10 +2021,9 @@ fun link_file(file Protobuf, files &Map<Str, Protobuf>, @a Arena) !Protobuf {
     for next < paths.len {
         let path = paths.get(next)
         next += 1
-        if seen.has(path) {
+        if not seen.add(path) {
             continue
         }
-        seen.add(path)
         let imported = try files.get(path) else { panic("the import is not in `files`") }
         imported_files.push(imported)
         scope.add_file(imported, path)
@@ -2145,7 +2141,7 @@ fun has_circle(needs &mut List<Need>, @a Arena) Bool {
     for left.len > 0 {
         let names = Set<Str>.new(16, @a)
         for need in left.iter() {
-            names.add(need.name)
+            _ = names.add(need.name)
         }
         -- What needs nothing itself cannot be part of a circle.
         let rest = List<Need>.new(left.len, @a)
@@ -2292,7 +2288,7 @@ fun Names.add(n Names, path Str, symbols &List<Symbol>) void {
             else: message_functions[..0]
         }
         for function in functions {
-            taken.add(f"{symbol.full_name}.{function}".build(n.@a))
+            _ = taken.add(f"{symbol.full_name}.{function}".build(n.@a))
         }
         let long_name = in_package(symbol.owner, symbol.name, n.@a)
         if symbol.kind != SymbolKind.field and symbol.kind != SymbolKind.enum_value and symbol.kind != SymbolKind.extension {
@@ -2316,7 +2312,7 @@ fun Names.free_name(n Names, owner Str, wanted Str, taken &mut Set<Str>) Str {
     for n.reserved_words.has(name) or taken.has(f"{owner}{name}".build(n.@a)) {
         name = f"{name}_".build(n.@a)
     }
-    taken.add(f"{owner}{name}".build(n.@a))
+    _ = taken.add(f"{owner}{name}".build(n.@a))
     name
 }
 
@@ -2468,10 +2464,9 @@ fun Enumeration.write_code(e Enumeration, names Names, sw &mut StrWriter) void {
     sw.write(f"pub enum {name} I32 =\n")
     let written = Set<I32>.new(16, @local)
     for value in e.values.iter() {
-        if written.has(value.number) {
+        if not written.add(value.number) {
             continue
         }
-        written.add(value.number)
         write_doc(with_deprecated(value.comment, value.options, @local), 4, sw)
         let variant = names.field_name(e.full_name, value.name)
         sw.write(f"    | {variant} = {value.number}\n")
@@ -2995,7 +2990,7 @@ fun replace_text(text Str, old Str, new Str, @a Arena) Str {
 fun new_set(values []Str, @a Arena) &mut Set<Str> {
     let set = Set<Str>.new(16, @a)
     for value in values {
-        set.add(value)
+        _ = set.add(value)
     }
     set
 }

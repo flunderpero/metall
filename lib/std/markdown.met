@@ -1012,9 +1012,7 @@ fun Parser.add_paragraph(p &mut Parser, blocks &mut List<Block>, lines &List<Spa
         s = ahead
         -- The first definition of a label wins.
         let key = normalize_label(label, p.@a)
-        if not p.refs.has(key) {
-            p.refs.set(key, Reference(url, if has_title { title } else { None() }))
-        }
+        _ = p.refs.add(key, Reference(url, if has_title { title } else { None() }))
     }
     if not s.is_at_end() {
         let content = p.parse_inlines(s.pos())

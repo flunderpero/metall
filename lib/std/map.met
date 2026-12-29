@@ -66,7 +66,20 @@ pub fun Map.new(capacity Int, @a Arena) &mut Map {
     m
 }
 
+--- Set the value of the key. If the key is already there, its value is overwritten. ---
 pub fun Map.set(m &mut Map, key K, value V) void {
+    _ = m.put(key, value, overwrite = true)
+}
+
+--- Add the key with its value if the key is not there yet.
+
+    Return `false` and change nothing if the key is already there. ---
+pub fun Map.add(m &mut Map, key K, value V) Bool {
+    m.put(key, value, overwrite = false)
+}
+
+--- Return whether the key is new. ---
+fun Map.put(m &mut Map, key K, value V, overwrite Bool) Bool {
     let hash = spread_hash.<K>(key)
     let t = m.table(hash)
     let tag = tag_of(hash)
@@ -80,8 +93,10 @@ pub fun Map.set(m &mut Map, key K, value V) void {
             let slot = slot_of(group, found)
             let entry = unsafe t.entry(slot).cast()
             if entry.key.eq(key) {
-                entry.value = value
-                return void
+                if overwrite {
+                    entry.value = value
+                }
+                return false
             }
             found = found & (found -% U64(1))
         }
@@ -104,7 +119,7 @@ pub fun Map.set(m &mut Map, key K, value V) void {
     if (unsafe tag_ptr.read()) == empty {
         if info.empty_left == 0 {
             m.insert_into_full(hash, entry)
-            return void
+            return true
         }
         info.empty_left = info.empty_left -% 1
     }
@@ -112,6 +127,7 @@ pub fun Map.set(m &mut Map, key K, value V) void {
     unsafe t.entry(free_slot).write(entry)
     info.len = info.len +% 1
     m.len = m.len +% 1
+    true
 }
 
 --- Get the value associated with the key.

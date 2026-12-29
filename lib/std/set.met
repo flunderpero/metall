@@ -16,8 +16,9 @@ pub fun Set.len(s &Set) Int {
     s.m.len
 }
 
-pub fun Set.add(s &mut Set, value T) void {
-    s.m.set(value, true)
+--- Add a value. Return `false` if it is already there. ---
+pub fun Set.add(s &mut Set, value T) Bool {
+    s.m.add(value, true)
 }
 
 pub fun Set.del(s &mut Set, value T) Bool {

@@ -411,13 +411,11 @@ fun Decoder.read_object(d &mut Decoder, depth Int) !Value {
     for {
         try d.expect_token(b#"""#)
         let key = try d.read_string()
-        -- todo: `has()` and `set()` each hash the name. A name should be hashed once.
-        if m.has(key) {
-            return DecodeErr.duplicate_key
-        }
         try d.expect_token(b":")
         let value = try d.read_value(depth + 1)
-        m.set(key, value)
+        if not m.add(key, value) {
+            return DecodeErr.duplicate_key
+        }
         if not d.accept_token(b",") {
             break
         }
