@@ -10,9 +10,9 @@ pub fun Digest.new(data [size]U8) Digest<size> {
 }
 
 pub fun Digest.fmt(d Digest, sw &mut StrWriter) void {
-    let buf = unsafe sw.reserve(size * 2)
-    _ = hex.encode(d.data[..], buf)
-    sw.advance(size * 2)
+    unsafe sw.write_direct(size * 2, fun[d](buf) {
+        hex.encode(d.data[..], buf).len
+    })
 }
 
 --- Return whether two digests are equal, in constant time. ---

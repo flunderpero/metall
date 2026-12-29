@@ -1135,13 +1135,13 @@ pub fun Slice.concat(first []T, others [][]T, @a Arena) []mut T {
     elements that are left out. ---
 pub fun Slice.fmt_ext<U HasFmt>(s []U, sw &mut StrWriter, max_width Int = 240) void {
     sw.write("[")
-    let l = sw.len
+    let l = sw.bytes_len()
     for x, i in s {
         if i > 0 {
             sw.write(", ")
         }
         sw.write(x)
-        if sw.len - l > max_width {
+        if sw.bytes_len() - l > max_width {
             if i < s.len - 1 {
                 sw.write(f"... {s.len - i - 1} more")
             }
@@ -1602,9 +1602,9 @@ pub fun U8.to_digit(u U8, base Int = 10) ?Int {
 pub fun Str.fmt(s Str, sw &mut StrWriter) void { unsafe sw.write_utf8_unchecked(s.data) }
 pub fun Int.fmt_ext(i Int, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
     -- An Int can be at most 64 bytes stringified.
-    let buf = unsafe sw.reserve(if width > 64 { width } else { 64 })
-    let n = try i.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
-    sw.advance(n)
+    unsafe sw.write_direct(if width > 64 { width } else { 64 }, fun[i, base, upper, width, fill](buf) {
+        try i.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
+    })
 }
 pub fun Int.fmt(i Int, sw &mut StrWriter) void { i.fmt_ext(sw) }
 pub fun I32.fmt_ext(i I32, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
@@ -1621,9 +1621,9 @@ pub fun I8.fmt_ext(i I8, sw &mut StrWriter, base Int = 10, upper Bool = false, w
 pub fun I8.fmt(i I8, sw &mut StrWriter) void { sw.write(i.to_int()) }
 pub fun U64.fmt_ext(u U64, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void { 
     -- An U64 can be at most 65 bytes stringified.
-    let buf = unsafe sw.reserve(if width > 65 { width } else { 65 })
-    let n = try u.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
-    sw.advance(n)
+    unsafe sw.write_direct(if width > 65 { width } else { 65 }, fun[u, base, upper, width, fill](buf) {
+        try u.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
+    })
 }
 pub fun U64.fmt(u U64, sw &mut StrWriter) void { u.fmt_ext(sw) }
 pub fun U32.fmt(u U32, sw &mut StrWriter) void { sw.write(u.to_u64()) }
@@ -1643,17 +1643,19 @@ pub fun Bool.fmt_ext(b Bool, sw &mut StrWriter, true_str Str = "true", false_str
 }
 pub fun Bool.fmt(b Bool, sw &mut StrWriter) void { b.fmt_ext(sw) }
 pub fun Float.fmt_ext(v Float, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
-    mut buf = unsafe sw.reserve(if width > 48 { width } else { 48 })
-    mut n = v.fmt_into(buf, precision, width, fill)
-    if n.is_none() {
+    let start = sw.bytes_len()
+    unsafe sw.write_direct(if width > 48 { width } else { 48 }, fun[v, precision, width, fill](buf) {
+        v.fmt_into(buf, precision, width, fill).or_default(0)
+    })
+    if sw.bytes_len() == start {
         -- Only a fixed precision can need more than 48 bytes. The largest Float
         -- has 309 digits before the point. The sign, the point and the zero
         -- byte that snprintf writes at the end need 3 more bytes.
         let max = 312 + precision
-        buf = unsafe sw.reserve(if width > max { width } else { max })
-        n = v.fmt_into(buf, precision, width, fill)
+        unsafe sw.write_direct(if width > max { width } else { max }, fun[v, precision, width, fill](buf) {
+            try v.fmt_into(buf, precision, width, fill) else { panic("did not reserve enough bytes") }
+        })
     }
-    sw.advance(try n else { panic("did not reserve enough bytes") })
 }
 pub fun Float.fmt(f Float, sw &mut StrWriter) void { f.fmt_ext(sw) }
 pub fun F32.fmt_ext(v F32, sw &mut StrWriter, precision Int = -1, width Int = 0, fill U8 = 32) void {
@@ -2519,16 +2521,16 @@ pub fun I128.from_ascii_str(str []U8, base Int = 10) !I128 {
 
 pub fun U128.fmt_ext(u U128, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
     -- A U128 is at most 128 bytes stringified.
-    let buf = unsafe sw.reserve(if width > 128 { width } else { 128 })
-    let n = try u.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
-    sw.advance(n)
+    unsafe sw.write_direct(if width > 128 { width } else { 128 }, fun[u, base, upper, width, fill](buf) {
+        try u.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
+    })
 }
 pub fun U128.fmt(u U128, sw &mut StrWriter) void { u.fmt_ext(sw) }
 
 pub fun I128.fmt_ext(i I128, sw &mut StrWriter, base Int = 10, upper Bool = false, width Int = 0, fill U8 = 32) void {
-    let buf = unsafe sw.reserve(if width > 129 { width } else { 129 })
-    let n = try i.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
-    sw.advance(n)
+    unsafe sw.write_direct(if width > 129 { width } else { 129 }, fun[i, base, upper, width, fill](buf) {
+        try i.fmt_into(buf, base, upper, width, fill) else { panic("did not reserve enough bytes") }
+    })
 }
 pub fun I128.fmt(i I128, sw &mut StrWriter) void { i.fmt_ext(sw) }
 

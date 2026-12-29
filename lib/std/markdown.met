@@ -236,7 +236,7 @@ pub enum HTMLOutput U8 =
 pub fun Document.fmt_ext(d Document, sw &mut StrWriter, spans Bool = false, html HTMLOutput = HTMLOutput.br_only) void {
     let @local = Arena()
     let levels = List<Level>.new(8, @local)
-    mut w = HTMLWriter(sw, sw.len, spans, html, levels)
+    mut w = HTMLWriter(sw, sw.bytes_len(), spans, html, levels)
     w.write_blocks(d.blocks, false)
 }
 
@@ -1512,7 +1512,7 @@ fun normalize_label(label []U8, @a Arena) Str {
     let sw = StrWriter.new(label.len, @a)
     for b, i in label {
         if not b.is_space() {
-            if i > 0 and label[i - 1].is_space() and sw.len > 0 {
+            if i > 0 and label[i - 1].is_space() and sw.bytes_len() > 0 {
                 sw.write(" ")
             }
             unsafe sw.write_utf8_unchecked([b][..])

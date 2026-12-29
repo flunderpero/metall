@@ -232,7 +232,7 @@ fun Encoder.write_value(e &mut Encoder, v Value, depth Int) !void {
         case Str s: write_string(s, e.sw)
         case Int i: e.sw.write(i)
         case Float f if f.is_finite():
-            let start = e.sw.len
+            let start = e.sw.bytes_len()
             e.sw.write(f)
             -- `Float.fmt()` writes a whole number like an integer, 100.0 as `100`.
             let text = e.sw.as_str().as_bytes()[start..]
@@ -321,12 +321,13 @@ fun Encoder.write_break(e &mut Encoder, depth Int) void {
         return void
     }
     let n = 1 + e.indent * depth
-    let line = unsafe e.sw.reserve(n)
-    line[0] = '\n'
-    for i in 1..n {
-        line[i] = ' '
-    }
-    e.sw.advance(n)
+    unsafe e.sw.write_direct(n, fun[n](line) {
+        line[0] = '\n'
+        for i in 1..n {
+            line[i] = ' '
+        }
+        n
+    })
 }
 
 --- Write `s` as a JSON string, in quotes and with the escapes JSON requires. ---

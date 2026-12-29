@@ -229,7 +229,7 @@ pub shape KeyFmt {
     entries that are left out. ---
 pub fun Map.fmt_ext<L KeyFmt, W HasFmt>(m &Map<L, W>, sw &mut StrWriter, max_width Int = 240) void {
     sw.write("{")
-    let start = sw.len
+    let start = sw.bytes_len()
     for entry, i in m.iter() {
         if i > 0 {
             sw.write(", ")
@@ -237,7 +237,7 @@ pub fun Map.fmt_ext<L KeyFmt, W HasFmt>(m &Map<L, W>, sw &mut StrWriter, max_wid
         sw.write(entry.key)
         sw.write(": ")
         sw.write(entry.value)
-        if sw.len - start > max_width {
+        if sw.bytes_len() - start > max_width {
             if i < m.len - 1 {
                 sw.write(f"... {m.len - i - 1} more")
             }

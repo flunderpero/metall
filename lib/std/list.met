@@ -187,13 +187,13 @@ pub fun List.eq<U HasEq>(l &List<U>, other &List<U>) Bool {
     elements that are left out. ---
 pub fun List.fmt_ext<U HasFmt>(l &List<U>, sw &mut StrWriter, max_width Int = 240) void {
     sw.write("[")
-    let start = sw.len
+    let start = sw.bytes_len()
     for v, i in l.iter() {
         if i > 0 {
             sw.write(", ")
         }
         sw.write(v)
-        if sw.len - start > max_width {
+        if sw.bytes_len() - start > max_width {
             if i < l.len - 1 {
                 sw.write(f"... {l.len - i - 1} more")
             }

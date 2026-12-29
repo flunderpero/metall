@@ -18,6 +18,28 @@ fun main() void {
         try test.eq("test", first, "previous `sw.as_str()` is preserved")
     })
 
+    suite.test("as_str returns text that does not change when more is written", fun() !void {
+        let @local = Arena()
+        -- The buffer has room for both texts, so the second one is written into the same memory.
+        let sw = StrWriter.new(64, @local)
+        sw.write("test")
+        let first = sw.as_str()
+        sw.write(" there")
+        try test.eq("test", first)
+        try test.eq("test there", sw.as_str())
+    })
+
+    suite.test("bytes_len", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(64, @local)
+        try test.eq(0, sw.bytes_len())
+        sw.write("test")
+        try test.eq(4, sw.bytes_len())
+        -- The length is in bytes. This letter has two.
+        sw.write("ä")
+        try test.eq(6, sw.bytes_len())
+    })
+
     suite.test("write_utf8_unchecked", fun() !void {
         let @local = Arena()
         let sw = StrWriter.new(4, @local)
@@ -29,26 +51,41 @@ fun main() void {
         try test.eq("test there", sw.as_str())
     })
 
-    suite.test("advance", fun() !void {
+    suite.test("write_direct", fun() !void {
         let @local = Arena()
         let sw = StrWriter.new(4, @local)
-        let buf = unsafe sw.reserve(4)
-        buf[0] = 'a'
-        buf[1] = 'b'
-        buf[2] = 'c'
-        buf[3] = 'd'
-        sw.advance(2)
+        unsafe sw.write_direct(4, fun(buf) {
+            buf[0] = 'a'
+            buf[1] = 'b'
+            2
+        })
         try test.eq("ab", sw.as_str())
-        sw.advance(2)
-        try test.eq("abcd", sw.as_str())
+        -- Only 2 bytes are left in the buffer, so it has to grow.
+        unsafe sw.write_direct(4, fun(buf) {
+            _ = buf.set(b"cdef")
+            4
+        })
+        try test.eq("abcdef", sw.as_str())
+        unsafe sw.write_direct(4, fun(buf) { 0 })
+        try test.eq("abcdef", sw.as_str())
     })
 
-    suite.test("advance beyond the backing buffer panics", fun() !void {
+    suite.test("write_direct panics if more bytes are written than asked for", fun() !void {
         try test.panics(fun() !void {
             let @local = Arena()
-            let sw = StrWriter.new(4, @local)
-            sw.advance(5)
-        }, "StrWriter.advance() beyond the backing buffer")
+            -- The buffer itself has room for 5 bytes.
+            let sw = StrWriter.new(64, @local)
+            unsafe sw.write_direct(4, fun(buf) { 5 })
+        }, "StrWriter.write_direct() with a wrong number of bytes")
+    })
+
+    suite.test("write_direct panics if the number of bytes is negative", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sw = StrWriter.new(64, @local)
+            sw.write("test")
+            unsafe sw.write_direct(4, fun(buf) { -1 })
+        }, "StrWriter.write_direct() with a wrong number of bytes")
     })
 
     _ = suite.run()

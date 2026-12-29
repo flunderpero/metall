@@ -53,13 +53,13 @@ pub fun SetIter.next(it &mut SetIter) ?T {
     values that are left out. ---
 pub fun Set.fmt_ext<U KeyFmt>(s &Set<U>, sw &mut StrWriter, max_width Int = 240) void {
     sw.write("{")
-    let start = sw.len
+    let start = sw.bytes_len()
     for value, i in s.iter() {
         if i > 0 {
             sw.write(", ")
         }
         sw.write(value)
-        if sw.len - start > max_width {
+        if sw.bytes_len() - start > max_width {
             if i < s.len() - 1 {
                 sw.write(f"... {s.len() - i - 1} more")
             }
