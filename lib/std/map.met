@@ -191,8 +191,8 @@ pub fun Map.del(m &mut Map, key K) Bool {
 
 --- Iterate over all map entries.
 
-    Don't mutate a map while iterating over it. An entry can then be missing
-    or show up twice. ---
+    Don't mutate a map while iterating over it. An entry can then be missing,
+    show up twice, still show up after it was deleted, or have an old value. ---
 pub fun Map.iter(m &Map) MapIter<K, V> {
     let t = unsafe m.tables.read()
     let tags = unsafe t.tags_of(U64(0)).read()
