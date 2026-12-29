@@ -119,8 +119,18 @@ pub fun Duration.fmt(d Duration, sw &mut StrWriter) void {
         sw.write(units[step])
         step -= 1
     }
-    -- The remaining seconds and fraction.
-    sw.write(nsec.to_float() / second.nsec.to_float())
+    sw.write(nsec / second.nsec)
+    -- `Float` would write a tiny fraction in scientific notation, so write the digits as an `Int`.
+    mut fraction = nsec % second.nsec
+    if fraction > 0 {
+        mut digits = 9
+        for fraction % 10 == 0 {
+            fraction = fraction / 10
+            digits -= 1
+        }
+        sw.write('.')
+        fraction.fmt_ext(sw, width = digits, fill = '0')
+    }
     sw.write('s')
 }
 
