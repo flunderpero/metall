@@ -181,15 +181,15 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
     if new_size <= old_size {
         panic("realloc can only grow: new_size must be greater than old_size")
     }
-    let old_size = (old_size + (alignment - 1)) & (~(alignment - 1))
-    let new_size = (new_size + (alignment - 1)) & (~(alignment - 1))
+    let old_aligned = (old_size + (alignment - 1)) & (~(alignment - 1))
+    let new_aligned = (new_size + (alignment - 1)) & (~(alignment - 1))
     if a.debug_enabled {
-        debug(a, debug_realloc, old_size, new_size)
+        debug(a, debug_realloc, old_aligned, new_aligned)
     }
     -- Is this the last allocation in the current page?
-    if p.as_u64() + old_size.to_u64_wrapping() == a.bump.as_u64() {
+    if p.as_u64() + old_aligned.to_u64_wrapping() == a.bump.as_u64() {
         -- It is. Is there enough room to just bump?
-        let grow_by = new_size - old_size
+        let grow_by = new_aligned - old_aligned
         if grow_by.to_u64_wrapping() <= a.page_end.as_u64() - a.bump.as_u64() {
             a.bump = a.bump.offset(grow_by)
             return p
@@ -200,6 +200,8 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
     -- The program can still hold references into it, so its page must not be
     -- freed or handed to libc's `realloc()`.
     let result = arena_alloc(a, new_size)
+    -- Copy `old_size` bytes and not `old_aligned`. `p` can point to memory that
+    -- is not from an arena, and that memory can end after `old_size` bytes.
     unsafe memcpy(result, p.as_ptr(), old_size, false)
     result
 }
