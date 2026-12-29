@@ -785,6 +785,198 @@ fun main() void {
         }, "rsa: the modulus is too small for PSS with this hash")
     })
 
+    -- The primes have one bit more than 16 limbs hold, so they take the 24
+    -- limbs of a 3072-bit key. The modulus of 2050 bits takes 48 limbs. The key
+    -- and both signatures were computed with Python.
+    suite.test("signing with primes of 1025 bits", fun[sha256_hello, sha512_hello]() {
+        let @local = Arena()
+        let k_n = try hex.decode_arr.<257>(
+            "02138097318161aa8846f62132c7087de0ede240713b512bdc2d25b974ee3f84\
+            1dea8dbe500112e57b70d35d4113b3c21606709aa0e61391217404d26c583ff0\
+            31a5d772132362981808c20d32f0089fbfa0dc670dd1b03dfed9e72a23aefc06\
+            449f8f8449be04fef39aede8bb92f727c21746b9591290299c732b953374b236\
+            49dc9d8449b4f74133224677b3c6108cda3afeca9c1ad4faa124f6df8639260d\
+            1bea7e5d80a689453d7c038ec31dd0b638ca55d62c24aa9f6a10b68dd4bf31ed\
+            97f3bec937a0478c1ec471c3874891c464c96f038297d0e5781a3cd4e54b7567\
+            47dc848caa95681b54b583be07bcd7e2aed0ff22f52bcfd695c1c1e6709a832a\
+            d3".as_bytes())
+        let k_p = try hex.decode_arr.<129>(
+            "0196cdc137f333dff68d81679a997e3869b96aeffa7f37c2c2d18747cad1759e\
+            0bb3da50b5d4ecdbc26382c11c51de09f9566a71ce56345048230658ae05e172\
+            3178553bd3e3eba835800375a9d7d5da1a1b6f93e127a400696347fd7a585bf6\
+            bc79446c2e59f0b6a1881bb1471c6be0d61fca147f8420c4b2e89e8154de829f\
+            eb".as_bytes())
+        let k_q = try hex.decode_arr.<129>(
+            "014e78ea82cee203e2fb88d85bc558b977741ca0354ed9f1c2e19e1530185f3d\
+            8668f9313380a20b50c5dd2df8e04d9fb5cd3566370445262b18be5b20fc3cbb\
+            9a1429446db5ecc54a6933a107a274d2b56abc0a24f363aab5be656404e3378d\
+            44783bfebc4efae9cfb7129a95507f51d7aa773d5992cb954211c4a5c94f2c4e\
+            b9".as_bytes())
+        let k_dp = try hex.decode_arr.<129>(
+            "0083e431c0f218df84105ce43a3b89b0c0965d157121cdf2573797a4af1d3a05\
+            03c64c01def229d9162d2d376ef71c061fd0e4b20133f1c215a1456d7afe6d19\
+            98f06ab1fb00ea669ef1e22d43e3b6720004e5280cd7cd5454d6db80532a52a6\
+            ac74a4ba6e4cbabe7ba0a559d4b462458326cb5dd9f9fca5c95ba2084c7bd7de\
+            01".as_bytes())
+        let k_dq = try hex.decode_arr.<129>(
+            "00ff0e4606aa2cc039ff0643b6f7aec8ffc6936db8390109d34aa97a0ecb0715\
+            abc1b1054bf8f3991d67455b21462aeb777f9d10ed335c67d6c56fa39e6bbb04\
+            74629b758b1408120ac45e929577d50e3939c35b1902612674a15440095a1baa\
+            a663e99c3f8d1ad9e18401b3cfd92abe066fffadd0f89836a1c35ae9f1b16660\
+            41".as_bytes())
+        let k_q_inv = try hex.decode_arr.<129>(
+            "00ceeb25617a3c008a8bc393ad4052f18edf813e166d6cfc670f35a108c36b3b\
+            0be0ea233bcc8e9e8308ae680903ba266f6464c3678715eb02de20560904950a\
+            26c58be0d55c8cedfac3c140ef974d0189bc214dd73be3007b5055d8dfa6245e\
+            db00404f8875662432c42a9cee7e9a3dc47653fe0c1881c232979cd0427ca7a4\
+            6d".as_bytes())
+        mut p = crypto.Secret<256>.new()
+        try p.write(k_p[..])
+        mut q = crypto.Secret<256>.new()
+        try q.write(k_q[..])
+        mut dp = crypto.Secret<256>.new()
+        try dp.write(k_dp[..])
+        mut dq = crypto.Secret<256>.new()
+        try dq.write(k_dq[..])
+        mut q_inv = crypto.Secret<256>.new()
+        try q_inv.write(k_q_inv[..])
+        let key = try rsa.PrivateKey.new(k_n[..], 65537, &p, &q, &dp, &dq, &q_inv)
+        mut out = [257 of U8(0)]
+        let salt = try hex.decode_arr.<32>(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".as_bytes())
+        let pss = key.sign_pss_with(rsa.Hash.sha256, sha256_hello[..], salt[..], out[..])
+        try test.eq(
+            "00ae23b5e571f62a93dc48f6723f4e45ad409ebf54e477b20430614393eaa226\
+            8ae58a8634290c5ae8bbcdac1e3b622de9619f6a8107788fb54cb8da8f5f6e2a\
+            74687c14b6d91864373f91436c978be224ec7866406ff61e59f0d81b6042c76d\
+            ddfe25536c305fab6c8d7febed84340a328b1079d10b92aab2894f0f98842786\
+            0582a6f30a38cb16f58603f19f3ef25d9c39020dd1ec67353c47f755670f939b\
+            a90b07f34e9eccc07693cb20ca061586ce632831c8660c683509fc0dbff41d41\
+            b36a0b922b2c1a89cbef5e0b2dcfe602674efbe86cf67a18bdb835559eae70af\
+            2e4ef783faa3004e62ac97ad68014f9166497dd44c030b16a32e8a3856931d8b\
+            6f",
+            hex.encode_str(pss, @local))
+        let pkcs1 = key.sign_pkcs1v15(rsa.Hash.sha512, sha512_hello[..], out[..])
+        try test.eq(
+            "002d63f81113e9817d1a40719759c708fc35731bfb0d4bf7550d46366897122e\
+            a8c1f5938576a4c5ef214c4f41551204d12bd316814f8e8b76ffadc4d70ce774\
+            c7291676108d7548c12afab5044abdf1ebb8498f1a5e9bf4d9e4d5406083f277\
+            300447fc700592ee7f8a7bdba5c203b41ad13e0c23bc10d6e940ff9809e989b0\
+            45b75df923344526b299c13d9f1906adacb1993eff2509f7c43031c78e9c8daf\
+            4a8919aeab38e1854d0d8eeb7a9db2915625f7b98bf6ae1e7fd933a3cfb12943\
+            b0013d5d3c2f999121724430a2a3580a9970e675042130e90de4430edc648101\
+            6e8fa24045694a84cdfd3b6e5d27d12f51474448c94e17cd5c514245af6b8c8d\
+            5f",
+            hex.encode_str(pkcs1, @local))
+    })
+
+    -- The primes have one bit more than 24 limbs hold, so they take 32 limbs.
+    -- The modulus of 3074 bits takes 64 limbs. The key and both signatures
+    -- were computed with Python.
+    suite.test("signing with primes of 1537 bits", fun[sha256_hello, sha512_hello]() {
+        let @local = Arena()
+        let k_n = try hex.decode_arr.<385>(
+            "025ea44aa0cbd631eeed079557cfdeb3545b1461c30adf74270f5b8ed8337fb8\
+            bd7fbe2b1c8953d3d8ba814123d3922f26e8a5c823e1a21dbdd8fb156c312fb1\
+            9e6b3cd772eedfc46c85a8eba44b548704a2aabff72df7881f11a0fe93c9c2cc\
+            583ff6d817c0ead08ccf40d017700c0e4bbd23db1b64b30ae8c519f59d86f7c8\
+            8871a96f45b99c8cbbcec23137f11fa00aef27165281e4ca70abdf4fad906b84\
+            71dd998d5bac72c4090bd8a932c24b10843a79c0ab961f7f0e8da39cb45ae509\
+            1c0cc7a45b0132bc8c12552e1be99a570d06b6ded07e57695838212b451bd2f9\
+            bbb281310b37e06262ca69027672ce61b27f1aa163f0ea92428082b60ce6bfee\
+            9f28009995f17defa05f569dbf0e9885b2dce87e57f150425e84116cd50553c1\
+            141ca97b083beb3527ea08037066e4ac0dace56a32fcc77131163c6817a6f484\
+            c5f70742634086b94dcdf0c1c594106460eabc04787f0bffd1bdba45086e4ee0\
+            30d2996bf3059e3a51af86a2193f0b4fe061bcd17852beb6c3cad54441a568b2\
+            2d".as_bytes())
+        let k_p = try hex.decode_arr.<193>(
+            "0171b0ef3127ddad28dc6792d9669aee0ac0c55bfb3d4f29052b5f2ff5da714d\
+            261f5bcf12ba7d52a8ddcaa686db63180a96b9fcf88ea1c34bf919efe41abeb9\
+            7e36e75459bafbb219b838c32f730072d98663086133c07d12bdc90fa1986bfe\
+            e8e1dfd146dbea11e10d1061a93e393f9e96fd02ba058ce70e22043afac1e266\
+            7da5d4b387f86b805aaf78c29f36a4918d3fa3a1b3249e179a80c74d496c5de3\
+            1bad46cd2714430b3f8ef29145cd4621cd07331fdcacfa04a6ba71d27589ebf7\
+            cf".as_bytes())
+        let k_q = try hex.decode_arr.<193>(
+            "01a414c7b1e9961a6f38f7816425371ed6d2d7274846fd5c91af7a80fe932013\
+            cb5818f6e60bd7b93ed2fa26a871d604f1af582eca835a4b48124b47e215360e\
+            40dba95bd5510ba379f8c010d6c8850252db92ecad608447c762a7f0fc0fc99c\
+            7b2e34254894e4c1d732182088b5f191e678b49cd11b318d3da00aa1101944b9\
+            65a446f8f2b0a6143b67de711331a9c0a9bd82bfea9dd592cc6834cd50d7033b\
+            90b29fbe422aa06b5638948d4a296d7117988aa277373f0da27818c5206e9a79\
+            43".as_bytes())
+        let k_dp = try hex.decode_arr.<193>(
+            "006431d201fe8e03fa49120128ceb83abfcb533204bbaf12ad05fe3c5f639ec5\
+            8c097fb6759af990479824ee512a7086f987b44cad88eaaaa59293c70289851b\
+            7ceba072aa07156445b83a1a1c680cbd13db6a47c1206790fe5d557ad90f1865\
+            f3f413d7025f63e70899a3d0f42f9b107508f2f5a43910e126616dc8166229dc\
+            213daa9225cddc44e34f1f6990011d451d851bf21d3d55638c4a4eb9d1a67f23\
+            a842a427c1e9a9ea0885d3942fd8dca3189054f8d3b445e6b0d1633be9034262\
+            dd".as_bytes())
+        let k_dq = try hex.decode_arr.<193>(
+            "00a4735e19d00feb194f7bd533973e14dc947d95eb3d9f41f5e67456bb526d64\
+            525e92a755379da3ef6c387199cfb6b108cc54013d565eaac9f41f746c95512c\
+            1347eaed007d51c9159ec3d1d3c37c0e84d1609b36e469e48fb1977d47b00685\
+            33d3caa62ddbdc11e664bdfd3e87bba21a4f76a54d570ff6f3010c28315d3302\
+            414026689ed978aac2f6cea605959396d0dc57ab39f5bffe4ff71b74a5090742\
+            f24a7b2ec84857b4ad7448f366ed00e31d11a27427a7810f9d62d68f953ab74e\
+            71".as_bytes())
+        let k_q_inv = try hex.decode_arr.<193>(
+            "0138d0d6544e8285c1d12c624a30094cc37bb354fec09e4100deea90a620e035\
+            c84a423d815cd50f946eb83f4b75cb8bbf0fbad737fa3b210a9c0fc627aab059\
+            6173272293f1d69a97a18fd417a546e8941650dba67d75efee386df06b9e2af4\
+            071cf2351266ea8e0f15fa2aa6fed8d523aab6190d851116a53fa5a0f6c13654\
+            6ace52f8ff45321a161e850b51de9814f9e8605b0fa46bc7814dcd6689b9f3c7\
+            18f76acd75302e05cc125a8acc498d33a5f09093fb30768d9221acc925192ead\
+            c1".as_bytes())
+        mut p = crypto.Secret<256>.new()
+        try p.write(k_p[..])
+        mut q = crypto.Secret<256>.new()
+        try q.write(k_q[..])
+        mut dp = crypto.Secret<256>.new()
+        try dp.write(k_dp[..])
+        mut dq = crypto.Secret<256>.new()
+        try dq.write(k_dq[..])
+        mut q_inv = crypto.Secret<256>.new()
+        try q_inv.write(k_q_inv[..])
+        let key = try rsa.PrivateKey.new(k_n[..], 65537, &p, &q, &dp, &dq, &q_inv)
+        mut out = [385 of U8(0)]
+        let salt = try hex.decode_arr.<32>(
+            "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f".as_bytes())
+        let pss = key.sign_pss_with(rsa.Hash.sha256, sha256_hello[..], salt[..], out[..])
+        try test.eq(
+            "024c747ceebb963bbb895785ca2d5a1b0ea7cc92392e91fd6c502750ed3da588\
+            3734c9894cdd9cc4788a018e58b908fb523634c8f04447dc4e01ab38a048a64a\
+            937997a99c94fc471bcfbce4de3046ce8707cb5d2827d226d113fb564426d58d\
+            3a1d472032ecc7194014a75aea8a79417568e0ed48734028169be204d02da304\
+            4b55f7cbdc1b09df00c9b761bc50419eaf42e5eae6f489eaf67506a3a2e1e104\
+            13a0d5698657c8ee3a97825bf82c622a4a78563a35dc28afb1ecc29ee1919e41\
+            792c6c3f93e878a3934187f21c6e68cabb728928d3efe6550db2877f7fee4f90\
+            f112c502e3a67e1f0a10a4060948c5c56a3995e73f714dfa069d43b347ebb4f3\
+            544963b4d23e32ad556288a2260b9d7b57e6e726788bb6d18aaa13c26c4bf89c\
+            3bfd1e533f9894aa754b88400da6e2a3cc06d9ed4d83e528965217780242748f\
+            31bf96a349a5c1623e64e01255f9834e4a235d90823bd4cd0e2077688b232c97\
+            abef208ac4c17054ea4f69eaa7d0de205e4bc7722336adb3d6d4b57b45a2fea3\
+            9e",
+            hex.encode_str(pss, @local))
+        let pkcs1 = key.sign_pkcs1v15(rsa.Hash.sha512, sha512_hello[..], out[..])
+        try test.eq(
+            "0189e7725d152bbc2c94698b44ea096273b72b5168f06ca3fc4646ab68ace1f7\
+            ea82c14f382051019eb4b4c2a31b3d0b9fc9477de45da3932913bc8a603d4630\
+            51c264dd558817bc96787e565c7f5c32d6e3e0ce6ba7d731841577f1c07e5391\
+            59f64c153dc8b6638a685859a40b410953482660e3159d1e2d6d22f304c32500\
+            f4fa0ae45252abee7fb6cea681d6bfc6767f06d8b4e5cde4f3b519fd0aefba67\
+            3948a50b22f5f28e35ce41065dc28074bf72fa73ac1e79f2834a4775e9ec7eb0\
+            830b69bfc304d53b7add3907068c70a21b89190e3f9eaaa581d8322068ff4caf\
+            1b491acce4bea18a97edf569b5ec1e7a332ecd76b8b0db8d664a87030fb8cb32\
+            15131c65e1e34581756be5c4ec5deb90ffbb0a1051f4339e22d92c4c38e1702c\
+            81835956dbf7a71e468277658c1577f87dd0b48e0cdb7ddf0d7106c6bc992316\
+            661558ee1b0752f8cbec53d0496151a14c867c4d484c026f153680ab824966d5\
+            ed1c4d1f0db2d502852e0339138d864f957c07e1a2d9fd47d68c5c0e7cdfd2a1\
+            2e",
+            hex.encode_str(pkcs1, @local))
+    })
+
     -- Numbers that do not form a key are refused: primes of another
     -- modulus, exponents that do not fit the primes, a wrong q^-1, and 1 as
     -- a prime with the modulus as the other.

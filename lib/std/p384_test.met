@@ -201,6 +201,9 @@ fun main() void {
             c.encode(c.base_mult(k), got[..])
             try test.ok(got[..].eq(want[..]))
         }
+        -- No group of 4 bits is set in 0, so `base_mult()` adds no point of the table. What is
+        -- left is the point at infinity, which cannot be encoded.
+        try test.ok(c.affine_x(c.base_mult([6 of U64(0)])).is_none())
     })
 
     -- `add()` is the complete formula, which also adds a point to itself, so it checks the
