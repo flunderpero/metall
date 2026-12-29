@@ -14,6 +14,8 @@ shape Sut {
     pub fun Sut.get_ref_mut(l &mut Sut, i Int) noescape &mut Int
     pub fun Sut.set(l &mut Sut, i Int, v Int) void
     pub fun Sut.swap(l &mut Sut, i1 Int, i2 Int) void
+    pub fun Sut.ins(l &mut Sut, i Int, v Int) void
+    pub fun Sut.del(l &mut Sut, i Int) Int
     pub fun Sut.reset(l &mut Sut) void
     pub fun Sut.sort_in_place(l &mut Sut, cmp fun(Int, Int) Ordering) void
     pub fun Sut.eq(l &Sut, other &Sut) Bool
@@ -88,6 +90,51 @@ fun common_tests<L Sut>(suite &mut test.Suite) void {
         sut.push_all([1, 2, 3, 4][..])
         sut.swap(1, 3)
         try test.eq("[1, 4, 3, 2]", text(sut, @local))
+    })
+    suite.test("ins", fun() !void {
+        let @local = Arena()
+        let sut = L.new(1, @local)
+        sut.ins(0, 3)
+        try test.eq("[3]", text(sut, @local))
+        sut.ins(0, 1)
+        try test.eq("[1, 3]", text(sut, @local))
+        sut.ins(1, 2)
+        try test.eq("[1, 2, 3]", text(sut, @local))
+        sut.ins(3, 4)
+        try test.eq("[1, 2, 3, 4]", text(sut, @local), "at the end")
+        sut.ins(1, 5)
+        try test.eq("[1, 5, 2, 3, 4]", text(sut, @local))
+    })
+    suite.test("del", fun() !void {
+        let @local = Arena()
+        let sut = L.new(1, @local)
+        sut.push_all([1, 2, 3, 4, 5][..])
+        try test.eq(2, sut.del(1))
+        try test.eq("[1, 3, 4, 5]", text(sut, @local))
+        try test.eq(1, sut.del(0))
+        try test.eq("[3, 4, 5]", text(sut, @local))
+        try test.eq(5, sut.del(2))
+        try test.eq("[3, 4]", text(sut, @local))
+        try test.eq(3, sut.del(0))
+        try test.eq(4, sut.del(0))
+        try test.eq("[]", text(sut, @local))
+        sut.push(6)
+        try test.eq("[6]", text(sut, @local))
+    })
+    -- 100 elements need several segments, and `List` has to move elements between them.
+    suite.test("ins and del at the front of a long list", fun() !void {
+        let @local = Arena()
+        let sut = L.new(1, @local)
+        for i in 0..100 {
+            sut.ins(0, i)
+        }
+        for i in 0..100 {
+            try test.eq(99 - i, sut.get(i))
+        }
+        for i in 0..100 {
+            try test.eq(99 - i, sut.del(0))
+        }
+        try test.eq("[]", text(sut, @local))
     })
     suite.test("reset", fun() !void {
         let @local = Arena()
@@ -236,6 +283,34 @@ fun common_tests<L Sut>(suite &mut test.Suite) void {
             let sut = L.new(32, @local)
             sut.push(1)
             sut.swap(0, -1)
+        }, "index out of bounds", "negative")
+    })
+    suite.test("ins with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.ins(2, 42)
+        }, "index out of bounds", "behind the end")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            sut.ins(-1, 42)
+        }, "index out of bounds", "negative")
+    })
+    suite.test("del with an index out of bounds panics", fun() !void {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.del(1)
+        }, "index out of bounds", "right behind the last item")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let sut = L.new(32, @local)
+            sut.push(1)
+            _ = sut.del(-1)
         }, "index out of bounds", "negative")
     })
 }

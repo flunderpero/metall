@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"slices"
 )
 
 func hash(x uint64) uint64 {
@@ -87,6 +88,31 @@ func main() {
 			}
 		}
 		fmt.Printf("drain: %d\n", acc)
+	case "ins":
+		const length = N / 100
+		a := make([]uint64, 0, 16)
+		for i := uint64(0); i < length; i++ {
+			v := hash(i)
+			a = slices.Insert(a, int(v%uint64(len(a)+1)), v)
+		}
+		var acc uint64
+		for _, x := range a {
+			acc = acc*31 + x
+		}
+		fmt.Printf("ins: %d\n", acc)
+	case "del":
+		const length = N / 100
+		a := make([]uint64, 0, 16)
+		for i := uint64(0); i < length; i++ {
+			a = append(a, hash(i))
+		}
+		var acc uint64
+		for len(a) > 0 {
+			idx := int(hash(uint64(len(a))) % uint64(len(a)))
+			acc = acc*31 + a[idx]
+			a = slices.Delete(a, idx, idx+1)
+		}
+		fmt.Printf("del: %d\n", acc)
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown mode: %s\n", mode)
 		os.Exit(1)

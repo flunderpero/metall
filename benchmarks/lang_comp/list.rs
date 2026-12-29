@@ -90,6 +90,33 @@ fn main() {
             }
             println!("drain: {}", acc);
         }
+        "ins" => {
+            let len = big_n / 100;
+            let mut a: Vec<u64> = Vec::with_capacity(16);
+            for i in 0..len {
+                let v = hash(i);
+                a.insert((v % (a.len() as u64 + 1)) as usize, v);
+            }
+            let mut acc: u64 = 0;
+            for &x in &a {
+                acc = acc.wrapping_mul(31).wrapping_add(x);
+            }
+            println!("ins: {}", acc);
+        }
+        "del" => {
+            let len = big_n / 100;
+            let mut a: Vec<u64> = Vec::with_capacity(16);
+            for i in 0..len {
+                a.push(hash(i));
+            }
+            let mut acc: u64 = 0;
+            while !a.is_empty() {
+                let len = a.len() as u64;
+                let v = a.remove((hash(len) % len) as usize);
+                acc = acc.wrapping_mul(31).wrapping_add(v);
+            }
+            println!("del: {}", acc);
+        }
         other => {
             eprintln!("Unknown mode: {}", other);
             std::process::exit(1);

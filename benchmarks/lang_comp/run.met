@@ -48,7 +48,7 @@ let benchmarks = [
 
     --- Build the list from a tiny capacity many times, stressing the append
         and realloc regrowth path. ---
-    Benchmark("list", "grow", 1.50, 3.25, 3.10),
+    Benchmark("list", "grow", 1.50, 1.35, 3.10),
     --- Sum the whole list over many passes: sequential reads, cache-friendly bandwidth. ---
     Benchmark("list", "seq", 0.90, 0.95, 2.80),
     --- Read at hash-scattered indices: random access, cache-miss and
@@ -60,6 +60,10 @@ let benchmarks = [
     --- Build the list then pop every element, many rounds: a LIFO teardown
         of push then pop. ---
     Benchmark("list", "drain", 0.50, 1.50, 1.05),
+    --- Insert 100k elements one by one at random indices: moving the elements behind them. ---
+    Benchmark("list", "ins", 0.95, 0.95, 0.90),
+    --- Delete 100k elements one by one at random indices: moving the elements behind them. ---
+    Benchmark("list", "del", 0.90, 0.90, 0.90),
 
     --- Fill a map with 1M entries from a tiny capacity, so it has to grow. ---
     Benchmark("map", "grow", 0.80, 2.75, 2.20),

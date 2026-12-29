@@ -76,6 +76,37 @@ int main(int argc, char **argv) {
         }
         printf("drain: %llu\n", (unsigned long long)acc);
         free(a);
+    } else if (!strcmp(mode, "ins")) {
+        const uint64_t n = N / 100;
+        size_t cap = 16;
+        uint64_t *a = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        for (uint64_t len = 0; len < n; len++) {
+            if (len == cap) { cap *= 2; a = (uint64_t *)realloc(a, cap * sizeof(uint64_t)); }
+            uint64_t v = hash(len);
+            uint64_t idx = v % (len + 1);
+            memmove(a + idx + 1, a + idx, (len - idx) * sizeof(uint64_t));
+            a[idx] = v;
+        }
+        uint64_t acc = 0;
+        for (uint64_t i = 0; i < n; i++) acc = acc * 31 + a[i];
+        printf("ins: %llu\n", (unsigned long long)acc);
+        free(a);
+    } else if (!strcmp(mode, "del")) {
+        const uint64_t n = N / 100;
+        size_t cap = 16;
+        uint64_t *a = (uint64_t *)malloc(cap * sizeof(uint64_t));
+        for (uint64_t i = 0; i < n; i++) {
+            if (i == cap) { cap *= 2; a = (uint64_t *)realloc(a, cap * sizeof(uint64_t)); }
+            a[i] = hash(i);
+        }
+        uint64_t acc = 0;
+        for (uint64_t len = n; len > 0; len--) {
+            uint64_t idx = hash(len) % len;
+            acc = acc * 31 + a[idx];
+            memmove(a + idx, a + idx + 1, (len - idx - 1) * sizeof(uint64_t));
+        }
+        printf("del: %llu\n", (unsigned long long)acc);
+        free(a);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", mode);
         return 1;

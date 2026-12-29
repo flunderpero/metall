@@ -32,6 +32,62 @@ fun build(n Int, @a Arena) &mut List<U64> {
     l
 }
 
+--- LIFO teardown: build then pop everything, `rounds` times.
+
+    This is not in `main()`, because LLVM would only inline `List.push()` there as long as
+    `main()` has few other cases. ---
+fun drain(n Int) U64 {
+    let @local = Arena()
+    let rounds = 200
+    let l = List<U64>.new(n, @local)
+    mut acc = U64(0)
+    for _ in 0..rounds {
+        for i in 0..n {
+            l.push(hash(i.to_u64_wrapping()))
+        }
+        for l.len > 0 {
+            let v = try l.pop() else { panic("empty list") }
+            acc +%= v
+        }
+    }
+    acc
+}
+
+--- Insert every element at a random index. ---
+fun insert_all(len Int) U64 {
+    let @local = Arena()
+    -- Start small, so that the elements have to move across several segments.
+    let l = List<U64>.new(16, @local)
+    for i in 0..len {
+        let v = hash(i.to_u64_wrapping())
+        l.ins((v % (l.len + 1).to_u64_wrapping()).to_int_wrapping(), v)
+    }
+    -- The checksum depends on the order of the elements.
+    mut acc = U64(0)
+    for segment in l.segments() {
+        for x in segment {
+            acc = acc *% U64(31) +% x
+        }
+    }
+    acc
+}
+
+--- Delete at a random index until the list is empty. ---
+fun delete_all(len Int) U64 {
+    let @local = Arena()
+    -- Start small, so that the elements have to move across several segments.
+    let l = List<U64>.new(16, @local)
+    for i in 0..len {
+        l.push(hash(i.to_u64_wrapping()))
+    }
+    mut acc = U64(0)
+    for l.len > 0 {
+        let idx = (hash(l.len.to_u64_wrapping()) % l.len.to_u64_wrapping()).to_int_wrapping()
+        acc = acc *% U64(31) +% l.del(idx)
+    }
+    acc
+}
+
 fun main() void {
     let @local = Arena()
     let args = os.args()
@@ -97,20 +153,11 @@ fun main() void {
         }
         io.println(acc)
     case mode.eq("drain"):
-        -- LIFO teardown: build then pop everything, `rounds` times.
-        let rounds = 200
-        let l = List<U64>.new(n, @local)
-        mut acc = U64(0)
-        for _ in 0..rounds {
-            for i in 0..n {
-                l.push(hash(i.to_u64_wrapping()))
-            }
-            for l.len > 0 {
-                let v = try l.pop() else { panic("empty list") }
-                acc +%= v
-            }
-        }
-        io.println(acc)
+        io.println(drain(n))
+    case mode.eq("ins"):
+        io.println(insert_all(n / 100))
+    case mode.eq("del"):
+        io.println(delete_all(n / 100))
     else:
         panic("unknown mode")
     }

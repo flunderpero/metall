@@ -4,7 +4,7 @@ use std.ffi.PtrMut
 
 extern("llvm.ctlz.i64") fun ctlz(v U64, zero_is_poison Bool) U64
 
---- A list that never moves its elements.
+--- A list that does not move its elements when it grows.
 
     The elements live in segments. A full list gets another segment, which is
     as large as all the segments before it. `List.new(4, @a)` leads to these:
@@ -80,11 +80,7 @@ pub fun List.push_all(l &mut List, v []T) void {
         if l.len == l.capacity {
             l.grow()
         }
-        -- A segment ends at the next power of two, but not before the end of the
-        -- first segment.
-        let zeros = unsafe ctlz((l.len | (l.first_len - 1)).to_u64_wrapping(), false)
-        let segment_end = 1 << (64 - zeros.to_int_wrapping())
-        let n = cmp.min(segment_end - l.len, rest.len)
+        let n = cmp.min(l.segment_end(l.len) - l.len, rest.len)
         let target = unsafe l.address(l.len).as_slice(n)
         _ = target.set(rest[..n])
         l.len += n
@@ -123,6 +119,48 @@ pub fun List.get_ref_mut(l &mut List, i Int) noescape &mut T {
 
 pub fun List.set(l &mut List, i Int, v T) void {
     unsafe l.element(i).write(v)
+}
+
+--- Insert an element before the one at index `i`. With `i == l.len` it is added to the end.
+
+    This moves all elements from `i` on. ---
+pub fun List.ins(l &mut List, i Int, v T) void {
+    if i < 0 or i > l.len {
+        panic("index out of bounds")
+    }
+    l.push(v)
+    mut pos = i
+    mut carry = v
+    -- Move each segment by one. Its last element becomes the first one of the next segment.
+    for pos < l.len {
+        let end = cmp.min(l.segment_end(pos), l.len)
+        let segment = unsafe l.address(pos).as_slice(end - pos)
+        let last = segment[segment.len - 1]
+        _ = segment[1..].set(segment[..segment.len - 1])
+        segment[0] = carry
+        carry = last
+        pos = end
+    }
+}
+
+--- Delete the element at index `i` and return it.
+
+    This moves all elements behind `i`. ---
+pub fun List.del(l &mut List, i Int) T {
+    let v = l.get(i)
+    mut pos = i
+    -- Move each segment by one. Its last element is the first one of the next segment.
+    for pos < l.len {
+        let end = cmp.min(l.segment_end(pos), l.len)
+        let segment = unsafe l.address(pos).as_slice(end - pos)
+        _ = segment.set(segment[1..])
+        if end < l.len {
+            segment[segment.len - 1] = l.get(end)
+        }
+        pos = end
+    }
+    l.len -= 1
+    v
 }
 
 --- Reset this list, i.e. set its length to 0. ---
@@ -306,6 +344,14 @@ fun List.address(l &List, i Int) PtrMut<T> {
     base.offset(i)
 }
 
+--- Return the index behind the last element of the segment that element `i` is in. ---
+fun List.segment_end(l &List, i Int) Int {
+    -- A segment ends at the next power of two, but not before the end of the
+    -- first segment.
+    let zeros = unsafe ctlz((i | (l.first_len - 1)).to_u64_wrapping(), false)
+    1 << (64 - zeros.to_int_wrapping())
+}
+
 fun List.last_base_of_first_segment(l &List) PtrMut<PtrMut<T>> {
     let zeros = unsafe ctlz((l.first_len - 1).to_u64_wrapping(), false)
     l.bases.offset(zeros.to_int_wrapping())
@@ -466,6 +512,29 @@ pub fun ArrayList.set(l &mut ArrayList, i Int, v T) void {
         panic("index out of bounds")
     }
     l.data[i] = v
+}
+
+--- Insert an element before the one at index `i`. With `i == l.len` it is added to the end.
+
+    This moves all elements from `i` on. It might allocate and copy the existing data.
+    All references to elements point to stale data afterwards. ---
+pub fun ArrayList.ins(l &mut ArrayList, i Int, v T) void {
+    if i < 0 or i > l.len {
+        panic("index out of bounds")
+    }
+    l.push(v)
+    _ = l.data[i + 1..l.len].set(l.data[i..l.len - 1])
+    l.data[i] = v
+}
+
+--- Delete the element at index `i` and return it.
+
+    This moves all elements behind `i`. ---
+pub fun ArrayList.del(l &mut ArrayList, i Int) T {
+    let v = l.get(i)
+    _ = l.data[i..l.len].set(l.data[i + 1..l.len])
+    l.len -= 1
+    v
 }
 
 --- Reset this list, i.e. set its length to 0. ---
