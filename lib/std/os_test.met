@@ -8,6 +8,7 @@ use std.thread
 
 fun main() void {
     let @local = Arena()
+    #if not os.wasm
     let run_suite = test.Suite.new("run", @local)
     run_suite.test("happy path", fun() !void {
         let @local = Arena()
@@ -337,7 +338,41 @@ fun main() void {
         try test.ok(os.env("METALL_TEST_ENV\0x", @local).is_none())
     })
     _ = env_suite.run()
+    #end
+
+    let exit_suite = test.Suite.new("exit", @local)
+    #if not os.wasm
+    exit_suite.test("happy path", fun() !void {
+        let child = try os.fork(fun() !void { os.exit(3) })
+        try test.eq(3, try exit_code(try child.wait()))
+    })
+    exit_suite.test("defer does not run", fun() !void {
+        let @local = Arena()
+        let res = try os.fork_output(fun() !void {
+            defer { io.println("deferred") }
+            io.println("before")
+            os.exit(3)
+        }, @local)
+        try test.eq(b"before\n", res.output)
+        try test.eq(3, try exit_code(res.status))
+    })
+    #end
+    exit_suite.test("a code that is out of range panics", fun() !void {
+        #if not os.wasm
+        let smallest = try os.fork(fun() !void { os.exit(0) })
+        try test.eq(0, try exit_code(try smallest.wait()))
+        #end
+        try test.panics(fun() !void { os.exit(-1) }, "os: the exit code is not from 0 to 255")
+        try test.panics(fun() !void { os.exit(256) }, "os: the exit code is not from 0 to 255")
+        #if not os.wasm
+        let largest = try os.fork(fun() !void { os.exit(255) })
+        try test.eq(255, try exit_code(try largest.wait()))
+        #end
+    })
+    _ = exit_suite.run()
 }
+
+#if not os.wasm
 
 extern fun setenv(name Ptr<U8>, value Ptr<U8>, overwrite I32) I32
 
@@ -354,3 +389,5 @@ fun exit_code(status os.ExitStatus) !Int {
         case os.Signaled: os.RunErr.failed
     }
 }
+
+#end

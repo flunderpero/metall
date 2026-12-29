@@ -8,7 +8,7 @@
  * This only works if the program takes the same path in each run.
  */
 
-import {runMetall as runOnce} from "./wasm_harness.ts"
+import {MetallExit, runMetall as runOnce} from "./wasm_harness.ts"
 import type {RunOptions, Source} from "./wasm_harness.ts"
 
 /** How the function ended and what it printed. */
@@ -17,7 +17,7 @@ type Result = {
     output: Uint8Array
 }
 
-/** Thrown to end a run when the function returned. */
+/** Thrown to end a run when the function returned or called `exit`. */
 const FUNCTION_RETURNED = {}
 
 /** Like `runMetall` of the harness, but the program can call `test.panics`. */
@@ -39,6 +39,9 @@ export async function runMetall(src: Source, options: RunOptions = {}): Promise<
         let output = ""
         const imports = {
             ...options.imports,
+            exit: (code: number) => {
+                throw pending >= 0 ? FUNCTION_RETURNED : new MetallExit(code)
+            },
             // Return 0 if the program has to call the function, 1 if it returned and 2 if it panicked.
             __test_panics_begin: (): bigint => {
                 if (reached === calls.length) {

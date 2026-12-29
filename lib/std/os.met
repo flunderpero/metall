@@ -9,11 +9,15 @@ use std.list.List
 use std.errors
 #end
 
+extern("exit") fun c_exit(code I32) never
+
+#if not os.wasm
+
 extern("chdir") fun c_chdir(dir Ptr<U8>) I32
 extern fun getcwd(buf PtrMut<U8>, len Int) PtrMut<U8>
 extern fun getenv(name Ptr<U8>) Ptr<U8>
 extern("fork") fun c_fork() I32
-extern("_exit") fun c_exit(code I32) never
+extern("_exit") fun c_exit_now(code I32) never
 extern fun execvp(program Ptr<U8>, args Ptr<Ptr<U8>>) I32
 extern fun waitpid(pid I32, status PtrMut<I32>, options I32) I32
 #if os.linux
@@ -43,9 +47,6 @@ let o_rdonly = I32(0)
 let o_cloexec = I32(0x80000)
 #end
 let pollin = I16(1)
-
--- Wasm cannot start a program.
-#if not os.wasm
 
 struct PollFd {
     fd I32
@@ -135,7 +136,7 @@ pub fun run_unchecked(cmd []Str, @a Arena) !RunResult {
         -- Every errno of macOS and Linux fits into a byte.
         errno_buf[0] = posix.errno().value.to_u8_wrapping()
         _ = unsafe c_write(failure.writer.fd, ffi.slice_ptr(errno_buf[..]), 1)
-        unsafe c_exit(127)
+        unsafe c_exit_now(127)
     }
     let child = Process(pid)
     _ = stdout.writer.close()
@@ -191,8 +192,6 @@ fun read_both(a &mut PipeReader, b &mut PipeReader, out_a &mut List<U8>, out_b &
     }
 }
 
-#end
-
 --- A child process that was started by `fork()`. ---
 pub struct Process {
     pid I32
@@ -238,9 +237,9 @@ pub fun fork(f fun() !void) !Process {
             #if flags.errtrace
             errors.dump()
             #end
-            unsafe c_exit(1)
+            unsafe c_exit_now(1)
         }
-        unsafe c_exit(0)
+        unsafe c_exit_now(0)
     }
     Process(pid)
 }
@@ -497,6 +496,21 @@ pub fun env(name Str, @a Arena) ?[]U8 {
         return None()
     }
     (unsafe ffi.from_cstr(value)).copy(@a)
+}
+
+#end
+
+--- End the program with an exit code from 0 to 255.
+
+    The program ends at once. No `defer` runs, neither here nor in any caller.
+
+    Panic if `code` is out of range. The OS keeps only 8 bits of it, so 256 would look like
+    success. ---
+pub fun exit(code Int) never {
+    if code < 0 or code > 255 {
+        panic("os: the exit code is not from 0 to 255")
+    }
+    unsafe c_exit(code.to_i32_clamped())
 }
 
 --- The command line arguments passed to this process. ---

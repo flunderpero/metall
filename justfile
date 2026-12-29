@@ -107,7 +107,7 @@ _test-lib-file opt target dir file:
 
     out="{{dir}}/$(echo "{{file}}" | tr / _)"
     case "{{target}}:$(basename "{{file}}")" in
-        wasm*:os_test.met|wasm*:thread_test.met|wasm*:wycheproof_test.met)
+        wasm*:thread_test.met|wasm*:wycheproof_test.met)
             echo ">>> {{file}} (skipped on {{target}})" > "$out"
             echo "$out"
             exit 0

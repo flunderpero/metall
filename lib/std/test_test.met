@@ -1,5 +1,6 @@
 use std.test
 use std.io
+use std.os
 
 fun main() void {
     let @local = Arena()
@@ -40,6 +41,13 @@ fun main() void {
         let res = test.panics(fun() !void {
             io.println("boom")
             return io.IOErr.other
+        }, "boom")
+        try test.err(res, test.AssertErr.mismatch)
+    })
+    panics_suite.test("a function that exits is an error", fun() !void {
+        let res = test.panics(fun() !void {
+            io.println("boom")
+            os.exit(3)
         }, "boom")
         try test.err(res, test.AssertErr.mismatch)
     })

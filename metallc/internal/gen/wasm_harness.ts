@@ -23,6 +23,20 @@ export type RunOptions = {
 
 export type Source = string | ArrayBuffer | ArrayBufferView
 
+/**
+ * Thrown by the `exit` import, because only an exception can leave a running
+ * WASM function. {@link runMetall} turns it into the exit code. An exported
+ * function that calls `exit` throws it at its caller.
+ */
+export class MetallExit extends Error {
+    code: number
+
+    constructor(code: number) {
+        super(`Metall: the program ended with exit code ${code}`)
+        this.code = code
+    }
+}
+
 export type MetallInstance = {
     instance: WebAssembly.Instance
     write: WriteFn
@@ -91,6 +105,9 @@ export async function runMetall(src: Source, options: RunOptions = {}): Promise<
         }
         return typeof code === "number" ? code : 0
     } catch (e) {
+        if (e instanceof MetallExit) {
+            return e.code
+        }
         // panic() -> llvm.trap() -> wasm unreachable -> RuntimeError.
         // The message is already on stderr; report non-zero and swallow.
         if (e instanceof WebAssembly.RuntimeError) {
@@ -154,6 +171,9 @@ function defaultImports(
             const bytes = new Uint8Array(mem.buffer, Number(ptr), Number(len))
             write(Number(fd), decoder.decode(bytes))
             return len
+        },
+        exit: (code: number) => {
+            throw new MetallExit(code)
         },
         // Write seconds + nanoseconds into `struct timespec { i64 sec; i64 nsec }` at tsPtr.
         // POSIX clock ids:
