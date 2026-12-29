@@ -124,6 +124,18 @@ let benchmarks = [
     --- Compress and decompress 20000 messages of 1KB: the per-call cost. ---
     Benchmark("deflate", "small", None(), 1.00, 1.95),
 
+    --- Decode a photo of 768 by 512 pixels to RGB 400 times. C uses
+        stb_image and stb_image_write, and Go its image/jpeg. Rust takes no
+        part. ---
+    Benchmark("jpeg", "decode", 1.20, None(), 3.25),
+    --- Decode the same photo 400 times from a progressive file. ---
+    Benchmark("jpeg", "progressive", 0.95, None(), 1.70),
+    --- Encode the same photo 150 times at quality 85. We also choose what
+        to drop in each block to get smaller files, the others do not. ---
+    Benchmark("jpeg", "encode", 0.85, None(), 2.30),
+    --- Encode and decode 5000 tiles of 64 by 64 pixels: the per-call cost. ---
+    Benchmark("jpeg", "small", 0.85, None(), 2.20),
+
     --- Encode 2.5M orders with an address and 1 to 10 items, 303 bytes
         on average. C uses upb with its fast decoder, Rust the quick-protobuf
         crate and Go vtprotobuf. ---

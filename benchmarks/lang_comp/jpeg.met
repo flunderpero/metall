@@ -1,0 +1,94 @@
+use std.fs
+use std.io
+use std.jpeg
+use std.mem
+use std.os
+
+let decode_passes = 400
+let encode_passes = 150
+let small_passes = 5000
+let small_size = 64
+
+--- Return the mean of each channel. The decoders do not round alike, so their
+    pixels differ a little. ---
+fun means(pixels []U8) [3]Int {
+    mut sums = [0, 0, 0]
+    for value, i in pixels {
+        sums[i % 3] += value.to_int()
+    }
+    let n = pixels.len / 3
+    [sums[0] / n, sums[1] / n, sums[2] / n]
+}
+
+--- Panic if the pixels are not close to the original ones. ---
+fun check(original []U8, pixels []U8, max_mean_error Int) void {
+    if pixels.len != original.len {
+        panic("wrong size")
+    }
+    mut sum = 0
+    for value, i in pixels {
+        sum += (value.to_int() - original[i].to_int()).abs()
+    }
+    if sum > max_mean_error * pixels.len {
+        panic("the pixels differ too much")
+    }
+}
+
+fun encode(image &jpeg.Image, @a Arena) ![]U8 {
+    mut grower = mem.ArenaGrower<U8>.new(16 * 1024 * 1024, 2.0, @a, U8(0))
+    mut out = io.Buffer.new(@a.slice(4096, U8(0)), &mut grower)
+    try jpeg.encode(&mut out, image, quality = 85, subsampling = jpeg.Subsampling.yuv420)
+    out.as_slice().copy(@a)
+}
+
+pub fun main() !void {
+    let args = os.args()
+    let mode = if args.len > 1 { args[1] } else { "decode" }
+    let @a = Arena()
+    -- Both files have the same pixels.
+    let path = if mode == "progressive" { "lang_comp/jpeg/progressive.jpg" } else { "lang_comp/jpeg/photo.jpg" }
+    let data = try fs.read_file(fs.Path.from_str(path), @a)
+    let photo = try jpeg.decode(data, @a)
+
+    let out = when {
+    case mode == "decode" or mode == "progressive":
+        mut total = 0
+        for _ in 0..decode_passes {
+            let @pass = Arena()
+            let image = try jpeg.decode(data, @pass)
+            total += image.pixels.len
+        }
+        let mean = means(photo.pixels)
+        f"{photo.width} {photo.height} {total} {mean[0]} {mean[1]} {mean[2]}".build(@a)
+    case mode == "encode":
+        for _ in 1..encode_passes {
+            let @pass = Arena()
+            _ = try encode(&photo, @pass)
+        }
+        let packed = try encode(&photo, @a)
+        let back = try jpeg.decode(packed, @a)
+        check(photo.pixels, back.pixels, 4)
+        f"{encode_passes}".build(@a)
+    case mode == "small":
+        mut total = 0
+        let tile = @a.slice.<U8>(small_size * small_size * 3, 0)
+        for i in 0..small_passes {
+            let @pass = Arena()
+            let left = i * 37 % (photo.width - small_size)
+            let top = i * 23 % (photo.height - small_size)
+            for y in 0..small_size {
+                let start = ((top + y) * photo.width + left) * 3
+                _ = tile[y * small_size * 3..].set(photo.pixels[start..start + small_size * 3])
+            }
+            let image = jpeg.Image(small_size, small_size, jpeg.PixelFormat.rgb, tile)
+            let packed = try encode(&image, @pass)
+            let back = try jpeg.decode(packed, @pass)
+            check(tile, back.pixels, 12)
+            total += back.pixels.len
+        }
+        f"{small_passes} {total}".build(@a)
+    else:
+        panic("unknown mode")
+    }
+    io.println(out)
+}
