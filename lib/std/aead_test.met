@@ -9,6 +9,8 @@ fun main() void {
         mut out = [16 of U8(0)]
         aead.assert_aliasing_rules(buf[0..8], buf[8..24], out[..])
         aead.assert_aliasing_rules(buf[0..8], buf[8..24], buf[8..24])
+        -- An empty `aad` has no byte that `out` could overwrite.
+        aead.assert_aliasing_rules(buf[12..12], buf[8..24], buf[8..24])
     })
 
     -- Only the first `input.len` bytes of `out` are written, so the rest can overlap anything.

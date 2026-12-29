@@ -231,7 +231,8 @@ pub fun are_overlapping<T>(a []T, b []T) Bool {
     let a_end = a_start + a.len.to_u64_wrapping() * size
     let b_start = slice_ptr.<T>(b).as_u64()
     let b_end = b_start + b.len.to_u64_wrapping() * size
-    a_start < b_end and b_start < a_end
+    -- An empty slice shares no byte, also when it points into the other slice.
+    a.len > 0 and b.len > 0 and a_start < b_end and b_start < a_end
 }
 
 --- Return the alignment of the given type.

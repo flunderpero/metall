@@ -130,4 +130,24 @@ fun main() void {
         try test.eq(U32(42), f.c)
     })
     _ = rw_suite.run()
+
+    let overlap_suite = test.Suite.new("are_overlapping", @local)
+    overlap_suite.test("happy path", fun() !void {
+        let buf = [8 of U8(0)]
+        try test.ok(ffi.are_overlapping(buf[0..5], buf[4..8]), "they share the byte at index 4")
+        try test.ok(ffi.are_overlapping(buf[2..6], buf[2..6]), "a slice and itself")
+        try test.ok(not ffi.are_overlapping(buf[0..4], buf[4..8]), "the second starts where the first ends")
+        let other = [8 of U8(0)]
+        try test.ok(not ffi.are_overlapping(buf[..], other[..]), "two arrays")
+        -- The ends are counted in bytes, and an element here has four.
+        let words = [4 of U32(0)]
+        try test.ok(ffi.are_overlapping(words[0..2], words[1..3]), "they share the word at index 1")
+    })
+    overlap_suite.test("an empty slice overlaps nothing", fun() !void {
+        let buf = [8 of U8(0)]
+        -- The empty slice starts between the bytes of the other one, but it has no byte to share.
+        try test.ok(not ffi.are_overlapping(buf[4..4], buf[0..8]))
+        try test.ok(not ffi.are_overlapping(buf[0..8], buf[4..4]))
+    })
+    _ = overlap_suite.run()
 }
