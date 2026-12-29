@@ -43,10 +43,25 @@
       as a division does, is not reported.
     - Only what the tests run is checked. A jump on a path that none of
       their secrets takes is not seen.
-    - ECDSA signing has no test. Each signature needs a fresh secret
-      number, and signing makes it inside the call, where a test cannot
-      mark it. The multiplication on the curve is the same one that
-      `public_key` runs. ---
+    - ECDSA signing has no test. A signature is public, and the encoding
+      of it jumps on its leading bytes. Signing mixes fresh randomness
+      into every signature, so about one call in 128 makes one report
+      more than the others, and a test cannot state the number. The
+      multiplication on the curve is the same one that `public_key`
+      runs.
+    - RSA has no test of a whole signature. A test can only mark the
+      numbers of a key before the key is loaded, and loading alone then
+      makes thousands of reports. The `bigmod` tests run the steps of a
+      signature that work on one prime, for primes of 16, 24 and 32
+      limbs. The subtraction and the multiplication that join the two
+      halves are not checked.
+    - The suite "constant time, SHA" runs the portable code where
+      valgrind hides the special instructions from the program. It hides
+      what it cannot run itself: the instructions for SHA-512 on arm64
+      before valgrind 3.24, and those for SHA-256 on x86-64 up to
+      valgrind 3.28 at least. The instructions for SHA-3 are used on
+      macOS only. Nothing checks these pieces of assembly then. They
+      are written by hand, and the compiler cannot add a jump to them. ---
 use std.test
 use std.crypto
 use std.rand
@@ -225,6 +240,50 @@ fun main() void {
         })
     })
 
+    -- A 2048-bit key signs with primes of 16 limbs and a 3072-bit key with primes of 24. The
+    -- compiler makes code of its own for each number of limbs, so each one runs here.
+    suite.test("bigmod.Modulus<16>.exp by exponent", fun() {
+        mut top_bit = [32 of U8(0)]
+        top_bit[0] = 0x80
+        let exponents = [top_bit, [32 of U8(0xFF)], [32 of U8(0x55)]]
+        mut random = rand.PCG.new(1, 2)
+        mut m = [16 of U64(0)]
+        for i in 0..16 {
+            m[i] = random.u64()
+        }
+        -- A modulus is odd.
+        m[0] = m[0] | 1
+        let modulus = bigmod.Modulus<16>.new(m)
+        mut three = [16 of U64(0)]
+        three[0] = 3
+        let base = modulus.to_mont(three)
+        try assert_constant_time(exponents, 0, fun[modulus, base](exponent [32]U8) U8 {
+            let power = modulus.exp(base, exponent[..])
+            power[0].to_u8_wrapping()
+        })
+    })
+
+    suite.test("bigmod.Modulus<24>.exp by exponent", fun() {
+        mut top_bit = [32 of U8(0)]
+        top_bit[0] = 0x80
+        let exponents = [top_bit, [32 of U8(0xFF)], [32 of U8(0x55)]]
+        mut random = rand.PCG.new(1, 2)
+        mut m = [24 of U64(0)]
+        for i in 0..24 {
+            m[i] = random.u64()
+        }
+        -- A modulus is odd.
+        m[0] = m[0] | 1
+        let modulus = bigmod.Modulus<24>.new(m)
+        mut three = [24 of U64(0)]
+        three[0] = 3
+        let base = modulus.to_mont(three)
+        try assert_constant_time(exponents, 0, fun[modulus, base](exponent [32]U8) U8 {
+            let power = modulus.exp(base, exponent[..])
+            power[0].to_u8_wrapping()
+        })
+    })
+
     -- RSA checks a private key with `rem()`: e * d must be 1 modulo p - 1,
     -- and both the product and p - 1 are secret. A secret here is a number
     -- of 64 limbs followed by a modulus of 32 limbs. The first modulus is
@@ -278,6 +337,50 @@ fun main() void {
             let x = bigmod.from_be.<64>(bytes[0..512])
             let m = bigmod.from_be.<32>(bytes[512..768])
             let modulus = bigmod.Modulus<32>.new(m)
+            let remainder = modulus.reduce(x)
+            remainder[0].to_u8_wrapping()
+        })
+    })
+
+    suite.test("bigmod.Modulus<16>.new and reduce by number and modulus", fun() {
+        mut random = rand.PCG.new(1, 2)
+        mut first = [384 of U8(0)]
+        mut second = [384 of U8(0)]
+        for i in 0..384 {
+            first[i] = random.u64().to_u8_wrapping()
+            second[i] = random.u64().to_u8_wrapping()
+        }
+        for i in [256, 383] {
+            first[i] = first[i] | 0x81
+            second[i] = second[i] | 0x81
+        }
+        let secrets = [first, second, [384 of U8(0xFF)]]
+        try assert_constant_time(secrets, 3, fun(bytes [384]U8) U8 {
+            let x = bigmod.from_be.<32>(bytes[0..256])
+            let m = bigmod.from_be.<16>(bytes[256..384])
+            let modulus = bigmod.Modulus<16>.new(m)
+            let remainder = modulus.reduce(x)
+            remainder[0].to_u8_wrapping()
+        })
+    })
+
+    suite.test("bigmod.Modulus<24>.new and reduce by number and modulus", fun() {
+        mut random = rand.PCG.new(1, 2)
+        mut first = [576 of U8(0)]
+        mut second = [576 of U8(0)]
+        for i in 0..576 {
+            first[i] = random.u64().to_u8_wrapping()
+            second[i] = random.u64().to_u8_wrapping()
+        }
+        for i in [384, 575] {
+            first[i] = first[i] | 0x81
+            second[i] = second[i] | 0x81
+        }
+        let secrets = [first, second, [576 of U8(0xFF)]]
+        try assert_constant_time(secrets, 3, fun(bytes [576]U8) U8 {
+            let x = bigmod.from_be.<48>(bytes[0..384])
+            let m = bigmod.from_be.<24>(bytes[384..576])
+            let modulus = bigmod.Modulus<24>.new(m)
             let remainder = modulus.reduce(x)
             remainder[0].to_u8_wrapping()
         })
