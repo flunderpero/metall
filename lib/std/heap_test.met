@@ -126,6 +126,27 @@ fun main() void {
         -- The internal max-heap array order after these pushes.
         try test.eq("[8, 3, 5, 1]", f"{sut}".build(@local))
     })
+    suite.test("fmt_ext cuts off after max_width", fun() !void {
+        let @local = Arena()
+        let sut = Heap<Int>.new(8, @local)
+        sut.push(30)
+        sut.push(20)
+        sut.push(10)
+        let sw = StrWriter.new(32, @local)
+        sut.fmt_ext(sw, max_width = 0)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 5)
+        sw.write("\n")
+        -- The first two are exactly 6 bytes long, which does not exceed 6.
+        sut.fmt_ext(sw, max_width = 6)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 1000)
+        try test.eq("\
+            [30... 2 more]\n\
+            [30, 20... 1 more]\n\
+            [30, 20, 10]\n\
+            [30, 20, 10]", sw.as_str())
+    })
 
     _ = suite.run()
 }

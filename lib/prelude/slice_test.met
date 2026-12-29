@@ -328,5 +328,32 @@ fun main() void {
         sut.swap(1, 3)
         try test.eq([3, 6, 5, 4][..], sut)
     })
+    suite.test("fmt", fun() !void {
+        let @local = Arena()
+        try test.eq("[]", f"{[1][0..0]}".build(@local))
+        try test.eq("[1, 2, 3]", f"{[1, 2, 3][..]}".build(@local))
+        -- 41 elements of 4 characters and the separators between them are the first to exceed 240.
+        let text = f"{@local.slice.<Int>(100, 7777)}".build(@local)
+        try test.eq(257, text.as_bytes().len)
+        try test.ok(text.ends_with(", 7777... 59 more]"), text)
+    })
+    suite.test("fmt_ext cuts off after max_width", fun() !void {
+        let @local = Arena()
+        let sut = [10, 20, 30][..]
+        let sw = StrWriter.new(32, @local)
+        sut.fmt_ext(sw, max_width = 0)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 5)
+        sw.write("\n")
+        -- The first two are exactly 6 bytes long, which does not exceed 6.
+        sut.fmt_ext(sw, max_width = 6)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 1000)
+        try test.eq("\
+            [10... 2 more]\n\
+            [10, 20... 1 more]\n\
+            [10, 20, 30]\n\
+            [10, 20, 30]", sw.as_str())
+    })
     _ = suite.run()
 }

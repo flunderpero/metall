@@ -242,6 +242,53 @@ fun main() void {
         try test.eq(Option<Int>(77), m.get(7))
         try test.eq(1, m.len)
     })
+    suite.test("fmt", fun() !void {
+        let @local = Arena()
+        let sut = Map<Str, Int>.new(4, @local)
+        try test.eq("{}", f"{sut}".build(@local))
+        sut.set("a", 1)
+        try test.eq("{a: 1}", f"{sut}".build(@local))
+        sut.set("b", 2)
+        try test.eq("{a: 1, b: 2}", f"{sut}".build(@local))
+    })
+    suite.test("fmt cuts off a large map", fun() !void {
+        let @local = Arena()
+        let sut = Map<Int, Int>.new(4, @local)
+        for i in 100..200 {
+            sut.set(i, 7)
+        }
+        let text = f"{sut}".build(@local)
+        -- 31 entries of 6 characters and the separators between them are the first to exceed 240.
+        try test.eq(259, text.as_bytes().len)
+        try test.ok(text.ends_with(": 7... 69 more}"), text)
+    })
+    suite.test("fmt does not cut off the last entry", fun() !void {
+        let @local = Arena()
+        let sut = Map<Int, Str>.new(4, @local)
+        sut.set(1, "x".repeat(300, @local))
+        try test.eq("{1: ".concat("x".repeat(300, @local), @local).concat("}", @local), f"{sut}".build(@local))
+    })
+    suite.test("fmt_ext cuts off after max_width", fun() !void {
+        let @local = Arena()
+        let sut = Map<Str, Int>.new(4, @local)
+        sut.set("a", 1)
+        sut.set("b", 2)
+        sut.set("c", 3)
+        let sw = StrWriter.new(32, @local)
+        sut.fmt_ext(sw, max_width = 0)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 9)
+        sw.write("\n")
+        -- The first two are exactly 10 bytes long, which does not exceed 10.
+        sut.fmt_ext(sw, max_width = 10)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 1000)
+        try test.eq("\
+            {a: 1... 2 more}\n\
+            {a: 1, b: 2... 1 more}\n\
+            {a: 1, b: 2, c: 3}\n\
+            {a: 1, b: 2, c: 3}", sw.as_str())
+    })
     suite.test("a capacity that is not positive panics", fun() !void {
         try test.panics(fun() !void {
             let @local = Arena()

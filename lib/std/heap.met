@@ -109,6 +109,9 @@ shape HasCmpFmt {
     pub fun HasCmpFmt.fmt(f HasCmpFmt, sw &mut StrWriter) void
 }
 
-pub fun Heap.fmt<U HasCmpFmt>(h &Heap<U>, sw &mut StrWriter) void {
-    sw.write(h.data[0..h.len_])
+--- Write the heap for a person to read, see `Slice.fmt_ext()`. ---
+pub fun Heap.fmt_ext<U HasCmpFmt>(h &Heap<U>, sw &mut StrWriter, max_width Int = 240) void {
+    h.data[0..h.len_].fmt_ext(sw, max_width)
 }
+
+pub fun Heap.fmt<U HasCmpFmt>(h &Heap<U>, sw &mut StrWriter) void { h.fmt_ext(sw) }

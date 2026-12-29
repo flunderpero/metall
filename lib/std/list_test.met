@@ -18,6 +18,7 @@ shape Sut {
     pub fun Sut.sort_in_place(l &mut Sut, cmp fun(Int, Int) Ordering) void
     pub fun Sut.eq(l &Sut, other &Sut) Bool
     pub fun Sut.fmt(l &Sut, sw &mut StrWriter) void
+    pub fun Sut.fmt_ext(l &Sut, sw &mut StrWriter, max_width Int) void
 }
 
 fun text<L Sut>(l &L, @a Arena) Str {
@@ -140,6 +141,24 @@ fun common_tests<L Sut>(suite &mut test.Suite) void {
         let sw = StrWriter.new(32, @local)
         sw.write(slice)
         try test.eq(sw.as_str(), text(sut, @local))
+    })
+    suite.test("fmt_ext cuts off after max_width", fun() !void {
+        let @local = Arena()
+        let sut = L.from_slice([10, 20, 30][..], @local)
+        let sw = StrWriter.new(32, @local)
+        sut.fmt_ext(sw, 0)
+        sw.write("\n")
+        sut.fmt_ext(sw, 5)
+        sw.write("\n")
+        -- The first two are exactly 6 bytes long, which does not exceed 6.
+        sut.fmt_ext(sw, 6)
+        sw.write("\n")
+        sut.fmt_ext(sw, 1000)
+        try test.eq("\
+            [10... 2 more]\n\
+            [10, 20... 1 more]\n\
+            [10, 20, 30]\n\
+            [10, 20, 30]", sw.as_str())
     })
     -- The list has room for 32 items. An index is only valid below `len`, not in all of
     -- that room.

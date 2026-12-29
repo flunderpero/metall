@@ -58,6 +58,53 @@ fun main() void {
         values.sort_in_place(Int.cmp)
         try test.eq([2, 3][..], values)
     })
+    suite.test("fmt", fun() !void {
+        let @local = Arena()
+        let sut = Set<Str>.new(4, @local)
+        try test.eq("{}", f"{sut}".build(@local))
+        sut.add("a")
+        try test.eq("{a}", f"{sut}".build(@local))
+        sut.add("b")
+        try test.eq("{a, b}", f"{sut}".build(@local))
+    })
+    suite.test("fmt cuts off a large set", fun() !void {
+        let @local = Arena()
+        let sut = Set<Int>.new(4, @local)
+        for i in 1000..1100 {
+            sut.add(i)
+        }
+        let text = f"{sut}".build(@local)
+        -- 41 values of 4 characters and the separators between them are the first to exceed 240.
+        try test.eq(257, text.as_bytes().len)
+        try test.ok(text.ends_with("... 59 more}"), text)
+    })
+    suite.test("fmt does not cut off the last value", fun() !void {
+        let @local = Arena()
+        let sut = Set<Str>.new(4, @local)
+        sut.add("x".repeat(300, @local))
+        try test.eq("{".concat("x".repeat(300, @local), @local).concat("}", @local), f"{sut}".build(@local))
+    })
+    suite.test("fmt_ext cuts off after max_width", fun() !void {
+        let @local = Arena()
+        let sut = Set<Str>.new(4, @local)
+        sut.add("a")
+        sut.add("b")
+        sut.add("c")
+        let sw = StrWriter.new(32, @local)
+        sut.fmt_ext(sw, max_width = 0)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 3)
+        sw.write("\n")
+        -- The first two are exactly 4 bytes long, which does not exceed 4.
+        sut.fmt_ext(sw, max_width = 4)
+        sw.write("\n")
+        sut.fmt_ext(sw, max_width = 1000)
+        try test.eq("\
+            {a... 2 more}\n\
+            {a, b... 1 more}\n\
+            {a, b, c}\n\
+            {a, b, c}", sw.as_str())
+    })
     suite.test("a capacity that is not positive panics", fun() !void {
         try test.panics(fun() !void {
             let @local = Arena()

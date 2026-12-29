@@ -142,9 +142,12 @@ pub fun List.eq<U HasEq>(l &List<U>, other &List<U>) Bool {
     true
 }
 
-pub fun List.fmt<U HasFmt>(l &List<U>, sw &mut StrWriter) void {
-    -- The output is cut off like the one of a slice.
-    let cap = 240
+--- Write the list for a person to read.
+
+    No more elements are written once the text between the brackets is longer than `max_width` bytes.
+    The element that exceeds `max_width` is still written completely, followed by the number of
+    elements that are left out. ---
+pub fun List.fmt_ext<U HasFmt>(l &List<U>, sw &mut StrWriter, max_width Int = 240) void {
     sw.write("[")
     let start = sw.len
     for v, i in l.iter() {
@@ -152,7 +155,7 @@ pub fun List.fmt<U HasFmt>(l &List<U>, sw &mut StrWriter) void {
             sw.write(", ")
         }
         sw.write(v)
-        if sw.len - start > cap {
+        if sw.len - start > max_width {
             if i < l.len - 1 {
                 sw.write(f"... {l.len - i - 1} more")
             }
@@ -161,6 +164,8 @@ pub fun List.fmt<U HasFmt>(l &List<U>, sw &mut StrWriter) void {
     }
     sw.write("]")
 }
+
+pub fun List.fmt<U HasFmt>(l &List<U>, sw &mut StrWriter) void { l.fmt_ext(sw) }
 
 --- Copy all elements into one slice. ---
 pub fun List.to_slice(l &List, @a Arena) []mut T {
@@ -472,9 +477,12 @@ pub fun ArrayList.eq<U HasEq>(l &ArrayList<U>, other &ArrayList<U>) Bool {
     l.as_slice().eq(other.as_slice())
 }
 
-pub fun ArrayList.fmt<U HasFmt>(l &ArrayList<U>, sw &mut StrWriter) void {
-    sw.write(l.as_slice())
+--- Write the list for a person to read, see `Slice.fmt_ext()`. ---
+pub fun ArrayList.fmt_ext<U HasFmt>(l &ArrayList<U>, sw &mut StrWriter, max_width Int = 240) void {
+    l.as_slice().fmt_ext(sw, max_width)
 }
+
+pub fun ArrayList.fmt<U HasFmt>(l &ArrayList<U>, sw &mut StrWriter) void { l.fmt_ext(sw) }
 
 --- Sort the list in place. 
 
