@@ -24,7 +24,9 @@
     ## Implementation notes
 
     For simplicity's sake, we always align all allocations to 16 bytes on all
-    supported platforms.
+    supported platforms. The padding goes in front of an allocation. So `bump` is
+    the exact end of the last one, and `arena_realloc()` can tell whether it was
+    given all of it or only a part.
 
     This module must not import other modules and has to comply with the minimal
     prelude.
@@ -138,24 +140,24 @@ fun arena_alloc(a &mut ArenaAllocator, requested_size Int) PtrMut<U8> {
         }
         panic("requested_size is too large")
     }
-    -- Align the size to `alignment`.
-    let size = (requested_size + (alignment - 1)) & (~ (alignment - 1))
     if a.debug_enabled {
-        debug(a, debug_alloc, size, 0)
+        debug(a, debug_alloc, requested_size, 0)
     }
+    let padding = (0 -% a.bump.as_u64().to_int_wrapping()) & (alignment - 1)
+    let size = padding + requested_size
     -- Compare sizes and not addresses. An address has only 32 bits on wasm32, so
     -- the end of a large allocation can wrap around to a small address.
     let room = a.page_end.as_u64() -% a.bump.as_u64()
     if size.to_u64_wrapping() <= room {
         -- Fits into current page.
-        let result = a.bump
-        a.bump = result.offset(size)
+        let result = a.bump.offset(padding)
+        a.bump = result.offset(requested_size)
         return result
     }
     -- We need to create a new page. The arithmetic wraps, because LLVM moves the
     -- common path above behind two jumps if there are overflow checks down here.
     let page_size = 
-        if size <= a.next_page_size -% alignment { 
+        if requested_size <= a.next_page_size -% alignment { 
             -- The object would fit into a regular page, so allocate a regular page.
             let page_size = a.next_page_size
             -- Increase the page size up to `a.max_page_size` to minimize future allocations.
@@ -165,7 +167,7 @@ fun arena_alloc(a &mut ArenaAllocator, requested_size Int) PtrMut<U8> {
             }
             page_size
         } else {
-            size + alignment
+            requested_size + alignment
         }
     if a.debug_enabled { 
         debug(a, debug_alloc_page, page_size, room.to_int_wrapping())
@@ -173,7 +175,7 @@ fun arena_alloc(a &mut ArenaAllocator, requested_size Int) PtrMut<U8> {
     let page_ptr = unsafe malloc(page_size) 
     init_page(a, page_ptr, page_size)
     let result = a.bump
-    a.bump = a.bump.offset(size)
+    a.bump = result.offset(requested_size)
     result
 }
 
@@ -181,15 +183,13 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
     if new_size <= old_size {
         panic("realloc can only grow: new_size must be greater than old_size")
     }
-    let old_aligned = (old_size + (alignment - 1)) & (~(alignment - 1))
-    let new_aligned = (new_size + (alignment - 1)) & (~(alignment - 1))
     if a.debug_enabled {
-        debug(a, debug_realloc, old_aligned, new_aligned)
+        debug(a, debug_realloc, old_size, new_size)
     }
     -- Is this the last allocation in the current page?
-    if p.as_u64() + old_aligned.to_u64_wrapping() == a.bump.as_u64() {
+    if p.as_u64() + old_size.to_u64_wrapping() == a.bump.as_u64() {
         -- It is. Is there enough room to just bump?
-        let grow_by = new_aligned - old_aligned
+        let grow_by = new_size - old_size
         if grow_by.to_u64_wrapping() <= a.page_end.as_u64() - a.bump.as_u64() {
             a.bump = a.bump.offset(grow_by)
             return p
@@ -200,8 +200,6 @@ fun arena_realloc(a &mut ArenaAllocator, p PtrMut<U8>, old_size Int, new_size In
     -- The program can still hold references into it, so its page must not be
     -- freed or handed to libc's `realloc()`.
     let result = arena_alloc(a, new_size)
-    -- Copy `old_size` bytes and not `old_aligned`. `p` can point to memory that
-    -- is not from an arena, and that memory can end after `old_size` bytes.
     unsafe memcpy(result, p.as_ptr(), old_size, false)
     result
 }

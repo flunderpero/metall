@@ -31,22 +31,24 @@ fun main() void {
     })
 
     suite.test("arena_alloc bumps pointer only if size fits in page", fun() !void {
-        mut first_page_buf = [32 of U8(0)][..]
+        mut first_page_buf = [2 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
         let null = PtrMut<U8>.null()
         mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
-        arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
+        arena.arena_create(&mut a, first_page, 32, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
         let p = arena.arena_alloc(&mut a, 8)
         try test.eq(bump_before, p.as_u64())
-        try test.eq(bump_before + 16, a.bump.as_u64())
+        try test.eq(bump_before + 8, a.bump.as_u64())
     })
 
     suite.test("arena_alloc allocates zero-size", fun() !void {
-        mut first_page_buf = [32 of U8(0)][..]
+        mut first_page_buf = [2 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
         let null = PtrMut<U8>.null()
         mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
-        arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
+        arena.arena_create(&mut a, first_page, 32, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
         let p = arena.arena_alloc(&mut a, 0)
@@ -54,15 +56,32 @@ fun main() void {
     })
 
     suite.test("arena_alloc alignment", fun() !void {
-        mut first_page_buf = [32 of U8(0)][..]
+        mut first_page_buf = [2 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
         let null = PtrMut<U8>.null()
         mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
-        arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
+        arena.arena_create(&mut a, first_page, 32, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
         let p = arena.arena_alloc(&mut a, 1)
         try test.eq(bump_before, p.as_u64())
-        try test.eq(U64(16), a.bump.as_u64() - bump_before, "alignment")
+        let p2 = arena.arena_alloc(&mut a, 0)
+        try test.eq(U64(16), p2.as_u64() - bump_before, "alignment")
+    })
+
+    suite.test("arena_alloc allocates a new page if there is no room for the padding", fun() !void {
+        mut first_page_buf = [3 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 40, 4096, 8192, debug)
+
+        -- This leaves 7 bytes, and the next allocation needs 15 bytes of padding.
+        _ = arena.arena_alloc(&mut a, 17)
+        let p = arena.arena_alloc(&mut a, 1)
+        try test.neq(first_page.as_u64(), a.page_start.as_u64(), "new page should have been allocated")
+        try test.eq(a.page_start.as_u64() + 16, p.as_u64())
+        try test.eq(1, arena.arena_destroy(&mut a))
     })
 
     suite.test("arena_alloc allocates new pages", fun() !void {
@@ -125,10 +144,11 @@ fun main() void {
     })
 
     suite.test("arena_realloc bumps if ptr is last and page has room", fun() !void {
-        mut first_page_buf = [32 of U8(0)][..]
+        mut first_page_buf = [2 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
         let null = PtrMut<U8>.null()
         mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
-        arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 4096, 8192, debug)
+        arena.arena_create(&mut a, first_page, 32, 4096, 8192, debug)
 
         let bump_before = a.bump.as_u64()
         let p = arena.arena_alloc(&mut a, 5)
@@ -136,8 +156,44 @@ fun main() void {
 
         let p2 = arena.arena_realloc(&mut a, p, 5, 12)
         try test.eq(p.as_u64(), p2.as_u64(), "should have been just bumped")
-        try test.eq(bump_before + 16, a.bump.as_u64())
+        try test.eq(bump_before + 12, a.bump.as_u64())
         try verify(p2, 5)
+    })
+
+    suite.test("arena_realloc of a part of the last allocation does not overwrite the rest", fun() !void {
+        mut first_page_buf = [4 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 64, 4096, 8192, debug)
+
+        let p = arena.arena_alloc(&mut a, 16)
+        write(p, 16)
+
+        let p2 = arena.arena_realloc(&mut a, p, 15, 32)
+        try verify(p2, 15)
+        unsafe p2.offset(15).write(U8(99))
+        try verify(p, 16)
+    })
+
+    suite.test("arena_realloc of the same allocation twice gives two allocations", fun() !void {
+        mut first_page_buf = [4 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
+        let null = PtrMut<U8>.null()
+        mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
+        arena.arena_create(&mut a, first_page, 64, 4096, 8192, debug)
+
+        let p = arena.arena_alloc(&mut a, 8)
+        write(p, 8)
+
+        let p2 = arena.arena_realloc(&mut a, p, 8, 9)
+        unsafe p2.offset(8).write(U8(1))
+        let p3 = arena.arena_realloc(&mut a, p, 8, 9)
+        unsafe p3.offset(8).write(U8(2))
+        try test.eq(U8(1), unsafe p2.offset(8).read())
+        try test.eq(U8(2), unsafe p3.offset(8).read())
+        try verify(p2, 8)
+        try verify(p3, 8)
     })
 
     suite.test("arena_realloc allocates in same if ptr is not last and page has room", fun() !void {
@@ -154,10 +210,9 @@ fun main() void {
         -- Allocate again, so `p` isn't last in page anymore.
         _ = arena.arena_alloc(&mut a, 8)
 
-        let bump_before = a.bump.as_u64()
         let p2 = arena.arena_realloc(&mut a, p, 8, 16)
         try test.eq(p.as_u64() + 32, p2.as_u64(), "should have allocated in the same page")
-        try test.eq(bump_before + 16, a.bump.as_u64())
+        try test.eq(p2.as_u64() + 16, a.bump.as_u64())
         try verify(p2, 8)
     })
 
@@ -193,10 +248,11 @@ fun main() void {
         -- and we try to realloc that allocation, a new page must be created instead of asking
         -- the underlying memory allocation (malloc) to reallocate. That would crash the program
         -- because we would be trying to realloc a stack pointer.
-        mut first_page_buf = [32 of U8(0)][..]
+        mut first_page_buf = [2 of U128(0)][..]
+        let first_page = unsafe ffi.slice_ptr_mut(first_page_buf).cast_ptr.<U8>()
         let null = PtrMut<U8>.null()
         mut a = arena.ArenaAllocator(null, null, null, null, 0, 0, false, no_arena(), no_arena())
-        arena.arena_create(&mut a, ffi.slice_ptr_mut.<U8>(first_page_buf), first_page_buf.len, 32, 32, debug)
+        arena.arena_create(&mut a, first_page, 32, 32, 32, debug)
 
         -- Allocate and verify it landed in the first page (that lives on the stack).
         let first_page_addr = a.page_start.as_u64()
