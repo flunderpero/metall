@@ -137,6 +137,8 @@ fun main() void {
         try test.err(Reader.new(b"\x17\x0f2601010000+0100").read_time(), DERErr.malformed_time)
         try test.err(Reader.new(b"\x17\x0d260101000000z").read_time(), DERErr.malformed_time)
         try test.err(Reader.new(b"\x17\x0d26010100000 Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x17\x0d26 101000000Z").read_time(), DERErr.malformed_time)
+        try test.err(Reader.new(b"\x18\x0f-0260101000000Z").read_time(), DERErr.malformed_time)
         try test.err(Reader.new(b"\x18\x1120260101000000.5Z").read_time(), DERErr.malformed_time)
         try test.err(Reader.new(b"\x18\x0d260101000000Z").read_time(), DERErr.malformed_time)
         try test.err(Reader.new(b"\x17\x00").read_time(), DERErr.malformed_time)

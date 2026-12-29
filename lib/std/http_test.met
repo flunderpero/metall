@@ -3311,6 +3311,7 @@ fun main() !void {
         try test.eq(b"Thu, 01 Jan 1970 00:00:00 GMT", http.format_date(0, @local))
         try test.eq(b"Sun, 06 Nov 1994 08:49:37 GMT", http.format_date(784111777, @local))
         try test.eq(b"Tue, 31 Dec 2024 23:59:59 GMT", http.format_date(1735689599, @local))
+        try test.eq(b"Wed, 31 Dec 1969 23:59:59 GMT", http.format_date(-1, @local), "a time before 1970")
     })
     date_suite.test("a leap day exists in 2000 and not in 2100", fun() !void {
         let @local = Arena()

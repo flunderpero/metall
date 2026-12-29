@@ -1,7 +1,10 @@
 use std.ffi
 use std.ffi.Ptr
+use std.fmt
 use std.test
 use std.time
+use std.time.DateTime
+use std.time.DateTimeErr
 
 fun main() void {
     let @local = Arena()
@@ -32,6 +35,263 @@ fun main() void {
         try test.gt_int(sut, 1_767_225_600)
         try test.lt_int(sut, 4_102_444_800)
     })
+    suite.test("DateTime.from_unix", fun() !void {
+        let @local = Arena()
+        let sut = fun[@local](seconds Int, nanosecond Int, offset Int) Str {
+            let t = DateTime.from_unix(seconds, nanosecond, offset)
+            fmt.to_str(t, @local)
+        }
+        try test.eq("1970-01-01T00:00:00Z", sut(0, 0, 0))
+        try test.eq("1969-12-31T23:59:59Z", sut(-1, 0, 0))
+        try test.eq("2000-02-29T00:00:00Z", sut(951782400, 0, 0), "a leap year")
+        try test.eq("2100-02-28T23:59:59Z", sut(4107542399, 0, 0))
+        try test.eq("2100-03-01T00:00:00Z", sut(4107542400, 0, 0), "not a leap year")
+        try test.eq("2024-12-31T23:59:59Z", sut(1735689599, 0, 0))
+        try test.eq("2025-01-01T00:59:59+01:00", sut(1735689599, 0, 3600), "the offset changes the year")
+        try test.eq("2024-12-31T20:29:59-03:30", sut(1735689599, 0, -12600))
+        try test.eq("0000-03-01T00:00:00Z", sut(-62162035200, 0, 0))
+        try test.eq("0000-02-29T00:00:00Z", sut(-62162121600, 0, 0))
+        try test.eq("9999-12-31T23:59:59Z", sut(253402300799, 0, 0))
+        try test.eq("10000-01-01T00:00:00Z", sut(253402300800, 0, 0))
+        try test.eq("0000-01-01T00:00:00Z", sut(-62167219200, 0, 0))
+        try test.eq("-001-12-31T23:59:59Z", sut(-62167219201, 0, 0), "a year before 0")
+        try test.eq("292277026596-12-04T15:30:07Z", sut(Int.max_value, 0, 0))
+        try test.eq("1970-01-01T00:00:00.000000001Z", sut(0, 1, 0))
+        try test.eq("1970-01-01T00:00:00.25Z", sut(0, 250_000_000, 0))
+    })
+    suite.test("DateTime.to_unix", fun() !void {
+        try test.eq(0, DateTime(1970, 1, 1, 0, 0, 0, 0, 0).to_unix())
+        try test.eq(-1, DateTime(1969, 12, 31, 23, 59, 59, 0, 0).to_unix())
+        try test.eq(951782400, DateTime(2000, 2, 29, 0, 0, 0, 0, 0).to_unix())
+        try test.eq(4107542400, DateTime(2100, 3, 1, 0, 0, 0, 0, 0).to_unix())
+        try test.eq(1735689599, DateTime(2025, 1, 1, 0, 59, 59, 0, 3600).to_unix())
+        try test.eq(-62162121600, DateTime(0, 2, 29, 0, 0, 0, 0, 0).to_unix())
+        try test.eq(-62167219201, DateTime(-1, 12, 31, 23, 59, 59, 0, 0).to_unix())
+        try test.eq(253402300800, DateTime(10000, 1, 1, 0, 0, 0, 0, 0).to_unix())
+        try test.eq(0, DateTime(1970, 1, 1, 0, 0, 0, 999_999_999, 0).to_unix(), "the fraction is dropped")
+    })
+    suite.test("DateTime.weekday", fun() !void {
+        try test.eq(4, DateTime(1970, 1, 1, 0, 0, 0, 0, 0).weekday())
+        try test.eq(3, DateTime(1969, 12, 31, 23, 59, 59, 0, 0).weekday())
+        try test.eq(0, DateTime(1994, 11, 6, 8, 49, 37, 0, 0).weekday())
+        try test.eq(6, DateTime(2000, 1, 1, 0, 0, 0, 0, 0).weekday())
+        try test.eq(6, DateTime(2000, 1, 1, 0, 0, 0, 0, 50400).weekday(), "the local day counts")
+        try test.eq(6, DateTime(2000, 1, 1, 23, 59, 59, 0, -43200).weekday(), "the local day counts")
+        try test.eq(5, DateTime(-1, 12, 31, 0, 0, 0, 0, 0).weekday(), "a year before 0")
+    })
+    suite.test("DateTime.now is the current time in UTC", fun() !void {
+        let before = time.unix_timestamp()
+        let sut = DateTime.now()
+        try test.gte_int(sut.to_unix(), before)
+        try test.lte_int(sut.to_unix(), time.unix_timestamp())
+        try test.eq(0, sut.offset)
+    })
+    suite.test("DateTime.format", fun() !void {
+        let @local = Arena()
+        let sut = DateTime(2026, 1, 9, 4, 5, 6, 70_000_000, 19800)
+        try test.eq("2026-01-09T04:05:06.07+05:30", try sut.format("%Y-%m-%dT%H:%M:%S%.f%:z", @local))
+        try test.eq("Fri, 09 Jan 2026 04:05:06 +0530", try sut.format("%a, %d %b %Y %H:%M:%S %z", @local))
+        try test.eq("20260109T040506Z", try sut.format("%Y%m%dT%H%M%SZ", @local))
+        try test.eq("Fri,  9 Jan 26", try sut.format("%a, %e %b %y", @local))
+        try test.eq("Friday, January 9, 2026", try sut.format("%A, %B %-d, %Y", @local))
+        try test.eq("100% ä", try sut.format("100%% ä", @local))
+        try test.eq("", try sut.format("", @local))
+        try test.eq("2026-01-09T04:05:06.07+05:30", fmt.to_str(sut, @local))
+
+        try test.eq("2026 26 1 9 9 4 4 4 5 6", try sut.format("%-Y %-y %-m %-d %-e %-H %-I %-l %-M %-S", @local))
+        try test.eq("Jan .07 +0530", try sut.format("%-b %-.f %-z", @local), "only numbers have padding")
+
+        let west = DateTime(33, 12, 31, 0, 0, 0, 0, -1800)
+        try test.eq("0033 33 31 Sat -0030 -00:30", try west.format("%Y %-Y %e %a %z %:z%.f", @local))
+        let odd = DateTime(2026, 1, 9, 0, 0, 0, 0, -3208)
+        try test.eq("-005328 -00:53:28", try odd.format("%z %:z", @local), "an offset with seconds")
+        try test.eq("-00:53:28", try odd.format("%:Z", @local))
+        let utc = DateTime(2026, 1, 9, 4, 5, 6, 0, 0)
+        try test.eq("+0000 +00:00 Z", try utc.format("%z %:z %:Z", @local))
+        try test.eq("2026-01-09T04:05:06Z", try utc.format(time.iso8601, @local))
+        try test.eq("2026-01-09T04:05:06.07+05:30", try sut.format(time.iso8601, @local))
+
+        let old = DateTime(-5, 1, 1, 0, 0, 0, 0, 0)
+        try test.eq("-005 -5 -5", try old.format("%Y %-Y %y", @local), "a year before 0")
+        let far = DateTime(12345, 1, 1, 0, 0, 0, 0, 0)
+        try test.eq("12345 45", try far.format("%Y %y", @local))
+
+        try test.err(sut.format("%Q", @local), DateTimeErr.unknown_specifier)
+        try test.err(sut.format("%:Y", @local), DateTimeErr.unknown_specifier)
+        try test.err(sut.format("%Y%", @local), DateTimeErr.unknown_specifier)
+        try test.err(sut.format("%Y%-", @local), DateTimeErr.unknown_specifier)
+    })
+    suite.test("DateTime.format with a 12-hour clock", fun() !void {
+        let @local = Arena()
+        let sut = fun[@local](hour Int) !Str {
+            DateTime(2026, 1, 9, hour, 5, 0, 0, 0).format("%I %l %p %P", @local)
+        }
+        try test.eq("12 12 AM am", try sut(0))
+        try test.eq("01  1 AM am", try sut(1))
+        try test.eq("11 11 AM am", try sut(11))
+        try test.eq("12 12 PM pm", try sut(12))
+        try test.eq("01  1 PM pm", try sut(13))
+        try test.eq("10 10 PM pm", try sut(22))
+        try test.eq("11 11 PM pm", try sut(23))
+    })
+    -- jiff 0.2.46 reads the same values and refuses the same cases.
+    suite.test("DateTime.parse with a 12-hour clock", fun() !void {
+        let sut = fun(s []U8, format Str) !Int {
+            let t = try DateTime.parse(s, format)
+            t.hour * 100 + t.minute
+        }
+        try test.eq(5, try sut(b"2026-01-09 12:05 AM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(105, try sut(b"2026-01-09 01:05 AM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(1105, try sut(b"2026-01-09 11:05 AM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(1205, try sut(b"2026-01-09 12:05 PM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(1305, try sut(b"2026-01-09 01:05 PM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(2305, try sut(b"2026-01-09 11:05 PM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(1405, try sut(b"2026-01-09 2:05 PM", "%Y-%m-%d %I:%M %p"))
+        try test.eq(1405, try sut(b"2026-01-09 2:05 PM", "%Y-%m-%d %-I:%M %p"))
+        try test.eq(1405, try sut(b"2026-01-09  2:05pm", "%Y-%m-%d %l:%M%P"))
+        try test.eq(1405, try sut(b"PM 2:05 2026-01-09", "%p %I:%M %Y-%m-%d"), "PM comes first")
+        try test.eq(1405, try sut(b"2026-01-09 02:05 Pm", "%Y-%m-%d %I:%M %P"))
+        try test.eq(1205, try sut(b"2026-01-09 12:05", "%Y-%m-%d %I:%M"), "neither AM nor PM")
+        try test.eq(1405, try sut(b"2026-01-09 14:05 PM", "%Y-%m-%d %H:%M %p"))
+        try test.eq(205, try sut(b"2026-01-09 14:05 AM", "%Y-%m-%d %H:%M %p"), "AM counts more than the hour")
+        try test.eq(0, try sut(b"2026-01-09 PM", "%Y-%m-%d %p"), "no hour")
+
+        try test.err(sut(b"2026-01-09 00:05 AM", "%Y-%m-%d %I:%M %p"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 13:05 PM", "%Y-%m-%d %I:%M %p"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 0:05 AM", "%Y-%m-%d %l:%M %p"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 02:05 XM", "%Y-%m-%d %I:%M %p"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 02:05 P", "%Y-%m-%d %I:%M %p"), DateTimeErr.mismatch)
+    })
+    suite.test("DateTime.parse", fun() !void {
+        let @local = Arena()
+        let sut = fun[@local](s []U8, format Str) !Str {
+            let t = try DateTime.parse(s, format)
+            fmt.to_str(t, @local)
+        }
+        try test.eq("1994-11-06T08:49:37Z", try sut(b"Sun, 06 Nov 1994 08:49:37 GMT", "%a, %d %b %Y %H:%M:%S GMT"))
+        try test.eq("2026-01-09T04:05:06Z", try sut(b"20260109T040506Z", "%Y%m%dT%H%M%SZ"))
+        try test.eq("2026-01-09T14:05:00Z", try sut(b"1/9/2026 2:05 PM", "%-m/%-d/%Y %-I:%M %p"))
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"Friday, January 9, 2026", "%A, %B %-d, %Y"))
+        try test.eq("1994-11-06T00:00:00Z", try sut(b"SUNDAY, 6 november 1994", "%A, %d %B %Y"))
+        try test.eq("1994-11-06T00:00:00Z", try sut(b"SUN, 6 nov 1994", "%a, %d %b %Y"))
+        try test.eq("2026-05-01T00:00:00Z", try sut(b"1 May 2026", "%d %B %Y"))
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"2026-01-09", "%Y-%m-%d"), "no time of day")
+        try test.eq("2026-01-09T14:00:00Z", try sut(b"2026-01-09 14", "%Y-%m-%d %H"), "no minute")
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"2026-01-09 100%", "%Y-%m-%d 100%%"))
+
+        try test.eq("2026-01-09T04:05:06Z", try sut(b"2026-1-9 4:5:6", "%Y-%m-%d %H:%M:%S"), "fewer digits")
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"2026- 1-  9", "%Y-%m-%d"), "spaces before a number")
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"2026 \t\n 01 09", "%Y %m %d"), "more spaces")
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"20260109", "%Y %m %d"), "no spaces")
+
+        try test.eq("2000-01-09T00:00:00Z", try sut(b"000109", "%y%m%d"))
+        try test.eq("2068-01-09T00:00:00Z", try sut(b"680109", "%y%m%d"))
+        try test.eq("1969-01-09T00:00:00Z", try sut(b"690109", "%y%m%d"))
+        try test.eq("1999-01-09T00:00:00Z", try sut(b"990109", "%y%m%d"))
+        try test.eq("0000-01-09T00:00:00Z", try sut(b"0000-01-09", "%Y-%m-%d"))
+        try test.eq("-005-01-09T00:00:00Z", try sut(b"-005-01-09", "%Y-%m-%d"))
+        try test.eq("2026-01-09T00:00:00Z", try sut(b"+2026-01-09", "%Y-%m-%d"))
+
+        try test.eq("2026-01-09T00:00:00+05:30", try sut(b"2026-01-09 +0530", "%Y-%m-%d %z"))
+        try test.eq("2026-01-09T00:00:00-03:30", try sut(b"2026-01-09 -03:30", "%Y-%m-%d %:z"))
+        try test.eq("2026-01-09T00:00:00-00:53:28", try sut(b"2026-01-09 -005328", "%Y-%m-%d %z"))
+        try test.eq("2026-01-09T00:00:00-00:53:28", try sut(b"2026-01-09 -00:53:28", "%Y-%m-%d %:z"))
+        try test.eq("2026-01-09T00:00:00+25:59", try sut(b"2026-01-09 +25:59", "%Y-%m-%d %:z"))
+
+        try test.eq("2026-01-19T00:00:00Z", try sut(b"2026-01-09 19", "%Y-%m-%d %d"), "the later specifier counts")
+        try test.eq("2026-01-09T04:05:59Z", try sut(b"2026-01-09 04:05:60", "%Y-%m-%d %H:%M:%S"), "a leap second")
+
+        try test.err(sut(b"", "%Y-%m-%d"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01", "%Y-%m-%d"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-", "%Y-%m-%d"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026/01/09", "%Y-%m-%d"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 ", "%Y-%m-%d"), DateTimeErr.mismatch, "more text at the end")
+        try test.err(sut(b"2026-01-091", "%Y-%m-%d"), DateTimeErr.mismatch, "too many digits")
+        try test.err(sut(b"12026-01-09", "%Y-%m-%d"), DateTimeErr.mismatch, "a year after 9999")
+        try test.err(sut(b"2026-+1-09", "%Y-%m-%d"), DateTimeErr.mismatch)
+        try test.err(sut(b"9 Ja 2026", "%d %b %Y"), DateTimeErr.mismatch)
+        try test.err(sut(b"9 Jan 2026", "%d %B %Y"), DateTimeErr.mismatch)
+        try test.err(sut(b"9 January 2026", "%d %b %Y"), DateTimeErr.mismatch)
+        try test.err(sut(b"9 J\xC3\xA4n 2026", "%d %b %Y"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 5", "%Y-%m-%d %%"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 Z", "%Y-%m-%d %z"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 0100", "%Y-%m-%d %z"), DateTimeErr.mismatch, "no sign")
+        try test.err(sut(b"2026-01-09 +01", "%Y-%m-%d %z"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 +01:00", "%Y-%m-%d %z"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 +0100", "%Y-%m-%d %:z"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-01-09 +1:00", "%Y-%m-%d %:z"), DateTimeErr.mismatch)
+
+        try test.err(sut(b"2026-00-09", "%Y-%m-%d"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-13-09", "%Y-%m-%d"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-00", "%Y-%m-%d"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-32", "%Y-%m-%d"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-04-31", "%Y-%m-%d"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-02-29", "%Y-%m-%d"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 24:00:00", "%Y-%m-%d %H:%M:%S"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 00:60:00", "%Y-%m-%d %H:%M:%S"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 00:00:61", "%Y-%m-%d %H:%M:%S"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 +26:00", "%Y-%m-%d %:z"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 +00:60", "%Y-%m-%d %:z"), DateTimeErr.out_of_range)
+        try test.err(sut(b"2026-01-09 +00:00:60", "%Y-%m-%d %:z"), DateTimeErr.out_of_range)
+        try test.err(sut(b"Mon 2026-01-09", "%a %Y-%m-%d"), DateTimeErr.out_of_range, "it is a Friday")
+        try test.err(sut(b"Monday 2026-01-09", "%A %Y-%m-%d"), DateTimeErr.out_of_range, "it is a Friday")
+
+        try test.err(sut(b"2026", "%Q"), DateTimeErr.unknown_specifier)
+        try test.err(sut(b"2026", "%Y%"), DateTimeErr.unknown_specifier)
+
+        try test.err(sut(b"", ""), DateTimeErr.missing_specifier)
+        try test.err(sut(b"01-09", "%m-%d"), DateTimeErr.missing_specifier)
+        try test.err(sut(b"2026-09", "%Y-%d"), DateTimeErr.missing_specifier)
+        try test.err(sut(b"2026-01", "%Y-%m"), DateTimeErr.missing_specifier)
+        try test.err(sut(b"14:05", "%H:%M"), DateTimeErr.missing_specifier)
+        try test.err(sut(b"2026-01-09 05", "%Y-%m-%d %M"), DateTimeErr.missing_specifier, "no hour")
+        try test.err(sut(b"2026-01-09 14 06", "%Y-%m-%d %H %S"), DateTimeErr.missing_specifier, "no minute")
+        try test.err(sut(b"2026-01-09 14:05.5", "%Y-%m-%d %H:%M%.f"), DateTimeErr.missing_specifier, "no second")
+    })
+    suite.test("DateTime.parse with iso8601", fun() !void {
+        let @local = Arena()
+        let sut = fun[@local](s []U8) !Str {
+            let t = try DateTime.parse(s, time.iso8601)
+            fmt.to_str(t, @local)
+        }
+        try test.eq("2026-12-29T14:05:06Z", try sut(b"2026-12-29T14:05:06Z"))
+        try test.eq("2026-12-29T14:05:06Z", try sut(b"2026-12-29T14:05:06-00:00"))
+        try test.eq("2026-12-29T14:05:06+05:30", try sut(b"2026-12-29T14:05:06+05:30"))
+        try test.eq("2026-12-29T14:05:06-00:30", try sut(b"2026-12-29T14:05:06-00:30"))
+        try test.eq("2026-12-29T14:05:06.07Z", try sut(b"2026-12-29T14:05:06.070Z"))
+        try test.eq("2026-12-29T14:05:06.123456789+01:00", try sut(b"2026-12-29T14:05:06.123456789+01:00"))
+
+        try test.err(sut(b""), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-12-29T14:05:06"), DateTimeErr.mismatch, "no offset")
+        try test.err(sut(b"2026-12-29T14:05:06+0100"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-12-29T14:05:06Z+01:00"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-12-29 14:05:06Z"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-12-29T14:05:06.Z"), DateTimeErr.mismatch)
+        try test.err(sut(b"2026-12-29T14:05:06.1234567891Z"), DateTimeErr.mismatch, "more than nine digits")
+        try test.err(sut(b"2026-02-29T14:05:06Z"), DateTimeErr.out_of_range)
+    })
+    #if not os.wasm
+    suite.test("DateTime.to_local", fun() !void {
+        let @local = Arena()
+        -- This is Central European Time, spelled out so that the test needs no time zone database.
+        let name = b"TZ\0"
+        let zone = b"CET-1CEST,M3.5.0,M10.5.0/3\0"
+        _ = unsafe setenv(ffi.slice_ptr(name), ffi.slice_ptr(zone), 1)
+        unsafe tzset()
+        let sut = fun[@local](t DateTime) !Str {
+            let local = try t.to_local()
+            fmt.to_str(local, @local)
+        }
+        try test.eq("2026-01-01T01:00:00+01:00", try sut(DateTime.from_unix(1767225600)))
+        try test.eq("2026-07-01T02:00:00+02:00", try sut(DateTime.from_unix(1782864000)))
+        -- The clocks change on 2026-03-29 at 01:00 UTC.
+        try test.eq("2026-03-29T01:59:59+01:00", try sut(DateTime.from_unix(1774745999)))
+        try test.eq("2026-03-29T03:00:00+02:00", try sut(DateTime.from_unix(1774746000)))
+        try test.eq("2026-01-01T01:00:00.25+01:00", try sut(DateTime(2026, 1, 1, 9, 0, 0, 250_000_000, 32400)), "a time at another offset")
+        try test.eq("1969-12-31T23:59:59+01:00", try sut(DateTime.from_unix(-3601)))
+        try test.err(sut(DateTime.from_unix(Int.max_value)), DateTimeErr.out_of_range)
+    })
+    #end
     suite.test("Duration.fmt", fun() !void {
         let @local = Arena()
         let fmt = fun[@local](d time.Duration) Str {
@@ -80,4 +340,6 @@ fun main() void {
 #if not os.wasm
 extern fun signal(number I32, handler Ptr<void>) Ptr<void>
 extern fun ualarm(microseconds U32, interval U32) U32
+extern fun setenv(name Ptr<U8>, value Ptr<U8>, overwrite I32) I32
+extern fun tzset() void
 #end

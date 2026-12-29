@@ -3,6 +3,7 @@
     DER has exactly one encoding for every value, and this module refuses any
     other one. Nothing is copied. What a `Reader` returns is a part of the data
     that it was made from. ---
+use std.time.DateTime
 
 pub enum DERErr Err =
     --- The data ends before the element does. ---
@@ -168,40 +169,27 @@ pub fun Reader.read_time(r &mut Reader) !Int {
     -- Refuse a time zone and a time without seconds. BoringSSL and webpki
     -- agree. Go is less strict and takes both in a UTCTime.
     let b = e.contents
-    if b.len != year_len + 11 or b[b.len - 1] != 'Z' {
+    if b.len != year_len + 11 {
         return DERErr.malformed_time
     }
-    -- These are year, month, day, hour, minute and second.
-    mut f = [6 of 0]
-    for c, i in b[..b.len - 1] {
+    -- `DateTime.parse()` also reads numbers with spaces or fewer digits.
+    for c in b[..b.len - 1] {
         if not c.is_digit() {
             return DERErr.malformed_time
         }
-        let field = if i < year_len { 0 } else { 1 + (i - year_len) / 2 }
-        f[field] = f[field] * 10 + (c - '0').to_int()
     }
-    let century = when {
-    case year_len == 4: 0
-    case f[0] < 50: 2000
-    else: 1900
-    }
-    let year = f[0] + century
-    let month = f[1]
     -- Refuse a leap second. Go and webpki agree. BoringSSL is less strict.
-    if year == 0 or month < 1 or month > 12 or f[3] > 23 or f[4] > 59 or f[5] > 59 {
+    if b[b.len - 3..] == b"60Z" {
         return DERErr.malformed_time
     }
-    let is_leap_year = year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
-    let february = if is_leap_year { 29 } else { 28 }
-    let days_in_month = [31, february, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-    if f[2] < 1 or f[2] > days_in_month[month - 1] {
+    let format = if year_len == 2 { "%y%m%d%H%M%SZ" } else { "%Y%m%d%H%M%SZ" }
+    mut t = try DateTime.parse(b, format) else { return DERErr.malformed_time }
+    -- `%y` reads 50 to 68 as 2050 to 2068.
+    if e.tag == utc_time and t.year >= 2050 {
+        t.year -= 100
+    }
+    if t.year == 0 {
         return DERErr.malformed_time
     }
-    let y = year - 1
-    -- 1970-01-01 is day 719162 when the first day of the year 1 is day 0.
-    mut days = y * 365 + y / 4 - y / 100 + y / 400 + f[2] - 1 - 719162
-    for d in days_in_month[..month - 1] {
-        days += d
-    }
-    ((days * 24 + f[3]) * 60 + f[4]) * 60 + f[5]
+    t.to_unix()
 }

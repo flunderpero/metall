@@ -1,9 +1,13 @@
+use std.cmp
 use std.ffi
 use std.ffi.PtrMut
 use std.ffi.Ptr
+use std.pattern
 #if os.linux or os.darwin
 use std.posix
 #end
+use std.scanner.Scanner
+use std.scanner.StrScanner
 
 pub let nanosecond = Duration(1)
 pub let microsecond = Duration(1000)
@@ -132,6 +136,415 @@ pub fun Duration.fmt(d Duration, sw &mut StrWriter) void {
         fraction.fmt_ext(sw, width = digits, fill = '0')
     }
     sw.write('s')
+}
+
+--- The format of ISO 8601 and RFC 3339, like `2026-12-29T14:05:00.25+01:00` or
+    `2026-12-29T13:05:00Z`. See `DateTime`. ---
+pub let iso8601 = "%Y-%m-%dT%H:%M:%S%.f%:Z"
+
+let weekday_names = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
+let short_weekday_names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+let month_names = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+let short_month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+let am_pm_names = ["AM", "PM"]
+
+pub enum DateTimeErr Err =
+    --- The text does not have the form that the format asks for. ---
+    | mismatch
+    --- The text names a date or a time that does not exist, like February 30 or a wrong weekday. ---
+    | out_of_range
+    --- The format has a `%` that no known specifier follows. ---
+    | unknown_specifier
+    --- The format has no year, month or day, or it has minutes without hours. ---
+    | missing_specifier
+
+--- A date and a time of day in the Gregorian calendar.
+
+    `format()` and `parse()` take a format with these specifiers:
+
+        %Y   2026     year               %H   14    hour, 00 to 23
+        %y   26       year               %I   02    hour, 01 to 12
+        %m   01       month              %l   " 2"  hour, 1 to 12
+        %B   January  month              %p   PM    AM or PM
+        %b   Jan      month              %P   pm    am or pm
+        %d   09       day                %M   05    minute
+        %e   " 9"     day                %S   00    second
+        %A   Friday   weekday            %.f  .25   fraction, nothing if it is zero
+        %a   Fri      weekday            %z   +0100   offset from UTC
+        %%   %                           %:z  +01:00  offset from UTC
+                                         %:Z  +01:00  offset from UTC, or `Z` if it is zero
+
+    A `-` after the `%` writes a number without padding, so `%-d` writes `9`. Everything else
+    in the format stands for itself. The names are always English.
+
+        let t = try time.DateTime.parse(b"2026-01-09 14:05", "%Y-%m-%d %H:%M")
+        try t.format("%A, %B %-d, %-I:%M %p", @a) -- "Friday, January 9, 2:05 PM"
+
+    The specifiers are a part of those of the Rust library jiff, and they do the same here:
+    https://docs.rs/jiff/latest/jiff/fmt/strtime/index.html
+    Only `%:Z` is our own, because jiff has no specifier that writes `Z` for UTC. ---
+pub struct DateTime {
+    pub year Int
+    --- This is 1 for January and 12 for December. ---
+    pub month Int
+    --- This is the day of the month, from 1 to 31. ---
+    pub day Int
+    pub hour Int
+    pub minute Int
+    pub second Int
+    pub nanosecond Int
+    --- This is how many seconds the time is ahead of UTC. It is negative west of Greenwich. ---
+    pub offset Int
+}
+
+--- Return the current time in UTC. ---
+pub fun DateTime.now() DateTime {
+    mut ts = TimeSpec(0, 0)
+    call_clock_gettime(&mut ts, clock_id_realtime)
+    DateTime.from_unix(ts.sec, ts.nsec)
+}
+
+-- An era is 400 years, after which the calendar repeats.
+let days_per_era = 146097
+-- These are the days from March 1 of the year 0 to 1970-01-01.
+let days_until_1970 = 719468
+
+--- Convert seconds since 1970-01-01 UTC to the time at an offset from UTC. ---
+pub fun DateTime.from_unix(seconds Int, nanosecond Int = 0, offset Int = 0) DateTime {
+    -- This is `civil_from_days` of https://howardhinnant.github.io/date_algorithms.html.
+    -- A year starts in March here, so that a leap day is the last day of its year.
+    let local = seconds + offset
+    -- `%` is negative for a time before 1970, so add the divisor and take it again.
+    let second_of_day = (local % 86400 + 86400) % 86400
+    let days = (local - second_of_day) / 86400 + days_until_1970
+    let day_of_era = (days % days_per_era + days_per_era) % days_per_era
+    let era = (days - day_of_era) / days_per_era
+    -- Take out the leap days, so that every year has 365 days. There is one every 4 years, but
+    -- not every 100 years, and there is one every 400 years again.
+    let year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100)
+    -- March to July have 153 days together, and so have August to December.
+    let months_since_march = (5 * day_of_year + 2) / 153
+    let year = era * 400 + year_of_era
+    DateTime(
+        if months_since_march < 10 { year } else { year + 1 },
+        (months_since_march + 2) % 12 + 1,
+        day_of_year - (153 * months_since_march + 2) / 5 + 1,
+        second_of_day / 3600,
+        second_of_day / 60 % 60,
+        second_of_day % 60,
+        nanosecond,
+        offset,
+    )
+}
+
+--- Return the seconds since 1970-01-01 UTC. ---
+pub fun DateTime.to_unix(d DateTime) Int {
+    -- This is `days_from_civil`, the inverse of what `from_unix()` does.
+    let year = if d.month > 2 { d.year } else { d.year - 1 }
+    let year_of_era = (year % 400 + 400) % 400
+    let era = (year - year_of_era) / 400
+    let day_of_year = (153 * ((d.month + 9) % 12) + 2) / 5 + d.day - 1
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+    let days = era * days_per_era + day_of_era - days_until_1970
+    ((days * 24 + d.hour) * 60 + d.minute) * 60 + d.second - d.offset
+}
+
+--- Return the day of the week, from 0 for Sunday to 6 for Saturday. ---
+pub fun DateTime.weekday(d DateTime) Int {
+    let midnight = DateTime(d.year, d.month, d.day, 0, 0, 0, 0, 0)
+    -- 1970-01-01 was a Thursday.
+    let days = midnight.to_unix() / 86400
+    ((days + 4) % 7 + 7) % 7
+}
+
+--- Write the time in the given format, see `DateTime`. ---
+pub fun DateTime.format(d DateTime, format Str, @a Arena) !Str {
+    let sw = StrWriter.new(32, @a)
+    -- Midnight and noon are both 12.
+    let hour12 = (d.hour + 11) % 12 + 1
+    mut f = StrScanner.new(format)
+    for {
+        let literal = try f.take_until("%") else { break }
+        sw.write(literal)
+        let is_padded = not f.accept("-")
+        let width = if is_padded { 2 } else { 0 }
+        when {
+            case f.accept("Y"): {
+                let year_width = when {
+                    case not is_padded: 0
+                    case d.year < 0: 3
+                    else: 4
+                }
+                -- `fill` would put the zeros in front of the minus.
+                sw.write(if d.year < 0 { "-" } else { "" })
+                d.year.abs().fmt_ext(sw, width = year_width, fill = '0')
+            }
+            case f.accept("y"): (d.year % 100).fmt_ext(sw, width = width, fill = '0')
+            case f.accept("m"): d.month.fmt_ext(sw, width = width, fill = '0')
+            case f.accept("d"): d.day.fmt_ext(sw, width = width, fill = '0')
+            case f.accept("e"): d.day.fmt_ext(sw, width = width)
+            case f.accept("H"): d.hour.fmt_ext(sw, width = width, fill = '0')
+            case f.accept("I"): hour12.fmt_ext(sw, width = width, fill = '0')
+            case f.accept("l"): hour12.fmt_ext(sw, width = width)
+            case f.accept("p"): sw.write(if d.hour < 12 { "AM" } else { "PM" })
+            case f.accept("P"): sw.write(if d.hour < 12 { "am" } else { "pm" })
+            case f.accept("M"): d.minute.fmt_ext(sw, width = width, fill = '0')
+            case f.accept("S"): d.second.fmt_ext(sw, width = width, fill = '0')
+            case f.accept(".f"): {
+                if d.nanosecond > 0 {
+                    let @local = Arena()
+                    let fraction = f".{d.nanosecond:width=9, fill='0'}".build(@local)
+                    sw.write(fraction.rtrim(['0'][..]))
+                }
+            }
+            case f.accept("B"): sw.write(month_names[d.month - 1])
+            case f.accept("b"): sw.write(short_month_names[d.month - 1])
+            case f.accept("A"): sw.write(weekday_names[d.weekday()])
+            case f.accept("a"): sw.write(short_weekday_names[d.weekday()])
+            case f.accept("z"): write_offset(d.offset, "", sw)
+            case f.accept(":z"): write_offset(d.offset, ":", sw)
+            case f.accept(":Z"): if d.offset == 0 { sw.write("Z") } else { write_offset(d.offset, ":", sw) }
+            case f.accept("%"): sw.write("%")
+            else: return DateTimeErr.unknown_specifier
+        }
+    }
+    sw.write(f.rest())
+    sw.as_str()
+}
+
+--- Write the time in the format `iso8601`. ---
+pub fun DateTime.fmt(d DateTime, sw &mut StrWriter) void {
+    let @local = Arena()
+    let s = try d.format(iso8601, @local) else { panic("the format is valid") }
+    sw.write(s)
+}
+
+--- Read a time in the given format, see `DateTime`.
+
+    A number can have fewer digits and spaces in front of it, so `%m` also reads `1` and
+    ` 1`. A space in the format reads any number of spaces, also none. Names can be in upper
+    or lower case. `%y` reads 69 to 99 as 1969 to 1999, and 00 to 68 as 2000 to 2068. `%.f`
+    reads up to nine digits, or nothing if there is no fraction.
+
+    The format must have a year, a month and a day. The time of day is midnight and the
+    offset is 0 if the format leaves them out. A weekday must fit the date. A leap second,
+    which is a second of 60, is read as 59. ---
+pub fun DateTime.parse(data []U8, format Str) !DateTime {
+    mut s = Scanner.new(data)
+    mut f = StrScanner.new(format)
+    let missing = Int.min_value
+    mut d = DateTime(missing, missing, missing, missing, missing, missing, missing, 0)
+    mut weekday = missing
+    mut half_day = missing
+    for {
+        let literal = try f.take_until("%") else { break }
+        try read_literal(&mut s, literal)
+        -- This `-` only matters to `format()`.
+        _ = f.accept("-")
+        when {
+            case f.accept("Y"): {
+                let sign = when {
+                    case s.accept("-"): -1
+                    case s.accept("+"): 1
+                    else: 1
+                }
+                d.year = sign * try read_number(&mut s, 4, 0, 9999)
+            }
+            case f.accept("y"): {
+                let year = try read_number(&mut s, 2, 0, 99)
+                d.year = if year < 69 { 2000 + year } else { 1900 + year }
+            }
+            case f.accept("m"): d.month = try read_number(&mut s, 2, 1, 12)
+            case f.accept("d") or f.accept("e"): d.day = try read_number(&mut s, 2, 1, 31)
+            case f.accept("H"): d.hour = try read_number(&mut s, 2, 0, 23)
+            case f.accept("I") or f.accept("l"): d.hour = try read_number(&mut s, 2, 1, 12)
+            case f.accept("p") or f.accept("P"): half_day = 12 * try read_name(&mut s, am_pm_names[..])
+            case f.accept("M"): d.minute = try read_number(&mut s, 2, 0, 59)
+            case f.accept("S"): d.second = cmp.min(try read_number(&mut s, 2, 0, 60), 59)
+            case f.accept(".f"): {
+                if s.accept(".") {
+                    d.nanosecond = 0
+                    mut unit = 100_000_000
+                    for unit > 0 {
+                        let c = try s.peek() else { break }
+                        if not c.is_digit() {
+                            break
+                        }
+                        _ = s.take(1)
+                        d.nanosecond += (c - '0').to_int() * unit
+                        unit = unit / 10
+                    }
+                    if unit == 100_000_000 {
+                        return DateTimeErr.mismatch
+                    }
+                }
+            }
+            case f.accept("B"): d.month = 1 + try read_name(&mut s, month_names[..])
+            case f.accept("b"): d.month = 1 + try read_name(&mut s, short_month_names[..])
+            case f.accept("A"): weekday = try read_name(&mut s, weekday_names[..])
+            case f.accept("a"): weekday = try read_name(&mut s, short_weekday_names[..])
+            case f.accept("z"): d.offset = try read_offset(&mut s, "")
+            case f.accept(":z"): d.offset = try read_offset(&mut s, ":")
+            case f.accept(":Z"): d.offset = if s.accept("Z") { 0 } else { try read_offset(&mut s, ":") }
+            case f.accept("%"): try read_literal(&mut s, "%")
+            else: return DateTimeErr.unknown_specifier
+        }
+    }
+    try read_literal(&mut s, f.rest())
+    if not s.is_at_end() {
+        return DateTimeErr.mismatch
+    }
+    if d.year == missing or d.month == missing or d.day == missing or
+        (d.hour == missing and d.minute != missing) or
+        (d.minute == missing and d.second != missing) or
+        (d.second == missing and d.nanosecond != missing)
+    {
+        return DateTimeErr.missing_specifier
+    }
+    -- `PM` may come before the hour, so this has to wait until everything is read.
+    if d.hour != missing and half_day != missing {
+        d.hour = d.hour % 12 + half_day
+    }
+    d.hour = cmp.max(d.hour, 0)
+    d.minute = cmp.max(d.minute, 0)
+    d.second = cmp.max(d.second, 0)
+    d.nanosecond = cmp.max(d.nanosecond, 0)
+    -- February 30 comes back as March 1 or 2.
+    let normalized = DateTime.from_unix(d.to_unix(), offset = d.offset)
+    if normalized.day != d.day or (weekday != missing and weekday != d.weekday()) {
+        return DateTimeErr.out_of_range
+    }
+    d
+}
+
+#if not os.wasm
+
+--- Return the same moment in the local time zone.
+
+    The time zone is the one of the system or of the environment variable `TZ`.
+
+    Return `DateTimeErr.out_of_range` if the year is too large for the OS. ---
+pub fun DateTime.to_local(d DateTime) !DateTime {
+    let seconds = d.to_unix()
+    mut tm = Tm([9 of I32(0)], 0, 0)
+    let res = unsafe localtime_r(ffi.ref_ptr(&seconds), ffi.ref_ptr_mut(&mut tm))
+    if res.is_null() {
+        return DateTimeErr.out_of_range
+    }
+    DateTime.from_unix(seconds, d.nanosecond, tm.offset)
+}
+
+--- This is `struct tm` of macOS, glibc and musl. ---
+struct Tm {
+    --- These are the nine fields from `tm_sec` to `tm_isdst`. ---
+    fields [9]I32
+    offset Int
+    zone Int
+}
+
+extern fun localtime_r(seconds Ptr<Int>, tm PtrMut<Tm>) PtrMut<Tm>
+
+#end
+
+fun write_offset(offset Int, separator Str, sw &mut StrWriter) void {
+    let seconds = offset.abs()
+    sw.write(if offset < 0 { "-" } else { "+" })
+    sw.write(f"{seconds / 3600:width=2, fill='0'}{separator}{seconds / 60 % 60:width=2, fill='0'}")
+    if seconds % 60 > 0 {
+        sw.write(f"{separator}{seconds % 60:width=2, fill='0'}")
+    }
+}
+
+--- Read `+hhmm` or `+hhmmss` with a separator between the numbers. ---
+fun read_offset(s &mut Scanner, separator Str) !Int {
+    let sign = when {
+        case s.accept("+"): 1
+        case s.accept("-"): -1
+        else: return DateTimeErr.mismatch
+    }
+    let hours = try read_two_digits(s, 25)
+    if not s.accept(separator) {
+        return DateTimeErr.mismatch
+    }
+    let minutes = try read_two_digits(s, 59)
+    -- Without a separator, only two more digits can be the seconds.
+    let has_seconds = if separator == "" {
+        let rest = s.look_ahead(pattern.matcher(match_two_digits))
+        rest.is_some()
+    } else {
+        s.accept(separator)
+    }
+    let seconds = if has_seconds { try read_two_digits(s, 59) } else { 0 }
+    sign * ((hours * 60 + minutes) * 60 + seconds)
+}
+
+fun read_two_digits(s &mut Scanner, max Int) !Int {
+    let b = try s.read(pattern.matcher(match_two_digits)) else { return DateTimeErr.mismatch }
+    let result = (b[0] - '0').to_int() * 10 + (b[1] - '0').to_int()
+    if result > max {
+        return DateTimeErr.out_of_range
+    }
+    result
+}
+
+fun match_two_digits(b []U8) ?Int {
+    if b.len >= 2 and b[0].is_digit() and b[1].is_digit() { 2 } else { None() }
+}
+
+--- Read the text of a format between two specifiers. A space reads any number of spaces. ---
+fun read_literal(s &mut Scanner, literal Str) !void {
+    for c in literal.as_bytes() {
+        when {
+            case c.is_space(): _ = s.take_while(pattern.pred(U8.is_space))
+            case s.accept([c][..]): {}
+            else: return DateTimeErr.mismatch
+        }
+    }
+}
+
+--- Read a number that has at most `max_digits` digits. Spaces can come before it. ---
+fun read_number(s &mut Scanner, max_digits Int, min Int, max Int) !Int {
+    _ = s.take_while(pattern.pred(U8.is_space))
+    mut result = 0
+    mut digits = 0
+    for digits < max_digits {
+        let c = try s.peek() else { break }
+        if not c.is_digit() {
+            break
+        }
+        _ = s.take(1)
+        result = result * 10 + (c - '0').to_int()
+        digits += 1
+    }
+    if digits == 0 {
+        return DateTimeErr.mismatch
+    }
+    if result < min or result > max {
+        return DateTimeErr.out_of_range
+    }
+    result
+}
+
+--- Read one of the names in upper or lower case and return its index. ---
+fun read_name(s &mut Scanner, names []Str) !Int {
+    let start = s.pos()
+    for name, i in names {
+        let text = try s.take(name.bytes_len()) else { continue }
+        mut is_equal = true
+        for c, j in name.as_bytes() {
+            -- A letter in upper case and the same one in lower case differ only in this bit.
+            is_equal = is_equal and (c | 0x20) == (text[j] | 0x20)
+        }
+        if is_equal {
+            return i
+        }
+        s.seek(start)
+    }
+    DateTimeErr.mismatch
 }
 
 pub fun sleep(d Duration) void {
