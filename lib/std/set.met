@@ -1,5 +1,6 @@
-use std.map.Map
 use std.map.Key
+use std.map.Map
+use std.map.MapIter
 
 pub struct Set<T Key> {
     m &mut Map<T, Bool>
@@ -24,4 +25,21 @@ pub fun Set.del(s &mut Set, value T) Bool {
 
 pub fun Set.has(s &Set, value T) Bool {
     s.m.has(value)
+}
+
+--- Iterate over all values.
+
+    Don't mutate a set while iterating over it. A value can then be missing,
+    show up twice, or still show up after it was deleted. ---
+pub fun Set.iter(s &Set) SetIter<T> {
+    SetIter<T>(s.m.iter())
+}
+
+pub struct SetIter<T Key> {
+    entries MapIter<T, Bool>
+}
+
+pub fun SetIter.next(it &mut SetIter) ?T {
+    let entry = try it.entries.next() else { return None() }
+    entry.key
 }

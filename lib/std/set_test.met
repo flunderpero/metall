@@ -1,5 +1,7 @@
-use std.test
+use std.iter
+use std.list.List
 use std.set.Set
+use std.test
 
 fun main() void {
     let @local = Arena()
@@ -23,6 +25,38 @@ fun main() void {
         try test.eq(1, sut.len())
         try test.eq(false, sut.has(1))
         try test.eq(true, sut.has(2))
+    })
+    suite.test("iter returns every value once", fun() !void {
+        let @local = Arena()
+        let sut = Set<Str>.new(4, @local)
+        sut.add("b")
+        sut.add("a")
+        sut.add("c")
+        sut.add("a")
+        _ = sut.del("c")
+        let values = List<Str>.new(4, @local)
+        for value in sut.iter() {
+            values.push(value)
+        }
+        values.sort_in_place(Str.cmp)
+        try test.eq(List<Str>.from_slice(["a", "b"][..], @local), values)
+    })
+    suite.test("iter over an empty set", fun() !void {
+        let @local = Arena()
+        let sut = Set<Int>.new(4, @local)
+        mut it = sut.iter()
+        try test.ok(it.next().is_none())
+        try test.ok(it.next().is_none())
+    })
+    suite.test("iter works with std.iter", fun() !void {
+        let @local = Arena()
+        let sut = Set<Int>.new(4, @local)
+        sut.add(1)
+        sut.add(2)
+        sut.add(3)
+        let values = iter.pipe(sut.iter()).filter(fun(v) { v > 1 }).collect(4, @local)
+        values.sort_in_place(Int.cmp)
+        try test.eq([2, 3][..], values)
     })
     suite.test("a capacity that is not positive panics", fun() !void {
         try test.panics(fun() !void {
