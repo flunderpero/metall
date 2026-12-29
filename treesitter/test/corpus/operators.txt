@@ -353,3 +353,44 @@ fun f() void { arr[1..10] }
         object: (identifier)
         lo: (integer_literal)
         hi: (integer_literal)))))
+
+================================================================================
+Range as a call argument
+================================================================================
+
+fun f() void { g(0..10) }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name (identifier))
+    return_type: (simple_type)
+    body: (block
+      (call_expression
+        callee: (identifier)
+        arguments: (argument_list
+          (range
+            lo: (integer_literal)
+            hi: (integer_literal)))))))
+
+================================================================================
+Range as the value of a binding, looser than addition
+================================================================================
+
+fun f() void { let r = a..b + 1 }
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_declaration
+    name: (function_name (identifier))
+    return_type: (simple_type)
+    body: (block
+      (let_binding
+        name: (identifier)
+        value: (range
+          lo: (identifier)
+          hi: (binary_expression
+            (identifier)
+            (integer_literal)))))))

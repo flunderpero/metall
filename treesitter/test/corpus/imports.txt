@@ -196,3 +196,27 @@ fun main() void {
           field: (identifier))
         arguments: (argument_list
           (identifier))))))
+
+================================================================================
+Import after a compile-if with an import
+================================================================================
+
+use std.io
+#if os.linux
+use std.fs
+#end
+use std.net
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (import_declaration
+    path: (import_path (identifier) (identifier)))
+  (compile_if_declaration
+    condition: (compile_condition_flag
+      category: (identifier)
+      key: (identifier))
+    (import_declaration
+      path: (import_path (identifier) (identifier))))
+  (import_declaration
+    path: (import_path (identifier) (identifier))))

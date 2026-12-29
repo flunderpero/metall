@@ -6,6 +6,7 @@
 export GOTOOLCHAIN := "go1.25.5"
 
 precommit:
+    just -f treesitter/justfile
     just llvm build
     just go-mod
     just fmt

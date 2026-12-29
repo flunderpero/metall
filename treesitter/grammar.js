@@ -71,7 +71,7 @@ module.exports = grammar({
 
   rules: {
     source_file: ($) =>
-      seq(repeat($.import_declaration), repeat($._declaration)),
+      repeat(choice($.import_declaration, $._declaration)),
 
     _declaration: ($) =>
       choice(
@@ -471,7 +471,7 @@ module.exports = grammar({
         optional("noescape"),
         optional("nostore"),
         field("type", $._type),
-        optional(seq("=", field("default", $._expression))),
+        optional(seq("=", field("default", $._value))),
       ),
 
     // >>> Struct declaration
@@ -592,7 +592,7 @@ module.exports = grammar({
 
     _statement: ($) =>
       choice(
-        $._expression,
+        $._value,
         $.let_binding,
         $.mut_binding,
         $.allocator_binding,
@@ -600,6 +600,10 @@ module.exports = grammar({
       ),
 
     // >>> Expressions
+
+    // A range binds looser than every operator, so it is no operand. It stands
+    // only where a whole value does. An index and a `case` spell their own `..`.
+    _value: ($) => choice($._expression, $.range),
 
     _expression: ($) =>
       choice(
@@ -718,7 +722,7 @@ module.exports = grammar({
           field("name", choice($.identifier, $.qualified_name)),
           optional(field("type", $._type)),
           "=",
-          field("value", $._expression),
+          field("value", $._value),
         ),
       ),
 
@@ -730,7 +734,7 @@ module.exports = grammar({
           field("name", $.identifier),
           optional(field("type", $._type)),
           "=",
-          field("value", $._expression),
+          field("value", $._value),
         ),
       ),
 
@@ -772,7 +776,7 @@ module.exports = grammar({
             "<<=",
             ">>=",
           ),
-          field("value", $._expression),
+          field("value", $._value),
         ),
       ),
 
@@ -843,12 +847,12 @@ module.exports = grammar({
     argument_list: ($) =>
       seq($._argument, repeat(seq(",", $._argument)), optional(",")),
 
-    _argument: ($) => choice($._expression, $.named_argument),
+    _argument: ($) => choice($._value, $.named_argument),
 
     // A `name = value` argument. `=` cannot continue an expression here (it is
     // only assignment, a statement), so the name disambiguates the value.
     named_argument: ($) =>
-      seq(field("name", $.identifier), "=", field("value", $._expression)),
+      seq(field("name", $.identifier), "=", field("value", $._value)),
 
     field_access: ($) =>
       prec.left(
@@ -964,16 +968,20 @@ module.exports = grammar({
           field("binding", $.identifier),
           optional(seq(",", field("index", $.identifier))),
           "in",
-          field("iterable", choice($.range, $._expression)),
+          field("iterable", $._value),
           field("body", $.block),
         ),
       ),
 
+    // The precedence makes `return a..b` return the range.
     range: ($) =>
-      seq(
-        field("lo", $._expression),
-        choice("..", "..="),
-        field("hi", $._expression),
+      prec.right(
+        PREC.ASSIGN,
+        seq(
+          field("lo", $._expression),
+          choice("..", "..="),
+          field("hi", $._expression),
+        ),
       ),
 
     // >>> Match expression
@@ -1033,7 +1041,7 @@ module.exports = grammar({
       ),
 
     return_expression: ($) =>
-      prec.right(PREC.ASSIGN, seq("return", $._expression)),
+      prec.right(PREC.ASSIGN, seq("return", $._value)),
 
     break_expression: (_) => "break",
 
@@ -1068,7 +1076,7 @@ module.exports = grammar({
         optional(
           seq(optional("noescape"), optional("nostore"), field("type", $._type)),
         ),
-        optional(seq("=", field("default", $._expression))),
+        optional(seq("=", field("default", $._value))),
       ),
 
     capture_list: ($) =>
@@ -1090,8 +1098,8 @@ module.exports = grammar({
     array_literal: ($) =>
       seq(
         "[",
-        $._expression,
-        repeat(seq(",", $._expression)),
+        $._value,
+        repeat(seq(",", $._value)),
         optional(","),
         "]",
       ),
@@ -1107,7 +1115,7 @@ module.exports = grammar({
         "[",
         field("length", choice($.integer_literal, $.identifier)),
         choice(
-          seq("of", field("value", $._expression)),
+          seq("of", field("value", $._value)),
           seq("uninit", field("element", $._type)),
         ),
         "]",
@@ -1115,6 +1123,6 @@ module.exports = grammar({
 
     // >>> Grouped expression
 
-    grouped_expression: ($) => seq("(", $._expression, ")"),
+    grouped_expression: ($) => seq("(", $._value, ")"),
   },
 });
