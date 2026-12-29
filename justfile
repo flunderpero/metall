@@ -240,6 +240,10 @@ linux-aarch64 *args:
 linux-x86_64 *args:
     METALL_ARCH=amd64 just -f linux.justfile {{args}}
 
+# Run a test under a CPU model of QEMU, see qemu.justfile.
+qemu *args:
+    just -f qemu.justfile {{args}}
+
 # Run `just <args>` for x86_64 macOS. The compiler is cross-built and runs
 # under Rosetta, so `just darwin-x86_64 test` is the whole suite on that arch.
 darwin-x86_64 *args:
