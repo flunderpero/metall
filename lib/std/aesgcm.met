@@ -191,14 +191,15 @@ fun AesGcm.tag(g &AesGcm, nonce [12]U8, aad []U8, ciphertext []U8) Digest<16> {
     A final partial block is padded with zeros. `y` is two big-endian words,
     high word first. ---
 fun AesGcm.ghash(g &AesGcm, y &mut [2]U64, data []U8) void {
-    #if arch.aarch64 or arch.x86_64
     #if arch.aarch64
-    let feature = cpu.Feature.pmull
+    let fast = cpu.has(cpu.Feature.pmull)
     #end
     #if arch.x86_64
-    let feature = cpu.Feature.pclmul
+    -- `ghash_blocks()` also runs `pshufb`, which is SSSE3.
+    let fast = cpu.has(cpu.Feature.pclmul) and cpu.has(cpu.Feature.ssse3)
     #end
-    if not g.portable and cpu.has(feature) {
+    #if arch.aarch64 or arch.x86_64
+    if not g.portable and fast {
         let whole = data.len / 16 * 16
         if whole > 0 {
             g.ghash_blocks(y, data[0..whole])

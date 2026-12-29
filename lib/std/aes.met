@@ -83,8 +83,15 @@ pub fun AES.new_portable(key &Key<key_size>) AES<key_size> {
 
 --- Encrypt one 16-byte block. ---
 pub fun AES.encrypt_block(a &AES, block [16]U8) [16]U8 {
+    #if arch.aarch64
+    let fast = not a.portable and cpu.has(cpu.Feature.aes)
+    #end
+    #if arch.x86_64
+    -- `xor_blocks()` also runs `pinsrd`, which is SSE4.1.
+    let fast = not a.portable and cpu.has(cpu.Feature.aes) and cpu.has(cpu.Feature.sse41)
+    #end
     #if arch.aarch64 or arch.x86_64
-    if not a.portable and cpu.has(cpu.Feature.aes) {
+    if fast {
         mut stream = [64 of U8(0)]
         a.xor_blocks(block, stream[..])
         mut out = [16 of U8(0)]
@@ -119,8 +126,15 @@ pub fun AES.xor_ctr(a &AES, nonce [12]U8, counter U32, data []mut U8) U32 {
     if counter.to_u64() + blocks > U64(1) << 32 {
         panic("aes: the block counter would wrap around")
     }
+    #if arch.aarch64
+    let fast = not a.portable and cpu.has(cpu.Feature.aes)
+    #end
+    #if arch.x86_64
+    -- `xor_blocks()` also runs `pinsrd`, which is SSE4.1.
+    let fast = not a.portable and cpu.has(cpu.Feature.aes) and cpu.has(cpu.Feature.sse41)
+    #end
     #if arch.aarch64 or arch.x86_64
-    if not a.portable and cpu.has(cpu.Feature.aes) {
+    if fast {
         mut block = [16 of U8(0)]
         _ = block[..].set(nonce[..])
         put_le32(block[..], 12, swap_bytes(counter))

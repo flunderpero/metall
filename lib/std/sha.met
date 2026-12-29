@@ -157,7 +157,11 @@ fun SHA256.compress(s &mut SHA256, block []U8) void {
     }
     #end
     #if arch.x86_64
-    if not s.portable and cpu.has(cpu.Feature.sha) {
+    -- The code below also runs `pshufb` and `palignr`, which are SSSE3. Its `pblendw` is
+    -- SSE4.1.
+    let fast = cpu.has(cpu.Feature.sha) and cpu.has(cpu.Feature.ssse3) and
+        cpu.has(cpu.Feature.sse41)
+    if not s.portable and fast {
         _ = unsafe asm.asm(m"
             // The instructions want the state as the words abef and cdgh.
             movdqu xmm1, [{0}]

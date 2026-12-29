@@ -51,7 +51,11 @@ pub enum Feature U8 =
 --- This is a group of instructions that a CPU may or may not have.
 
     A feature that needs the AVX or AVX-512 registers is only reported if the operating
-    system saves these registers when it switches threads. ---
+    system saves these registers when it switches threads.
+
+    A feature does not stand for the features that came before it. A virtual CPU can
+    have `aes` without `sse41`. So code asks for every feature whose instructions it
+    runs. ---
 pub enum Feature U8 =
     --- AES, without the multiplication that GCM needs. ---
     | aes = 1
@@ -72,6 +76,10 @@ pub enum Feature U8 =
     | vaes = 11
     --- `pclmul` on whole `ymm` registers, and with `avx512f` on `zmm` registers. ---
     | vpclmulqdq = 12
+    --- SSSE3, with the shuffle of bytes. ---
+    | ssse3 = 13
+    --- SSE4.1, with the insert and the blend of integers. ---
+    | sse41 = 14
 #end
 
 #if not os.wasm
@@ -227,6 +235,12 @@ fun detect() U64 {
     }
     if has_avx and is_set(extended.ecx, 10) {
         found = found | Feature.vpclmulqdq.bit()
+    }
+    if is_set(basic.ecx, 9) {
+        found = found | Feature.ssse3.bit()
+    }
+    if is_set(basic.ecx, 19) {
+        found = found | Feature.sse41.bit()
     }
     found
 }

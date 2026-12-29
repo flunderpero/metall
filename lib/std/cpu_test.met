@@ -55,6 +55,8 @@ fun main() void {
         try test.eq(try kernel_has("avx512vl"), cpu.has(cpu.Feature.avx512vl))
         try test.eq(try kernel_has("vaes"), cpu.has(cpu.Feature.vaes))
         try test.eq(try kernel_has("vpclmulqdq"), cpu.has(cpu.Feature.vpclmulqdq))
+        try test.eq(try kernel_has("ssse3"), cpu.has(cpu.Feature.ssse3))
+        try test.eq(try kernel_has("sse4_1"), cpu.has(cpu.Feature.sse41))
     })
     #end
     #if os.darwin and arch.aarch64
