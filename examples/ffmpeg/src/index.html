@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Video thumbnail</title>
+<style>
+    :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 25%, transparent) }
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 42rem; margin: 3rem auto; padding: 0 1rem }
+    h1 { font-size: 1.5rem; margin: 0 0 1rem }
+    #drop { display: block; border: 2px dashed var(--line); border-radius: 8px; padding: 2.5rem 1rem; text-align: center; cursor: pointer }
+    #drop.over, #drop:focus-within { border-color: Highlight }
+    #file { position: absolute; opacity: 0; pointer-events: none }
+    form { display: flex; flex-wrap: wrap; gap: 1.5rem; margin: 1rem 0 }
+    input[type=number] { font: inherit; width: 6rem; padding: .2rem .4rem }
+    img { display: block; max-width: 100%; border-radius: 4px }
+    [hidden] { display: none }
+</style>
+
+<h1>Video thumbnail</h1>
+<label id="drop">
+    <input id="file" type="file">
+    <span id="name">Choose a video or drop it here</span>
+</label>
+<form id="options">
+    <label>Time in seconds <input id="at" type="number" min="0" step="any" value="0" required></label>
+    <label>Longer side in pixels <input id="size" type="number" min="1" max="8192" value="640" required></label>
+</form>
+<p id="status" role="status">The video stays in this browser.</p>
+<a id="result" hidden><img id="image" alt="The thumbnail"></a>
+
+<script type="module">
+    const element = (id) => document.getElementById(id)
+    const worker = new Worker("/wasm/worker.mts", {type: "module"})
+    let file
+    let lastRequest = 0
+
+    function request() {
+        if (!file || !element("options").reportValidity()) {
+            return
+        }
+        lastRequest++
+        element("name").textContent = file.name
+        element("status").textContent = "Working..."
+        worker.postMessage({
+            id: lastRequest,
+            file,
+            at: element("at").valueAsNumber,
+            size: element("size").valueAsNumber,
+        })
+    }
+
+    function choose(chosen) {
+        if (chosen) {
+            file = chosen
+            request()
+        }
+    }
+
+    worker.onmessage = ({data}) => {
+        if (data.id !== lastRequest) {
+            return
+        }
+        element("result").hidden = data.error !== undefined
+        if (data.error !== undefined) {
+            element("status").textContent = data.error
+            return
+        }
+        const {jpeg, width, height, seconds} = data.thumbnail
+        URL.revokeObjectURL(element("image").src)
+        element("image").src = URL.createObjectURL(new Blob([jpeg], {type: "image/jpeg"}))
+        element("result").href = element("image").src
+        element("result").download = `${file.name}.jpg`
+        const position = seconds === undefined ? "at an unknown time" : `at ${seconds.toFixed(2)} s`
+        element("status").textContent =
+            `Keyframe ${position}, ${width} x ${height}, made in ${Math.round(data.milliseconds)} ms. Click the image to save it.`
+    }
+    worker.onerror = (event) => {
+        element("status").textContent = `The worker failed: ${event.message}`
+    }
+
+    element("file").onchange = (event) => choose(event.target.files[0])
+    element("options").onchange = request
+    element("options").onsubmit = (event) => event.preventDefault()
+    document.ondragover = (event) => {
+        event.preventDefault()
+        element("drop").classList.add("over")
+    }
+    document.ondragleave = () => element("drop").classList.remove("over")
+    document.ondrop = (event) => {
+        event.preventDefault()
+        element("drop").classList.remove("over")
+        choose(event.dataTransfer.files[0])
+    }
+</script>
+</html>

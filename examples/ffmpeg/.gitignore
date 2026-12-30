@@ -1,0 +1,5 @@
+.build
+thumbnail
+test/video/found
+thumbnail.wasm
+thumbnail.ts

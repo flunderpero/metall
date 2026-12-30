@@ -1,0 +1,60 @@
+Without threads, FFmpeg refuses to build the table that converts HDR colors.
+The other users of slice threads do the work in one piece in that case.
+
+--- a/libswscale/cms.c
++++ b/libswscale/cms.c
+@@ -736,6 +736,10 @@
+     }
+ 
+     ret = avpriv_slicethread_create2(&slicethread, &ctx, generate_slice, NULL, 0);
++    if (ret == AVERROR(ENOSYS)) {
++        ctx.slice_size = ctx.size_input;
++        return generate_slice(&ctx, 0, 0, 1, 1);
++    }
+     if (ret < 0)
+         return ret;
+ 
+
+This build has no network, so no playlist is live. Without this, FFmpeg waits for
+more videos if the end mark of a playlist is missing.
+
+--- a/libavformat/hls.c
++++ b/libavformat/hls.c
+@@ -1291,7 +1291,7 @@
+ 
+     /* Media Playlist tags may precede the first tag that allocates the
+      * playlist. */
+-    if (pls && finished)
++    if (pls)
+         pls->finished = 1;
+ 
+     /* EXT-X-START is valid in both playlist types. A value from the Master
+
+The reader for Filmstrip files loses the timestamp of a picture, because reading the
+data resets it. It also forgets the gap behind each picture. So the pictures have wrong
+times after a jump.
+
+--- a/libavformat/filmstripdec.c
++++ b/libavformat/filmstripdec.c
+@@ -88,8 +88,9 @@
+ 
+     if (avio_feof(s->pb))
+         return AVERROR_EOF;
+-    pkt->dts = avio_tell(s->pb) / (st->codecpar->width * (int64_t)(st->codecpar->height + film->leading) * 4);
++    int64_t dts = avio_tell(s->pb) / (st->codecpar->width * (int64_t)(st->codecpar->height + film->leading) * 4);
+     pkt->size = av_get_packet(s->pb, pkt, st->codecpar->width * st->codecpar->height * 4);
++    pkt->dts = dts;
+     avio_skip(s->pb, st->codecpar->width * (int64_t) film->leading * 4);
+     if (pkt->size < 0)
+         return pkt->size;
+@@ -99,8 +100,9 @@
+ 
+ static int read_seek(AVFormatContext *s, int stream_index, int64_t timestamp, int flags)
+ {
++    FilmstripDemuxContext *film = s->priv_data;
+     AVStream *st = s->streams[stream_index];
+-    if (avio_seek(s->pb, FFMAX(timestamp, 0) * st->codecpar->width * st->codecpar->height * 4, SEEK_SET) < 0)
++    if (avio_seek(s->pb, FFMAX(timestamp, 0) * st->codecpar->width * (int64_t)(st->codecpar->height + film->leading) * 4, SEEK_SET) < 0)
+         return -1;
+     return 0;
+ }

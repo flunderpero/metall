@@ -1,0 +1,1355 @@
+--- # Convert videos
+
+    `convert()` turns any video that FFmpeg can read into one that every browser and phone can
+    play. That is an MP4 file with H.264 and AAC, and with at most 720p.
+
+    `convert_within()` does the same in several calls. The program can end between them, or be
+    killed at any time. ---
+use local.libav
+use std.cmp
+use std.fs
+use std.io
+use std.list.List
+use std.time
+
+pub enum Sound U8 =
+    | kept = 1
+    --- The video has no sound. ---
+    | none = 2
+    --- FFmpeg cannot decode the sound, so the new video is silent. ---
+    | unsupported = 3
+
+pub struct Conversion {
+    pub width Int
+    pub height Int
+    pub duration time.Duration
+    pub sound Sound
+}
+
+-- The frames go into the filters with this unit.
+let units_per_second = 1_000_000
+
+-- The encoders get these units. The first one can express all usual frame rates.
+let picture_units = 90_000
+let sound_rate = 48_000
+let sound_frame_len = 1024
+
+let before_everything = Int.min_value / 2
+
+-- A longer gap between two frames comes from a damaged file. MP4 cannot store a much longer one.
+let max_gap = 6 * 3600 * units_per_second
+
+--- Write a 720p version of the video `from` to `to`.
+
+    A smaller video keeps its size, and a portrait video is at most 720 pixels wide. The frame
+    rate is at most 60. HDR becomes SDR, and interlaced videos are deinterlaced.
+
+    `to` is only replaced if everything has worked. ---
+pub fun convert(from fs.Path, to fs.Path) !Conversion {
+    let @local = Arena()
+    let plan = try make_plan(from)
+    let unfinished = unfinished_path(to, @local)
+    let duration = try write_video(from, unfinished, plan, None()) else e {
+        libav.delete_file(unfinished)
+        return e
+    }
+    try libav.move_file(unfinished, to)
+    Conversion(plan.width, plan.height, duration, plan.sound)
+}
+
+--- Do a part of `convert()`, and return `None` if there is more to do. Call it again then.
+
+    This converts 8 seconds of the video at a time and stores each piece next to `to`. A piece that
+    is there is never converted again, not even if the program was killed. After the last one, this
+    puts the pieces together and deletes them.
+
+    A new piece only starts within the `budget`, but it is always finished. Each call finishes at
+    least one, even with a budget of 0. So a call takes longer than the `budget` by up to one piece.
+
+    If a piece is damaged, for example by a failure of the disk, this returns
+    `FFmpegErr.damaged_packet_file`, and the next call starts from scratch.
+
+    `from` must not change until the end. If its size is another one, this starts from scratch.
+    Only one call at a time can work on the same `to`. ---
+pub fun convert_within(budget time.Duration, from fs.Path, to fs.Path) !?Conversion {
+    let @local = Arena()
+    let unfinished ?Conversion = None()
+    let budget = @local.new(Budget(time.Instant.new(), budget, false))
+    let plan = try make_plan(from)
+    let pieces = Pieces(to, try pieces_id(from, plan, @local))
+    let first = try pieces.state(Kind.pictures, 0)
+    if first == PieceState.foreign {
+        try pieces.delete()
+    }
+    let has_pictures = try make_pieces(from, Kind.pictures, plan, pieces, budget)
+    if not has_pictures {
+        return unfinished
+    }
+    if plan.sound == Sound.kept {
+        let has_sound = try make_pieces(from, Kind.sound, plan, pieces, budget)
+        if not has_sound {
+            return unfinished
+        }
+    }
+    if not budget.is_left() {
+        return unfinished
+    }
+
+    let new_file = unfinished_path(to, @local)
+    let duration = try write_video(from, new_file, plan, pieces) else e {
+        libav.delete_file(new_file)
+        return e
+    }
+    try libav.move_file(new_file, to)
+    try pieces.delete()
+    let finished ?Conversion = Conversion(plan.width, plan.height, duration, plan.sound)
+    finished
+}
+
+struct Budget {
+    started time.Instant
+    limit time.Duration
+    --- Whether this call has finished a piece. ---
+    is_used Bool
+}
+
+fun Budget.is_left(b &Budget) Bool {
+    not b.is_used or b.started.elapsed().to(time.nanosecond) < b.limit.to(time.nanosecond)
+}
+
+--- What the new video looks like. The encoders need this before the first frame. ---
+struct Plan {
+    width Int
+    height Int
+    rate libav.FrameRate
+    primaries I32
+    transfer I32
+    sound Sound
+}
+
+--- Decode the start of the video and decide what the new one looks like. ---
+fun make_plan(path fs.Path) !Plan {
+    let input = try libav.Input.open(path)
+    defer { input.close() }
+    let video = try input.select_video()
+    if video.is_cover() {
+        return libav.FFmpegErr.no_video
+    }
+    let video_decoder = try libav.Decoder.open(video, 1)
+    defer { video_decoder.close() }
+
+    mut sound = Sound.unsupported
+    let sound_stream ?libav.Stream = match input.select_sound(video) {
+        case Err: None()
+        else found:
+            if found.is_none() {
+                sound = Sound.none
+            }
+            found
+    }
+    let sound_decoder ?libav.Decoder = match sound_stream {
+        case None: None()
+        else s:
+            match libav.Decoder.open(s, 1) {
+                case Err: None()
+                else d: d
+            }
+    }
+    defer {
+        match sound_decoder {
+            case None:
+            else d: d.close()
+        }
+    }
+
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    let frame = libav.Frame.new()
+    defer { frame.free() }
+    mut picture ?libav.PictureFormat = None()
+    mut is_waiting_for_sound = not sound_decoder.is_none()
+    mut at_end = false
+    for not at_end and (picture.is_none() or is_waiting_for_sound) {
+        packet.clear()
+        at_end = not input.read(packet)
+        let is_picture = at_end or video.owns(packet.info())
+        if is_picture and picture.is_none() {
+            if at_end { video_decoder.finish() } else { video_decoder.send(packet) }
+            if video_decoder.receive(frame) {
+                picture = frame.picture_format(video)
+            }
+        }
+        match sound_decoder {
+            case None:
+            else decoder:
+                if is_waiting_for_sound and (at_end or not is_picture) {
+                    if at_end { decoder.finish() } else { decoder.send(packet) }
+                    if decoder.receive(frame) and frame.sound_format().channels != 0 {
+                        sound = Sound.kept
+                        is_waiting_for_sound = false
+                    }
+                }
+        }
+    }
+    let format = match picture {
+        case None: return libav.FFmpegErr.no_video
+        else p: p
+    }
+
+    let shown = shown_size(format, video.orientation())
+    let longer = cmp.max(shown.width, shown.height)
+    let shorter = cmp.min(shown.width, shown.height)
+    let scale = cmp.min(1.0, cmp.min(1280.0 / longer, 720.0 / shorter))
+    let known_rate = match video.frame_rate() {
+        case None: libav.FrameRate(25, 1)
+        else r: r
+    }
+    let is_too_fast = known_rate.num > 60 * known_rate.den
+    Plan(
+        side(shown.width * scale),
+        side(shown.height * scale),
+        if is_too_fast { libav.FrameRate(60, 1) } else { known_rate },
+        if is_hdr(format) { bt709 } else { format.primaries },
+        if is_hdr(format) { bt709 } else { format.transfer },
+        sound)
+}
+
+struct Size {
+    width Float
+    height Float
+}
+
+--- Return the size of the picture on a screen with square pixels. ---
+fun shown_size(format libav.PictureFormat, o libav.Orientation) Size {
+    let has_aspect = format.pixel_aspect_num > 0 and format.pixel_aspect_den > 0
+    let aspect = if has_aspect {
+        format.pixel_aspect_num.to_int().to_float() / format.pixel_aspect_den.to_int().to_float()
+    } else {
+        1.0
+    }
+    let width = format.width.to_int().to_float() * aspect
+    let height = format.height.to_int().to_float()
+    if o.is_sideways { Size(height, width) } else { Size(width, height) }
+}
+
+--- Return the nearest length that the encoder supports. It has to be even and at least 16. ---
+fun side(length Float) Int {
+    cmp.max(16, (length / 2.0).round().to_int_clamped() * 2)
+}
+
+-- The numbers of FFmpeg for colors.
+let bt709 = I32(1)
+let not_specified = I32(2)
+let smpte2084 = I32(16)
+let hlg = I32(18)
+
+fun is_hdr(format libav.PictureFormat) Bool {
+    format.transfer == smpte2084 or format.transfer == hlg
+}
+
+--- The way of the pictures or the sound from the old file into the new one. ---
+struct Track {
+    is_sound Bool
+    stream libav.Stream
+    decoder libav.Decoder
+    encoder libav.Encoder
+    --- The number of the stream in the new file. ---
+    number I32
+    filters ?libav.Filters
+    --- The format of the last frame that went into the filters. Only one of the two is set. ---
+    picture_format ?libav.PictureFormat
+    sound_format ?libav.SoundFormat
+    --- Where the new sound starts, in the units of the encoder. ---
+    first_at Int
+    --- Where the next frame starts if it does not say it itself. This has the unit of the
+        filters. ---
+    next_at Int
+    clock SoundClock
+    --- Drop the sound before this frame, and start the clock with it. ---
+    wait_for ?libav.Anchor
+    --- The encoder counts in so many units per second, and so do the fields below. ---
+    units Int
+    --- Where the next frame can start in the new file at the earliest. ---
+    next_out Int
+    --- A frame that starts earlier than that by more than this is dropped. ---
+    tolerance Int
+    --- The number of the piece that the last picture belongs to. ---
+    piece Int
+    --- The length of a frame with sound, or the shortest time between two pictures. ---
+    frame_len Int
+    --- Where the last frame ends. ---
+    end Int
+}
+
+fun Track.close(t &Track) void {
+    match t.filters {
+        case None:
+        else f: f.close()
+    }
+    t.encoder.close()
+    t.decoder.close()
+}
+
+--- Write the new video. It is made from the `pieces` if there are some. ---
+fun write_video(from fs.Path, to fs.Path, plan Plan, pieces ?Pieces) !time.Duration {
+    let input = try libav.Input.open(from)
+    defer { input.close() }
+    let output = try libav.Output.create(to)
+    output.copy_metadata(input)
+    let written = match pieces {
+        case None: write_tracks(input, output, plan)
+        else p: join_pieces(p, output, plan)
+    }
+    let closed = output.close()
+    let duration = try written
+    try closed
+    duration
+}
+
+fun write_tracks(input libav.Input, output libav.Output, plan Plan) !time.Duration {
+    let @local = Arena()
+    let tracks = List<Track>.new(2, @local)
+    defer {
+        for i in 0..tracks.len {
+            tracks.get_ref(i).close()
+        }
+    }
+    let video = try input.select_video()
+    tracks.push(try open_pictures(video, output, plan))
+    if plan.sound == Sound.kept {
+        match try input.select_sound(video) {
+            case None:
+            else sound: tracks.push(try open_sound(sound, output))
+        }
+    }
+    try output.start()
+
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    let work = Work(output, plan, libav.Packet.new(), libav.Frame.new(), libav.Frame.new())
+    defer { work.free() }
+
+    mut timeline = Timeline(0, None(), None(), None())
+    for input.read(packet) {
+        let info = packet.info()
+        for i in 0..tracks.len {
+            let track = tracks.get_ref_mut(i)
+            if not track.stream.owns(info) {
+                continue
+            }
+            timeline.add(track.is_sound, track.stream, info)
+            packet.shift(track.stream.to_timestamp(timeline.offset) - track.stream.to_timestamp(0))
+            track.decoder.send(packet)
+            try add_frames(track, work)
+        }
+        packet.clear()
+    }
+
+    mut duration = 0
+    for i in 0..tracks.len {
+        let track = tracks.get_ref_mut(i)
+        try finish_track(track, work)
+        duration = cmp.max(duration, track.end * units_per_second / track.units)
+    }
+    if tracks.get_ref(0).end == 0 {
+        return libav.FFmpegErr.no_video
+    }
+    try output.finish()
+    time.microsecond.times(duration)
+}
+
+--- The timestamps of all packets that were read so far, in nanoseconds.
+
+    Some files consist of several recordings, and their timestamps jump in between. ---
+struct Timeline {
+    --- All later timestamps have to be moved by this. ---
+    offset Int
+    last_at ?Int
+    last_picture ?TimelinePacket
+    last_sound ?TimelinePacket
+}
+
+--- Where a packet starts and how long it takes, in nanoseconds. ---
+struct TimelinePacket {
+    at Int
+    len Int
+}
+
+--- Add a packet of `stream`, and change the offset if its timestamp jumps. ---
+fun Timeline.add(tl &mut Timeline, is_sound Bool, stream libav.Stream, info libav.PacketInfo) void {
+    let decoded_at = match info.decoded_at {
+        case None: return void
+        else t: stream.to_nanoseconds(t)
+    }
+    if stream.can_jump() {
+        -- The recordings in a file do not always start at the same time. A stream never goes back
+        -- within one recording.
+        let max_jump = time.second.times(10).to(time.nanosecond)
+        let max_jump_back = time.millisecond.times(100).to(time.nanosecond)
+        let at = decoded_at + tl.offset
+        let last_at = match tl.last_at {
+            case None: at
+            else l: l
+        }
+        let is_far = (at - last_at).abs_clamped() > max_jump
+        match if is_sound { tl.last_sound } else { tl.last_picture } {
+            case None:
+                -- The stream has no packet yet that it could go on from.
+                if is_far {
+                    tl.offset += last_at - at
+                }
+            else last:
+                if is_far or at < last.at - max_jump_back {
+                    -- A new recording goes on where the last packet of the stream ends. A file
+                    -- can hold so many recordings that the end is too far away for an `Int`.
+                    -- `Stream.to_nanoseconds` limits a timestamp to 36 years, and this does the
+                    -- same for the end.
+                    let end = cmp.min(Int(1) << 60, last.at + last.len)
+                    tl.offset += end - at
+                }
+        }
+    }
+    let at = decoded_at + tl.offset
+    -- A length of `max_gap` or more comes from a damaged file and says nothing.
+    let duration = stream.to_nanoseconds(info.duration) - stream.to_nanoseconds(0)
+    let len = if duration > 0 and duration < max_gap * 1000 { duration } else { 0 }
+    tl.last_at = at
+    if is_sound {
+        tl.last_sound = TimelinePacket(at, len)
+    } else {
+        tl.last_picture = TimelinePacket(at, len)
+    }
+}
+
+--- Put everything into the new file that the decoder, the filters and the encoder hold back. ---
+fun finish_track(t &mut Track, work Work) !void {
+    t.decoder.finish()
+    try add_frames(t, work)
+    try close_filters(t, work)
+    match work.target {
+        -- The encoder is finished already.
+        case &mut PieceWriter w if w.is_over: return void
+        else:
+    }
+    try t.encoder.finish()
+    try write_packets(t, work)
+}
+
+--- Put everything that the decoder gives out into the new file. ---
+fun add_frames(t &mut Track, work Work) !void {
+    for t.decoder.receive(work.decoded) {
+        if t.is_sound {
+            try add_sound(t, work)
+        } else {
+            try add_picture(t, work)
+        }
+    }
+}
+
+--- Where the frames with sound start.
+
+    Many files round their timestamps, so this counts samples as long as the timestamps are near
+    enough. It counts from the frame `start` on. ---
+struct SoundClock {
+    start ?libav.Anchor
+    samples Int
+    rate Int
+    --- The last frame. The next piece needs it. ---
+    last ?libav.Anchor
+}
+
+-- Nobody notices when sound and pictures are this far apart, in the units of the filters.
+let max_drift = 40_000
+
+--- Return where a frame starts that has the timestamp `source_at`. That means the time `at`. ---
+fun SoundClock.add(c &mut SoundClock, source_at Int, at Int, format libav.SoundFormat) Int {
+    let rate = format.rate.to_int()
+    let counted = match c.start {
+        case None: at
+        else s: s.at + c.samples * units_per_second / c.rate
+    }
+    let is_near = (at - counted).abs_clamped() < max_drift
+    let start = if is_near { counted } else { at }
+    if c.start.is_none() or not is_near or rate != c.rate {
+        c.start = libav.Anchor(source_at, start)
+        c.samples = 0
+        c.rate = rate
+    }
+    c.samples += format.len.to_int()
+    c.last = libav.Anchor(source_at, start)
+    start
+}
+
+--- What all tracks share. ---
+struct Work {
+    target Target
+    plan Plan
+    packet libav.Packet
+    decoded libav.Frame
+    changed libav.Frame
+}
+
+--- Where the packets of the encoders go. ---
+union Target = libav.Output | &mut PieceWriter
+
+fun Work.free(w Work) void {
+    w.packet.free()
+    w.decoded.free()
+    w.changed.free()
+}
+
+fun open_pictures(stream libav.Stream, output libav.Output, plan Plan) !Track {
+    let encoder = try open_picture_encoder(plan)
+    let number = try output.add_stream(encoder) else e {
+        encoder.close()
+        return e
+    }
+    try open_track(Kind.pictures, stream, encoder, number, 0)
+}
+
+fun open_picture_encoder(plan Plan) !libav.Encoder {
+    let @local = Arena()
+    let encoder = try libav.Encoder.new("libopenh264")
+    -- 720p with 30 frames per second gets 5 Mbit/s, and with 60 it gets 7.5. The lowest quantizer
+    -- stops the encoder before that if the picture is good enough.
+    let frames_per_second = cmp.max(1, (plan.rate.num + plan.rate.den / 2) / plan.rate.den)
+    let size_of_720p = 1280 * 720
+    let bits_for_720p = 2_500_000 + 2_500_000 * frames_per_second / 30
+    let bits = cmp.max(1_000_000, bits_for_720p * plan.width * plan.height / size_of_720p)
+    let keyframe_distance = frames_per_second * 4
+    let options = [
+        ["profile", "high"],
+        ["coder", "cabac"],
+        ["rc_mode", "bitrate"],
+        ["b", f"{bits}".build(@local)],
+        ["qmin", "24"],
+        ["qmax", "42"],
+        ["g", f"{keyframe_distance}".build(@local)],
+        ["video_size", f"{plan.width}x{plan.height}".build(@local)],
+        ["pixel_format", "yuv420p"],
+        ["time_base", f"1/{picture_units}".build(@local)],
+        ["colorspace", "bt709"],
+        ["color_range", "tv"],
+        ["color_primaries", f"{plan.primaries}".build(@local)],
+        ["color_trc", f"{plan.transfer}".build(@local)],
+        ["flags", "+global_header+frame_duration"],
+    ]
+    encoder.set_frame_rate(plan.rate)
+    try start_encoder(encoder, options[..]) else e {
+        encoder.close()
+        return e
+    }
+    encoder
+}
+
+fun open_sound(stream libav.Stream, output libav.Output) !Track {
+    let encoder = try open_sound_encoder()
+    let number = try output.add_stream(encoder) else e {
+        encoder.close()
+        return e
+    }
+    try open_track(Kind.sound, stream, encoder, number, 0)
+}
+
+fun open_sound_encoder() !libav.Encoder {
+    let @local = Arena()
+    let encoder = try libav.Encoder.new("aac")
+    let options = [
+        ["b", "160000"],
+        ["ar", f"{sound_rate}".build(@local)],
+        ["ch_layout", "stereo"],
+        ["time_base", f"1/{sound_rate}".build(@local)],
+        ["flags", "+global_header"],
+    ]
+    encoder.use_float_samples()
+    try start_encoder(encoder, options[..]) else e {
+        encoder.close()
+        return e
+    }
+    encoder
+}
+
+--- Open the way from `stream` into the encoder, and close the encoder if that fails. ---
+fun open_track(kind Kind, stream libav.Stream, encoder libav.Encoder, number I32, first_at Int) !Track {
+    let decoder = try libav.Decoder.open(stream, 0) else e {
+        encoder.close()
+        return e
+    }
+    let units = kind.units()
+    let next_at = first_at * units_per_second / units
+    let is_sound = kind == Kind.sound
+    let frame_len = if is_sound { sound_frame_len } else { picture_units / 60 }
+    let tolerance = if is_sound { sound_frame_len / 2 } else { picture_units / 180 }
+    Track(is_sound, stream, decoder, encoder, number, None(), None(), None(), first_at, next_at, SoundClock(None(), 0, 1, None()), None(), units, before_everything, tolerance, -1, frame_len, 0)
+}
+
+fun start_encoder(encoder libav.Encoder, options [][2]Str) !void {
+    for option in options {
+        try encoder.set(option[0], option[1])
+    }
+    try encoder.start()
+}
+
+--- Put the decoded picture into the new file. ---
+fun add_picture(t &mut Track, work Work) !void {
+    let plan = work.plan
+    mut format = work.decoded.picture_format(t.stream)
+    let is_same = match t.picture_format {
+        case None: false
+        else l:
+            -- Many videos mark only some of their pictures as interlaced. The filter looks at each
+            -- one, so it can stay once it is there.
+            if l.is_interlaced != 0 {
+                format.is_interlaced = l.is_interlaced
+            }
+            format.eq(l)
+    }
+    if not is_same {
+        let @local = Arena()
+        try close_filters(t, work)
+        let source = f"video_size={format.width}x{format.height}:pix_fmt={format.pixel_format}:time_base=1/{units_per_second}:colorspace={format.matrix}:range={format.range}:chroma_location={format.chroma_position}".build(@local)
+        t.filters = try libav.Filters.open_video(source, picture_filters(format, t.stream.orientation(), plan, @local))
+        t.picture_format = format
+    }
+    let interval = units_per_second * plan.rate.den / plan.rate.num
+    let duration = frame_duration(t, interval, work)
+    try send_frame(t, frame_start(t, work), duration, work)
+}
+
+fun picture_filters(format libav.PictureFormat, o libav.Orientation, plan Plan, @a Arena) Str {
+    -- Later pictures can have another size than the first one. They get black bars if they need it.
+    let shown = shown_size(format, o)
+    let scale = cmp.min(plan.width.to_float() / shown.width, plan.height.to_float() / shown.height)
+    let width = fit(shown.width * scale, plan.width)
+    let height = fit(shown.height * scale, plan.height)
+    let deinterlace = if format.is_interlaced != 0 { "bwdif=mode=send_frame:deint=interlaced," } else { "" }
+    let size = if o.is_sideways { f"{height}:{width}".build(@a) } else { f"{width}:{height}".build(@a) }
+    -- A file that does not name its matrix uses the usual one for its size. FFmpeg would always
+    -- take the one for small videos.
+    let matrix = when {
+    case format.matrix != not_specified: ""
+    case format.height >= 720: ":in_color_matrix=bt709"
+    else: ":in_color_matrix=smpte170m"
+    }
+    let hdr = if is_hdr(format) { ":out_primaries=bt709:out_transfer=bt709" } else { "" }
+    let flip_x = if o.flip_x { ",hflip" } else { "" }
+    let flip_y = if o.flip_y { ",vflip" } else { "" }
+    let swap = if o.is_sideways { ",transpose=cclock_flip" } else { "" }
+    f"{deinterlace}scale={size}{matrix}{hdr}:out_color_matrix=bt709:out_range=tv,format=pix_fmts=yuv420p{flip_x}{flip_y}{swap},pad={plan.width}:{plan.height}:-1:-1,setsar=1,settb=1/{picture_units}".build(@a)
+}
+
+--- Round a length so that it is even. A bar of one or two pixels would only look like a mistake, so
+    fill all of `max` then. ---
+fun fit(length Float, max Int) Int {
+    let even = side(length)
+    if max - even <= 2 { max } else { even }
+}
+
+--- Put the decoded sound into the new file. ---
+fun add_sound(t &mut Track, work Work) !void {
+    let format = work.decoded.sound_format()
+    if format.channels == 0 or format.rate <= 0 {
+        return void
+    }
+    let shown_at = work.decoded.info(t.stream).shown_at
+    let source_at = match shown_at {
+        case None: Int.min_value
+        else s: s
+    }
+    match t.wait_for {
+        case None:
+        else anchor:
+            if source_at < anchor.source_at {
+                return void
+            }
+            t.wait_for = None()
+            if source_at == anchor.source_at {
+                t.clock.start = anchor
+                t.clock.samples = 0
+                t.clock.rate = format.rate.to_int()
+            }
+    }
+    let is_same = match t.sound_format {
+        case None: false
+        else l: format.channels == l.channels and format.rate == l.rate and format.sample_format == l.sample_format
+    }
+    if not is_same {
+        let @local = Arena()
+        try close_filters(t, work)
+        let source = f"time_base=1/{units_per_second}:sample_rate={format.rate}:sample_fmt={format.sample_format}:channel_layout={format.channels}".build(@local)
+        -- This fills gaps with silence and drops what overlaps, so that the sound stays with the
+        -- pictures. The sound of some videos also starts later than the pictures.
+        -- The second `aresample` cuts or fills the start, so that the new sound starts exactly at
+        -- `first_at`, or where the filters before have stopped. FFmpeg counts `first_pts` in
+        -- samples of the source, so this is only exact after the rate was changed.
+        let first_at = cmp.max(t.first_at, t.next_out)
+        let chain = f"aresample={sound_rate}:async=1:min_hard_comp=0.04,aresample={sound_rate}:async=1:first_pts={first_at},aformat=sample_fmts=fltp:sample_rates={sound_rate}:channel_layouts=stereo,asetnsamples={sound_frame_len}".build(@local)
+        t.filters = try libav.Filters.open_sound(source, chain)
+        t.sound_format = format
+    }
+    let duration = format.len.to_int() * units_per_second / format.rate.to_int()
+    let at = t.clock.add(source_at, frame_start(t, work), format)
+    -- Fill long gaps in small pieces. The filter would need the memory for all of it at once.
+    if at - t.next_at > units_per_second {
+        let silence = libav.Frame.new()
+        defer { silence.free() }
+        for at - t.next_at > units_per_second {
+            try work.decoded.make_silence(silence)
+            silence.set_time(t.next_at, units_per_second)
+            t.next_at += units_per_second
+            match t.filters {
+                case None:
+                else f:
+                    try f.send(silence)
+                    try encode_changed(t, f, work)
+            }
+        }
+    }
+    try send_frame(t, at, duration, work)
+}
+
+--- Encode what the filters hold back, and close them. ---
+fun close_filters(t &mut Track, work Work) !void {
+    let filters = match t.filters {
+        case None: return void
+        else f: f
+    }
+    t.filters = None()
+    let finished = filters.finish()
+    let encoded = if finished.is_err() { finished } else { encode_changed(t, filters, work) }
+    filters.close()
+    try encoded
+}
+
+--- Return where the decoded frame starts, in the unit of the filters. ---
+fun frame_start(t &Track, work Work) Int {
+    let info = work.decoded.info(t.stream)
+    if not t.stream.has_timestamps() {
+        return t.next_at
+    }
+    match info.shown_at {
+        case None: t.next_at
+        else s:
+            let at = t.stream.to_nanoseconds(s) / 1000
+            if (at - t.next_at).abs_clamped() > max_gap { t.next_at } else { at }
+    }
+}
+
+--- Return how long the decoded picture is shown. `usual` is for a file that does not say it. ---
+fun frame_duration(t &Track, usual Int, work Work) Int {
+    let units = work.decoded.duration()
+    let own = (t.stream.to_nanoseconds(units) - t.stream.to_nanoseconds(0)) / 1000
+    if own > 0 and own < max_gap { own } else { cmp.min(usual, max_gap) }
+}
+
+--- Send the decoded frame through the filters and the encoder. ---
+fun send_frame(t &mut Track, at Int, duration Int, work Work) !void {
+    work.decoded.set_time(at, duration)
+    t.next_at = at + duration
+    match t.filters {
+        case None:
+        else f:
+            try f.send(work.decoded)
+            try encode_changed(t, f, work)
+    }
+}
+
+--- Encode everything that the filters give out. ---
+fun encode_changed(t &mut Track, filters libav.Filters, work Work) !void {
+    for try filters.receive(work.changed) {
+        let wanted_at = work.changed.shown_at()
+        -- Which pictures of a fast video are dropped depends on the pictures before them. A piece
+        -- must not depend on the piece before it, so the limit starts anew with every piece.
+        let piece = wanted_at / Kind.pictures.piece_len()
+        if not t.is_sound and piece > t.piece {
+            t.piece = piece
+            t.next_out = before_everything
+        }
+        if wanted_at < t.next_out - t.tolerance {
+            continue
+        }
+        -- The sound has no gaps at this point, so it must not overlap either. Pictures are never
+        -- moved. Many files round their timestamps, so a picture can be a bit too early.
+        let at = if t.is_sound { cmp.max(wanted_at, t.next_out) } else { wanted_at }
+        let slot = if t.is_sound { at } else { cmp.max(t.next_out, at - t.tolerance) }
+        let duration = cmp.max(t.frame_len, work.changed.duration())
+        work.changed.set_time(at, duration)
+        t.next_out = slot + t.frame_len
+        t.end = at + duration
+        match work.target {
+            case libav.Output:
+                try t.encoder.send(work.changed)
+                try write_packets(t, work)
+            case &mut PieceWriter w: try w.add_frame(t, work)
+        }
+    }
+}
+
+fun write_packets(t &mut Track, work Work) !void {
+    for try t.encoder.receive(work.packet) {
+        match work.target {
+            case libav.Output o: try o.write(t.number, t.encoder, work.packet)
+            case &mut PieceWriter w: try w.write(work.packet, t.clock)
+        }
+    }
+}
+
+--- Return the name of the file while it is being written. ---
+fun unfinished_path(path fs.Path, @a Arena) fs.Path {
+    fs.Path.new(path.as_bytes().concat([b".part"][..], @a))
+}
+
+enum Kind U8 =
+    | pictures = 1
+    | sound = 2
+
+--- The encoder counts in so many units per second. ---
+fun Kind.units(k Kind) Int {
+    match k {
+    case Kind.pictures: picture_units
+    case Kind.sound: sound_rate
+    }
+}
+
+let piece_seconds = 8
+
+--- Return the length of a piece in the units of the encoder.
+
+    8 seconds are exactly 375 frames with sound. ---
+fun Kind.piece_len(k Kind) Int {
+    piece_seconds * k.units()
+}
+
+-- An encoder for sound needs so many frames in front of a piece. Without them, there is a click
+-- where two pieces meet.
+let overlap = 16
+
+--- The pieces of an unfinished video. They are files next to `to`.
+
+    Each kind has its own pieces with the numbers from 0 on. An empty file marks the end. ---
+struct Pieces {
+    to fs.Path
+    --- Pieces with another id belong to another video. ---
+    id Str
+}
+
+-- Increase this when a new version of this program makes pieces that do not fit to the old ones.
+let pieces_version = 1
+
+fun pieces_id(from fs.Path, plan Plan, @a Arena) !Str {
+    let input = try libav.Input.open(from)
+    defer { input.close() }
+    let size = match input.size() {
+        case None: -1
+        else s: s
+    }
+    f"{pieces_version} {size} {plan.width}x{plan.height} {plan.rate.num}/{plan.rate.den} {plan.primaries} {plan.transfer} {plan.sound.tag}".build(@a)
+}
+
+let end_of_pieces = -1
+
+fun Pieces.path(p Pieces, kind Kind, number Int, @a Arena) fs.Path {
+    let @local = Arena()
+    let name = match kind {
+    case Kind.pictures: "pictures"
+    case Kind.sound: "sound"
+    }
+    let end = if number == end_of_pieces { "end" } else { f"{number}".build(@local) }
+    fs.Path.new(p.to.as_bytes().concat([f".{name}-{end}".build(@local).as_bytes()][..], @a))
+}
+
+enum PieceState U8 =
+    | missing = 1
+    | finished = 2
+    --- The file belongs to another video. ---
+    | foreign = 3
+
+fun Pieces.state(p Pieces, kind Kind, number Int) !PieceState {
+    let @local = Arena()
+    match libav.PacketFile.open(p.path(kind, number, @local), p.id) {
+        case Err e:
+            when {
+            case e == io.IOErr.not_found: PieceState.missing
+            case e == libav.FFmpegErr.open_failed: PieceState.foreign
+            else: return e
+            }
+        else file:
+            try file.close()
+            PieceState.finished
+    }
+}
+
+-- Pieces without sound have this.
+let no_anchor = libav.Anchor(Int.min_value, 0)
+
+--- Return the frame that the piece knows the place of, or `None` if it knows none. ---
+fun Pieces.anchor(p Pieces, kind Kind, number Int) !?libav.Anchor {
+    let @local = Arena()
+    let file = try libav.PacketFile.open(p.path(kind, number, @local), p.id)
+    try file.close()
+    let anchor ?libav.Anchor = if file.anchor.source_at == no_anchor.source_at { None() } else { file.anchor }
+    anchor
+}
+
+--- Delete all pieces.
+
+    If the program is killed in here, the pieces that are left are still the first ones, and the
+    marks for the end are gone. So the next call sees an unfinished video and not one with gaps. ---
+fun Pieces.delete(p Pieces) !void {
+    let kinds = [Kind.sound, Kind.pictures]
+    for kind in kinds {
+        let @local = Arena()
+        libav.delete_file(p.path(kind, end_of_pieces, @local))
+    }
+    for kind in kinds {
+        mut count = 0
+        for {
+            let state = try p.state(kind, count)
+            if state == PieceState.missing {
+                break
+            }
+            count += 1
+        }
+        for count > 0 {
+            count -= 1
+            let @local = Arena()
+            libav.delete_file(p.path(kind, count, @local))
+        }
+    }
+}
+
+--- Convert the pictures or the sound from the first missing piece on.
+
+    Return false if the budget is over before the end. ---
+fun make_pieces(from fs.Path, kind Kind, plan Plan, pieces Pieces, budget &mut Budget) !Bool {
+    let end = try pieces.state(kind, end_of_pieces)
+    if end == PieceState.finished {
+        return true
+    }
+    if not budget.is_left() {
+        return false
+    }
+    mut number = 0
+    for {
+        let state = try pieces.state(kind, number)
+        if state != PieceState.finished {
+            break
+        }
+        number += 1
+    }
+    let start = number * kind.piece_len()
+    let first_at = if kind == Kind.sound { cmp.max(0, start - overlap * sound_frame_len) } else { start }
+    let nothing ?libav.Anchor = None()
+    let anchor = if number > 0 and kind == Kind.sound { try pieces.anchor(kind, number - 1) } else { nothing }
+    let known_at = match anchor {
+        case None: first_at * units_per_second / kind.units()
+        else a: a.at
+    }
+    -- The decoder and the filters get a second more, because their first frames can be a bit off.
+    let decode_from = (known_at - units_per_second) * 1000
+    let position = if number == 0 or decode_from <= 0 { start_of_file } else { try find_position(from, kind, decode_from) }
+
+    let input = try libav.Input.open(from)
+    defer { input.close() }
+    let streams = try Streams.select(input, kind)
+    if position.can_seek and not streams.own.seek(streams.own.to_timestamp(decode_from)) {
+        return libav.FFmpegErr.open_failed
+    }
+    let @local = Arena()
+    let encoder = try open_encoder(kind, plan)
+    let tracks = List<Track>.new(1, @local)
+    tracks.push(try open_track(kind, streams.own, encoder, 0, first_at))
+    let track = tracks.get_ref_mut(0)
+    defer { track.close() }
+    if not position.can_seek and position.skipped == 0 {
+        -- Without timestamps, only the frames from the start on tell where we are.
+        track.next_at = 0
+    } else {
+        track.wait_for = anchor
+    }
+    let last_frames = @local.slice.<libav.Frame>(overlap, libav.Frame.new())
+    for i in 1..overlap {
+        last_frames[i] = libav.Frame.new()
+    }
+    defer {
+        for frame in last_frames {
+            frame.free()
+        }
+    }
+    let writer = @local.new(PieceWriter(kind, pieces, budget, number, start, Int.max_value, None(), false, last_frames, 0))
+    defer { writer.drop_unfinished() }
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    let work = Work(writer, plan, libav.Packet.new(), libav.Frame.new(), libav.Frame.new())
+    defer { work.free() }
+
+    mut timeline = Timeline(0, None(), None(), None())
+    mut count = 0
+    for input.read(packet) {
+        let info = packet.info()
+        streams.add_to(&mut timeline, info)
+        if streams.own.owns(info) {
+            if count >= position.skipped {
+                packet.shift(streams.own.to_timestamp(timeline.offset) - streams.own.to_timestamp(0))
+                track.decoder.send(packet)
+                try add_frames(track, work)
+                if writer.is_over {
+                    return false
+                }
+            }
+            count += 1
+        }
+        packet.clear()
+    }
+    try finish_track(track, work)
+    if writer.is_over {
+        return false
+    }
+    if kind == Kind.pictures and number == 0 and track.end == 0 {
+        return libav.FFmpegErr.no_video
+    }
+    try writer.finish(track.clock)
+    true
+}
+
+fun open_encoder(kind Kind, plan Plan) !libav.Encoder {
+    match kind {
+    case Kind.pictures: try open_picture_encoder(plan)
+    case Kind.sound: try open_sound_encoder()
+    }
+}
+
+--- Both streams of a video, of which only `own` is converted.
+
+    `Timeline` needs the other one too, so that both get the same offsets. ---
+struct Streams {
+    own libav.Stream
+    video libav.Stream
+    sound ?libav.Stream
+}
+
+fun Streams.select(input libav.Input, kind Kind) !Streams {
+    let video = try input.select_video()
+    let sound ?libav.Stream = match input.select_sound(video) {
+        case Err: None()
+        else s: s
+    }
+    if kind == Kind.pictures {
+        return Streams(video, video, sound)
+    }
+    match sound {
+        case None: libav.FFmpegErr.no_sound_decoder
+        else s: Streams(s, video, sound)
+    }
+}
+
+fun Streams.add_to(s Streams, timeline &mut Timeline, info libav.PacketInfo) void {
+    if s.video.owns(info) {
+        timeline.add(false, s.video, info)
+    }
+    match s.sound {
+        case None:
+        else sound:
+            if sound.owns(info) {
+                timeline.add(true, sound, info)
+            }
+    }
+}
+
+--- Where to go on in a file. ---
+struct Position {
+    --- Whether the format can jump to the right place. ---
+    can_seek Bool
+    --- So many packets of the stream are skipped otherwise. ---
+    skipped Int
+}
+
+let start_of_file = Position(false, 0)
+
+--- Find a place not after `at`, in nanoseconds, where the decoder can start. ---
+fun find_position(from fs.Path, kind Kind, at Int) !Position {
+    let input = try libav.Input.open(from)
+    defer { input.close() }
+    let streams = try Streams.select(input, kind)
+    -- Only the frames before tell where a frame belongs, or which colors it has.
+    if not streams.own.has_timestamps() or streams.own.has_palette() {
+        return start_of_file
+    }
+    let jump = Position(true, 0)
+    if not streams.own.can_jump() {
+        let is_good = try can_start(from, kind, jump, at)
+        if is_good {
+            return jump
+        }
+    }
+
+    -- Reading is much faster than decoding, so look for the last keyframe this way.
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    mut timeline = Timeline(0, None(), None(), None())
+    mut count = 0
+    mut keyframe = 0
+    for input.read(packet) {
+        let info = packet.info()
+        packet.clear()
+        streams.add_to(&mut timeline, info)
+        if not streams.own.owns(info) {
+            continue
+        }
+        let is_past = match info.decoded_at {
+            case None: false
+            else t: streams.own.to_nanoseconds(t) + timeline.offset > at
+        }
+        if is_past {
+            break
+        }
+        if info.is_key and is_before(info, streams.own, timeline.offset, at) {
+            keyframe = count
+        }
+        count += 1
+    }
+    let found = Position(false, keyframe)
+    let is_good = try can_start(from, kind, found, at)
+    if is_good { found } else { start_of_file }
+}
+
+--- Return whether the packet is shown at `at` or before. ---
+fun is_before(info libav.PacketInfo, stream libav.Stream, offset Int, at Int) Bool {
+    let shown_at = if info.shown_at.is_none() { info.decoded_at } else { info.shown_at }
+    match shown_at {
+        case None: false
+        else t: stream.to_nanoseconds(t) + offset <= at
+    }
+}
+
+--- Return whether the decoder gets a whole picture at this position.
+
+    Some formats jump to the wrong place, and some call every packet a keyframe. ---
+fun can_start(from fs.Path, kind Kind, position Position, at Int) !Bool {
+    let input = try libav.Input.open(from)
+    defer { input.close() }
+    let streams = try Streams.select(input, kind)
+    let stream = streams.own
+    if position.can_seek and not stream.seek(stream.to_timestamp(at)) {
+        return false
+    }
+    let decoder = try libav.Decoder.open(stream, 1)
+    defer { decoder.close() }
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    let frame = libav.Frame.new()
+    defer { frame.free() }
+    mut count = 0
+    for input.read(packet) {
+        let info = packet.info()
+        if stream.owns(info) {
+            if position.can_seek and count == 0 and not (info.is_key and is_before(info, stream, 0, at)) {
+                return false
+            }
+            if count >= position.skipped {
+                decoder.send(packet)
+                if decoder.receive(frame) {
+                    -- The file can be wrong about this. Every frame with sound can be the first.
+                    return kind == Kind.sound or frame.info(stream).is_keyframe
+                }
+            }
+            count += 1
+        }
+        packet.clear()
+    }
+    false
+}
+
+--- Cuts the frames of a track into pieces. ---
+struct PieceWriter {
+    kind Kind
+    pieces Pieces
+    budget &mut Budget
+    number Int
+    --- The piece takes the packets from `start` up to `end`, in the units of the encoder. ---
+    start Int
+    end Int
+    file ?libav.PacketFile
+    --- Whether the budget was over after the last piece. The frames after it are dropped. ---
+    is_over Bool
+    --- The last frames with sound. The next piece starts with them. ---
+    last_frames []mut libav.Frame
+    frames_count Int
+}
+
+--- Return the file of the piece, and create it if it is not there yet. ---
+fun PieceWriter.open(w &mut PieceWriter, clock SoundClock) !libav.PacketFile {
+    match w.file {
+        case None:
+            let @local = Arena()
+            let anchor = match clock.last {
+                case None: no_anchor
+                else a: a
+            }
+            let path = unfinished_path(w.pieces.path(w.kind, w.number, @local), @local)
+            let file = try libav.PacketFile.create(path, w.pieces.id, anchor)
+            w.file = file
+            file
+        else file: file
+    }
+}
+
+--- Finish the file, so that it is there for the next call. ---
+fun PieceWriter.close(w &mut PieceWriter, clock SoundClock) !void {
+    let @local = Arena()
+    let file = try w.open(clock)
+    w.file = None()
+    let path = w.pieces.path(w.kind, w.number, @local)
+    let unfinished = unfinished_path(path, @local)
+    let finished = file.finish()
+    let closed = file.close()
+    let written = if finished.is_err() { finished } else { closed }
+    try written else e {
+        libav.delete_file(unfinished)
+        return e
+    }
+    try libav.move_file(unfinished, path)
+    w.budget.is_used = true
+}
+
+fun PieceWriter.drop_unfinished(w &mut PieceWriter) void {
+    match w.file {
+        case None:
+        else file:
+            let @local = Arena()
+            _ = file.close()
+            libav.delete_file(unfinished_path(w.pieces.path(w.kind, w.number, @local), @local))
+    }
+}
+
+--- Finish the last piece and mark the end. ---
+fun PieceWriter.finish(w &mut PieceWriter, clock SoundClock) !void {
+    try w.close(clock)
+    w.number = end_of_pieces
+    try w.close(clock)
+}
+
+--- Encode the frame `work.changed`, and start a new piece before it if it is behind this one. ---
+fun PieceWriter.add_frame(w &mut PieceWriter, t &mut Track, work Work) !void {
+    let at = work.changed.shown_at()
+    let len = w.kind.piece_len()
+    let is_too_early = at < w.start and not t.is_sound
+    if w.is_over or is_too_early {
+        return void
+    }
+    for at >= w.start + len {
+        w.end = w.start + len
+        try t.encoder.finish()
+        try write_packets(t, work)
+        try w.close(t.clock)
+        if not w.budget.is_left() {
+            w.is_over = true
+            return void
+        }
+        let encoder = try open_encoder(w.kind, work.plan)
+        t.encoder.close()
+        t.encoder = encoder
+        w.number += 1
+        w.start = w.end
+        w.end = Int.max_value
+        for i in cmp.max(0, w.frames_count - overlap)..w.frames_count {
+            try t.encoder.send(w.last_frames[i % overlap])
+            try write_packets(t, work)
+        }
+    }
+    try t.encoder.send(work.changed)
+    try write_packets(t, work)
+    if t.is_sound {
+        work.changed.move_to(w.last_frames[w.frames_count % overlap])
+        w.frames_count += 1
+    }
+}
+
+--- Write the packet if it belongs to this piece. ---
+fun PieceWriter.write(w &mut PieceWriter, packet libav.Packet, clock SoundClock) !void {
+    -- A packet with sound also has the end of the frame before, and it has the timestamp of that.
+    let delay = if w.kind == Kind.sound { sound_frame_len } else { 0 }
+    let at = match packet.info().shown_at {
+        case None: return libav.FFmpegErr.encode_failed
+        else t: t + delay
+    }
+    if at < w.start or at >= w.end {
+        packet.clear()
+        return void
+    }
+    -- At the end of the sound, the encoder gives out one packet more than it got frames. That
+    -- packet can be the first one of the next piece.
+    let len = w.kind.piece_len()
+    if at >= w.start + len {
+        try w.close(clock)
+        w.number += 1
+        w.start += len
+    }
+    let file = try w.open(clock)
+    try file.write(packet)
+    packet.clear()
+}
+
+--- Put the packets of all pieces into the new file. ---
+fun join_pieces(pieces Pieces, output libav.Output, plan Plan) !time.Duration {
+    let @local = Arena()
+    -- The encoders only describe their streams here.
+    let encoders = List<libav.Encoder>.new(2, @local)
+    defer {
+        for encoder in encoders.iter() {
+            encoder.close()
+        }
+    }
+    let kinds = [Kind.pictures, Kind.sound]
+    let kinds_len = if plan.sound == Sound.kept { 2 } else { 1 }
+    for kind in kinds[..kinds_len] {
+        let encoder = try open_encoder(kind, plan)
+        encoders.push(encoder)
+        _ = try output.add_stream(encoder)
+    }
+    try output.start()
+
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    mut duration = 0
+    mut number = 0
+    mut at_end = false
+    for not at_end {
+        at_end = true
+        for i in 0..kinds_len {
+            let kind = kinds[i]
+            let state = try pieces.state(kind, number)
+            if state != PieceState.finished {
+                continue
+            }
+            at_end = false
+            let end = try join_piece(pieces, kind, number, output, i.to_i32_clamped(), encoders.get(i), packet) else e {
+                -- Only new pieces can help if one of them cannot be read.
+                if e == libav.FFmpegErr.damaged_packet_file {
+                    try pieces.delete()
+                }
+                return e
+            }
+            duration = cmp.max(duration, end * units_per_second / kind.units())
+        }
+        number += 1
+    }
+    try output.finish()
+    time.microsecond.times(duration)
+}
+
+--- Write the packets of one piece, and return where the last one ends. ---
+fun join_piece(pieces Pieces, kind Kind, number Int, output libav.Output, stream I32, encoder libav.Encoder, packet libav.Packet) !Int {
+    let @local = Arena()
+    let file = try libav.PacketFile.open(pieces.path(kind, number, @local), pieces.id)
+    defer { _ = file.close() }
+    mut end = 0
+    for try file.read(packet) {
+        match packet.info().shown_at {
+            case None:
+            else t: end = cmp.max(end, t + packet.duration())
+        }
+        try output.write(stream, encoder, packet)
+    }
+    end
+}

@@ -1,0 +1,107 @@
+--- # The thumbnails and the conversion as a wasm module
+
+    `wasm/thumbnail.mts` is the other side of the functions here. ---
+use local.libav
+use local.thumbnail.Thumbnail
+use local.video
+use std.ffi
+use std.ffi.Ptr
+use std.ffi.PtrMut
+use std.fs
+use std.jpeg
+use std.time
+
+export convert = convert_video
+export convert_within = convert_video_within
+export extract = extract
+export metall_alloc = alloc
+
+--- FFmpeg gets its memory from here. ---
+fun alloc(size Int) Int {
+    libav.alloc(size)
+}
+
+--- Give the host a keyframe of the video as a JPEG image.
+
+    The host gets the image in pieces with `host_write`, and then either `host_done` or
+    `host_failed`. ---
+fun extract(at_microseconds Int, max_size Int) void {
+    libav.set_log_level(libav.LogLevel.quiet)
+    match extract_to_host(time.microsecond.times(at_microseconds), max_size) {
+        case Err e: fail(e)
+        else:
+    }
+}
+
+fun fail(e Err) void {
+    let @local = Arena()
+    let name = f"{e.debug_name}".build(@local).as_bytes()
+    unsafe host_failed(ffi.slice_ptr(name), name.len.to_i32_clamped())
+}
+
+--- Convert the video to 720p. The new file of the host has the same path with `.mp4` behind it.
+
+    The host gets either `host_converted` or `host_failed`. ---
+fun convert_video() void {
+    let @local = Arena()
+    libav.set_log_level(libav.LogLevel.quiet)
+    let from = video_path(@local)
+    match video.convert(from, converted_path(from, @local)) {
+        case Err e: fail(e)
+        else c: succeed(c)
+    }
+}
+
+--- Do a part of `convert_video()`. The host gets nothing if there is more to do. ---
+fun convert_video_within(microseconds Int) void {
+    let @local = Arena()
+    libav.set_log_level(libav.LogLevel.quiet)
+    let from = video_path(@local)
+    match video.convert_within(time.microsecond.times(microseconds), from, converted_path(from, @local)) {
+        case Err e: fail(e)
+        else converted:
+            match converted {
+                case None:
+                else c: succeed(c)
+            }
+    }
+}
+
+fun succeed(c video.Conversion) void {
+    unsafe host_converted(c.width.to_i32_clamped(), c.height.to_i32_clamped(), c.duration.to(time.nanosecond), c.sound.tag.to_i32())
+}
+
+fun converted_path(from fs.Path, @a Arena) fs.Path {
+    fs.Path.new(from.as_bytes().concat([b".mp4"][..], @a))
+}
+
+fun video_path(@a Arena) fs.Path {
+    let path = @a.slice.<U8>(4096, 0)
+    let path_len = unsafe host_video_path(ffi.slice_ptr_mut(path), path.len.to_i32_clamped())
+    fs.Path.new(path[..path_len.to_int()])
+}
+
+fun extract_to_host(at time.Duration, max_size Int) !void {
+    let @local = Arena()
+    let thumbnail = try Thumbnail.extract(video_path(@local), at, max_size, @local)
+    mut writer = HostWriter()
+    try jpeg.encode(&mut writer, &thumbnail.image)
+    let position = match thumbnail.time {
+        case None: 0
+        else t: t.to(time.nanosecond)
+    }
+    unsafe host_done(thumbnail.image.width.to_i32_clamped(), thumbnail.image.height.to_i32_clamped(), not thumbnail.time.is_none(), position)
+}
+
+struct HostWriter {}
+
+pub fun HostWriter.write(w &mut HostWriter, data []U8) !void {
+    unsafe host_write(ffi.slice_ptr(data), data.len.to_i32_clamped())
+}
+
+--- Write the path of the video to `buf` and return its length. ---
+extern fun host_video_path(buf PtrMut<U8>, capacity I32) I32
+extern fun host_write(data Ptr<U8>, len I32) void
+extern fun host_done(width I32, height I32, has_time Bool, nanoseconds Int) void
+extern fun host_converted(width I32, height I32, nanoseconds Int, sound I32) void
+extern fun host_failed(name Ptr<U8>, len I32) void

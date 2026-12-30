@@ -1,0 +1,76 @@
+metallc := "go run ../../metallc"
+
+native := `just -f ffmpeg.justfile dir native`
+wasm32 := `just -f ffmpeg.justfile dir wasm32`
+wasi_sdk := `just -f ffmpeg.justfile wasi-sdk-dir`
+
+# Each library comes before the ones that it needs.
+libs := "-lavfilter -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lopenh264 -lbz2 -lz"
+
+shim := ".build/shim-" + os() + "-" + arch() + ".o"
+flags := "-I src -I ../../lib --opt safe --link '" + shim + " -L" + native + "/lib " + libs + "'"
+wasm_flags := "-I src -I ../../lib --opt safe --target wasm32 --link .build/ffmpeg-wasm.o"
+
+default: test
+
+_native:
+    just -f ffmpeg.justfile build native
+    MACOSX_DEPLOYMENT_TARGET=11.0 cc -O2 -Wall -Wextra -fPIC -I {{native}}/include -c -o {{shim}} src/shim.c
+
+# Write the thumbnail of a video, e.g. `just run in.mp4 out.jpg --at 12.5 --size 640`,
+# or convert it to 720p, e.g. `just run in.mov out.mp4`. With `--for 10`, that stops after
+# about 10 seconds, and the same command goes on from there.
+[no-cd]
+run *args:
+    just -f {{justfile()}} build
+    {{justfile_directory()}}/thumbnail {{args}}
+
+build: _native
+    {{metallc}} build {{flags}} -o thumbnail src/main.met
+
+# Download the clips of test/video/found.txt.
+found:
+    test/video/fetch_found.sh
+
+# Make a thumbnail of every video and check it.
+test: _native found
+    {{metallc}} run {{flags}} src/check_videos.met
+
+# Put FFmpeg, the shim and a C library into one object file. Only the functions
+# that src/libav.met calls stay visible, see wasm/hide_symbols.mts.
+_wasm-object:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    just -f ffmpeg.justfile build wasm32
+    for file in src/shim wasm/host; do
+        "{{wasi_sdk}}/bin/wasm32-wasip1-clang" -O2 -Wall -Wextra -I "{{wasm32}}/include" \
+            -c -o ".build/$(basename "$file")-wasm.o" "$file.c"
+    done
+    # The linker needs to see all of FFmpeg, because no Metall code is here yet
+    # that calls it. metallc drops what is not used.
+    "{{wasi_sdk}}/bin/wasm-ld" -r -o .build/ffmpeg-wasm-all.o .build/shim-wasm.o .build/host-wasm.o \
+        -L "{{wasm32}}/lib" -L "{{wasi_sdk}}/share/wasi-sysroot/lib/wasm32-wasip1" \
+        --whole-archive -lavfilter -lavformat -lavcodec -lswscale -lavutil --no-whole-archive \
+        {{libs}} -lwasi-emulated-process-clocks -lwasi-emulated-getpid -lc \
+        "{{wasi_sdk}}"/lib/clang/*/lib/wasm32-unknown-wasip1/libclang_rt.builtins.a
+    functions="$(sed -nE 's/^extern fun ((av|sws|shim)[A-Za-z0-9_]*).*/\1/p' src/libav.met)"
+    node wasm/hide_symbols.mts .build/ffmpeg-wasm-all.o .build/ffmpeg-wasm.o $functions
+
+# Write thumbnail.wasm, and thumbnail.ts with the code that loads it.
+build-wasm: _wasm-object
+    {{metallc}} build {{wasm_flags}} --emit-typescript -o thumbnail.wasm src/wasm.met
+
+# The same as `run`, but with the wasm module in Node.
+[no-cd]
+run-wasm *args:
+    just -f {{justfile()}} build-wasm
+    node {{justfile_directory()}}/wasm/main.mts {{args}}
+
+# Serve src/index.html, a page that makes thumbnails in the browser.
+serve port="8000": build-wasm
+    node --no-warnings wasm/serve.mts {{port}}
+
+# The same as `test`, but on wasm.
+test-wasm: build-wasm found
+    {{metallc}} build {{wasm_flags}} -o .build/check_videos.wasm src/check_videos.met
+    node wasm/check_videos.mts .build/check_videos.wasm

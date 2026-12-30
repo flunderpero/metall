@@ -1,0 +1,718 @@
+--- # Make thumbnails of all files in test/video/ and test/video/found/
+
+    This is not named `*_test.met`, because `just test` of the repository runs those without
+    linking FFmpeg. ---
+use local.libav
+use local.thumbnail.Thumbnail
+use local.video
+use std.fs
+use std.io
+use std.jpeg
+use std.list.List
+use std.os
+use std.test
+use std.time
+#if os.wasm
+use std.ffi
+use std.ffi.Ptr
+use std.ffi.PtrMut
+
+export metall_alloc = alloc
+
+--- FFmpeg gets its memory from here. ---
+fun alloc(size Int) Int {
+    libav.alloc(size)
+}
+#end
+
+let white = [255, 255, 255]
+let black = [0, 0, 0]
+let red = [255, 0, 0]
+let green = [0, 192, 0]
+let blue = [0, 0, 255]
+
+-- These videos have tests of their own.
+let special = [
+    "cover.mp3",
+    "dv.dv",
+    "few_keyframes.ts",
+    "fps120_long.mp4",
+    "damaged_picture.mov",
+    "gif.gif",
+    "grows.ts",
+    "h261.h261",
+    "h263.h263",
+    "h264.h264",
+    "joined.ts",
+    "long.h264",
+    "long.mkv",
+    "long_frames.ts",
+    "hevc.hevc",
+    "msvideo1.avi",
+    "name_%d.png",
+    "name_0.png",
+    "no_keyframes.ts",
+    "pdv.pdv",
+    "raw.flm",
+    "rpza.mov",
+    "slides.ts",
+    "smc.mov",
+    "too_big.mp4",
+    "vc2.drc",
+    "webp.webp",
+    "zmbv.avi",
+]
+
+#if not os.wasm
+
+fun read_file(path Str, @a Arena) ![]U8 {
+    try fs.read_file(fs.Path.from_str(path), @a)
+}
+
+fun list_names(dir Str, @a Arena) !&mut List<Str> {
+    let names = List<Str>.new(128, @a)
+    mut it = try fs.read_dir(fs.Path.from_str(dir), @a)
+    defer { it.close() }
+    for entry in it {
+        let entry = try entry
+        names.push(Str.from_utf8_lossy(entry.name.as_bytes(), @a).copy(@a))
+    }
+    names
+}
+
+#end
+#if os.wasm
+
+fun read_file(path Str, @a Arena) ![]U8 {
+    let path = path.as_bytes()
+    let file = unsafe host_open(ffi.slice_ptr(path), path.len.to_i32_clamped())
+    if file < 0 {
+        return io.IOErr.not_found
+    }
+    defer { unsafe host_close(file) }
+    let buf = @a.slice.<U8>(unsafe host_size(file), 0)
+    mut len = 0
+    for len < buf.len {
+        let rest = buf[len..]
+        let n = unsafe host_read(file, ffi.slice_ptr_mut(rest), rest.len.to_i32_clamped(), len)
+        if n <= 0 {
+            return io.IOErr.other
+        }
+        len += n.to_int()
+    }
+    buf
+}
+
+-- wasm/thumbnail.mts
+extern fun host_open(path Ptr<U8>, len I32) I32
+extern fun host_close(file I32) void
+extern fun host_size(file I32) Int
+extern fun host_read(file I32, buf PtrMut<U8>, len I32, offset Int) I32
+
+fun list_names(dir Str, @a Arena) !&mut List<Str> {
+    let names = List<Str>.new(128, @a)
+    -- wasm/check_videos.mts gives the names of a directory as lines.
+    let lines = try Str.from_utf8_checked(try read_file(dir, @a), @a)
+    for name in lines.lsplit("\n") {
+        names.push(name)
+    }
+    names
+}
+
+#end
+
+--- Return the paths of the videos in a directory in alphabetical order. ---
+fun list_videos(dir Str, @a Arena) !&mut List<Str> {
+    let @local = Arena()
+    let names = List<Str>.new(128, @local)
+    let all = try list_names(dir, @local)
+    for name in all.iter() {
+        if name != "found" and not name.ends_with(".sh") and not name.ends_with(".txt") {
+            names.push(name)
+        }
+    }
+    names.sort_in_place(fun(a Str, b Str) Ordering { a.cmp(b) })
+    let paths = List<Str>.new(128, @a)
+    for name in names.iter() {
+        paths.push(f"{dir}/{name}".build(@a))
+    }
+    paths
+}
+
+fun milliseconds(n Int) time.Duration {
+    time.millisecond.times(n)
+}
+
+--- Check that the pixel at the given place has nearly the color `want`.
+
+    The place goes from 0 to 100 in both directions. ---
+fun check_pixel(image jpeg.Image, x Int, y Int, want []Int) !void {
+    let @local = Arena()
+    let column = image.width * x / 100
+    let row = image.height * y / 100
+    let at = (row * image.width + column) * 3
+    let got = image.pixels[at..at + 3]
+    for channel in 0..3 {
+        let distance = (got[channel].to_int() - want[channel]).abs()
+        let msg = f"the pixel at {x}%, {y}% is {got} instead of {want}".build(@local)
+        -- Some codecs have only 256 colors.
+        try test.lte_int(distance, 90, msg)
+    }
+}
+
+--- Check the thumbnail for the time `at`.
+
+    The keyframe has to be between `earliest` and `at`. Most videos have one at `earliest`, and in
+    some videos every frame is one. ---
+fun check(path Str, at Int, earliest Int, color []Int) !void {
+    let @local = Arena()
+    let thumbnail = try Thumbnail.extract(fs.Path.from_str(path), milliseconds(at), 320, @local)
+    try check_pixel(thumbnail.image, 12, 12, white[..])
+    try check_pixel(thumbnail.image, 75, 50, color)
+    try check_pixel(thumbnail.image, 12, 75, color)
+    match thumbnail.time {
+        case None: try test.ok(false, "the time is not known")
+        else time_:
+            let msg = f"the keyframe for {at}ms is at {time_}".build(@local)
+            -- Some formats round their timestamps or start a frame late.
+            try test.gte_int(time_.to(time.millisecond), earliest - 100, msg)
+            try test.lte_int(time_.to(time.millisecond), at + 100, msg)
+    }
+}
+
+-- The host keeps this file in memory on wasm.
+let converted = ".build/converted.mp4"
+
+--- Convert a video and check the size, the duration and the start of the new one. ---
+fun check_convert(path Str, width Int, height Int, duration Int, sound video.Sound) !void {
+    let @local = Arena()
+    let c = try video.convert(fs.Path.from_str(path), fs.Path.from_str(converted))
+    try test.eq(width, c.width)
+    try test.eq(height, c.height)
+    let msg = f"the new video of {path} takes {c.duration}".build(@local)
+    try test.lte_int((c.duration.to(time.millisecond) - duration).abs(), 100, msg)
+    try test.ok(c.sound == sound, "the sound is not as expected")
+    let thumbnail = try Thumbnail.extract(fs.Path.from_str(converted), milliseconds(0), 320, @local)
+    try check_pixel(thumbnail.image, 12, 12, white[..])
+    try check_pixel(thumbnail.image, 75, 50, red[..])
+    try check_pixel(thumbnail.image, 12, 75, red[..])
+}
+
+--- Convert a video with a budget of 0, so that each call makes one step. Return the number of
+    calls. The result has to be the same as that of `convert()`. ---
+fun convert_in_steps(path Str) !Int {
+    let from = fs.Path.from_str(path)
+    let whole = fs.Path.from_str(".build/whole.mp4")
+    let expected = try video.convert(from, whole)
+    let to = fs.Path.from_str(converted)
+    mut calls = 0
+    for {
+        calls += 1
+        match try video.convert_within(time.second.times(0), from, to) {
+            case None: try test.lte_int(calls, 100, "this does not end")
+            else c:
+                try test.eq(expected.width, c.width)
+                try test.eq(expected.height, c.height)
+                try test.eq(expected.duration.to(time.microsecond), c.duration.to(time.microsecond))
+                try test.ok(expected.sound == c.sound, "the sound is not as expected")
+                break
+        }
+    }
+    try check_same_packets(whole, to)
+    calls
+}
+
+--- Check that both videos have the same frames at the same times. ---
+fun check_same_packets(a_path fs.Path, b_path fs.Path) !void {
+    let a = try libav.Input.open(a_path)
+    defer { a.close() }
+    let b = try libav.Input.open(b_path)
+    defer { b.close() }
+    _ = try a.select_sound(try a.select_video())
+    _ = try b.select_sound(try b.select_video())
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    for a.read(packet) {
+        let expected = packet.info()
+        packet.clear()
+        try test.ok(b.read(packet), "frames are missing")
+        let info = packet.info()
+        packet.clear()
+        try test.eq(expected.stream, info.stream)
+        let is_same = match expected.shown_at {
+            case None: info.shown_at.is_none()
+            else e: match info.shown_at { case None: false else t: t == e }
+        }
+        try test.ok(is_same, "a frame has another time")
+        try test.eq(expected.duration, info.duration)
+    }
+    try test.ok(not b.read(packet), "there are too many frames")
+}
+
+--- Check that `convert_within()` has left nothing but the new video. ---
+fun check_no_pieces() !void {
+    let names = ["pictures-0", "pictures-end", "sound-0", "sound-end", "pictures-0.part"]
+    for name in names {
+        let @local = Arena()
+        let path = fs.Path.from_str(f"{converted}.{name}".build(@local))
+        try test.err(libav.PacketFile.open(path, ""), io.IOErr.not_found, name)
+    }
+}
+
+--- Return the number of pictures in the last converted video. ---
+fun count_converted_pictures() !Int {
+    let input = try libav.Input.open(fs.Path.from_str(converted))
+    defer { input.close() }
+    let video = try input.select_video()
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    mut count = 0
+    for input.read(packet) {
+        if video.owns(packet.info()) {
+            count += 1
+        }
+        packet.clear()
+    }
+    count
+}
+
+--- Check a clip of test/video/found.txt. That file explains the fields. ---
+fun check_found(fields &List<Str>) !void {
+    let @local = Arena()
+    let name = fields.get(0)
+    let at = try Int.from_ascii_str(fields.get(1).as_bytes())
+    let path = f"test/video/found/{name}".build(@local)
+    let thumbnail = try Thumbnail.extract(fs.Path.from_str(path), milliseconds(at), 320, @local)
+    let pixels = thumbnail.image.pixels
+    for channel in 0..3 {
+        let want = try Int.from_ascii_str(fields.get(2 + channel).as_bytes())
+        mut sum = 0
+        for i in 0..pixels.len / 3 {
+            sum += pixels[i * 3 + channel].to_int()
+        }
+        let average = sum / (pixels.len / 3)
+        let msg = f"the average of channel {channel} is {average} instead of {want}".build(@local)
+        try test.lte_int((average - want).abs(), 3, msg)
+    }
+}
+
+fun main() !void {
+    let @main = Arena()
+    libav.set_log_level(libav.LogLevel.quiet)
+
+    let suite = test.Suite.new("videos", @main)
+    let videos = try list_videos("test/video", @main)
+    for path in videos.iter() {
+        let name = fs.Path.from_str(path).base()
+        mut is_special = false
+        for s in special {
+            if name.eq(fs.Path.from_str(s)) {
+                is_special = true
+            }
+        }
+        if is_special {
+            continue
+        }
+        suite.test(path, @main.closure(fun[path]() !void {
+            try check(path, 0, 0, red[..])
+            try check(path, 1500, 1000, green[..])
+            try check(path, 2900, 2000, blue[..])
+            -- Behind the end.
+            try check(path, 60_000, 2000, blue[..])
+        }))
+    }
+    suite.test("a video with only one keyframe", fun() {
+        try check("test/video/gif.gif", 1500, 0, red[..])
+        try check("test/video/msvideo1.avi", 1500, 0, red[..])
+        try check("test/video/no_keyframes.ts", 1500, 0, red[..])
+        try check("test/video/webp.webp", 1500, 0, red[..])
+        try check("test/video/zmbv.avi", 1500, 0, red[..])
+    })
+    suite.test("a keyframe that is far before the time", fun() {
+        try check("test/video/few_keyframes.ts", 9000, 0, red[..])
+        try check("test/video/few_keyframes.ts", 24_000, 10_000, green[..])
+        try check("test/video/few_keyframes.ts", 29_000, 10_000, green[..])
+    })
+    -- The search goes back from the time in steps that double, and the last step must still fit
+    -- into an `Int`. FFmpeg can jump behind the end of this format, so the search needs all steps.
+    suite.test("a time that is 285 years behind the end gives the last keyframe", fun() {
+        try check("test/video/h264.ts", 9_000_000_000_000, 2000, blue[..])
+    })
+    suite.test("a video with only one frame", fun() {
+        try check("test/video/dv.dv", 0, 0, red[..])
+        try check("test/video/dv.dv", 1500, 0, red[..])
+    })
+    -- FFmpeg marks every packet of these as a keyframe, but only every 25th is one. It assumes
+    -- 29.97 frames per second, because the files do not say it.
+    suite.test("a format that marks too many keyframes", fun() {
+        try check("test/video/h261.h261", 0, 0, red[..])
+        try check("test/video/h261.h261", 1500, 834, green[..])
+        try check("test/video/h261.h261", 2400, 1668, blue[..])
+        try check("test/video/h263.h263", 0, 0, red[..])
+        try check("test/video/h263.h263", 1500, 834, green[..])
+        try check("test/video/h263.h263", 2400, 1668, blue[..])
+    })
+    suite.test("a file without timestamps gives the first keyframe", fun() {
+        let @local = Arena()
+        for path in ["test/video/cover.mp3", "test/video/h264.h264", "test/video/hevc.hevc"] {
+            let thumbnail = try Thumbnail.extract(fs.Path.from_str(path), milliseconds(1500), 320, @local)
+            try check_pixel(thumbnail.image, 12, 12, white[..])
+            try check_pixel(thumbnail.image, 75, 50, red[..])
+            try test.ok(thumbnail.time.is_none())
+        }
+    })
+    suite.test("the last keyframe is cut off", fun() {
+        let @local = Arena()
+        let path = fs.Path.from_str("test/video/found/imm6.avi")
+        let thumbnail = try Thumbnail.extract(path, milliseconds(1500), 320, @local)
+        try test.eq(180, thumbnail.image.width)
+    })
+    -- FFmpeg cannot seek in this one.
+    suite.test("a cover in an Ogg file", fun() {
+        let @local = Arena()
+        let path = fs.Path.from_str("test/video/found/mjpeg.ogg.opus")
+        let thumbnail = try Thumbnail.extract(path, milliseconds(1500), 320, @local)
+        try test.ok(thumbnail.time.is_none())
+    })
+    suite.test("a palette that is only in the first packet", fun() {
+        try check("test/video/smc.mov", 0, 0, red[..])
+        try check("test/video/smc.mov", 1500, 1000, green[..])
+    })
+    suite.test("a video in black and white", fun() {
+        try check("test/video/pdv.pdv", 0, 0, black[..])
+        try check("test/video/pdv.pdv", 1500, 1000, black[..])
+    })
+    suite.test("a Filmstrip file, which FFmpeg only reads right with our patch", fun() {
+        try check("test/video/raw.flm", 0, 0, red[..])
+        try check("test/video/raw.flm", 1500, 1500, green[..])
+        try check("test/video/raw.flm", 2700, 2500, blue[..])
+    })
+    -- FFmpeg's encoder marks incomplete frames of rpza.mov as keyframes. The timestamps of vc2.drc
+    -- are wrong.
+    suite.test("only the start of the video works", fun() {
+        try check("test/video/rpza.mov", 0, 0, red[..])
+        try check("test/video/vc2.drc", 0, 0, red[..])
+    })
+    suite.test("pixels that are not square", fun() {
+        let @local = Arena()
+        let path = fs.Path.from_str("test/video/wide_pixels.mp4")
+        let thumbnail = try Thumbnail.extract(path, milliseconds(0), 320, @local)
+        try test.eq(192, thumbnail.image.width)
+        try test.eq(96, thumbnail.image.height)
+    })
+    suite.test("a smaller size", fun() {
+        let @local = Arena()
+        let path = fs.Path.from_str("test/video/h264.mp4")
+        let thumbnail = try Thumbnail.extract(path, milliseconds(0), 64, @local)
+        try test.eq(64, thumbnail.image.width)
+        try test.eq(48, thumbnail.image.height)
+    })
+    -- FFmpeg takes such a name for a row of pictures. name_0.png would be the first one of the
+    -- row, and it is only half as wide.
+    suite.test("a name like a pattern means the file itself", fun() {
+        let @local = Arena()
+        let path = fs.Path.from_str("test/video/name_%d.png")
+        let thumbnail = try Thumbnail.extract(path, milliseconds(0), 320, @local)
+        try test.eq(128, thumbnail.image.width)
+        let other = fs.Path.from_str("test/video/name_0.png")
+        let other_thumbnail = try Thumbnail.extract(other, milliseconds(0), 320, @local)
+        try test.eq(64, other_thumbnail.image.width)
+        let c = try video.convert(path, fs.Path.from_str(converted))
+        try test.eq(128, c.width)
+    })
+    -- The MP3 file tells the decoder to drop the first 1105 samples, which is most of the first
+    -- frame. The frame has to start that much later, or the sound is 25 ms too early.
+    suite.test("a frame with sound starts at its first sample that is kept", fun() {
+        let input = try libav.Input.open(fs.Path.from_str("test/video/cover.mp3"))
+        defer { input.close() }
+        let cover = try input.select_video()
+        let sound = match try input.select_sound(cover) {
+            case None: return test.ok(false, "the file has no sound")
+            else s: s
+        }
+        let decoder = try libav.Decoder.open(sound, 1)
+        defer { decoder.close() }
+        let packet = libav.Packet.new()
+        defer { packet.free() }
+        let frame = libav.Frame.new()
+        defer { frame.free() }
+        mut has_frame = false
+        for not has_frame and input.read(packet) {
+            if sound.owns(packet.info()) {
+                decoder.send(packet)
+                has_frame = decoder.receive(frame)
+            }
+            packet.clear()
+        }
+        try test.ok(has_frame, "the decoder gave no frame")
+        match frame.info(sound).shown_at {
+            case None: try test.ok(false, "the time is not known")
+            else at: try test.eq(0, sound.to_nanoseconds(at) / 1_000_000)
+        }
+    })
+    suite.test("a file that is no video", fun() {
+        let @local = Arena()
+        let script = fs.Path.from_str("test/video/generate.sh")
+        try test.err(Thumbnail.extract(script, milliseconds(0), 320, @local), libav.FFmpegErr.open_failed)
+    })
+    suite.test("a file that does not exist", fun() {
+        let @local = Arena()
+        let missing = fs.Path.from_str("test/video/missing.mp4")
+        try test.err(Thumbnail.extract(missing, milliseconds(0), 320, @local), io.IOErr.not_found)
+    })
+
+    for path in videos.iter() {
+        let name = fs.Path.from_str(path).base()
+        -- The converter refuses the first two, and the pictures of the last one are different.
+        if name.eq(fs.Path.from_str("cover.mp3")) or name.eq(fs.Path.from_str("too_big.mp4")) or name.eq(fs.Path.from_str("pdv.pdv")) {
+            continue
+        }
+        suite.test(f"convert {path}".build(@main), @main.closure(fun[path]() !void {
+            let c = try video.convert(fs.Path.from_str(path), fs.Path.from_str(converted))
+            let @local = Arena()
+            let thumbnail = try Thumbnail.extract(fs.Path.from_str(converted), milliseconds(0), 320, @local)
+            try test.gte_int(c.duration.to(time.millisecond), 1, path)
+            try check_pixel(thumbnail.image, 12, 12, white[..])
+            try check_pixel(thumbnail.image, 75, 50, red[..])
+        }))
+    }
+    suite.test("converting keeps the size, the duration and the sound", fun() {
+        try check_convert("test/video/h264.mp4", 128, 96, 3000, video.Sound.kept)
+        try check_convert("test/video/h264.ts", 128, 96, 3000, video.Sound.kept)
+        try check_convert("test/video/vp9.webm", 128, 96, 3000, video.Sound.none)
+    })
+    suite.test("converting shrinks a video to 720p", fun() {
+        try check_convert("test/video/full_hd.mp4", 1280, 720, 3000, video.Sound.none)
+        try check_convert("test/video/portrait.mp4", 720, 1280, 3000, video.Sound.none)
+    })
+    suite.test("converting turns the pictures and makes the pixels square", fun() {
+        try check_convert("test/video/turned_90.mp4", 128, 96, 3000, video.Sound.none)
+        try check_convert("test/video/mirrored_turned_90.mp4", 128, 96, 3000, video.Sound.none)
+        try check_convert("test/video/wide_pixels.mp4", 192, 96, 3000, video.Sound.none)
+    })
+    suite.test("converting HDR gives normal colors", fun() {
+        try check_convert("test/video/hdr10.mp4", 128, 96, 3000, video.Sound.none)
+    })
+    suite.test("converting keeps the times of the pictures", fun() {
+        try check_convert("test/video/few_keyframes.ts", 128, 96, 30_000, video.Sound.none)
+        -- The new video has a keyframe every 4.8 seconds.
+        try check(converted, 9000, 4800, red[..])
+        try check(converted, 19_000, 14_400, green[..])
+        try check(converted, 29_000, 28_800, blue[..])
+    })
+    suite.test("converting limits the frame rate to 60", fun() {
+        try check_convert("test/video/fps120.mp4", 128, 96, 3000, video.Sound.none)
+        let count = try count_converted_pictures()
+        try test.gte_int(count, 180, "pictures are missing")
+        try test.lte_int(count, 182, "there are too many pictures")
+    })
+    -- The file claims to have 1000 frames per second.
+    suite.test("converting does not add pictures", fun() {
+        let clip = fs.Path.from_str("test/video/found/mss2.asf.wmv")
+        _ = try video.convert(clip, fs.Path.from_str(converted))
+        try test.eq(2, try count_converted_pictures())
+    })
+    suite.test("converting joined recordings gives all of them", fun() {
+        try check_convert("test/video/joined.ts", 128, 96, 6000, video.Sound.kept)
+        -- Each recording has 75 pictures. The second one must not start before the first one ends,
+        -- or its first picture is dropped.
+        try test.eq(150, try count_converted_pictures())
+    })
+    -- A decoder with several threads only reports the damaged picture when all of them are asked for
+    -- at the end.
+    suite.test("a damaged picture does not cost the good ones behind it", fun() {
+        try check_convert("test/video/damaged_picture.mov", 64, 48, 3000, video.Sound.none)
+        try test.eq(14, try count_converted_pictures())
+    })
+    -- The first picture decides how many threads the decoder gets, and the more threads, the smaller
+    -- the pictures have to be. 4K must always work.
+    suite.test("converting a small video that becomes 4K keeps all pictures", fun() {
+        try check_convert("test/video/grows.ts", 128, 96, 6000, video.Sound.none)
+        try test.eq(12, try count_converted_pictures())
+    })
+    suite.test("pictures that need too much memory are refused", fun() {
+        let @local = Arena()
+        let from = fs.Path.from_str("test/video/too_big.mp4")
+        let to = fs.Path.from_str(converted)
+        try test.err(Thumbnail.extract(from, milliseconds(0), 320, @local), libav.FFmpegErr.picture_too_big)
+        try test.err(video.convert(from, to), libav.FFmpegErr.picture_too_big)
+        try test.err(video.convert_within(time.hour, from, to), libav.FFmpegErr.picture_too_big)
+        try check_no_pieces()
+    })
+    -- A new recording starts with a jump of more than 10 seconds. The pictures of this video are
+    -- 20 seconds apart, but each one starts where the one before it ends, so nothing jumps.
+    suite.test("converting pictures that are far apart keeps their times", fun() {
+        try check_convert("test/video/slides.ts", 128, 96, 80_000, video.Sound.none)
+        try test.eq(4, try count_converted_pictures())
+    })
+    -- Every frame of this video claims to take 34 years, which says nothing. A recording goes on
+    -- at the time of the last frame then, so it loses its first picture.
+    suite.test("a frame that claims to take years does not move the recording behind it", fun() {
+        let from = fs.Path.from_str("test/video/long_frames.ts")
+        let c = try video.convert(from, fs.Path.from_str(converted))
+        -- The last picture is shown for 6 hours, which is the longest time that a picture gets.
+        try test.eq(21_610, c.duration.to(time.second))
+        try test.eq(11, try count_converted_pictures())
+    })
+    -- FFmpeg stops reading in the hole and says that it has no packet yet. That is not the end.
+    suite.test("converting a file with a hole gives what is behind the hole", fun() {
+        try check_convert("test/video/damaged.ts", 128, 96, 3000, video.Sound.kept)
+    })
+    suite.test("converting a file without timestamps", fun() {
+        try check_convert("test/video/h264.h264", 128, 96, 3000, video.Sound.none)
+        -- FFmpeg shows the first picture too briefly, because it does not know the frame rate yet.
+        try check_convert("test/video/vc2.drc", 128, 96, 2840, video.Sound.none)
+    })
+    suite.test("converting a playlist without an end does not wait for more", fun() {
+        try check_convert("test/video/no_end.m3u8", 128, 96, 3000, video.Sound.none)
+    })
+    suite.test("a file that cannot be converted leaves the old one alone", fun() {
+        let @local = Arena()
+        try check_convert("test/video/h264.mp4", 128, 96, 3000, video.Sound.kept)
+        let script = fs.Path.from_str("test/video/generate.sh")
+        let cover = fs.Path.from_str("test/video/cover.mp3")
+        let to = fs.Path.from_str(converted)
+        try test.err(video.convert(script, to), libav.FFmpegErr.open_failed)
+        try test.err(video.convert(cover, to), libav.FFmpegErr.no_video)
+        let thumbnail = try Thumbnail.extract(to, milliseconds(0), 320, @local)
+        try test.eq(128, thumbnail.image.width)
+    })
+    -- 30 seconds are 4 pieces with pictures and 4 with sound, and putting them together is a step too.
+    suite.test("converting in steps gives the same video", fun() {
+        let calls = try convert_in_steps("test/video/long.mkv")
+        try test.eq(9, calls)
+        try check(converted, 9000, 7800, red[..])
+        try check(converted, 19_000, 15_800, green[..])
+        try check(converted, 29_000, 23_800, blue[..])
+        try check_no_pieces()
+    })
+    suite.test("converting in steps works without good keyframes or timestamps", fun() {
+        try test.eq(5, try convert_in_steps("test/video/few_keyframes.ts"))
+        try test.eq(5, try convert_in_steps("test/video/long.h264"))
+    })
+    suite.test("converting a short video in steps", fun() {
+        try test.eq(3, try convert_in_steps("test/video/h264.mp4"))
+        try test.eq(2, try convert_in_steps("test/video/h264.h264"))
+    })
+    -- The pieces follow each other without a new start here, so the encoders get the frames on
+    -- another way than in a call that goes on.
+    suite.test("converting with a large budget needs one call and gives the same video", fun() {
+        let from = fs.Path.from_str("test/video/long.mkv")
+        let whole = fs.Path.from_str(".build/whole.mp4")
+        _ = try video.convert(from, whole)
+        let to = fs.Path.from_str(converted)
+        let c = try video.convert_within(time.hour, from, to)
+        try test.ok(not c.is_none(), "it is not finished")
+        try check_same_packets(whole, to)
+        try check_no_pieces()
+    })
+    -- Which pictures of a fast video are dropped depends on the pictures before them. A piece
+    -- starts with a keyframe, and the keyframes of this video are odd frames.
+    suite.test("converting a fast video in steps drops the same pictures", fun() {
+        try test.eq(3, try convert_in_steps("test/video/fps120_long.mp4"))
+        -- The limit starts anew with each of the two pieces. So each one keeps its first two
+        -- pictures and every second one after them.
+        try test.eq(541, try count_converted_pictures())
+        try check_no_pieces()
+    })
+    -- After 3 seconds, new filters take over. Their frames must start at the same times in a
+    -- piece as in the whole video.
+    suite.test("converting in steps gives the same video when the sound changes its format", fun() {
+        try test.eq(5, try convert_in_steps("test/video/sound_changes.ts"))
+        try check_no_pieces()
+    })
+    -- The sound takes exactly as long as one piece. The encoder gives out one more packet after
+    -- the last frame, and that packet must not be in two pieces.
+    suite.test("a call that was killed before it marked the end goes on to the same video", fun() {
+        let @local = Arena()
+        let from = fs.Path.from_str("test/video/sound_8s.mkv")
+        let to = fs.Path.from_str(converted)
+        let pictures = try video.convert_within(time.second.times(0), from, to)
+        try test.ok(pictures.is_none(), "it is already finished")
+        let sound = try video.convert_within(time.second.times(0), from, to)
+        try test.ok(sound.is_none(), "it is already finished")
+        let end = fs.Path.from_str(f"{converted}.sound-end".build(@local))
+        -- The mark is there. It only does not open, because it has another id.
+        try test.err(libav.PacketFile.open(end, ""), libav.FFmpegErr.open_failed)
+        libav.delete_file(end)
+        try test.eq(2, try convert_in_steps("test/video/sound_8s.mkv"))
+        try check_no_pieces()
+    })
+    suite.test("a call that was killed leaves a piece that is not used", fun() {
+        let to = fs.Path.from_str(converted)
+        let from = fs.Path.from_str("test/video/long.mkv")
+        let first = try video.convert_within(time.second.times(0), from, to)
+        try test.ok(first.is_none(), "it is already finished")
+        let @local = Arena()
+        let part = fs.Path.from_str(f"{converted}.pictures-1.part".build(@local))
+        let file = try libav.PacketFile.create(part, "unfinished", libav.Anchor(0, 0))
+        try file.close()
+        try test.eq(8, try convert_in_steps("test/video/long.mkv"))
+        try check_no_pieces()
+    })
+    suite.test("the pieces of another video are not used", fun() {
+        let to = fs.Path.from_str(converted)
+        let other = try video.convert_within(time.second.times(0), fs.Path.from_str("test/video/few_keyframes.ts"), to)
+        try test.ok(other.is_none(), "it is already finished")
+        try test.eq(9, try convert_in_steps("test/video/long.mkv"))
+        try check_no_pieces()
+    })
+    suite.test("a packet file without its end is damaged", fun() {
+        let path = fs.Path.from_str(".build/packets")
+        let packet = libav.Packet.new()
+        defer { packet.free() }
+        let created = try libav.PacketFile.create(path, "id", libav.Anchor(3, 4))
+        try created.close()
+        let cut = try libav.PacketFile.open(path, "id")
+        defer { _ = cut.close() }
+        try test.err(cut.read(packet), libav.FFmpegErr.damaged_packet_file)
+    })
+    suite.test("a packet file keeps its anchor and only opens with its id", fun() {
+        let path = fs.Path.from_str(".build/packets")
+        let packet = libav.Packet.new()
+        defer { packet.free() }
+        let created = try libav.PacketFile.create(path, "id", libav.Anchor(3, 4))
+        try created.finish()
+        try created.close()
+        let file = try libav.PacketFile.open(path, "id")
+        defer { _ = file.close() }
+        try test.eq(3, file.anchor.source_at)
+        try test.eq(4, file.anchor.at)
+        let has_packet = try file.read(packet)
+        try test.ok(not has_packet)
+        try test.err(libav.PacketFile.open(path, "other"), libav.FFmpegErr.open_failed)
+        libav.delete_file(path)
+        try test.err(libav.PacketFile.open(path, "id"), io.IOErr.not_found)
+    })
+    suite.test("a file that cannot be converted in steps", fun() {
+        let to = fs.Path.from_str(converted)
+        let script = fs.Path.from_str("test/video/generate.sh")
+        try test.err(video.convert_within(time.hour, script, to), libav.FFmpegErr.open_failed)
+        let cover = fs.Path.from_str("test/video/cover.mp3")
+        try test.err(video.convert_within(time.hour, cover, to), libav.FFmpegErr.no_video)
+        try check_no_pieces()
+    })
+
+    let result = suite.run()
+
+    let found_suite = test.Suite.new("found", @main)
+    let found = try read_file("test/video/found.txt", @main)
+    let lines = try Str.from_utf8_checked(found, @main)
+    for line in lines.lsplit("\n") {
+        if line.is_empty() or line.starts_with("#") {
+            continue
+        }
+        let fields = List<Str>.new(8, @main)
+        for field in line.lsplit(" ") {
+            if not field.is_empty() {
+                fields.push(field)
+            }
+        }
+        found_suite.test(fields.get(0), @main.closure(fun[fields]() !void { check_found(fields) }))
+    }
+    let found_result = found_suite.run()
+
+    if result.failed > 0 or found_result.failed > 0 {
+        os.exit(1)
+    }
+}

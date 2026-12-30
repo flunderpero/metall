@@ -1,0 +1,1054 @@
+--- # The bindings to FFmpeg
+
+    Read the packets of a video file with `Input`, turn them into frames with `Decoder`, and get
+    the pixels of a frame with `Frame.to_rgb()`.
+
+    To write a video, change the frames with `Filters`, turn them into packets with `Encoder`, and
+    write those with `Output`, or put them aside in a `PacketFile`. ---
+use std.cmp
+use std.ffi
+use std.ffi.Ptr
+use std.ffi.PtrMut
+use std.fs
+use std.io
+use std.jpeg
+use std.posix
+
+pub enum FFmpegErr Err =
+    --- FFmpeg does not know the format of the file, or the file is damaged. ---
+    | open_failed
+    --- The file has no video, or FFmpeg cannot decode it. ---
+    | no_video
+    --- The pictures have so many pixels that they would need too much memory. ---
+    | picture_too_big
+    | open_decoder_failed
+    --- The file has sound, but FFmpeg cannot decode it. ---
+    | no_sound_decoder
+    --- The pixels of the frame cannot be converted. ---
+    | convert_failed
+    | open_encoder_failed
+    | encode_failed
+    | write_failed
+    --- The end of a `PacketFile` is missing. ---
+    | damaged_packet_file
+
+--- How much FFmpeg prints to stderr. A level includes the ones above it. ---
+pub enum LogLevel I32 =
+    | quiet = -8
+    | error = 16
+    | warning = 24
+    | info = 32
+
+pub fun set_log_level(level LogLevel) void {
+    unsafe av_log_set_level(level.tag)
+}
+
+-- FFmpeg uses this number for a timestamp that is not known.
+let no_timestamp = Int.min_value
+
+--- An open video file. ---
+pub struct Input {
+    handle PtrMut<void>
+}
+
+pub fun Input.open(path fs.Path) !Input {
+    let @local = Arena()
+    unsafe shim_limit_allocations()
+    -- Without the prefix, FFmpeg takes the `a` in `a:b.mp4` for a protocol like `http`.
+    let url = fs.Path.new(b"file:".concat([path.as_bytes()][..], @local))
+    let c_url = try url.to_cstr(@local)
+    -- FFmpeg takes a name like `a%d.png` for a row of pictures, and reads `a0.png` then.
+    mut options = PtrMut<void>.null()
+    _ = unsafe av_dict_set(ffi.ref_ptr_mut(&mut options), try c_str("pattern_type", @local), try c_str("none", @local), 0)
+    mut handle = new_input()
+    let opened = unsafe avformat_open_input(ffi.ref_ptr_mut(&mut handle), c_url, Ptr<void>.null(), ffi.ref_ptr_mut(&mut options))
+    -- Only the reader for pictures takes the option. All others leave it in here.
+    unsafe av_dict_free(ffi.ref_ptr_mut(&mut options))
+    if opened < 0 {
+        -- An error of the OS is a negated errno. FFmpeg's own errors are far below.
+        if opened > -1000 {
+            return io.IOErr.from_errno(posix.Errno(-opened))
+        }
+        return FFmpegErr.open_failed
+    }
+    let input = Input(handle)
+    let found = unsafe shim_find_stream_info(handle)
+    if found < 0 {
+        input.close()
+        return FFmpegErr.open_failed
+    }
+    input
+}
+
+#if not os.wasm
+fun new_input() PtrMut<void> {
+    PtrMut<void>.null()
+}
+
+fun use_host_files(_ PtrMut<void>) void {}
+#end
+#if os.wasm
+-- wasm/host.c
+extern fun shim_use_host_files(format PtrMut<void>) void
+
+fun use_host_files(format PtrMut<void>) void {
+    unsafe shim_use_host_files(format)
+}
+
+fun new_input() PtrMut<void> {
+    let input = unsafe avformat_alloc_context()
+    use_host_files(input)
+    input
+}
+
+extern("runtime$wasmalloc.malloc") fun wasm_malloc(size Int) PtrMut<U8>
+
+--- Return new memory for FFmpeg. The main module exports this as `metall_alloc`. ---
+pub fun alloc(size Int) Int {
+    let memory = unsafe wasm_malloc(size)
+    memory.as_u64().to_int_wrapping()
+}
+#end
+
+pub fun Input.close(i Input) void {
+    mut handle = i.handle
+    unsafe avformat_close_input(ffi.ref_ptr_mut(&mut handle))
+}
+
+--- Return the size of the file in bytes, or `None` if it is not known. ---
+pub fun Input.size(i Input) ?Int {
+    let size = unsafe shim_file_size(i.handle)
+    if size < 0 { None() } else { size }
+}
+
+--- The video or the sound of an input. ---
+pub struct Stream {
+    input PtrMut<void>
+    index I32
+    codec Ptr<void>
+    info StreamInfo
+}
+
+--- Return the main video stream.
+
+    `Input.read()` skips all other streams from now on. For an audio file with a cover, the video
+    is the cover. ---
+pub fun Input.select_video(i Input) !Stream {
+    mut codec = Ptr<void>.null()
+    let media_type_video = I32(0)
+    let index = unsafe av_find_best_stream(i.handle, media_type_video, -1, -1, ffi.ref_ptr_mut(&mut codec), 0)
+    if index < 0 {
+        return FFmpegErr.no_video
+    }
+    unsafe shim_select_streams(i.handle, index, -1)
+    i.stream(index, codec)
+}
+
+--- Return the sound that belongs to the video, or `None` if the file has none.
+
+    `Input.read()` returns the packets of both from now on. ---
+pub fun Input.select_sound(i Input, video Stream) !?Stream {
+    let media_type_audio = I32(1)
+    let any = unsafe av_find_best_stream(i.handle, media_type_audio, -1, video.index, PtrMut<Ptr<void>>.null(), 0)
+    if any < 0 {
+        let nothing ?Stream = None()
+        return nothing
+    }
+    mut codec = Ptr<void>.null()
+    let index = unsafe av_find_best_stream(i.handle, media_type_audio, -1, video.index, ffi.ref_ptr_mut(&mut codec), 0)
+    if index < 0 {
+        return FFmpegErr.no_sound_decoder
+    }
+    unsafe shim_select_streams(i.handle, video.index, index)
+    let sound ?Stream = i.stream(index, codec)
+    sound
+}
+
+fun Input.stream(i Input, index I32, codec Ptr<void>) Stream {
+    mut info = StreamInfo(Ptr<void>.null(), Ptr<I32>.null(), 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    unsafe shim_stream_info(i.handle, index, ffi.ref_ptr_mut(&mut info))
+    Stream(i.handle, index, codec, info)
+}
+
+--- Return whether this is the cover of an audio file and not a real video. ---
+pub fun Stream.is_cover(s Stream) Bool {
+    s.info.is_cover != 0
+}
+
+--- Return whether the timestamps can jump in the middle of the file, for example because two
+    recordings were joined. ---
+pub fun Stream.can_jump(s Stream) Bool {
+    s.info.can_jump != 0
+}
+
+--- Return whether the format has timestamps.
+
+    If not, FFmpeg makes some up, and they can be far off. Only the durations are usable then. ---
+pub fun Stream.has_timestamps(s Stream) Bool {
+    s.info.has_timestamps != 0
+}
+
+--- Return the frames per second as a fraction, or `None` if the file does not say it. ---
+pub fun Stream.frame_rate(s Stream) ?FrameRate {
+    if s.info.frame_rate_num <= 0 or s.info.frame_rate_den <= 0 {
+        return None()
+    }
+    FrameRate(s.info.frame_rate_num.to_int(), s.info.frame_rate_den.to_int())
+}
+
+pub struct FrameRate {
+    pub num Int
+    pub den Int
+}
+
+--- Return whether the pixels are numbers of colors in a palette.
+
+    Some formats give the palette to the decoder with the first packet only. ---
+pub fun Stream.has_palette(s Stream) Bool {
+    s.info.has_palette != 0
+}
+
+--- Convert a time that counts from the start of the file to a timestamp of this stream.
+
+    A time between two timestamps becomes the earlier one. ---
+pub fun Stream.to_timestamp(s Stream, nanoseconds Int) Int {
+    let num = s.info.time_base_num.to_int()
+    let den = s.info.time_base_den.to_int()
+    let round_down = I32(2)
+    unsafe av_rescale_rnd(nanoseconds + s.info.file_start * 1000, den, num * 1_000_000_000, round_down)
+}
+
+--- Convert a timestamp of this stream to the nanoseconds since the start of the file.
+
+    Damaged files have timestamps that are centuries away. Those become about 36 years. ---
+pub fun Stream.to_nanoseconds(s Stream, timestamp Int) Int {
+    let num = s.info.time_base_num.to_int()
+    let den = s.info.time_base_den.to_int()
+    let nanoseconds = unsafe av_rescale(timestamp, num * 1_000_000_000, den)
+    let max = Int(1) << 60
+    cmp.max(-max, cmp.min(max, nanoseconds)) - s.info.file_start * 1000
+}
+
+--- How to turn a frame before it is shown.
+
+    Mirror it first and then, if it is sideways, swap `x` and `y`. ---
+pub struct Orientation {
+    pub flip_x Bool
+    pub flip_y Bool
+    pub is_sideways Bool
+}
+
+--- Return how the camera was held.
+
+    This supports the quarter turns that cameras write. Any other angle becomes the nearest one of
+    them. ---
+pub fun Stream.orientation(s Stream) Orientation {
+    if s.info.display_matrix.is_null() {
+        return Orientation(false, false, false)
+    }
+    -- The matrix moves the pixel `(x, y)` to `(x * m[0] + y * m[3], x * m[1] + y * m[4])`.
+    let m = unsafe s.info.display_matrix.as_slice(9)
+    if m[1].abs_clamped() > m[0].abs_clamped() {
+        return Orientation(m[1] < 0, m[3] < 0, true)
+    }
+    Orientation(m[0] < 0, m[4] < 0, false)
+}
+
+--- Make `Input.read()` go on at the last keyframe that is not after `timestamp`.
+
+    Some formats do not find it exactly and go on a bit before or behind it. Return false if the
+    format cannot do this at all. Do not use the input anymore in that case. ---
+pub fun Stream.seek(s Stream, timestamp Int) Bool {
+    -- FFmpeg aborts the program if we seek in the cover of an Ogg file.
+    if s.is_cover() {
+        return false
+    }
+    let flag_backward = I32(1)
+    let res = unsafe av_seek_frame(s.input, s.index, timestamp, flag_backward)
+    res >= 0
+}
+
+--- Read the next packet of the selected streams. Return false at the end of the file. ---
+pub fun Input.read(i Input, p Packet) Bool {
+    for {
+        let res = unsafe av_read_frame(i.handle, p.handle)
+        -- FFmpeg asks to be called again when it has skipped damaged data and has no packet yet.
+        if res != again {
+            return res >= 0
+        }
+    }
+}
+
+--- A piece of a stream as it is in the file, usually one compressed frame. ---
+pub struct Packet {
+    handle PtrMut<void>
+}
+
+pub fun Packet.new() Packet {
+    Packet(unsafe av_packet_alloc())
+}
+
+pub fun Packet.free(p Packet) void {
+    mut handle = p.handle
+    unsafe av_packet_free(ffi.ref_ptr_mut(&mut handle))
+}
+
+--- Drop the data. Do this before the packet is read into again. ---
+pub fun Packet.clear(p Packet) void {
+    unsafe av_packet_unref(p.handle)
+}
+
+--- Move the timestamps by `offset`, in the units of the stream. ---
+pub fun Packet.shift(p Packet, offset Int) void {
+    unsafe shim_shift_packet(p.handle, offset)
+}
+
+--- Return how long the frame is shown, in the units of the stream or the encoder. ---
+pub fun Packet.duration(p Packet) Int {
+    unsafe shim_packet_duration(p.handle.as_ptr())
+}
+
+--- What a packet says about itself. ---
+pub struct PacketInfo {
+    pub stream I32
+    --- Whether the decoder can start with this packet. Some formats say this about every packet,
+        so check `FrameInfo.needs_other_frames` too. ---
+    pub is_key Bool
+    --- When the frame is shown. ---
+    pub shown_at ?Int
+    --- When the frame has to be decoded. This never goes down from one packet to the next, and
+        it is not after `shown_at`. ---
+    pub decoded_at ?Int
+    --- How long the frame is shown, or 0 if the file does not say it. ---
+    pub duration Int
+}
+
+pub fun Packet.info(p Packet) PacketInfo {
+    mut info = ShimPacketInfo(0, 0, 0, 0, 0)
+    unsafe shim_packet_info(p.handle, ffi.ref_ptr_mut(&mut info))
+    PacketInfo(info.stream, info.is_key != 0, known(info.pts), known(info.dts), info.duration)
+}
+
+--- Return whether the packet belongs to this stream. ---
+pub fun Stream.owns(s Stream, p PacketInfo) Bool {
+    p.stream == s.index
+}
+
+fun known(timestamp Int) ?Int {
+    if timestamp == no_timestamp { None() } else { timestamp }
+}
+
+pub struct Decoder {
+    handle PtrMut<void>
+}
+
+--- Open the decoder of a stream.
+
+    With 0 `threads`, FFmpeg uses all processors, but fewer for large pictures. The first frame
+    comes later then, so this is only good for a whole video. ---
+pub fun Decoder.open(s Stream, threads I32) !Decoder {
+    let is_too_big = unsafe shim_is_too_big(s.info.codec_params)
+    if is_too_big != 0 {
+        return FFmpegErr.picture_too_big
+    }
+    let handle = unsafe avcodec_alloc_context3(s.codec)
+    let decoder = Decoder(handle)
+    let copied = unsafe avcodec_parameters_to_context(handle, s.info.codec_params)
+    if copied < 0 {
+        decoder.close()
+        return FFmpegErr.open_decoder_failed
+    }
+    let @local = Arena()
+    unsafe shim_limit_decoder(handle, threads)
+    -- Some files tell the decoder to drop the start of the first frame. The decoder only moves
+    -- the timestamp of that frame if it knows the unit of the timestamps.
+    _ = set_option(handle, "pkt_timebase", f"{s.info.time_base_num}/{s.info.time_base_den}".build(@local))
+    let opened = unsafe avcodec_open2(handle, s.codec, PtrMut<void>.null())
+    if opened < 0 {
+        decoder.close()
+        return FFmpegErr.open_decoder_failed
+    }
+    decoder
+}
+
+pub fun Decoder.close(d Decoder) void {
+    mut handle = d.handle
+    unsafe avcodec_free_context(ffi.ref_ptr_mut(&mut handle))
+}
+
+--- Forget everything that was sent. The next packet has to be a keyframe. ---
+pub fun Decoder.reset(d Decoder) void {
+    unsafe avcodec_flush_buffers(d.handle)
+}
+
+--- Give a packet to the decoder. The decoder skips a packet that is damaged. ---
+pub fun Decoder.send(d Decoder, p Packet) void {
+    _ = unsafe avcodec_send_packet(d.handle, p.handle.as_ptr())
+}
+
+--- Tell the decoder that no packet follows, so that it gives out the frames it holds back. ---
+pub fun Decoder.finish(d Decoder) void {
+    _ = unsafe avcodec_send_packet(d.handle, Ptr<void>.null())
+}
+
+--- Get the next decoded frame. Return false if the decoder has none yet.
+
+    The old content of `f` is dropped in both cases. ---
+pub fun Decoder.receive(d Decoder, f Frame) Bool {
+    for {
+        let res = unsafe avcodec_receive_frame(d.handle, f.handle)
+        -- Any other error belongs to one damaged frame, and good ones can follow. A decoder with
+        -- several threads only reports it here.
+        if res >= 0 or res == again or res == end_of_file {
+            return res >= 0
+        }
+    }
+}
+
+--- A decoded picture. ---
+pub struct Frame {
+    handle PtrMut<void>
+}
+
+pub fun Frame.new() Frame {
+    Frame(unsafe av_frame_alloc())
+}
+
+pub fun Frame.free(f Frame) void {
+    mut handle = f.handle
+    unsafe av_frame_free(ffi.ref_ptr_mut(&mut handle))
+}
+
+--- Move the picture of `f` to `dst` and leave `f` empty. ---
+pub fun Frame.move_to(f Frame, dst Frame) void {
+    unsafe av_frame_unref(dst.handle)
+    unsafe av_frame_move_ref(dst.handle, f.handle)
+}
+
+--- What a frame says about itself. ---
+pub struct FrameInfo {
+    pub width Int
+    pub height Int
+    --- The width of a pixel divided by its height. Old videos have pixels that are not square. ---
+    pub pixel_aspect Float
+    pub shown_at ?Int
+    --- Whether the decoder says that this is no keyframe. The picture is damaged if the decoder
+        started with it. Some decoders never say it. ---
+    pub needs_other_frames Bool
+    --- Whether the decoder says that this is a keyframe. If it says nothing, both are false. ---
+    pub is_keyframe Bool
+}
+
+pub fun Frame.info(f Frame, s Stream) FrameInfo {
+    let info = f.read_info(s)
+    -- FFmpeg sets 0 if the file does not say it.
+    let aspect = if info.pixel_aspect_num > 0 and info.pixel_aspect_den > 0 {
+        info.pixel_aspect_num.to_int().to_float() / info.pixel_aspect_den.to_int().to_float()
+    } else {
+        1.0
+    }
+    FrameInfo(info.width.to_int(), info.height.to_int(), aspect, known(info.pts), info.needs_other_frames != 0, info.is_keyframe != 0)
+}
+
+fun Frame.read_info(f Frame, s Stream) ShimFrameInfo {
+    mut info = ShimFrameInfo(0, Ptr<U8>.null(), 0, 0, 0, 0, 0, 0, 0)
+    unsafe shim_frame_info(s.input, s.index, f.handle, ffi.ref_ptr_mut(&mut info))
+    info
+}
+
+--- Scale the picture to the given size and convert it to RGB.
+
+    An HDR picture gets the smaller range of a normal screen. ---
+pub fun Frame.to_rgb(f Frame, s Stream, width Int, height Int, @a Arena) !jpeg.Image {
+    let rgb = Frame.new()
+    defer { rgb.free() }
+    unsafe shim_describe_rgb(rgb.handle, f.handle, width.to_i32_clamped(), height.to_i32_clamped())
+    let scaler = unsafe sws_alloc_context()
+    let scaled = unsafe sws_scale_frame(scaler, rgb.handle, f.handle.as_ptr())
+    unsafe sws_freeContext(scaler)
+    if scaled < 0 {
+        return FFmpegErr.convert_failed
+    }
+    let info = rgb.read_info(s)
+    let row_len = width * 3
+    let pixels = @a.slice.<U8>(row_len * height, 0)
+    for y in 0..height {
+        -- FFmpeg leaves a gap between the rows.
+        let row = unsafe info.data.offset(y * info.stride.to_int()).as_slice(row_len)
+        _ = pixels[y * row_len..].set(row)
+    }
+    jpeg.Image(width, height, jpeg.PixelFormat.rgb, pixels)
+}
+
+--- How the pixels of a frame are stored. The numbers are those of FFmpeg. ---
+pub struct PictureFormat {
+    pub width I32
+    pub height I32
+    pub pixel_format I32
+    --- The width of a pixel divided by its height, or 0 if the file does not say it. ---
+    pub pixel_aspect_num I32
+    pub pixel_aspect_den I32
+    --- How YUV becomes RGB. ---
+    pub matrix I32
+    pub range I32
+    --- Which red, green and blue the numbers mean. ---
+    pub primaries I32
+    --- How bright the numbers are. ---
+    pub transfer I32
+    --- Where the colors are if there are fewer of them than pixels. ---
+    pub chroma_position I32
+    pub is_interlaced I32
+}
+
+pub fun PictureFormat.eq(a PictureFormat, b PictureFormat) Bool {
+    a.width == b.width and a.height == b.height and a.pixel_format == b.pixel_format and
+        a.pixel_aspect_num == b.pixel_aspect_num and a.pixel_aspect_den == b.pixel_aspect_den and
+        a.matrix == b.matrix and a.range == b.range and a.primaries == b.primaries and
+        a.transfer == b.transfer and
+        a.chroma_position == b.chroma_position and a.is_interlaced == b.is_interlaced
+}
+
+pub fun Frame.picture_format(f Frame, s Stream) PictureFormat {
+    mut format = PictureFormat(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    unsafe shim_picture_format(s.input, s.index, f.handle, ffi.ref_ptr_mut(&mut format))
+    format
+}
+
+--- How the samples of a frame are stored. The numbers are those of FFmpeg. ---
+pub struct SoundFormat {
+    --- One bit for each speaker, or 0 if nobody knows where the channels belong. ---
+    pub channels Int
+    --- The number of samples per second. ---
+    pub rate I32
+    pub sample_format I32
+    --- The number of samples of each channel in this frame. ---
+    pub len I32
+}
+
+--- Return the format of a frame with sound.
+
+    If the file does not say where the channels belong, this decides it for the frame. ---
+pub fun Frame.sound_format(f Frame) SoundFormat {
+    mut format = SoundFormat(0, 0, 0, 0)
+    unsafe shim_sound_format(f.handle, ffi.ref_ptr_mut(&mut format))
+    format
+}
+
+--- Fill `silence` with one second of silence in the format of this frame. ---
+pub fun Frame.make_silence(f Frame, silence Frame) !void {
+    let res = unsafe shim_make_silence(silence.handle, f.handle.as_ptr())
+    if res < 0 {
+        return FFmpegErr.convert_failed
+    }
+}
+
+--- Set when the frame is shown, in the units of the filters or the encoder that gets it. ---
+pub fun Frame.set_time(f Frame, shown_at Int, duration Int) void {
+    unsafe shim_set_frame_time(f.handle, shown_at, duration)
+}
+
+--- Return what `set_time` or a filter has set. ---
+pub fun Frame.shown_at(f Frame) Int {
+    unsafe shim_frame_pts(f.handle.as_ptr())
+}
+
+pub fun Frame.duration(f Frame) Int {
+    unsafe shim_frame_duration(f.handle.as_ptr())
+}
+
+--- A chain of filters that changes frames. ---
+pub struct Filters {
+    graph PtrMut<void>
+    source PtrMut<void>
+    sink PtrMut<void>
+}
+
+--- Open the filters of `description`, in the syntax of the program `ffmpeg`.
+
+    `source` has the options of the filter `buffer` or `abuffer`, which describe the frames that
+    come in. ---
+pub fun Filters.open_video(source Str, description Str) !Filters {
+    let @local = Arena()
+    open_filters(f"buffer@in={source},{description},buffersink@out".build(@local), "buffer@in", "buffersink@out")
+}
+
+pub fun Filters.open_sound(source Str, description Str) !Filters {
+    let @local = Arena()
+    open_filters(f"abuffer@in={source},{description},abuffersink@out".build(@local), "abuffer@in", "abuffersink@out")
+}
+
+fun open_filters(chain Str, source Str, sink Str) !Filters {
+    let @local = Arena()
+    let graph = unsafe avfilter_graph_alloc()
+    mut inputs = PtrMut<void>.null()
+    mut outputs = PtrMut<void>.null()
+    let parsed = unsafe avfilter_graph_parse2(graph, try c_str(chain, @local), ffi.ref_ptr_mut(&mut inputs), ffi.ref_ptr_mut(&mut outputs))
+    let filters = Filters(
+        graph,
+        unsafe avfilter_graph_get_filter(graph, try c_str(source, @local)),
+        unsafe avfilter_graph_get_filter(graph, try c_str(sink, @local)))
+    if parsed < 0 {
+        filters.close()
+        return FFmpegErr.convert_failed
+    }
+    let configured = unsafe avfilter_graph_config(graph, PtrMut<void>.null())
+    if configured < 0 {
+        filters.close()
+        return FFmpegErr.convert_failed
+    }
+    filters
+}
+
+pub fun Filters.close(f Filters) void {
+    mut graph = f.graph
+    unsafe avfilter_graph_free(ffi.ref_ptr_mut(&mut graph))
+}
+
+--- Give a frame to the filters. The frame is empty afterwards. ---
+pub fun Filters.send(f Filters, frame Frame) !void {
+    let res = unsafe av_buffersrc_add_frame(f.source, frame.handle)
+    if res < 0 {
+        return FFmpegErr.convert_failed
+    }
+}
+
+--- Tell the filters that no frame follows, so that they give out the frames they hold back. ---
+pub fun Filters.finish(f Filters) !void {
+    let res = unsafe av_buffersrc_add_frame(f.source, PtrMut<void>.null())
+    if res < 0 {
+        return FFmpegErr.convert_failed
+    }
+}
+
+--- Get the next changed frame. Return false if the filters have none yet. ---
+pub fun Filters.receive(f Filters, frame Frame) !Bool {
+    unsafe av_frame_unref(frame.handle)
+    let res = unsafe av_buffersink_get_frame(f.sink, frame.handle)
+    try more(res, FFmpegErr.convert_failed)
+}
+
+--- Return whether FFmpeg has given out something. Without more input or at the end, it has not. ---
+fun more(res I32, err FFmpegErr) !Bool {
+    if res >= 0 {
+        return true
+    }
+    let is_waiting = res == again or res == end_of_file
+    if not is_waiting {
+        return err
+    }
+    false
+}
+
+-- FFmpeg spells its own errors with four letters.
+let end_of_file = I32(-541478725)
+-- wasm/host.c is compiled with the error numbers of WASI.
+#if os.wasm
+let again = I32(-6)
+#end
+#if os.darwin
+let again = I32(-35)
+#end
+#if os.linux
+let again = I32(-11)
+#end
+
+pub struct Encoder {
+    handle PtrMut<void>
+}
+
+--- Return the encoder with the given name. Set its options and then call `start()`. ---
+pub fun Encoder.new(name Str) !Encoder {
+    let @local = Arena()
+    let codec = unsafe avcodec_find_encoder_by_name(try c_str(name, @local))
+    Encoder(unsafe avcodec_alloc_context3(codec))
+}
+
+pub fun Encoder.close(e Encoder) void {
+    mut handle = e.handle
+    unsafe avcodec_free_context(ffi.ref_ptr_mut(&mut handle))
+}
+
+--- Set an option as the program `ffmpeg` knows it. ---
+pub fun Encoder.set(e Encoder, name Str, value Str) !void {
+    if set_option(e.handle, name, value) < 0 {
+        return FFmpegErr.open_encoder_failed
+    }
+}
+
+pub fun Encoder.set_frame_rate(e Encoder, rate FrameRate) void {
+    unsafe shim_set_frame_rate(e.handle, rate.num.to_i32_clamped(), rate.den.to_i32_clamped())
+}
+
+--- Expect sound as floats, with every channel on its own. FFmpeg calls this `fltp`. ---
+pub fun Encoder.use_float_samples(e Encoder) void {
+    unsafe shim_use_float_samples(e.handle)
+}
+
+pub fun Encoder.start(e Encoder) !void {
+    let opened = unsafe avcodec_open2(e.handle, Ptr<void>.null(), PtrMut<void>.null())
+    if opened < 0 {
+        return FFmpegErr.open_encoder_failed
+    }
+}
+
+pub fun Encoder.send(e Encoder, f Frame) !void {
+    let res = unsafe avcodec_send_frame(e.handle, f.handle.as_ptr())
+    if res < 0 {
+        return FFmpegErr.encode_failed
+    }
+}
+
+--- Tell the encoder that no frame follows, so that it gives out the packets it holds back. ---
+pub fun Encoder.finish(e Encoder) !void {
+    let res = unsafe avcodec_send_frame(e.handle, Ptr<void>.null())
+    if res < 0 {
+        return FFmpegErr.encode_failed
+    }
+}
+
+--- Get the next packet. Return false if the encoder has none yet. ---
+pub fun Encoder.receive(e Encoder, p Packet) !Bool {
+    let res = unsafe avcodec_receive_packet(e.handle, p.handle)
+    try more(res, FFmpegErr.encode_failed)
+}
+
+fun set_option(codec PtrMut<void>, name Str, value Str) I32 {
+    let @local = Arena()
+    let c_name = try c_str(name, @local) else { return -1 }
+    let c_value = try c_str(value, @local) else { return -1 }
+    let search_children = I32(1)
+    unsafe av_opt_set(codec, c_name, c_value, search_children)
+}
+
+fun c_str(s Str, @a Arena) !Ptr<U8> {
+    try fs.Path.from_str(s).to_cstr(@a)
+}
+
+--- An MP4 file that is being written. ---
+pub struct Output {
+    handle PtrMut<void>
+}
+
+pub fun Output.create(path fs.Path) !Output {
+    let @local = Arena()
+    let url = fs.Path.new(b"file:".concat([path.as_bytes()][..], @local))
+    let c_url = try url.to_cstr(@local)
+    mut handle = PtrMut<void>.null()
+    let created = unsafe avformat_alloc_output_context2(ffi.ref_ptr_mut(&mut handle), Ptr<void>.null(), try c_str("mp4", @local), c_url)
+    if created < 0 {
+        return FFmpegErr.write_failed
+    }
+    use_host_files(handle)
+    try open_file(handle, path, true) else e {
+        unsafe avformat_free_context(handle)
+        return e
+    }
+    Output(handle)
+}
+
+fun open_file(format PtrMut<void>, path fs.Path, is_new Bool) !void {
+    let @local = Arena()
+    let url = fs.Path.new(b"file:".concat([path.as_bytes()][..], @local))
+    let opened = unsafe shim_open_file(format, try url.to_cstr(@local), if is_new { 1 } else { 0 })
+    if opened < 0 {
+        if opened > -1000 {
+            return io.IOErr.from_errno(posix.Errno(-opened))
+        }
+        return if is_new { FFmpegErr.write_failed } else { FFmpegErr.open_failed }
+    }
+}
+
+--- Close the file. It is only complete if `finish()` has succeeded before. ---
+pub fun Output.close(o Output) !void {
+    let closed = unsafe shim_close_file(o.handle)
+    unsafe avformat_free_context(o.handle)
+    if closed < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+--- Copy the title, the time of the recording and the like. ---
+pub fun Output.copy_metadata(o Output, i Input) void {
+    unsafe shim_copy_metadata(o.handle, i.handle.as_ptr())
+}
+
+--- Add a stream for the packets of a started encoder and return its number. ---
+pub fun Output.add_stream(o Output, e Encoder) !I32 {
+    let stream = unsafe shim_add_stream(o.handle, e.handle.as_ptr())
+    if stream < 0 {
+        return FFmpegErr.write_failed
+    }
+    stream
+}
+
+--- Write the header. All streams have to be there by now. ---
+pub fun Output.start(o Output) !void {
+    let @local = Arena()
+    -- Put the index to the start of the file, so that a browser can play it while it loads.
+    let search_children = I32(1)
+    let set = unsafe av_opt_set(o.handle, try c_str("movflags", @local), try c_str("+faststart", @local), search_children)
+    if set < 0 {
+        return FFmpegErr.write_failed
+    }
+    let res = unsafe avformat_write_header(o.handle, PtrMut<void>.null())
+    if res < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+--- Write a packet of the encoder `e`. The packet is empty afterwards. ---
+pub fun Output.write(o Output, stream I32, e Encoder, p Packet) !void {
+    let res = unsafe shim_write_packet(o.handle, stream, e.handle.as_ptr(), p.handle)
+    if res < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+pub fun Output.finish(o Output) !void {
+    let res = unsafe av_write_trailer(o.handle)
+    if res < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+--- A file with the packets of one encoder. `Output.write()` can take them later.
+
+    This is no video format. Only `PacketFile` can read it. ---
+pub struct PacketFile {
+    handle PtrMut<void>
+    pub anchor Anchor
+}
+
+--- A frame of the source and its place in the new file. ---
+pub struct Anchor {
+    --- The timestamp of the frame in the source. ---
+    pub source_at Int
+    --- Where it starts, in the units of the filters. ---
+    pub at Int
+}
+
+--- Create the file. Only somebody who knows the `id` can open it again.
+
+    The `id` has at most 255 bytes. ---
+pub fun PacketFile.create(path fs.Path, id Str, anchor Anchor) !PacketFile {
+    let @local = Arena()
+    let c_id = try c_str(id, @local)
+    let file = try new_packet_file(path, true, anchor)
+    let res = unsafe shim_write_file_start(file.handle, c_id, ffi.ref_ptr(&anchor))
+    if res < 0 {
+        _ = file.close()
+        return FFmpegErr.write_failed
+    }
+    file
+}
+
+--- Open the file for reading. This fails with `FFmpegErr.open_failed` if it has another `id`. ---
+pub fun PacketFile.open(path fs.Path, id Str) !PacketFile {
+    let @local = Arena()
+    let c_id = try c_str(id, @local)
+    mut anchor = Anchor(0, 0)
+    let file = try new_packet_file(path, false, anchor)
+    let has_id = unsafe shim_read_file_start(file.handle, c_id, ffi.ref_ptr_mut(&mut anchor))
+    if has_id == 0 {
+        _ = file.close()
+        return FFmpegErr.open_failed
+    }
+    PacketFile(file.handle, anchor)
+}
+
+fun new_packet_file(path fs.Path, is_new Bool, anchor Anchor) !PacketFile {
+    let handle = unsafe avformat_alloc_context()
+    use_host_files(handle)
+    try open_file(handle, path, is_new) else e {
+        unsafe avformat_free_context(handle)
+        return e
+    }
+    PacketFile(handle, anchor)
+}
+
+--- Close the file. For a new file, this fails if not everything could be written. ---
+pub fun PacketFile.close(f PacketFile) !void {
+    let closed = unsafe shim_close_file(f.handle)
+    unsafe avformat_free_context(f.handle)
+    if closed < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+pub fun PacketFile.write(f PacketFile, p Packet) !void {
+    let res = unsafe shim_save_packet(f.handle, p.handle.as_ptr())
+    if res < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+--- Mark the end after the last packet. ---
+pub fun PacketFile.finish(f PacketFile) !void {
+    let res = unsafe shim_save_end(f.handle)
+    if res < 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+--- Read the next packet. Return false at the end of the file. ---
+pub fun PacketFile.read(f PacketFile, p Packet) !Bool {
+    let res = unsafe shim_load_packet(f.handle, p.handle)
+    if res < 0 {
+        return FFmpegErr.damaged_packet_file
+    }
+    res != 0
+}
+
+--- Give a file that was just written its final name. An old file with this name is replaced.
+
+    The new name only appears when the data is safe on the disk. ---
+pub fun move_file(from fs.Path, to fs.Path) !void {
+    let @local = Arena()
+    let res = unsafe shim_move_file(try from.to_cstr(@local), try to.to_cstr(@local))
+    if res != 0 {
+        return FFmpegErr.write_failed
+    }
+}
+
+--- Delete a file if it is there. ---
+pub fun delete_file(path fs.Path) void {
+    let @local = Arena()
+    let c_path = try path.to_cstr(@local) else { return void }
+    unsafe shim_delete_file(c_path)
+}
+
+-- src/shim.c declares the same structs, also PictureFormat, SoundFormat and Anchor.
+
+struct StreamInfo {
+    codec_params Ptr<void>
+    display_matrix Ptr<I32>
+    file_start Int
+    time_base_num I32
+    time_base_den I32
+    has_palette I32
+    is_cover I32
+    frame_rate_num I32
+    frame_rate_den I32
+    can_jump I32
+    has_timestamps I32
+}
+
+struct ShimPacketInfo {
+    pts Int
+    dts Int
+    duration Int
+    stream I32
+    is_key I32
+}
+
+struct ShimFrameInfo {
+    pts Int
+    data Ptr<U8>
+    stride I32
+    width I32
+    height I32
+    pixel_aspect_num I32
+    pixel_aspect_den I32
+    needs_other_frames I32
+    is_keyframe I32
+}
+
+-- src/shim.c
+extern fun shim_limit_allocations() void
+extern fun shim_find_stream_info(input PtrMut<void>) I32
+extern fun shim_is_too_big(params Ptr<void>) I32
+extern fun shim_limit_decoder(decoder PtrMut<void>, threads I32) void
+extern fun shim_stream_info(input PtrMut<void>, stream I32, info PtrMut<StreamInfo>) void
+extern fun shim_select_streams(input PtrMut<void>, video I32, audio I32) void
+extern fun shim_shift_packet(packet PtrMut<void>, offset Int) void
+extern fun shim_packet_info(packet PtrMut<void>, info PtrMut<ShimPacketInfo>) void
+extern fun shim_frame_info(input PtrMut<void>, stream I32, frame PtrMut<void>, info PtrMut<ShimFrameInfo>) void
+extern fun shim_describe_rgb(dst PtrMut<void>, src PtrMut<void>, width I32, height I32) void
+
+extern fun shim_picture_format(input PtrMut<void>, stream I32, frame PtrMut<void>, format PtrMut<PictureFormat>) void
+extern fun shim_sound_format(frame PtrMut<void>, format PtrMut<SoundFormat>) void
+extern fun shim_make_silence(silence PtrMut<void>, like Ptr<void>) I32
+extern fun shim_set_frame_time(frame PtrMut<void>, pts Int, duration Int) void
+extern fun shim_frame_pts(frame Ptr<void>) Int
+extern fun shim_frame_duration(frame Ptr<void>) Int
+extern fun shim_set_frame_rate(encoder PtrMut<void>, num I32, den I32) void
+extern fun shim_use_float_samples(encoder PtrMut<void>) void
+extern fun shim_open_file(format PtrMut<void>, url Ptr<U8>, is_new I32) I32
+extern fun shim_close_file(format PtrMut<void>) I32
+extern fun shim_file_size(format PtrMut<void>) Int
+extern fun shim_write_file_start(file PtrMut<void>, id Ptr<U8>, anchor Ptr<Anchor>) I32
+extern fun shim_read_file_start(file PtrMut<void>, id Ptr<U8>, anchor PtrMut<Anchor>) I32
+extern fun shim_save_packet(file PtrMut<void>, packet Ptr<void>) I32
+extern fun shim_save_end(file PtrMut<void>) I32
+extern fun shim_load_packet(file PtrMut<void>, packet PtrMut<void>) I32
+extern fun shim_packet_duration(packet Ptr<void>) Int
+extern fun shim_copy_metadata(output PtrMut<void>, input Ptr<void>) void
+extern fun shim_add_stream(output PtrMut<void>, encoder Ptr<void>) I32
+extern fun shim_write_packet(output PtrMut<void>, stream I32, encoder Ptr<void>, packet PtrMut<void>) I32
+
+-- src/shim.c, or wasm/host.c on wasm
+extern fun shim_move_file(from Ptr<U8>, to Ptr<U8>) I32
+extern fun shim_delete_file(path Ptr<U8>) void
+
+-- libavformat/avformat.h
+extern fun avformat_alloc_context() PtrMut<void>
+extern fun avformat_free_context(format PtrMut<void>) void
+extern fun avformat_alloc_output_context2(output PtrMut<PtrMut<void>>, format Ptr<void>, format_name Ptr<U8>, url Ptr<U8>) I32
+extern fun avformat_write_header(output PtrMut<void>, options PtrMut<void>) I32
+extern fun av_write_trailer(output PtrMut<void>) I32
+extern fun avformat_open_input(input PtrMut<PtrMut<void>>, url Ptr<U8>, format Ptr<void>, options PtrMut<PtrMut<void>>) I32
+extern fun avformat_close_input(input PtrMut<PtrMut<void>>) void
+extern fun av_find_best_stream(input PtrMut<void>, type I32, wanted I32, related I32, codec PtrMut<Ptr<void>>, flags I32) I32
+extern fun av_seek_frame(input PtrMut<void>, stream I32, timestamp Int, flags I32) I32
+extern fun av_read_frame(input PtrMut<void>, packet PtrMut<void>) I32
+
+-- libavcodec/avcodec.h
+extern fun avcodec_alloc_context3(codec Ptr<void>) PtrMut<void>
+extern fun avcodec_parameters_to_context(decoder PtrMut<void>, params Ptr<void>) I32
+extern fun avcodec_open2(decoder PtrMut<void>, codec Ptr<void>, options PtrMut<void>) I32
+extern fun avcodec_free_context(decoder PtrMut<PtrMut<void>>) void
+extern fun avcodec_flush_buffers(decoder PtrMut<void>) void
+extern fun avcodec_send_packet(decoder PtrMut<void>, packet Ptr<void>) I32
+extern fun avcodec_receive_frame(decoder PtrMut<void>, frame PtrMut<void>) I32
+
+extern fun avcodec_find_encoder_by_name(name Ptr<U8>) Ptr<void>
+extern fun avcodec_send_frame(encoder PtrMut<void>, frame Ptr<void>) I32
+extern fun avcodec_receive_packet(encoder PtrMut<void>, packet PtrMut<void>) I32
+
+-- libavcodec/packet.h
+extern fun av_packet_alloc() PtrMut<void>
+extern fun av_packet_free(packet PtrMut<PtrMut<void>>) void
+extern fun av_packet_unref(packet PtrMut<void>) void
+
+-- libavutil/frame.h
+extern fun av_frame_alloc() PtrMut<void>
+extern fun av_frame_free(frame PtrMut<PtrMut<void>>) void
+extern fun av_frame_unref(frame PtrMut<void>) void
+extern fun av_frame_move_ref(dst PtrMut<void>, src PtrMut<void>) void
+
+-- libavutil/opt.h, libavutil/dict.h
+extern fun av_opt_set(object PtrMut<void>, name Ptr<U8>, value Ptr<U8>, flags I32) I32
+extern fun av_dict_set(dict PtrMut<PtrMut<void>>, key Ptr<U8>, value Ptr<U8>, flags I32) I32
+extern fun av_dict_free(dict PtrMut<PtrMut<void>>) void
+
+-- libavfilter/avfilter.h, libavfilter/buffersrc.h, libavfilter/buffersink.h
+extern fun avfilter_graph_alloc() PtrMut<void>
+extern fun avfilter_graph_free(graph PtrMut<PtrMut<void>>) void
+extern fun avfilter_graph_parse2(graph PtrMut<void>, filters Ptr<U8>, inputs PtrMut<PtrMut<void>>, outputs PtrMut<PtrMut<void>>) I32
+extern fun avfilter_graph_get_filter(graph PtrMut<void>, name Ptr<U8>) PtrMut<void>
+extern fun avfilter_graph_config(graph PtrMut<void>, log PtrMut<void>) I32
+extern fun av_buffersrc_add_frame(source PtrMut<void>, frame PtrMut<void>) I32
+extern fun av_buffersink_get_frame(sink PtrMut<void>, frame PtrMut<void>) I32
+
+-- libavutil/mathematics.h
+--- Return `a * b / c`, rounded to the nearest number. `a * b` can be larger than 64 bits. ---
+extern fun av_rescale(a Int, b Int, c Int) Int
+extern fun av_rescale_rnd(a Int, b Int, c Int, rounding I32) Int
+
+-- libavutil/log.h
+extern fun av_log_set_level(level I32) void
+
+-- libswscale/swscale.h
+extern fun sws_alloc_context() PtrMut<void>
+extern fun sws_scale_frame(scaler PtrMut<void>, dst PtrMut<void>, src Ptr<void>) I32
+extern fun sws_freeContext(scaler PtrMut<void>) void

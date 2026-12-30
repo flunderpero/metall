@@ -1,0 +1,109 @@
+use local.libav
+use local.thumbnail.Thumbnail
+use local.video
+use std.cmp
+use std.fs
+use std.io
+use std.jpeg
+use std.os
+use std.time
+
+let usage = m"
+    Write a keyframe of a video as a JPEG image, or convert the video to 720p.
+
+    Usage: thumbnail <video> <image.jpg> [--at <seconds>] [--size <pixels>]
+           thumbnail <video> <new video.mp4> [--for <seconds>]
+
+    --at    Take the last keyframe up to this time. The default is 0.
+    --size  The length of the longer side. The default is 320.
+    --for   Convert only for about this time. If there is more to do, the exit code is 2, and the
+            same command goes on from there.
+    "
+
+-- A `time.Duration` holds at most 292 years.
+let max_seconds = 9_000_000_000.0
+
+fun main() !void {
+    let @main = Arena()
+    mut at = 0.0
+    mut size = 320
+    mut budget ?Float = None()
+    mut paths = ["", ""]
+    mut paths_len = 0
+    let args = os.args()
+    mut i = 1
+    for i < args.len {
+        let arg = args[i]
+        i += 1
+        if arg.starts_with("--") {
+            if i == args.len {
+                fail(usage)
+            }
+            let value = args[i].as_bytes()
+            i += 1
+            when arg {
+            case "--at": at = try Float.from_ascii_str(value) else { fail("--at needs a number of seconds") }
+            case "--for": budget = try Float.from_ascii_str(value) else { fail("--for needs a number of seconds") }
+            case "--size": size = try Int.from_ascii_str(value) else { fail("--size needs a number of pixels") }
+            else: fail(usage)
+            }
+            continue
+        }
+        if paths_len == paths.len {
+            fail(usage)
+        }
+        paths[paths_len] = arg
+        paths_len += 1
+    }
+    if paths_len < paths.len or size < 1 or not at.is_finite() or at < 0.0 {
+        fail(usage)
+    }
+
+    libav.set_log_level(libav.LogLevel.quiet)
+    let offset = time.microsecond.times((cmp.min(at, max_seconds) * 1_000_000.0).to_int_clamped())
+    let from = fs.Path.from_str(paths[0])
+    if paths[1].ends_with(".mp4") {
+        let to = fs.Path.from_str(paths[1])
+        let converted ?video.Conversion = try convert_for(budget, from, to) else e {
+            fail(f"{paths[0]} to {paths[1]}: {e.debug_name}".build(@main))
+        }
+        let c = match converted {
+            case None:
+                io.println("There is more to do.")
+                os.exit(2)
+            else c: c
+        }
+        let sound = match c.sound {
+        case video.Sound.kept: ""
+        case video.Sound.none: " without sound"
+        case video.Sound.unsupported: " without sound, because FFmpeg cannot decode it"
+        }
+        io.println(f"{c.width}x{c.height}, {c.duration}{sound}")
+        return void
+    }
+    let thumbnail = try Thumbnail.extract(from, offset, size, @main) else e {
+        fail(f"{paths[0]}: {e.debug_name}".build(@main))
+    }
+    let file = try fs.File.open(fs.Path.from_str(paths[1]), fs.FileOpenMode.write, @main)
+    defer { _ = file.close() }
+    try jpeg.encode(file, &thumbnail.image)
+    let position = match thumbnail.time {
+        case None: "an unknown time"
+        else t: f"{t}".build(@main)
+    }
+    io.println(f"{thumbnail.image.width}x{thumbnail.image.height} at {position}")
+}
+
+fun convert_for(seconds ?Float, from fs.Path, to fs.Path) !?video.Conversion {
+    match seconds {
+        case None:
+            let converted ?video.Conversion = try video.convert(from, to)
+            converted
+        else s: try video.convert_within(time.microsecond.times((cmp.min(s, max_seconds) * 1_000_000.0).to_int_clamped()), from, to)
+    }
+}
+
+fun fail(message Str) never {
+    io.eprintln(message)
+    os.exit(1)
+}

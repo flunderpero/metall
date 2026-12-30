@@ -1,0 +1,249 @@
+--- # Thumbnails
+
+    `Thumbnail.extract()` turns a keyframe of a video into a small image. ---
+use std.cmp
+use std.fs
+use std.jpeg
+use std.time
+use local.libav
+
+pub enum ThumbnailErr Err =
+    --- The decoder did not get a single picture out of the video. ---
+    | no_frame
+
+pub struct Thumbnail {
+    pub image jpeg.Image
+    --- Where the picture is in the video, or `None` if the file does not say it. ---
+    pub time ?time.Duration
+}
+
+--- Return the last keyframe that is not after `at`.
+
+    A keyframe can be decoded without the frames in front of it. It is often some seconds before
+    `at`. If there is no keyframe up to `at`, this returns the first one after it.
+
+    The longer side of the image has at most `max_size` pixels. A smaller video keeps its size.
+    The image is upright, even if the video was recorded with a turned camera. ---
+pub fun Thumbnail.extract(path fs.Path, at time.Duration, max_size Int, @a Arena) !Thumbnail {
+    let at = at.to(time.nanosecond)
+    -- Some formats jump to a place behind the keyframe. The next keyframe is then after `at`, so
+    -- we jump further back until we find one that is not.
+    mut from = at
+    mut step = time.second.to(time.nanosecond)
+    -- The attempts before have read everything from here on.
+    mut until ?Int = None()
+    mut later ?Thumbnail = None()
+    for from > 0 {
+        let search = try find_keyframe(path, at, from, until, false, max_size, @a)
+        if not search.can_seek {
+            break
+        }
+        match search.thumbnail {
+            case None:
+            else thumbnail:
+                if not search.is_after {
+                    return thumbnail
+                }
+                later = thumbnail
+        }
+        match search.started_at {
+            case None:
+            else started_at:
+                until = match until {
+                    case None: started_at
+                    else u: cmp.min(u, started_at)
+                }
+        }
+        from -= step
+        -- `at` can be near the largest `Int`. The step after the last round would not fit then.
+        if from > 0 {
+            step *= 2
+        }
+    }
+    let search = try find_keyframe(path, at, None(), until, false, max_size, @a)
+    match search.thumbnail {
+        case None:
+        else thumbnail: return thumbnail
+    }
+    match later {
+        case None:
+        else thumbnail: return thumbnail
+    }
+    -- Some files do not mark any keyframe.
+    let unmarked = try find_keyframe(path, at, None(), None(), true, max_size, @a)
+    match unmarked.thumbnail {
+        case None: ThumbnailErr.no_frame
+        else thumbnail: thumbnail
+    }
+}
+
+struct Search {
+    thumbnail ?Thumbnail
+    --- Whether the thumbnail is after the time that we look for. ---
+    is_after Bool
+    --- The first timestamp that was read, or `None` if no packet has one. ---
+    started_at ?Int
+    --- If this is false, only a search from the start of the file works. ---
+    can_seek Bool
+}
+
+--- Look for the last keyframe up to `at`, both in nanoseconds.
+
+    Start to read at `from`, or at the start of the file. Stop at the timestamp `until`. With
+    `start_anywhere`, every packet counts as a keyframe. ---
+fun find_keyframe(path fs.Path, at Int, from ?Int, until ?Int, start_anywhere Bool, max_size Int, @a Arena) !Search {
+    let input = try libav.Input.open(path)
+    defer { input.close() }
+    let video = try input.select_video()
+    let decoder = try libav.Decoder.open(video, 1)
+    defer { decoder.close() }
+    let packet = libav.Packet.new()
+    defer { packet.free() }
+    -- The decoder empties the frame it writes to, even if it has no picture for us.
+    let next = libav.Frame.new()
+    defer { next.free() }
+    let best = libav.Frame.new()
+    defer { best.free() }
+
+    match from {
+        case None:
+        else from:
+            mut has_timestamps = false
+            for input.read(packet) {
+                let info = packet.info()
+                if video.owns(info) {
+                    has_timestamps = not info.shown_at.is_none() or not info.decoded_at.is_none()
+                    -- The decoder keeps the palette of the first packet when it is reset.
+                    if video.has_palette() {
+                        decoder.send(packet)
+                        _ = decoder.receive(next)
+                        decoder.reset()
+                    }
+                    break
+                }
+                packet.clear()
+            }
+            -- Without timestamps, FFmpeg reads the whole file before it says that it cannot seek.
+            if not has_timestamps or not video.seek(video.to_timestamp(from)) {
+                return Search(None(), false, None(), false)
+            }
+    }
+    let limit = video.to_timestamp(at)
+    mut found = false
+    mut started_at ?Int = None()
+    -- The decoder often needs some packets behind the keyframe before it gives out the picture.
+    mut decoding = false
+    for {
+        packet.clear()
+        if not input.read(packet) {
+            break
+        }
+        let info = packet.info()
+        if not video.owns(info) {
+            continue
+        }
+        if started_at.is_none() {
+            started_at = info.decoded_at
+        }
+        let is_read_already = match until {
+            case None: false
+            else u:
+                match info.decoded_at {
+                    case None: false
+                    else t: t >= u
+                }
+        }
+        if is_read_already and not decoding {
+            break
+        }
+        let shown_at = match info.shown_at {
+            case None: info.decoded_at
+            else: info.shown_at
+        }
+        let is_after = match shown_at {
+            case None: true
+            else t: t > limit
+        }
+        let is_start = info.is_key or start_anywhere
+        if is_start and (not is_after or (not found and not decoding)) {
+            if decoding {
+                -- Get the picture of the keyframe before, in case that this one is damaged.
+                decoder.finish()
+                if decoder.receive(next) and (start_anywhere or not next.info(video).needs_other_frames) {
+                    next.move_to(best)
+                    found = true
+                }
+            }
+            if found or decoding {
+                decoder.reset()
+            }
+            decoding = true
+        }
+        if not decoding {
+            -- No later packet is shown before it is decoded, so all of them are after `at`.
+            let is_past = match info.decoded_at {
+                case None: is_after
+                else t: t > limit
+            }
+            if found and is_past {
+                break
+            }
+            continue
+        }
+        decoder.send(packet)
+        if decoder.receive(next) {
+            decoding = false
+            if start_anywhere or not next.info(video).needs_other_frames {
+                next.move_to(best)
+                found = true
+            }
+        }
+    }
+    if decoding {
+        decoder.finish()
+        if decoder.receive(next) and (start_anywhere or not next.info(video).needs_other_frames) {
+            next.move_to(best)
+            found = true
+        }
+    }
+    if not found {
+        return Search(None(), false, started_at, true)
+    }
+
+    let info = best.info(video)
+    let shown_width = info.width.to_float() * info.pixel_aspect
+    let longer = cmp.max(shown_width, info.height.to_float())
+    let scale = cmp.min(1.0, max_size.to_float() / longer)
+    let width = cmp.max(1, (shown_width * scale).round().to_int_clamped())
+    let height = cmp.max(1, (info.height.to_float() * scale).round().to_int_clamped())
+    let @local = Arena()
+    let stored = try best.to_rgb(video, width, height, @local)
+    let image = turn(stored, video.orientation(), @a)
+    let position ?time.Duration = match info.shown_at {
+        case None: None()
+        else t: time.nanosecond.times(video.to_nanoseconds(t))
+    }
+    let is_after = match info.shown_at {
+        case None: false
+        else t: t > limit
+    }
+    Search(Thumbnail(image, position), is_after, started_at, true)
+}
+
+--- Return a copy of an RGB image that is turned and mirrored. ---
+fun turn(image jpeg.Image, o libav.Orientation, @a Arena) jpeg.Image {
+    let width = if o.is_sideways { image.height } else { image.width }
+    let height = if o.is_sideways { image.width } else { image.height }
+    let pixels = @a.slice.<U8>(image.pixels.len, 0)
+    for y in 0..height {
+        for x in 0..width {
+            let from_x = if o.is_sideways { y } else { x }
+            let from_y = if o.is_sideways { x } else { y }
+            let source_x = if o.flip_x { image.width - 1 - from_x } else { from_x }
+            let source_y = if o.flip_y { image.height - 1 - from_y } else { from_y }
+            let source = (source_y * image.width + source_x) * 3
+            _ = pixels[(y * width + x) * 3..].set(image.pixels[source..source + 3])
+        }
+    }
+    jpeg.Image(width, height, image.format, pixels)
+}
