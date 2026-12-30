@@ -147,6 +147,20 @@ let benchmarks = [
     --- Encode and decode 4 packed lists of 1000 numbers 20000 times: varints
         of 1 to 5 bytes and fixed 4 and 8 byte numbers. ---
     Benchmark("protobuf", "packed", 1.05, 0.70, 1.05),
+
+    --- Decode 384K orders of 540 bytes on average to a tree of values. Rust
+        uses the serde_json crate and Go its encoding/json/v2, which reads
+        every number as a float. C takes no part. ---
+    Benchmark("json", "decode", None(), 1.60, 2.85),
+    --- Encode 384K of the same orders. ---
+    Benchmark("json", "encode", None(), 0.55, 2.15),
+    --- Decode one array of 40000 orders 10 times: a big document. ---
+    Benchmark("json", "bulk", None(), 1.80, 2.85),
+    --- Decode an array of 10000 integers and floats 2000 times. ---
+    Benchmark("json", "numbers", None(), 0.85, 3.05),
+    --- Decode an array of 10000 texts 300 times. Some have escapes or
+        characters that are not ASCII. ---
+    Benchmark("json", "strings", None(), 0.60, 1.70),
 ]
 
 enum BenchmarkErr Err =
@@ -191,9 +205,10 @@ fun Benchmark.run(b Benchmark, loops Int, recompile Bool, @a Arena) !Bool {
         case None:
         else:
             -- The Go benchmarks are their own module with a vendor directory,
-            -- outside the repository's go.work.
+            -- outside the repository's go.work. Go 1.25 has encoding/json/v2
+            -- only as an experiment.
             _ = try run(
-                ["env", "GOWORK=off", "go", "build", "-o", go_bin, source.concat(".go", @a)][..], @a)
+                ["env", "GOWORK=off", "GOEXPERIMENT=jsonv2", "go", "build", "-o", go_bin, source.concat(".go", @a)][..], @a)
         }
         _ = try run([
             "go", "run", "../metallc/...", "build", "-I", "../lib",

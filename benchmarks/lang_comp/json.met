@@ -1,0 +1,180 @@
+use std.io
+use std.json
+use std.list.List
+use std.os
+
+let order_count = 64
+let decode_passes = 6000
+let encode_passes = 6000
+let bulk_order_count = 40000
+let bulk_passes = 10
+let value_count = 10000
+let numbers_passes = 2000
+let strings_passes = 300
+
+let names = [
+    "Ada", "Main Street 12", "Copenhagen", "Garden chair, oak, foldable",
+    "SKU-20394-B", "Grace Hopper", "Zürich", "Warranty extension for two years",
+]
+
+--- Parts of the texts, already escaped for JSON. ---
+let phrases = [
+    "the quick brown fox jumps over the lazy dog", "please leave the parcel with a neighbour",
+    "schöne Grüße aus Österreich", "delivered between nine and noon", "call first", "日本語",
+    "the \\\"old\\\" gate", "first line\\nsecond line",
+]
+
+--- Return pseudo-random numbers from 0 to 32767, the same in every language. ---
+struct Random {
+    state U32
+}
+
+fun Random.next(r &mut Random) Int {
+    r.state = r.state *% 1103515245 +% 12345
+    ((r.state >> 16) & 0x7fff).to_int()
+}
+
+fun Random.name(r &mut Random) Str { names[r.next() & 7] }
+
+fun write_order(r &mut Random, sw &mut StrWriter) void {
+    let id = r.next() * r.next()
+    let customer = r.name()
+    let street = r.name()
+    let city = r.name()
+    let zip = r.next()
+    sw.write(f#"{"id":#{id},"customer":"#{customer}","status":"paid","note":null,"#)
+    sw.write(f#""address":{"street":"#{street}","city":"#{city}","zip":#{zip}},"items":["#)
+    let item_count = 1 + r.next() % 10
+    for i in 0..item_count {
+        if i > 0 { sw.write(",") }
+        let sku = r.name()
+        let quantity = r.next() % 100
+        let price = r.next()
+        let cents = 11 + r.next() % 89
+        let gift = r.next() % 2 == 1
+        sw.write(f#"{"sku":"#{sku}","quantity":#{quantity},"price":#{price}.#{cents},"gift":#{gift}}"#)
+    }
+    sw.write("]}")
+}
+
+fun make_orders(@a Arena) []Str {
+    mut r = Random(1)
+    let orders = @a.slice.<Str>(order_count, "")
+    for i in 0..order_count {
+        let sw = StrWriter.new(1024, @a)
+        write_order(&mut r, sw)
+        orders[i] = sw.as_str()
+    }
+    orders
+}
+
+--- Return a number that depends on some values of an order. ---
+fun check_order(order json.Value) ?Int {
+    let id = try order.get("id").as_int()
+    let customer = try order.get("customer").as_str()
+    let zip = try order.get("address").get("zip").as_int()
+    let price = try order.get("items").at(0).get("price").as_float()
+    id + customer.bytes_len() + zip + price.to_int_clamped()
+}
+
+pub fun main() !void {
+    let args = os.args()
+    let mode = if args.len > 1 { args[1] } else { "decode" }
+    let @a = Arena()
+    mut sum = 0
+
+    when {
+    case mode == "decode":
+        let orders = make_orders(@a)
+        for _ in 0..decode_passes {
+            for text in orders {
+                let @local = Arena()
+                let order = try json.decode(text.as_bytes(), @local)
+                sum += try check_order(order) else { panic("bad order") }
+            }
+        }
+        io.println(sum)
+    case mode == "encode":
+        let orders = List<json.Value>.new(order_count, @a)
+        for text in make_orders(@a) {
+            orders.push(try json.decode(text.as_bytes(), @a))
+        }
+        for _ in 0..encode_passes {
+            for order in orders.iter() {
+                let @local = Arena()
+                let text = try json.encode_str(order, @local, indent = 0)
+                sum += text.bytes_len()
+            }
+        }
+        -- The names of an object have another order in every language, so this sum ignores it.
+        mut bytes = 0
+        for order in orders.iter() {
+            let text = try json.encode_str(order, @a, indent = 0)
+            for b in text.as_bytes() {
+                bytes += b.to_int()
+            }
+        }
+        io.println(f"{sum} {bytes}")
+    case mode == "bulk":
+        mut r = Random(1)
+        let sw = StrWriter.new(1024 * 1024, @a)
+        sw.write("[")
+        for i in 0..bulk_order_count {
+            if i > 0 { sw.write(",") }
+            write_order(&mut r, sw)
+        }
+        sw.write("]")
+        for pass in 0..bulk_passes {
+            let @local = Arena()
+            let orders = try json.decode(sw.as_str().as_bytes(), @local)
+            sum += try check_order(orders.at(pass)) else { panic("bad order") }
+            sum += try check_order(orders.at(bulk_order_count - 1 - pass)) else { panic("bad order") }
+        }
+        io.println(f"{sw.bytes_len()} {sum}")
+    case mode == "numbers":
+        mut r = Random(1)
+        let sw = StrWriter.new(1024, @a)
+        sw.write("[")
+        for i in 0..value_count {
+            if i > 0 { sw.write(",") }
+            if r.next() % 2 == 1 { sw.write("-") }
+            sw.write(if i % 2 == 0 { f"{r.next() * r.next()}" } else { f"{r.next()}.{r.next()}" })
+        }
+        sw.write("]")
+        mut total = 0.0
+        for _ in 0..numbers_passes {
+            let @local = Arena()
+            let numbers = try json.decode(sw.as_str().as_bytes(), @local)
+            for i in 0..value_count {
+                total += try numbers.at(i).as_float() else { panic("not a number") }
+            }
+        }
+        io.println(f"{sw.bytes_len()} {total.to_int_clamped()}")
+    case mode == "strings":
+        mut r = Random(1)
+        let sw = StrWriter.new(1024, @a)
+        sw.write("[")
+        for i in 0..value_count {
+            if i > 0 { sw.write(",") }
+            sw.write("\"")
+            for _ in 0..1 + r.next() % 8 {
+                sw.write(phrases[r.next() & 7])
+                sw.write(". ")
+            }
+            sw.write("\"")
+        }
+        sw.write("]")
+        for _ in 0..strings_passes {
+            let @local = Arena()
+            let strings = try json.decode(sw.as_str().as_bytes(), @local)
+            for i in 0..value_count {
+                let text = try strings.at(i).as_str() else { panic("not a string") }
+                let bytes = text.as_bytes()
+                sum += bytes.len + bytes[bytes.len / 2].to_int()
+            }
+        }
+        io.println(f"{sw.bytes_len()} {sum}")
+    else:
+        panic("unknown mode")
+    }
+}
