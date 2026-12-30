@@ -101,8 +101,6 @@ This is the most memory that some files needed on a Mac with 16 processors:
 | 8K, HEVC with 10 bit   | 370 MB    | 1148 MB    |
 | PNG with 16000x16000   | 758 MB    | 1160 MB    |
 
-On wasm, Metall does not free its own memory yet. Load the module again after some thousand calls.
-
 ## License
 
 This example has the license of Metall, see `LICENSE` in the root. The program that it builds also

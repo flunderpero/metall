@@ -14,12 +14,6 @@ use std.time
 export convert = convert_video
 export convert_within = convert_video_within
 export extract = extract
-export metall_alloc = alloc
-
---- FFmpeg gets its memory from here. ---
-fun alloc(size Int) Int {
-    libav.alloc(size)
-}
 
 --- Give the host a keyframe of the video as a JPEG image.
 

@@ -1,55 +1,173 @@
---- # Wasm allocator.
+--- # The wasm allocator.
 
-    Simple bump allocator. The bump pointer global and its get/set
-    shim live in `builtins_wasm.ll` so arena.met can alias
-    `@runtime$wasmalloc.malloc` directly.
+    ## Strategy
 
-    todo: Memory is never freed.
+    All memory that is not in use lies in one list of free blocks, sorted by address.
+
+    `malloc()` takes the first free block that is large enough and cuts the
+    requested size from its start. The rest stays free. If there is no such block,
+    `malloc()` grows the memory and adds the new memory to the list.
+
+    The cut must be at the start. The rest of the last block then ends where the
+    memory ends, so new memory extends it. Otherwise each growth would leave a hole.
+
+    `free()` puts a block back into the list and merges it with the free blocks
+    directly before and after it. So two free blocks never touch each other.
+
+    ## Implementation notes
+
+    `malloc()` and `free()` walk the list. The list is short, because arenas only
+    ask for whole pages and free all of their pages at once.
+
+    Every block starts with a `Block` header of 16 bytes, also while it is in use.
+    All sizes are multiples of 16, so the rest of a block always has room for a
+    header.
+
+    The head of the list is defined in `builtins_wasm.ll`. It is an empty block
+    that is never handed out, so every free block has one before it.
 ---
 use std.ffi
-use std.ffi.Ptr
 use std.ffi.PtrMut
 
-extern fun __wasmalloc_bump_get() PtrMut<U8>
-extern fun __wasmalloc_bump_set(p PtrMut<U8>) void
+struct Block {
+    --- The size in bytes with the header. ---
+    size Int
+    --- The next free block, or null. It has no meaning while the block is in use. ---
+    next PtrMut<Block>
+}
+
+let header_size = 16
+
+--- The size of a page of the wasm memory in bytes, on wasm32 and on wasm64.
+
+    The memory can only grow by whole pages. These are not the pages of an arena. ---
+let wasm_page_size = 0x10000
+
+extern fun __wasmalloc_free_list() PtrMut<Block>
 extern fun __wasm_memory_size_pages() Int
 extern fun __wasm_memory_grow_pages(delta Int) Int
-extern("llvm.memcpy.inline.p0.p0.i64") fun memcpy(dst PtrMut<U8>, src Ptr<U8>, n Int, volatile Bool) void
+extern fun __wasm_pointer(address Int) PtrMut<U8>
 
-fun init(start PtrMut<U8>) void {
-    unsafe __wasmalloc_bump_set(start)
+--- Add the memory from `start` to the address `end` to the free list.
+
+    `end` is not a pointer, because the end of a memory of 4 GiB does not fit
+    into a pointer on wasm32. ---
+fun init(start PtrMut<U8>, end Int) void {
+    add_memory(address_of(start), end)
 }
 
 fun malloc(size Int) PtrMut<U8> {
-    let aligned = (size + 15) & (~15)
-    let result = unsafe __wasmalloc_bump_get()
-    -- Compare sizes and not addresses. An address has only 32 bits on wasm32, so
-    -- the end of a large allocation can wrap around to a small address. The
-    -- allocation must not fill the memory completely for the same reason. The
-    -- end of a memory of 4 GiB is address 0.
-    let room = room_after(result)
-    if aligned >= room {
-        -- Wasm pages are 64KiB.
-        _ = unsafe __wasm_memory_grow_pages((aligned - room) / 0x10000 + 1)
-        -- This also catches a number of pages that does not fit into 32 bits.
-        if aligned >= room_after(result) {
-            panic("out of memory")
-        }
+    let block_size = (size + header_size + 15) & (~15)
+    let free_block = take(block_size)
+    if not free_block.is_null() {
+        return free_block.offset(header_size)
     }
-    unsafe __wasmalloc_bump_set(result.offset(aligned))
-    result
-}
-
---- Return the number of bytes from `p` to the end of the memory. ---
-fun room_after(p PtrMut<U8>) Int {
-    (unsafe __wasm_memory_size_pages()) * 0x10000 - p.as_u64().to_int_wrapping()
-}
-
-fun realloc(p PtrMut<U8>, size Int) PtrMut<U8> {
-    let result = malloc(size)
-    unsafe memcpy(result, p.as_ptr(), size, false)
-    result
+    grow(block_size)
+    let new_block = take(block_size)
+    if new_block.is_null() {
+        panic("out of memory")
+    }
+    new_block.offset(header_size)
 }
 
 fun free(p PtrMut<U8>) void {
+    let start = p.offset(-header_size)
+    let block_ptr = unsafe start.cast_ptr.<Block>()
+    let block = unsafe block_ptr.cast()
+    let head = unsafe __wasmalloc_free_list()
+    mut prev = unsafe head.cast()
+    for not prev.next.is_null() and prev.next.as_u64() < start.as_u64() {
+        prev = unsafe prev.next.cast()
+    }
+    block.next = prev.next
+    prev.next = block_ptr
+    merge_with_next(block)
+    merge_with_next(prev)
+}
+
+--- Cut `size` bytes from the start of the first free block that is large enough.
+
+    Return null if there is none. ---
+fun take(size Int) PtrMut<U8> {
+    let head = unsafe __wasmalloc_free_list()
+    mut prev = unsafe head.cast()
+    for not prev.next.is_null() {
+        let block = unsafe prev.next.cast()
+        if block.size >= size {
+            let start = unsafe prev.next.cast_ptr.<U8>()
+            if block.size == size {
+                prev.next = block.next
+            } else {
+                let rest_ptr = unsafe start.offset(size).cast_ptr.<Block>()
+                let rest = unsafe rest_ptr.cast()
+                rest.size = block.size - size
+                rest.next = block.next
+                prev.next = rest_ptr
+                block.size = size
+            }
+            return start
+        }
+        prev = block
+    }
+    PtrMut<U8>.null()
+}
+
+--- Grow the memory so that there is a free block of `size` bytes.
+
+    The free list does not change if the memory cannot grow. ---
+fun grow(size Int) void {
+    let head = unsafe __wasmalloc_free_list()
+    mut last = unsafe head.cast()
+    for not last.next.is_null() {
+        last = unsafe last.next.cast()
+    }
+    let old_end = memory_end()
+    -- The new memory extends a free block at the end of the memory.
+    let missing = if end_of(last) == old_end { size - last.size } else { size }
+    -- This is always at least 16 bytes more than needed, see `add_memory`.
+    _ = unsafe __wasm_memory_grow_pages(missing / wasm_page_size + 1)
+    -- Other code can grow the memory too, so the new memory does not always follow
+    -- the last block. The result of growing is of no use, because the number of
+    -- pages is cut to 32 bits on wasm32.
+    add_memory(old_end, memory_end())
+}
+
+--- Add the memory between two addresses to the free list. ---
+fun add_memory(start Int, end Int) void {
+    -- An address has only 32 bits on wasm32, so the end of a memory of 4 GiB is
+    -- address 0. No block must end there.
+    let usable_end = if end == 1 << 32 { end - 16 } else { end }
+    let size = usable_end - start
+    if size < header_size {
+        return void
+    }
+    let memory = unsafe __wasm_pointer(start)
+    let block_ptr = unsafe memory.cast_ptr.<Block>()
+    let block = unsafe block_ptr.cast()
+    block.size = size
+    free(memory.offset(header_size))
+}
+
+--- Merge `block` with the next free block if nothing lies between them. ---
+fun merge_with_next(block &mut Block) void {
+    if block.next.is_null() or address_of(block.next) != end_of(block) {
+        return void
+    }
+    let next = unsafe block.next.cast()
+    block.size += next.size
+    block.next = next.next
+}
+
+fun end_of(block &mut Block) Int {
+    let start = ffi.ref_ptr_mut(block)
+    address_of(start) + block.size
+}
+
+fun address_of<T>(p PtrMut<T>) Int {
+    p.as_u64().to_int_wrapping()
+}
+
+fun memory_end() Int {
+    let pages = unsafe __wasm_memory_size_pages()
+    pages * wasm_page_size
 }

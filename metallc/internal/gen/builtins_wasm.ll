@@ -19,20 +19,31 @@ define i32 @fflush(ptr %_unused) {
 @__wasm_newline = private constant [1 x i8] c"\0A"
 @__wasm_minus   = private constant [1 x i8] c"-"
 
-; Bump allocator state for runtime/wasmalloc.met: `@__heap_base` is
-; supplied by wasm-ld after the static data segment; the Metall-side
-; allocator reads/writes `@__wasmalloc_bump` through the get/set shim.
+; The allocator in runtime/wasmalloc.met starts with the memory between
+; `__heap_base` and `__heap_end`.
+;
+; wasm-ld puts `__heap_base` behind the static data and the stack, and
+; `__heap_end` at the end of the memory that the module declares. Memory
+; behind `__heap_end` belongs to the code that has grown it, for example to a
+; constructor of a linked C library or to the host.
 @__heap_base = external hidden global i8
-@__wasmalloc_bump = internal global ptr null, align 8
+@__heap_end = external hidden global i8
 
-define ptr @__wasmalloc_bump_get() {
-    %r = load ptr, ptr @__wasmalloc_bump, align 8
-    ret ptr %r
+; The head of the free list of runtime/wasmalloc.met. It has the layout of
+; `Block` there, and its size is always 0.
+@__wasmalloc_free_list_head = internal global { i64, ptr } zeroinitializer, align 16
+
+define internal ptr @__wasmalloc_free_list() alwaysinline {
+    ret ptr @__wasmalloc_free_list_head
 }
 
-define void @__wasmalloc_bump_set(ptr %p) {
-    store ptr %p, ptr @__wasmalloc_bump, align 8
-    ret void
+; Make a pointer from an address.
+;
+; Do not compute it as an offset from null. LLVM assumes that such a pointer
+; never points to memory.
+define internal ptr @__wasm_pointer(i64 %address) alwaysinline {
+    %r = inttoptr i64 %address to ptr
+    ret ptr %r
 }
 
 define internal void @__print_str(i32 %fd, i1 %nl, ptr %data, i64 %len) alwaysinline {

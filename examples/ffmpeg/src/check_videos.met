@@ -16,13 +16,6 @@ use std.time
 use std.ffi
 use std.ffi.Ptr
 use std.ffi.PtrMut
-
-export metall_alloc = alloc
-
---- FFmpeg gets its memory from here. ---
-fun alloc(size Int) Int {
-    libav.alloc(size)
-}
 #end
 
 let white = [255, 255, 255]

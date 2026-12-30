@@ -15,18 +15,12 @@ int32_t host_move(const char *from, int32_t from_len, const char *to, int32_t to
 void host_delete(const char *path, int32_t len);
 void host_write_at(int32_t file, const uint8_t *data, int32_t len, int64_t offset);
 
-// src/libav.met
-int64_t metall_alloc(int64_t size);
-
-// Metall and the C library both expect that all memory behind the program is
-// theirs. So the C library gets no memory at the start, and takes what it needs
-// from Metall.
+// Metall and the C library both expect that the memory behind the program is
+// theirs. So the C library gets none of it at the start, and Metall keeps it.
+// After that, each of them grows the memory for what it needs and only uses
+// what it has grown itself.
 _Alignas(16) char __heap_base[16];
 char __heap_end[1];
-
-void *sbrk(intptr_t size) {
-    return (void *)(intptr_t)metall_alloc(size);
-}
 
 typedef struct {
     int32_t handle;

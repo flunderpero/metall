@@ -197,9 +197,12 @@ func GenIR(p *mir.Program, opts IROpts) []byte { //nolint:funlen // linear emiss
 	return []byte(g.sb.String())
 }
 
-// genEnsureInit emits the once-only module setup: seeding the wasm bump
-// allocator (constant initializers may allocate), running @__const_init, and
-// detecting the CPU features if the program uses std.cpu.
+// Emit the once-only module setup.
+//
+// It gives the wasm allocator its memory, because constant initializers may
+// allocate. Then it runs @__const_init and detects the CPU features if the
+// program uses std.cpu.
+//
 // main calls it, and so does every export, because a host can call an export
 // without main ever running.
 func (g *IRGen) genEnsureInit(p *mir.Program) {
@@ -210,7 +213,8 @@ func (g *IRGen) genEnsureInit(p *mir.Program) {
 	g.writeLinef("init:")
 	g.writeLinef("    store i1 true, ptr @__init_done")
 	if g.opts.Target.IsWasm() {
-		g.writeLinef("    call {} @runtime$wasmalloc.init(ptr @__heap_base)")
+		g.writeLinef("    %%heap_end = call i64 @__wasm_heap_end()")
+		g.writeLinef("    call {} @runtime$wasmalloc.init(ptr @__heap_base, i64 %%heap_end)")
 	}
 	g.writeLinef("    call void @__const_init()")
 	for _, f := range p.Funs {

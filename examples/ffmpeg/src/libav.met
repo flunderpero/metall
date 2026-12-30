@@ -100,14 +100,6 @@ fun new_input() PtrMut<void> {
     use_host_files(input)
     input
 }
-
-extern("runtime$wasmalloc.malloc") fun wasm_malloc(size Int) PtrMut<U8>
-
---- Return new memory for FFmpeg. The main module exports this as `metall_alloc`. ---
-pub fun alloc(size Int) Int {
-    let memory = unsafe wasm_malloc(size)
-    memory.as_u64().to_int_wrapping()
-}
 #end
 
 pub fun Input.close(i Input) void {

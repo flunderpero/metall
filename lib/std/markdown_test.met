@@ -1,8 +1,8 @@
 use std.test
 use std.markdown
+use std.time
 #if not os.wasm
 use std.fs
-use std.time
 use std.json
 use std.list.List
 #end
@@ -27,7 +27,6 @@ fun test_none(expected Str, source Str) !void {
     test.eq(expected, f"{doc:html=markdown.HTMLOutput.none}".build(@local))
 }
 
-#if not os.wasm
 --- Fail if parsing `piece` repeated `count` times takes two seconds or more.
 
     The inputs of the tests take a few percent of that. An input that needs quadratic time takes
@@ -41,6 +40,7 @@ fun test_time(piece Str, count Int = 1) !void {
     test.lt_int(elapsed.to(time.millisecond), 2000)
 }
 
+#if not os.wasm
 --- Run the examples of a file that has the form of `test/markdown/commonmark/spec.json`.
 
     `excluded` holds the numbers of the examples to skip. ---
@@ -538,14 +538,6 @@ fun main() void {
         let text = try paragraph.content[0] is markdown.Text else { panic("not a text") }
         try test.eq("a*b _c", text.text)
     })
-    parse_suite.test("many links in one paragraph do not use up the memory", fun() !void {
-        let @local = Arena()
-        -- wasm never gives memory back. It runs out here if each link reserves room for the whole
-        -- paragraph.
-        let source = "[a](b) ".repeat(15000, @local)
-        let doc = markdown.parse(source, @local)
-        try test.eq(1, doc.blocks.len)
-    })
 
     _ = parse_suite.run()
 
@@ -864,8 +856,6 @@ fun main() void {
 
     _ = safe_suite.run()
 
-    -- wasm never gives memory back. The long inputs of the time tests would use it up.
-    #if not os.wasm
     -- A parser that searches for an end or a partner again and again needs quadratic time for these
     -- inputs. Many of them are the pathological tests of cmark and cmark-gfm.
     let time_suite = test.Suite.new("linear time", @local)
@@ -1081,6 +1071,9 @@ fun main() void {
         try test_time(source)
     })
     _ = time_suite.run()
+
+    -- The examples are in files, and wasm cannot read them.
+    #if not os.wasm
 
     run_examples("github", "test/markdown/github/cases.json", [
         -- This has a bare url with a code span at its end. For us a bare url ends at a backtick.

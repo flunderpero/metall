@@ -11,6 +11,11 @@ define internal i64 @__wasm_memory_grow_pages(i64 %delta) alwaysinline {
     ret i64 %r
 }
 
+define internal i64 @__wasm_heap_end() alwaysinline {
+    %r = ptrtoint ptr @__heap_end to i64
+    ret i64 %r
+}
+
 ; See builtins_wasm32.ll.
 @__metall_ret128 = internal global [16 x i8] zeroinitializer, align 16
 

@@ -508,6 +508,55 @@ console.log(`${api.metall_lookup(0n)} ${api.metall_lookup(2n)}`)
 10 30
 ```
 
+**memory that the host grows before its first call keeps its content**
+
+The driver prints `true`: its four pages still hold `0xab` after `metall_fill`.
+
+A host can grow the memory of the module to get room for its own data. The
+driver does that before it calls an export for the first time. `metall_fill`
+then fills a megabyte. That is more than the module starts with, so the module
+grows the memory too. It must not write into the pages of the driver.
+
+There is no C driver, because a native program does not share a memory with its
+host.
+
+```metall !native
+fun fill(len Int) Int {
+    let @a = Arena()
+    let bytes = @a.slice.<U8>(len, 7)
+    bytes.len
+}
+
+export metall_fill = fill
+```
+
+```ts
+import { instantiateMetall } from "./metall.ts"
+import * as fs from "node:fs"
+const { instance } = await instantiateMetall(fs.readFileSync("./metall.wasm"))
+const memory = instance.exports.memory as WebAssembly.Memory
+const grow = memory.grow.bind(memory) as (pages: number | bigint) => unknown
+const start = memory.buffer.byteLength
+try {
+    grow(4)
+} catch (e) {
+    // The memory of wasm64 counts its pages as a BigInt.
+    if (!(e instanceof TypeError)) {
+        throw e
+    }
+    grow(4n)
+}
+new Uint8Array(memory.buffer, start).fill(0xab)
+const fill = instance.exports.metall_fill as (len: bigint) => bigint
+console.log(fill(1_000_000n).toString())
+console.log(new Uint8Array(memory.buffer, start, 4 * 65536).every((byte) => byte === 0xab))
+```
+
+```output
+1000000
+true
+```
+
 ## Errors
 
 **not exportable: Str parameter**

@@ -161,9 +161,6 @@ export type VideoTools = {
 /**
  * Load `thumbnail.wasm`. The returned functions can be called many times. They throw an error
  * if they cannot do it for a video.
- *
- * Metall does not free memory on wasm yet, so each call keeps some hundred kilobytes.
- * Load the module again after some thousand calls.
  */
 export async function loadVideoTools(wasm: Source, open: OpenFile): Promise<VideoTools> {
     const created = new Map<string, CreatedFile>()

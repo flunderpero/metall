@@ -1,44 +1,455 @@
 #if os.wasm 
 -- This test needs the wasm runtime to be initialized.
-use std.test
 use std.ffi
 use std.ffi.PtrMut
+use std.rand
+use std.test
 use runtime.wasmalloc
 
-extern fun __wasmalloc_bump_get() PtrMut<U8>
+extern fun __wasmalloc_free_list() PtrMut<wasmalloc.Block>
+extern fun __wasm_memory_size_pages() Int
+extern fun __wasm_memory_grow_pages(delta Int) Int
+extern fun __wasm_pointer(address Int) PtrMut<U8>
+
+--- A free block, with its distance from the start of the heap. ---
+struct Free {
+    offset Int
+    size Int
+}
 
 fun main() void {
+    -- Nothing has called `malloc()` yet.
+    let head = unsafe __wasmalloc_free_list()
+    let list = unsafe head.cast()
+    let first_start = wasmalloc.address_of(list.next)
+    let first = unsafe list.next.cast()
+    let first_end = wasmalloc.end_of(first)
+    let initial_end = wasmalloc.memory_end()
+
     let @local = Arena()
     let suite = test.Suite.new("wasmalloc", @local)
 
-    suite.test("malloc is 16 byte aligned", fun() {
-        -- This test only runs under wasm, so we assume wasmalloc is properly initialized.
-        let start = unsafe __wasmalloc_bump_get()
-        try test.eq(U64(0), start.as_u64() % 16, "bump start should be 16-byte aligned initially")
+    suite.test("a program starts with the memory behind its data and stack", fun[first_start, first_end, initial_end]() !void {
+        try test.eq(initial_end, first_end)
+        try test.eq(0, first_start % 16)
+        -- The stack alone has 1 MiB. The linker adds as few pages as possible, so
+        -- there is less than one page left.
+        try test.gt_int(first_start, 1 << 20)
+        try test.lt_int(first_end - first_start, 65536)
+    })
 
-        let p1 = wasmalloc.malloc(3)
-        try test.eq(start.as_u64() + 16, (unsafe __wasmalloc_bump_get()).as_u64())
+    suite.test("init adds the memory up to `end` and none behind it", fun() !void {
+        let heap = new_heap(1)
+        -- `init` gets the second of these three pages. The third one is memory that
+        -- other code has grown before the allocator starts, so it must stay out.
+        _ = unsafe __wasm_memory_grow_pages(3)
+        let start = unsafe __wasm_pointer(heap + 131072)
+        wasmalloc.init(start, heap + 196608)
+        try expect_free(heap, [Free(0, 65536), Free(131072, 65536)][..])
+    })
 
-        let p2 = wasmalloc.malloc(17)
-        try test.eq(start.as_u64() + 48, (unsafe __wasmalloc_bump_get()).as_u64())
+    suite.test("malloc cuts blocks from the start of the free memory", fun() !void {
+        let heap = new_heap(1)
+        try expect_free(heap, [Free(0, 65536)][..])
+        -- Each block has a header of 16 bytes, and 116 is rounded up to 128.
+        let p1 = wasmalloc.malloc(100)
+        let p2 = wasmalloc.malloc(100)
+        try test.eq(heap + 16, wasmalloc.address_of(p1))
+        try test.eq(heap + 128 + 16, wasmalloc.address_of(p2))
+        try expect_free(heap, [Free(256, 65280)][..])
+    })
 
-        try test.eq(U64(16), p2.as_u64() - p1.as_u64())
+    suite.test("malloc rounds the size up to a multiple of 16", fun() !void {
+        let heap = new_heap(1)
+        _ = wasmalloc.malloc(0)
+        try expect_free(heap, [Free(16, 65520)][..])
+        _ = wasmalloc.malloc(1)
+        try expect_free(heap, [Free(48, 65488)][..])
+        _ = wasmalloc.malloc(15)
+        try expect_free(heap, [Free(80, 65456)][..])
+        _ = wasmalloc.malloc(16)
+        try expect_free(heap, [Free(112, 65424)][..])
+        _ = wasmalloc.malloc(17)
+        try expect_free(heap, [Free(160, 65376)][..])
+    })
+
+    suite.test("malloc can use up a free block completely", fun() !void {
+        let heap = new_heap(1)
+        let pages = unsafe __wasm_memory_size_pages()
+        let p = wasmalloc.malloc(65520)
+        try test.eq(heap + 16, wasmalloc.address_of(p))
+        try expect_free(heap, [0 of Free(0, 0)][..])
+        try test.eq(pages, unsafe __wasm_memory_size_pages())
+        wasmalloc.free(p)
+        try expect_free(heap, [Free(0, 65536)][..])
+    })
+
+    suite.test("the smallest free block has only room for its header", fun() !void {
+        let heap = new_heap(1)
+        let p1 = wasmalloc.malloc(65504)
+        try expect_free(heap, [Free(65520, 16)][..])
+        let p2 = wasmalloc.malloc(0)
+        try test.eq(heap + 65536, wasmalloc.address_of(p2))
+        try expect_free(heap, [0 of Free(0, 0)][..])
+        wasmalloc.free(p1)
+        try expect_free(heap, [Free(0, 65520)][..])
+        wasmalloc.free(p2)
+        try expect_free(heap, [Free(0, 65536)][..])
+    })
+
+    suite.test("malloc takes the first free block that is large enough", fun() !void {
+        let heap = new_heap(1)
+        let p1 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        let p2 = wasmalloc.malloc(112)
+        _ = wasmalloc.malloc(0)
+        let p3 = wasmalloc.malloc(240)
+        _ = wasmalloc.malloc(0)
+        wasmalloc.free(p1)
+        wasmalloc.free(p2)
+        wasmalloc.free(p3)
+        try expect_free(heap, [Free(0, 64), Free(80, 128), Free(224, 256), Free(496, 65040)][..])
+
+        -- One byte too large for the first block, and the second one is split.
+        let p4 = wasmalloc.malloc(49)
+        try test.eq(heap + 80 + 16, wasmalloc.address_of(p4))
+        try expect_free(heap, [Free(0, 64), Free(160, 48), Free(224, 256), Free(496, 65040)][..])
+
+        -- This fits exactly into the third block, which leaves the middle of the list.
+        let p5 = wasmalloc.malloc(240)
+        try test.eq(heap + 224 + 16, wasmalloc.address_of(p5))
+        try expect_free(heap, [Free(0, 64), Free(160, 48), Free(496, 65040)][..])
+
+        -- This fits exactly into the first block.
+        let p6 = wasmalloc.malloc(48)
+        try test.eq(heap + 16, wasmalloc.address_of(p6))
+        try expect_free(heap, [Free(160, 48), Free(496, 65040)][..])
+    })
+
+    suite.test("free merges a block with the free blocks that touch it", fun() !void {
+        let heap = new_heap(1)
+        let p1 = wasmalloc.malloc(48)
+        let p2 = wasmalloc.malloc(48)
+        let p3 = wasmalloc.malloc(48)
+        let p4 = wasmalloc.malloc(48)
+        -- No free block touches it.
+        wasmalloc.free(p2)
+        try expect_free(heap, [Free(64, 64), Free(256, 65280)][..])
+        -- The next block is free.
+        wasmalloc.free(p1)
+        try expect_free(heap, [Free(0, 128), Free(256, 65280)][..])
+        -- The previous block is free.
+        wasmalloc.free(p3)
+        try expect_free(heap, [Free(0, 192), Free(256, 65280)][..])
+        -- Both are free.
+        wasmalloc.free(p4)
+        try expect_free(heap, [Free(0, 65536)][..])
+    })
+
+    suite.test("free keeps the list sorted by address", fun() !void {
+        let heap = new_heap(1)
+        let p1 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        let p2 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        let p3 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(65536 - 224 - 16)
+        try expect_free(heap, [0 of Free(0, 0)][..])
+        wasmalloc.free(p2)
+        try expect_free(heap, [Free(80, 64)][..])
+        wasmalloc.free(p3)
+        try expect_free(heap, [Free(80, 64), Free(160, 64)][..])
+        wasmalloc.free(p1)
+        try expect_free(heap, [Free(0, 64), Free(80, 64), Free(160, 64)][..])
+    })
+
+    suite.test("growing extends a free block at the end of the memory", fun() !void {
+        let heap = new_heap(1)
+        let pages = unsafe __wasm_memory_size_pages()
+        let p1 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        let p2 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(864)
+        wasmalloc.free(p1)
+        wasmalloc.free(p2)
+        try expect_free(heap, [Free(0, 64), Free(80, 64), Free(1024, 64512)][..])
+        -- Two pages are needed, but most of one is still free.
+        let p = wasmalloc.malloc(100_000)
+        try test.eq(heap + 1024 + 16, wasmalloc.address_of(p))
+        try test.eq(pages + 1, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(0, 64), Free(80, 64), Free(101040, 30032)][..])
+    })
+
+    suite.test("growing adds a new block if the end of the memory is in use", fun() !void {
+        let heap = new_heap(1)
+        let pages = unsafe __wasm_memory_size_pages()
+        let p1 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(65536 - 64 - 16)
+        wasmalloc.free(p1)
+        try expect_free(heap, [Free(0, 64)][..])
+        let p2 = wasmalloc.malloc(100)
+        try test.eq(heap + 65536 + 16, wasmalloc.address_of(p2))
+        try test.eq(pages + 1, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(0, 64), Free(65664, 65408)][..])
+    })
+
+    suite.test("growing leaves no holes between the pages of an arena", fun() !void {
+        let heap = new_heap(1)
+        let pages = unsafe __wasm_memory_size_pages()
+        -- The largest page of an arena is 64 KiB. With the header it is a bit larger
+        -- than a page of the memory.
+        let p1 = wasmalloc.malloc(65536)
+        let p2 = wasmalloc.malloc(65536)
+        let p3 = wasmalloc.malloc(65536)
+        try test.eq(heap + 16, wasmalloc.address_of(p1))
+        try test.eq(heap + 65552 + 16, wasmalloc.address_of(p2))
+        try test.eq(heap + 131104 + 16, wasmalloc.address_of(p3))
+        try test.eq(pages + 3, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(196656, 65488)][..])
+    })
+
+    suite.test("growing always leaves at least 16 bytes free", fun() !void {
+        let heap = new_heap(1)
+        let pages = unsafe __wasm_memory_size_pages()
+        _ = wasmalloc.malloc(65520)
+        -- With its header this needs all of a page but 16 bytes.
+        _ = wasmalloc.malloc(65504)
+        try test.eq(pages + 1, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(131056, 16)][..])
+        _ = wasmalloc.malloc(0)
+        -- With its header this needs all of a page.
+        _ = wasmalloc.malloc(65520)
+        try test.eq(pages + 3, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(196608, 65536)][..])
+    })
+
+    suite.test("memory that others grow is not handed out", fun() !void {
+        let heap = new_heap(1)
+        _ = unsafe __wasm_memory_grow_pages(1)
+        let p = wasmalloc.malloc(100_000)
+        try test.eq(heap + 131072 + 16, wasmalloc.address_of(p))
+        try expect_free(heap, [Free(0, 65536), Free(231088, 31056)][..])
+        wasmalloc.free(p)
+        try expect_free(heap, [Free(0, 65536), Free(131072, 131072)][..])
+    })
+
+    suite.test("no memory is added if there is no room for a header", fun() !void {
+        let heap = new_heap(1)
+        let end = wasmalloc.memory_end()
+        -- The static data of a program can end where the memory ends.
+        wasmalloc.add_memory(end, end)
+        try expect_free(heap, [Free(0, 65536)][..])
+    })
+
+    suite.test("blocks in use keep their content", fun() !void {
+        -- The blocks need several times as much memory as the heap has at the start.
+        let heap = new_heap(1)
+        mut blocks = [100 of PtrMut<U8>.null()][..]
+        mut sizes = [100 of 0][..]
+        mut used = 0
+        mut random = rand.PCG.new(1, 2)
+
+        for _ in 0..20_000 {
+            let i = (random.u64() % 100).to_int_wrapping()
+            let fill = i.to_u8_wrapping()
+            if blocks[i].is_null() {
+                -- One block in 16 is larger than a page of the memory.
+                let max = if random.u64() % 16 == 0 { U64(100_000) } else { U64(500) }
+                let size = (random.u64() % max).to_int_wrapping()
+                blocks[i] = wasmalloc.malloc(size)
+                sizes[i] = size
+                used += block_size(size)
+                let content = unsafe blocks[i].as_slice(size)
+                for j in 0..size {
+                    content[j] = fill
+                }
+            } else {
+                let content = unsafe blocks[i].as_slice(sizes[i])
+                for b in content {
+                    if b != fill {
+                        try test.eq(fill, b, "a block was overwritten")
+                    }
+                }
+                wasmalloc.free(blocks[i])
+                blocks[i] = PtrMut<U8>.null()
+                used -= block_size(sizes[i])
+            }
+            -- No byte is lost, and none is in two blocks.
+            let free = try check_free_list(heap)
+            if free + used != wasmalloc.memory_end() - heap {
+                try test.eq(wasmalloc.memory_end() - heap, free + used)
+            }
+        }
+
+        for p in blocks {
+            if not p.is_null() {
+                wasmalloc.free(p)
+            }
+        }
+        try expect_free(heap, [Free(0, wasmalloc.memory_end() - heap)][..])
+    })
+
+    suite.test("arenas give all of their memory back", fun() !void {
+        let heap = new_heap(1)
+        use_arenas()
+        let end = wasmalloc.memory_end()
+        try expect_free(heap, [Free(0, end - heap)][..])
+        for _ in 0..100 {
+            use_arenas()
+        }
+        try test.eq(end, wasmalloc.memory_end())
+        try expect_free(heap, [Free(0, end - heap)][..])
+    })
+
+    -- `test.panics` cannot show this. Its function ends the run of the program on
+    -- wasm, so the test never sees the free list that a failed `malloc()` leaves.
+    suite.test("the heap stays as it is if the memory cannot grow", fun() !void {
+        let heap = new_heap(1)
+        let pages = unsafe __wasm_memory_size_pages()
+        -- No memory has room for 1 TiB.
+        wasmalloc.grow(1 << 40)
+        try test.eq(pages, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(0, 65536)][..])
+        -- The number of pages does not fit into 32 bits.
+        wasmalloc.grow(1 << 48)
+        try test.eq(pages, unsafe __wasm_memory_size_pages())
+        try expect_free(heap, [Free(0, 65536)][..])
+        let p = wasmalloc.malloc(100)
+        try test.eq(heap + 16, wasmalloc.address_of(p))
     })
 
     suite.test("malloc of more than the whole memory panics", fun() !void {
+        _ = new_heap(1)
         try test.panics(fun() !void {
+            -- The number of pages does not fit into 32 bits.
             _ = wasmalloc.malloc(1 << 48)
         }, "out of memory")
     })
 
     suite.test("an arena allocation of more than the whole memory panics", fun() !void {
+        _ = new_heap(1)
         try test.panics(fun() !void {
             -- The lower 32 bits of this size are 0.
             let @a = Arena()
             _ = unsafe @a.slice_uninit.<U8>(1 << 40)
         }, "out of memory")
     })
+
+    -- An address above 2 GiB is negative if it is taken for a signed number of
+    -- 32 bits. The memory is larger than 2 GiB from here on.
+    suite.test("blocks below and above 2 GiB stay sorted and are merged", fun() !void {
+        let heap = new_heap(1)
+        let p1 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        -- This block begins below 2 GiB and ends above it.
+        let large = wasmalloc.malloc(1 << 31)
+        let p2 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        let p3 = wasmalloc.malloc(48)
+        _ = wasmalloc.malloc(0)
+        try test.lt_int(wasmalloc.address_of(p1), 1 << 31)
+        try test.eq(heap + (1 << 31) + 96 + 16, wasmalloc.address_of(p2))
+        try test.eq(heap + (1 << 31) + 176 + 16, wasmalloc.address_of(p3))
+        try expect_free(heap, [Free((1 << 31) + 256, 65280)][..])
+        wasmalloc.free(p3)
+        try expect_free(heap, [Free((1 << 31) + 176, 64), Free((1 << 31) + 256, 65280)][..])
+        wasmalloc.free(p1)
+        try expect_free(heap, [Free(0, 64), Free((1 << 31) + 176, 64), Free((1 << 31) + 256, 65280)][..])
+        wasmalloc.free(p2)
+        try expect_free(heap, [Free(0, 64), Free((1 << 31) + 96, 64), Free((1 << 31) + 176, 64), Free((1 << 31) + 256, 65280)][..])
+        -- The large block ends where the block of `p2` begins.
+        wasmalloc.free(large)
+        try expect_free(heap, [Free(0, 64), Free(80, (1 << 31) + 80), Free((1 << 31) + 176, 64), Free((1 << 31) + 256, 65280)][..])
+    })
+
+    -- This has to be the last test, because the memory is full after it on wasm32.
+    suite.test("the last 16 bytes of a memory of 4 GiB are not used", fun() !void {
+        let heap = new_heap(1)
+        let size = (1 << 32) - heap
+        let p = wasmalloc.malloc(size - 32)
+        try test.eq(heap + 16, wasmalloc.address_of(p))
+        try test.eq(1 << 32, wasmalloc.memory_end())
+        try expect_free(heap, [0 of Free(0, 0)][..])
+        if ffi.sizeof.<PtrMut<U8>>() == 4 {
+            try test.panics(fun() !void {
+                _ = wasmalloc.malloc(0)
+            }, "out of memory")
+            wasmalloc.free(p)
+            try expect_free(heap, [Free(0, size - 16)][..])
+        } else {
+            let beyond = wasmalloc.malloc(100)
+            try test.eq((1 << 32) + 16, wasmalloc.address_of(beyond))
+            wasmalloc.free(beyond)
+            wasmalloc.free(p)
+            try expect_free(heap, [Free(0, size - 16), Free(size, 65536)][..])
+        }
+    })
     _ = suite.run()
+}
+
+--- Return the address of a new heap with the given number of pages.
+
+    All older free memory is forgotten, so `malloc()` can only use the new heap. ---
+fun new_heap(pages Int) Int {
+    let head = unsafe __wasmalloc_free_list()
+    let list = unsafe head.cast()
+    list.next = PtrMut<wasmalloc.Block>.null()
+    let start = wasmalloc.memory_end()
+    _ = unsafe __wasm_memory_grow_pages(pages)
+    wasmalloc.add_memory(start, wasmalloc.memory_end())
+    start
+}
+
+--- Check that the free list has exactly the blocks `want`. ---
+fun expect_free(heap Int, want []Free) !void {
+    let head = unsafe __wasmalloc_free_list()
+    mut block = unsafe head.cast()
+    for w in want {
+        try test.not_ok(block.next.is_null(), "a free block is missing")
+        block = unsafe block.next.cast()
+        let start = ffi.ref_ptr_mut(block)
+        try test.eq(w.offset, wasmalloc.address_of(start) - heap, "offset")
+        try test.eq(w.size, block.size, "size")
+    }
+    try test.ok(block.next.is_null(), "there are more free blocks")
+}
+
+--- Return the number of free bytes.
+
+    Fail if the list is not sorted, or if two free blocks touch or overlap. ---
+fun check_free_list(heap Int) !Int {
+    let head = unsafe __wasmalloc_free_list()
+    mut block = unsafe head.cast()
+    mut free = 0
+    mut min_start = heap
+    for not block.next.is_null() {
+        let start = wasmalloc.address_of(block.next)
+        block = unsafe block.next.cast()
+        if start < min_start or block.size < 16 or block.size % 16 != 0 {
+            try test.ok(false, "the free list is broken")
+        }
+        free += block.size
+        min_start = start + block.size + 16
+    }
+    free
+}
+
+--- Return the size of a block with its header. ---
+fun block_size(size Int) Int {
+    (size + 31) / 16 * 16
+}
+
+--- Use several arenas at once, with small and large allocations. ---
+fun use_arenas() void {
+    let @a = Arena()
+    let @b = Arena()
+    for _ in 0..500 {
+        _ = @a.slice.<U8>(1_000, 1)
+        _ = @b.slice.<U8>(300, 1)
+    }
+    _ = @a.slice.<U8>(500_000, 1)
+    let @c = Arena()
+    _ = @c.slice.<U8>(200_000, 1)
 }
 #end
 
