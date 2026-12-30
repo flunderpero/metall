@@ -138,11 +138,11 @@ struct Expectation {
 }
 
 let expectations = [
-    Expectation("empty", 0.65, 1.35),
+    Expectation("empty", 0.90, 1.35),
     Expectation("wait", 0.80, 1.10),
     Expectation("cpu", 0.80, 0.85),
     Expectation("page", 0.90, 1.75),
-    Expectation("api", 0.65, 1.05),
+    Expectation("api", 0.80, 1.05),
 ]
 
 fun print_row(work Str, language Str, m Measurement) void {
