@@ -45,10 +45,10 @@ Running 5 loops
     Rust      1.900516292s      0.85 / 0.80    PASSED
     Go        2.93937875s       1.32 / 1.20    PASSED
 [split/byte]
-    Metall    401.746959ms
-    C         213.245ms         0.53 / 0.50    PASSED
-    Rust      385.43475ms       0.96 / 0.95    PASSED
-    Go        357.66125ms       0.89 / 0.85    PASSED
+    Metall    215.753084ms
+    C         221.267042ms      1.03 / 1.00    PASSED
+    Rust      404.955417ms      1.88 / 1.90    PASSED
+    Go        392.909458ms      1.82 / 1.75    PASSED
 [split/predicate]
     Metall    412.925208ms
     C         277.336708ms      0.67 / 0.55    PASSED

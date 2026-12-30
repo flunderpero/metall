@@ -319,9 +319,7 @@ fun main() void {
         try test.eq(true, "_𝄞_".is_valid_index(5))
     })
     suite.test("contains", fun() !void {
-        try test.ok("test".contains(pattern.index("test".as_bytes())))
-
-        -- Str satisfies `LPattern`.
+        try test.ok("test".contains("test"))
         try test.not_ok("test".contains("a"))
         try test.not_ok("test".contains("test1"))
         try test.ok("test".contains(""))
@@ -329,10 +327,6 @@ fun main() void {
         try test.ok("".contains(""))
     })
     suite.test("lfind", fun() !void {
-        -- Test with explicit pattern (here: `pattern.index`)
-        try test.eq(Option(Range(3, 5)), "aa bb aa bb aa".lfind(pattern.index("bb".as_bytes())))
-
-        -- From now on use `Str` as the pattern because `Str` satisfies `LPattern`.
         let not_found = Option<Range>(None())
         try test.eq(Option(Range(3, 5)), "aa bb aa bb aa".lfind("bb"))
         try test.eq(not_found, "aa bb aa".lfind("cc"))
@@ -354,10 +348,6 @@ fun main() void {
         try test.eq(not_found, "AA bb".lfind(pattern.rune_pred(Rune.is_lower), anchored = true))
     })
     suite.test("rfind", fun() !void {
-        -- Test with explicit pattern (here: `pattern.index`)
-        try test.eq(Option(Range(9, 11)), "aa bb aa bb aa".rfind(pattern.index("bb".as_bytes())))
-
-        -- From now on use `Str` as the pattern because `Str` satisfies `LPattern`.
         let not_found = Option<Range>(None())
         try test.eq(Option(Range(9, 11)), "aa bb aa bb aa".rfind("bb"))
         try test.eq(not_found, "aa bb aa".rfind("cc"))
@@ -375,8 +365,8 @@ fun main() void {
     suite.test("lsplit", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        let it = "these are some words".lsplit(pattern.index(" ".as_bytes()))
+        -- Test with explicit pattern (here: `pattern.any_of`)
+        let it = "these are some words".lsplit(pattern.any_of(b" "))
         try test.eq(["these", "are", "some", "words"][..], collect(it, @local))
 
         -- From now on use `Str` as the pattern because `Str` satisfies `LPattern`.
@@ -403,8 +393,8 @@ fun main() void {
     suite.test("rsplit", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        let it = "these are some words".rsplit(pattern.index(" ".as_bytes()))
+        -- Test with explicit pattern (here: `pattern.any_of`)
+        let it = "these are some words".rsplit(pattern.any_of(b" "))
         try test.eq(["words", "some", "are", "these"][..], collect(it, @local))
 
         -- From now on use `Str` as the pattern because `Str` satisfies `RPattern`.
@@ -431,11 +421,8 @@ fun main() void {
     suite.test("lmatches", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        mut it = "hi collect hi strings hi".lmatches(pattern.index("hi".as_bytes()))
+        mut it = "hi collect hi strings hi".lmatches("hi")
         try test.eq(["hi", "hi", "hi"][..], collect(it, @local))
-
-        -- From now on use `Str` as the pattern because `Str` satisfies `LPattern`.
         let empty []Str = []
         try test.eq(empty, collect("".lmatches("hi"), @local), "empty string does not match anything")
         try test.eq(empty, collect("test".lmatches(""), @local), "empty pattern does not match anything")
@@ -443,11 +430,8 @@ fun main() void {
     suite.test("rmatches", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        mut it = "hi collect hi strings hi".rmatches(pattern.index("hi".as_bytes()))
+        mut it = "hi collect hi strings hi".rmatches("hi")
         try test.eq(["hi", "hi", "hi"][..], collect(it, @local))
-
-        -- From now on use `Str` as the pattern because `Str` satisfies `RPattern`.
         let empty []Str = []
         try test.eq(empty, collect("".rmatches("hi"), @local), "empty string does not match anything")
         try test.eq(empty, collect("test".rmatches(""), @local), "empty pattern does not match anything")

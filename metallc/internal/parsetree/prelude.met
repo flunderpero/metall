@@ -898,22 +898,74 @@ pub fun Slice.lfind_pattern<U HasEq>(needle []U, haystack []U, anchored Bool = f
     if needle.len == 0 {
         return Range(0, 0)
     }
+    if anchored {
+        return if haystack.starts_with(needle) { Option(Range(0, needle.len)) } else { None() }
+    }
+    mut start = 0
+    mut compared = 0
+    for {
+        start += try needle.lfind_candidate(haystack[start..])
+        let n = haystack[start..].common_prefix_len(needle)
+        if n == needle.len {
+            return Range(start, start + n)
+        }
+        start += 1
+        compared += n
+        -- With many long partial matches this would take quadratic time.
+        if compared > 1000 + 4 * start {
+            let @local = Arena()
+            mut kmp = Kmp<U>.new(needle, @local)
+            for x, i in haystack[start..] {
+                if kmp.push(x) {
+                    let end = start + i + 1
+                    return Range(end - needle.len, end)
+                }
+            }
+            return None()
+        }
+    }
+}
+
+--- Return the first index where the first and the last element of `needle` fit. ---
+fun Slice.lfind_candidate<U HasEq>(needle []U, haystack []U) ?Int {
     if needle.len > haystack.len {
         return None()
     }
-    -- todo(perf): This is a highly naive implementation.
-    let last = if anchored { 0 } else { haystack.len - needle.len }
-    for i in 0..(last + 1) {
-        mut found = true
-        for n, j in needle {
-            if not haystack[i+j].eq(n) {
-                found = false
-                break
+    let first = needle[0]
+    let last = needle[needle.len - 1]
+    -- A match that starts at `starts[i]` ends at `ends[i]`.
+    let starts = haystack[..haystack.len - needle.len + 1]
+    let ends = haystack[needle.len - 1..]
+
+    mut i = 0
+    for i < starts.len and i < 32 {
+        if starts[i].eq(first) and ends[i].eq(last) {
+            return i
+        }
+        i += 1
+    }
+    -- Skip 32 elements at a time. LLVM uses SIMD for this, but only if the length is
+    -- constant and both elements are always compared.
+    for i + 32 <= starts.len {
+        let block_ends = ends[i..i + 32]
+        mut found = false
+        for x, j in starts[i..i + 32] {
+            let is_first = x.eq(first)
+            let is_last = block_ends[j].eq(last)
+            if is_first and is_last {
+                found = true
             }
         }
         if found {
-            return Range(i, i+needle.len)
+            break
         }
+        i += 32
+    }
+    for i < starts.len {
+        if starts[i].eq(first) and ends[i].eq(last) {
+            return i
+        }
+        i += 1
     }
     None()
 }
@@ -926,23 +978,85 @@ pub fun Slice.rfind_pattern<U HasEq>(needle []U, haystack []U, anchored Bool = f
     if needle.len > haystack.len {
         return None()
     }
-    -- todo(perf): This is a highly naive implementation.
-    mut i = haystack.len - needle.len
-    let first = if anchored { i } else { 0 }
-    for i >= first {
-        mut found = true
-        for n, j in needle {
-            if not haystack[i + j].eq(n) {
-                found = false
-                break
+    let last_start = haystack.len - needle.len
+    if anchored {
+        return if haystack.ends_with(needle) { Option(Range(last_start, haystack.len)) } else { None() }
+    }
+
+    mut compared = 0
+    mut start = last_start
+    for start >= 0 {
+        let n = haystack[start..].common_prefix_len(needle)
+        if n == needle.len {
+            return Range(start, start + n)
+        }
+        compared += n
+        -- With many long partial matches this would take quadratic time.
+        if compared > 1000 + 4 * (last_start - start) {
+            let @local = Arena()
+            let reversed = needle.copy(@local)
+            for x, i in needle {
+                reversed[needle.len - 1 - i] = x
             }
+            mut kmp = Kmp<U>.new(reversed, @local)
+            mut i = start + needle.len - 1
+            for i > 0 {
+                i -= 1
+                if kmp.push(haystack[i]) {
+                    return Range(i, i + needle.len)
+                }
+            }
+            return None()
         }
-        if found {
-            return Range(i, i + needle.len)
-        }
-        i -= 1
+        start -= 1
     }
     None()
+}
+
+--- Search with the algorithm of Knuth, Morris and Pratt.
+
+    It gets the haystack one element at a time and never looks back, so the time is
+    always linear. ---
+struct Kmp<T HasEq> {
+    needle []T
+    -- If `needle[..n]` was found, but the next element does not fit, then the longest shorter
+    -- match that ends at the same place is `needle[..shorter[n - 1]]`.
+    shorter []Int
+    -- The haystack so far ends with `needle[..matched]`.
+    matched Int
+}
+
+fun Kmp.new(needle []T, @a Arena) Kmp {
+    let shorter = @a.slice.<Int>(needle.len, 0)
+    mut k = Kmp(needle, shorter, 0)
+    -- This searches the needle in itself, which only needs the entries that are already set.
+    for x, i in needle[1..] {
+        _ = k.push(x)
+        shorter[i + 1] = k.matched
+    }
+    k.matched = 0
+    k
+}
+
+--- Return true if this is the last element of a match. Do not call this again after that. ---
+fun Kmp.push(k &mut Kmp, x T) Bool {
+    for k.matched > 0 and not x.eq(k.needle[k.matched]) {
+        k.matched = k.shorter[k.matched - 1]
+    }
+    if x.eq(k.needle[k.matched]) {
+        k.matched += 1
+    }
+    k.matched == k.needle.len
+}
+
+--- Return how many elements at the start of both slices are the same. ---
+fun Slice.common_prefix_len<U HasEq>(s []U, other []U) Int {
+    for x, i in other {
+        if i == s.len or not x.eq(s[i]) {
+            return i
+        }
+    }
+    other.len
 }
 
 --- Find the first match of the given pattern.

@@ -1,65 +1,3 @@
---- Find the index of a given needle slice from left or right. ---
-pub struct Index<T HasEq> {
-    needle []T
-}
-
-pub fun Index.lfind_pattern(p Index, haystack []T, anchored Bool = false) ?Range {
-    let needle = p.needle
-    if needle.len == 0 {
-        return Range(0, 0)
-    }
-    if needle.len > haystack.len {
-        return None()
-    }
-    -- todo(perf): This is a highly naive implementation.
-    let last = if anchored { 0 } else { haystack.len - needle.len }
-    for i in 0..(last + 1) {
-        mut found = true
-        for j in 0..needle.len {
-            if not haystack[i + j].eq(needle[j]) {
-                found = false
-                break
-            }
-        }
-        if found {
-            return Range(i, i + needle.len)
-        }
-    }
-    None()
-}
-
-pub fun Index.rfind_pattern(p Index, haystack []T, anchored Bool = false) ?Range {
-    let needle = p.needle
-    if needle.len == 0 {
-        return Range(haystack.len, haystack.len)
-    }
-    if needle.len > haystack.len {
-        return None()
-    }
-    -- todo(perf): This is a highly naive implementation.
-    mut i = haystack.len - needle.len
-    let first = if anchored { i } else { 0 }
-    for i >= first {
-        mut found = true
-        for j in 0..needle.len {
-            if not haystack[i + j].eq(needle[j]) {
-                found = false
-                break
-            }
-        }
-        if found {
-            return Range(i, i + needle.len)
-        }
-        i -= 1
-    }
-    None()
-}
-
---- Find the index of a given needle slice from left or right. ---
-pub fun index<T HasEq>(needle []T) Index<T> {
-    Index(needle)
-}
-
 pub struct RunePred {
     predicate fun(Rune) Bool
 }
@@ -120,12 +58,34 @@ pub struct AnyOf<T HasEq> {
 
 pub fun AnyOf.lfind_pattern(p AnyOf, haystack []T, anchored Bool = false) ?Range {
     let end = if anchored and haystack.len > 0 { 1 } else { haystack.len }
-    for x, i in haystack[0..end] {
+    let near = if end < 32 { end } else { 32 }
+    for x, i in haystack[..near] {
+        if p.has(x) {
+            return Range(i, i + 1)
+        }
+    }
+    mut i = near
+    -- Skip 32 elements at a time. LLVM uses SIMD for this, but only if the length is
+    -- constant and every element is always compared.
+    for i + 32 <= end {
+        mut found = false
         for elem in p.elems {
-            if x.eq(elem) {
-                return Range(i, i + 1)
+            for x in haystack[i..i + 32] {
+                if x.eq(elem) {
+                    found = true
+                }
             }
         }
+        if found {
+            break
+        }
+        i += 32
+    }
+    for i < end {
+        if p.has(haystack[i]) {
+            return Range(i, i + 1)
+        }
+        i += 1
     }
     None()
 }
@@ -134,14 +94,21 @@ pub fun AnyOf.rfind_pattern(p AnyOf, haystack []T, anchored Bool = false) ?Range
     mut i = haystack.len - 1
     let first = if anchored and haystack.len > 0 { i } else { 0 }
     for i >= first {
-        for elem in p.elems {
-            if haystack[i].eq(elem) {
-                return Range(i, i + 1)
-            }
+        if p.has(haystack[i]) {
+            return Range(i, i + 1)
         }
         i -= 1
     }
     None()
+}
+
+fun AnyOf.has(p AnyOf, x T) Bool {
+    for elem in p.elems {
+        if x.eq(elem) {
+            return true
+        }
+    }
+    false
 }
 
 --- Find one element that is equal to any of the given elements.

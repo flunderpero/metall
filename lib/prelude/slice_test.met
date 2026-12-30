@@ -131,9 +131,7 @@ fun main() void {
         }
     })
     suite.test("contains", fun() !void {
-        try test.ok("test".as_bytes().contains(pattern.index("test".as_bytes())))
-
-        -- Slice satisfies `LPattern`.
+        try test.ok("test".as_bytes().contains("test".as_bytes()))
         try test.not_ok("test".as_bytes().contains("a".as_bytes()))
         try test.not_ok("test".as_bytes().contains("test1".as_bytes()))
         try test.ok("test".as_bytes().contains("".as_bytes()))
@@ -141,14 +139,12 @@ fun main() void {
         try test.ok("".as_bytes().contains("".as_bytes()))
     })
     suite.test("lfind", fun() !void {
-        -- Test with explicit pattern (here: `pattern.index`)
-        try test.eq(Option(Range(3, 5)), "aa bb aa bb aa".as_bytes().lfind(pattern.index("bb".as_bytes())))
-
-        -- From now on use `Slice` as the pattern because `Slice` satisfies `LPattern`.
         let not_found = Option<Range>(None())
         try test.eq(Option(Range(3, 5)), "aa bb aa bb aa".as_bytes().lfind("bb".as_bytes()))
         try test.eq(not_found, "aa bb aa".as_bytes().lfind("cc".as_bytes()))
+        try test.eq(Option(Range(0, 2)), b"aa".lfind(b"aa"), "exact match")
         try test.eq(not_found, "".as_bytes().lfind("aa".as_bytes()), "empty haystack")
+        try test.eq(not_found, b"a".lfind(b"aa"), "needle longer than haystack")
         try test.eq(Option(Range(0, 0)), "aa bb aa".as_bytes().lfind("".as_bytes()), "empty needle")
 
         -- Test with `pred`.
@@ -159,6 +155,8 @@ fun main() void {
         try test.eq(Option(Range(0, 2)), b"aa bb aa".lfind(b"aa", anchored = true))
         -- A search that is not anchored finds this.
         try test.eq(not_found, b"aa bb aa".lfind(b"bb", anchored = true), "match too late")
+        try test.eq(not_found, b"baa".lfind(b"aa", anchored = true), "match one too late")
+        try test.eq(Option(Range(0, 2)), b"aa".lfind(b"aa", anchored = true), "exact match")
         try test.eq(not_found, b"".lfind(b"aa", anchored = true), "empty haystack")
         try test.eq(Option(Range(0, 0)), b"aa bb aa".lfind(b"", anchored = true), "empty needle")
 
@@ -166,14 +164,12 @@ fun main() void {
         try test.eq(not_found, b"aa bb cc".lfind(pattern.pred(fun(b U8) { b == 32 }), anchored = true))
     })
     suite.test("rfind", fun() !void {
-        -- Test with explicit pattern (here: `pattern.index`)
-        try test.eq(Option(Range(9, 11)), "aa bb aa bb aa".as_bytes().rfind(pattern.index("bb".as_bytes())))
-
-        -- From now on use `Slice` as the pattern because `Slice` satisfies `LPattern`.
         let not_found = Option<Range>(None())
         try test.eq(Option(Range(9, 11)), "aa bb aa bb aa".as_bytes().rfind("bb".as_bytes()))
         try test.eq(not_found, "aa bb aa".as_bytes().rfind("cc".as_bytes()))
+        try test.eq(Option(Range(0, 2)), b"aa".rfind(b"aa"), "exact match")
         try test.eq(not_found, "".rfind("aa".as_bytes()), "empty haystack")
+        try test.eq(not_found, b"a".rfind(b"aa"), "needle longer than haystack")
         try test.eq(Option(Range(8, 8)), "aa bb aa".as_bytes().rfind("".as_bytes()), "empty needle")
 
         -- Test with `pred`.
@@ -184,17 +180,74 @@ fun main() void {
         try test.eq(Option(Range(6, 8)), b"aa bb aa".rfind(b"aa", anchored = true))
         -- A search that is not anchored finds this.
         try test.eq(not_found, b"aa bb aa".rfind(b"bb", anchored = true), "match too early")
+        try test.eq(not_found, b"aab".rfind(b"aa", anchored = true), "match one too early")
+        try test.eq(Option(Range(0, 2)), b"aa".rfind(b"aa", anchored = true), "exact match")
         try test.eq(not_found, b"".rfind(b"aa", anchored = true), "empty haystack")
         try test.eq(Option(Range(8, 8)), b"aa bb aa".rfind(b"", anchored = true), "empty needle")
 
         -- Test with `pred`.
         try test.eq(not_found, b"aa bb cc".rfind(pattern.pred(fun(b U8) { b == 32 }), anchored = true))
     })
+    suite.test("lfind and rfind at every place of a long slice", fun() !void {
+        let @local = Arena()
+        let haystack = @local.slice.<U8>(100, '.')
+        for i in 0..100 {
+            haystack[i] = 'x'
+            try test.eq(Option(Range(i, i + 1)), haystack.lfind(b"x"))
+            try test.eq(Option(Range(i, i + 1)), haystack.rfind(b"x"))
+            try test.eq(Option(Range(i, i + 1)), haystack[..i + 1].lfind(b"x"), "at the end")
+            haystack[i] = '.'
+        }
+        for i in 0..97 {
+            _ = haystack[i..].set(b"x..y")
+            try test.eq(Option(Range(i, i + 4)), haystack.lfind(b"x..y"))
+            try test.eq(Option(Range(i, i + 4)), haystack.rfind(b"x..y"))
+            _ = haystack[i..].set(b"....")
+        }
+        try test.ok(haystack.lfind(b"x..y").is_none())
+        try test.ok(haystack.rfind(b"x..y").is_none())
+    })
+    suite.test("lfind and rfind skip a place where only the first and the last element fit", fun() !void {
+        let @local = Arena()
+        let dots = ".".repeat(50, @local).as_bytes()
+        let haystack = dots.concat([b"x--y", dots, b"x..y", dots, b"x--y"][..], @local)
+        try test.eq(Option(Range(104, 108)), haystack.lfind(b"x..y"))
+        try test.eq(Option(Range(104, 108)), haystack.rfind(b"x..y"))
+        try test.eq(Option(Range(1, 5)), b"xx.yy".lfind(b"x.yy"), "the next place is a match")
+    })
+    suite.test("lfind and rfind with many partial matches before the match", fun() !void {
+        let @local = Arena()
+        let needle = b"aaaaaaaaaaaaaaaaaaaabaaaaa"
+        let almost = b"caaaaaaaaaaaaaaaaaaabaaaaa"
+        -- The search changes its algorithm on the way, so try a match before, at and after that place.
+        for n in 0..200 {
+            let run = "a".repeat(n, @local).as_bytes()
+            let haystack = run.concat([needle, run][..], @local)
+            try test.eq(Option(Range(n, n + 26)), haystack.lfind(needle))
+            try test.eq(Option(Range(n, n + 26)), haystack.rfind(needle))
+
+            let no_match = run.concat([almost, run][..], @local)
+            try test.ok(no_match.lfind(needle).is_none())
+            try test.ok(no_match.rfind(needle).is_none())
+        }
+    })
+    suite.test("lfind and rfind need linear time for many partial matches", fun() !void {
+        let @local = Arena()
+        mut count = 0
+        let haystack = @local.slice.<Counted>(20000, Counted('a', &mut count))
+        let needle = @local.slice.<Counted>(1001, Counted('a', &mut count))
+        needle[500] = Counted('b', &mut count)
+        try test.ok(haystack.lfind(needle).is_none())
+        try test.ok(count < 200000, "lfind")
+        count = 0
+        try test.ok(haystack.rfind(needle).is_none())
+        try test.ok(count < 200000, "rfind")
+    })
     suite.test("lsplit", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        let it = "these are some words".as_bytes().lsplit(pattern.index(" ".as_bytes()))
+        -- Test with explicit pattern (here: `pattern.any_of`)
+        let it = "these are some words".as_bytes().lsplit(pattern.any_of(b" "))
         try test.eq(
             ["these".as_bytes(), "are".as_bytes(), "some".as_bytes(), "words".as_bytes()][..],
             collect(it, @local))
@@ -234,8 +287,8 @@ fun main() void {
     suite.test("rsplit", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        let it = "these are some words".as_bytes().rsplit(pattern.index(" ".as_bytes()))
+        -- Test with explicit pattern (here: `pattern.any_of`)
+        let it = "these are some words".as_bytes().rsplit(pattern.any_of(b" "))
         try test.eq(["words".as_bytes(), "some".as_bytes(), "are".as_bytes(), "these".as_bytes()][..], collect(it, @local))
 
         -- From now on use `Slice` as the pattern because `Slice` satisfies `RPattern`.
@@ -271,11 +324,8 @@ fun main() void {
     suite.test("lmatches", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        mut it = "hi collect hi slices hi".as_bytes().lmatches(pattern.index("hi".as_bytes()))
+        mut it = "hi collect hi slices hi".as_bytes().lmatches("hi".as_bytes())
         try test.eq([3 of "hi".as_bytes()][..], collect(it, @local))
-
-        -- From now on use `Slice` as the pattern because `Slice` satisfies `LPattern`.
         let empty [][]U8 = []
         try test.eq(
             empty,
@@ -289,11 +339,8 @@ fun main() void {
     suite.test("rmatches", fun() !void {
         let @local = Arena()
 
-        -- Test with explicit pattern (here: `pattern.index`)
-        mut it = "hi collect hi slices hi".as_bytes().rmatches(pattern.index("hi".as_bytes()))
+        mut it = "hi collect hi slices hi".as_bytes().rmatches("hi".as_bytes())
         try test.eq([3 of "hi".as_bytes()][..], collect(it, @local))
-
-        -- From now on use `Slice` as the pattern because `Slice` satisfies `RPattern`.
         let empty [][]U8 = []
         try test.eq(
             empty, collect("".as_bytes().rmatches("hi".as_bytes()), @local),
@@ -356,4 +403,15 @@ fun main() void {
             [10, 20, 30]", sw.as_str())
     })
     _ = suite.run()
+}
+
+--- A byte that counts how often it is compared. ---
+pub struct Counted {
+    byte U8
+    count &mut Int
+}
+
+pub fun Counted.eq(c Counted, other Counted) Bool {
+    c.count.* += 1
+    c.byte == other.byte
 }

@@ -35,7 +35,7 @@ let benchmarks = [
     Benchmark("iter", "collect", 0.80, 0.80, 1.20),
 
     --- Split on a fixed byte delimiter: a literal byte match. ---
-    Benchmark("split", "byte", 0.50, 0.95, 0.85),
+    Benchmark("split", "byte", 1.00, 1.90, 1.75),
     --- Split on a predicate closure invoked per byte (whitespace). ---
     Benchmark("split", "predicate", 0.55, 0.95, 1.60),
 

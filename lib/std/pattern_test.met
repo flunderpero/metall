@@ -5,47 +5,6 @@ fun main() void {
     let @local = Arena()
 
     let suite = test.Suite.new("pattern", @local)
-    suite.test("index", fun() !void {
-        let sut = pattern.Index<U8>("aa".as_bytes())
-
-        try test.eq(Option(Range(3, 5)), sut.lfind_pattern("bb aa bb aa bb".as_bytes()))
-        try test.eq(Option(Range(9, 11)), sut.rfind_pattern("bb aa bb aa bb".as_bytes()))
-
-        try test.eq(Option(Range(0, 2)), sut.lfind_pattern("aa".as_bytes()), "exact match")
-        try test.eq(Option(Range(0, 2)), sut.rfind_pattern("aa".as_bytes()), "exact match")
-
-        let not_found = Option<Range>(None())
-        try test.eq(not_found, sut.lfind_pattern("bb cc dd".as_bytes()), "not found")
-        try test.eq(not_found, sut.rfind_pattern("bb cc dd".as_bytes()), "not found")
-
-        try test.eq(not_found, sut.lfind_pattern("".as_bytes()), "empty haystack")
-        try test.eq(not_found, sut.rfind_pattern("".as_bytes()), "empty haystack")
-
-        try test.eq(not_found, sut.lfind_pattern("a".as_bytes()), "needle longer than haystack")
-        try test.eq(not_found, sut.rfind_pattern("a".as_bytes()), "needle longer than haystack")
-
-        let empty = pattern.Index<U8>("".as_bytes())
-        try test.eq(Option(Range(0, 0)), empty.lfind_pattern("bb cc dd".as_bytes()), "empty needle")
-        try test.eq(Option(Range(8, 8)), empty.rfind_pattern("bb cc dd".as_bytes()), "empty needle")
-    })
-    suite.test("index anchored", fun() !void {
-        let sut = pattern.index(b"aa")
-        let not_found = Option<Range>(None())
-
-        -- Both ends match, so the range shows which end was taken.
-        try test.eq(Option(Range(0, 2)), sut.lfind_pattern(b"aa bb aa", anchored = true))
-        try test.eq(Option(Range(6, 8)), sut.rfind_pattern(b"aa bb aa", anchored = true))
-
-        try test.eq(Option(Range(0, 2)), sut.lfind_pattern(b"aa", anchored = true), "exact match")
-        try test.eq(Option(Range(0, 2)), sut.rfind_pattern(b"aa", anchored = true), "exact match")
-
-        -- A search that is not anchored finds these.
-        try test.eq(not_found, sut.lfind_pattern(b"baa", anchored = true), "match one too late")
-        try test.eq(not_found, sut.rfind_pattern(b"aab", anchored = true), "match one too early")
-
-        try test.eq(not_found, sut.lfind_pattern(b"", anchored = true), "empty haystack")
-        try test.eq(not_found, sut.rfind_pattern(b"", anchored = true), "empty haystack")
-    })
     suite.test("pred", fun() !void {
         let sut = pattern.pred(fun(b U8) { b == 32})
         try test.eq(Option(Range(2, 3)), sut.lfind_pattern("aa bb cc".as_bytes()))
@@ -97,6 +56,20 @@ fun main() void {
         let empty = pattern.any_of(b"")
         try test.ok(empty.lfind_pattern(b"abc").is_none(), "nothing to look for")
         try test.ok(empty.rfind_pattern(b"abc").is_none(), "nothing to look for")
+    })
+    suite.test("any_of at every place of a long slice", fun() !void {
+        let @local = Arena()
+        let sut = pattern.any_of(b"xy")
+        let haystack = @local.slice.<U8>(100, '.')
+        try test.ok(sut.lfind_pattern(haystack).is_none())
+        try test.ok(sut.rfind_pattern(haystack).is_none())
+        for i in 0..100 {
+            haystack[i] = 'y'
+            try test.eq(Option(Range(i, i + 1)), sut.lfind_pattern(haystack))
+            try test.eq(Option(Range(i, i + 1)), sut.rfind_pattern(haystack))
+            try test.eq(Option(Range(i, i + 1)), sut.lfind_pattern(haystack[..i + 1]), "at the end")
+            haystack[i] = '.'
+        }
     })
     suite.test("any_of anchored", fun() !void {
         let sut = pattern.any_of(b" \t")
