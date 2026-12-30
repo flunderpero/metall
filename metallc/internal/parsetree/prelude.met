@@ -643,6 +643,16 @@ pub fun Str.ends_with(s Str, other Str) Bool {
     s.data.ends_with(other.data)
 }
 
+--- Return the rest of `s` behind `prefix`, or `None` if `s` does not start with it. ---
+pub fun Str.strip_prefix(s Str, prefix Str) ?Str {
+    Str(try s.data.strip_prefix(prefix.data))
+}
+
+--- Return the rest of `s` in front of `suffix`, or `None` if `s` does not end with it. ---
+pub fun Str.strip_suffix(s Str, suffix Str) ?Str {
+    Str(try s.data.strip_suffix(suffix.data))
+}
+
 --- Return a slice to the underlying utf8 data. ---
 pub fun Str.as_bytes(s Str) []U8 {
     s.data
@@ -1232,6 +1242,16 @@ pub fun Slice.ends_with<U HasEq>(s []U, other []U) Bool {
         }
     }
     return true
+}
+
+--- Return the rest of `s` behind `prefix`, or `None` if `s` does not start with it. ---
+pub fun Slice.strip_prefix<U HasEq>(s []U, prefix []U) ?[]U {
+    if s.starts_with(prefix) { Option(s[prefix.len..]) } else { None() }
+}
+
+--- Return the rest of `s` in front of `suffix`, or `None` if `s` does not end with it. ---
+pub fun Slice.strip_suffix<U HasEq>(s []U, suffix []U) ?[]U {
+    if s.ends_with(suffix) { Option(s[..s.len - suffix.len]) } else { None() }
 }
 
 pub fun Slice.concat(first []T, others [][]T, @a Arena) []mut T {

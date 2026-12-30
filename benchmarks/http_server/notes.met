@@ -79,10 +79,7 @@ fun App.route(a App, r &mut http.Request, @a Arena) !void {
 --- Return the user of the session cookie, if its MAC is right. ---
 fun App.logged_in_user(a App, headers http.Headers, @a Arena) !Str {
     let cookie = headers.get(b"cookie").or_default(b"")
-    if not cookie.starts_with(b"session=") {
-        return AppErr.not_logged_in
-    }
-    let session = cookie[b"session=".len..]
+    let session = try cookie.strip_prefix(b"session=") else { return AppErr.not_logged_in }
     let dot = try session.lfind(b".") else { return AppErr.not_logged_in }
     let user = session[..dot.start]
     let mac_bytes = try hex.decode_arr.<32>(session[dot.end..]) else { return AppErr.not_logged_in }

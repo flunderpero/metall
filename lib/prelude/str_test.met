@@ -318,6 +318,12 @@ fun main() void {
         try test.eq(false, "_𝄞_".is_valid_index(4))
         try test.eq(true, "_𝄞_".is_valid_index(5))
     })
+    suite.test("strip_prefix and strip_suffix", fun() !void {
+        try test.eq(Option("ä"), "€ä".strip_prefix("€"))
+        try test.eq(Option("€"), "€ä".strip_suffix("ä"))
+        try test.ok("€ä".strip_prefix("ä").is_none())
+        try test.ok("€ä".strip_suffix("€").is_none())
+    })
     suite.test("eq_ignore_ascii_case", fun() !void {
         try test.ok("README.md".eq_ignore_ascii_case("readme.MD"))
         try test.not_ok("README.md".eq_ignore_ascii_case("readme.txt"))

@@ -1953,10 +1953,7 @@ fun clean_comment(raw Str, @a Arena) Str {
             content = content.ltrim(['*'][..])
         }
         -- Only one space, because more of them can be the indentation of a list or of code.
-        if content.starts_with(" ") {
-            content = content.substr(1)
-        }
-        sw.write(content)
+        sw.write(content.strip_prefix(" ").or_default(content))
     }
     sw.as_str().trim()
 }
@@ -2097,8 +2094,9 @@ fun Scope.link_messages(s Scope, messages &List<Message>, package Str, @a Arena)
     The search goes from the inside to the outside. The first scope that knows
     the first part of the name decides, even if the rest is not there. ---
 fun Scope.find_type(s Scope, type_name Str, scope Str) ?ProtoType {
-    if type_name.starts_with(".") {
-        return s.types.get(type_name.substr(1))
+    match type_name.strip_prefix(".") {
+        case Str full_name: return s.types.get(full_name)
+        case None:
     }
     let first = type_name.lsplit(".").next().or_default(type_name)
     mut rest_of_scope = scope

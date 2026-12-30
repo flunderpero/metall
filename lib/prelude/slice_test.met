@@ -350,6 +350,22 @@ fun main() void {
             collect("test".as_bytes().rmatches("".as_bytes()), @local),
             "empty pattern does not match anything")
     })
+    suite.test("strip_prefix and strip_suffix", fun() !void {
+        try test.eq(Option([3, 4][..]), [1, 2, 3, 4][..].strip_prefix([1, 2][..]))
+        try test.eq(Option([1, 2][..]), [1, 2, 3, 4][..].strip_suffix([3, 4][..]))
+
+        try test.ok(b"abcd".strip_prefix(b"bc").is_none(), "not at the start")
+        try test.ok(b"abcd".strip_suffix(b"bc").is_none(), "not at the end")
+        try test.ok(b"ab".strip_prefix(b"abc").is_none(), "prefix longer than the slice")
+        try test.ok(b"bc".strip_suffix(b"abc").is_none(), "suffix longer than the slice")
+
+        try test.eq(Option(b"aab"), b"aaab".strip_prefix(b"a"), "only once")
+        try test.eq(Option(b"baa"), b"baaa".strip_suffix(b"a"), "only once")
+        try test.eq(Option(b""), b"ab".strip_prefix(b"ab"), "nothing is left")
+        try test.eq(Option(b""), b"ab".strip_suffix(b"ab"), "nothing is left")
+        try test.eq(Option(b"ab"), b"ab".strip_prefix(b""), "empty prefix")
+        try test.eq(Option(b"ab"), b"ab".strip_suffix(b""), "empty suffix")
+    })
     suite.test("eq_ignore_ascii_case", fun() !void {
         try test.ok(b"Example.COM".eq_ignore_ascii_case(b"eXAMPLE.com"))
         try test.ok(b"".eq_ignore_ascii_case(b""))

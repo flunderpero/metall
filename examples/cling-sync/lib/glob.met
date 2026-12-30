@@ -47,10 +47,10 @@ pub fun Patterns.push(p Patterns, pattern ExtendedPattern) void {
 pub fun Patterns.push_ignore_file(p Patterns, dir fs.Path, content []U8) void {
     let base_dir = fs.Path.new(dir.as_bytes().copy(p.@a))
     -- Some editors write a UTF-8 byte order mark at the start of a file.
-    let content = if content.starts_with(b"\u{feff}") { content[3..] } else { content }
+    let content = content.strip_prefix(b"\u{feff}").or_default(content)
     for line in content.lsplit(b"\n") {
         -- A line may end with "\r\n" instead of "\n", so the split left a "\r".
-        let pattern = if line.ends_with(b"\r") { line[0..line.len - 1] } else { line }
+        let pattern = line.strip_suffix(b"\r").or_default(line)
         if pattern.len == 0 {
             continue
         }

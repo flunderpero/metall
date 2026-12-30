@@ -411,7 +411,7 @@ fun Certificate.read_subtrees(c &mut Certificate, constraints &mut der.Reader, t
         case name_dns:
             -- A dot in front stands for the names below the domain only. Go,
             -- BoringSSL and webpki agree, although RFC 5280 does not have it.
-            let domain = if b.starts_with(b".") { b[1..] } else { b }
+            let domain = b.strip_prefix(b".").or_default(b)
             if b.len > 0 and not is_host_name(domain) {
                 return X509Err.malformed_extension
             }
@@ -484,7 +484,7 @@ fun Certificate.check_usable(c &Certificate, now Int) !void {
     subject. An IP address only matches an entry for IP addresses. ---
 fun Certificate.check_host(c &Certificate, host []U8) !void {
     let ip = net.IP.parse(host)
-    let name = if host.ends_with(b".") { host[..host.len - 1] } else { host }
+    let name = host.strip_suffix(b".").or_default(host)
     if ip.is_err() and not is_host_name(name) {
         return X509Err.wrong_host
     }

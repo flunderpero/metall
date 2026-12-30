@@ -554,7 +554,7 @@ fun is_reg_name(s []U8) Bool {
             return false
         }
     }
-    let name = if s.ends_with(b".") { s[0..s.len - 1] } else { s }
+    let name = s.strip_suffix(b".").or_default(s)
     let last = match name.rfind(b".") {
         case None: name
         else r: name[r.end..]
