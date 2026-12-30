@@ -18,6 +18,26 @@ pub fun RunePred.lfind_pattern(p RunePred, haystack []U8, anchored Bool = false)
     }
 }
 
+pub fun RunePred.rfind_pattern(p RunePred, haystack []U8, anchored Bool = false) ?Range {
+    mut end = haystack.len
+    for end > 0 {
+        mut start = end - 1
+        for not Rune.is_valid_utf8(haystack[start]) {
+            start -= 1
+        }
+        mut it = StrRuneIndexIter.new(haystack[start..end])
+        let last = try it.next()
+        if p.predicate(last.rune) {
+            return Range(start, end)
+        }
+        if anchored {
+            return None()
+        }
+        end = start
+    }
+    None()
+}
+
 pub fun rune_pred(predicate fun(Rune) Bool) RunePred {
     RunePred(predicate)
 }

@@ -34,6 +34,23 @@ fun main() void {
 
         let not_found = Option<Range>(None())
         try test.eq(not_found, sut.lfind_pattern("BB AA".as_bytes()))
+
+        try test.eq(Option(Range(1, 2)), sut.rfind_pattern("aa BB".as_bytes()))
+        try test.eq(Option(Range(0, 1)), sut.rfind_pattern(b"a BB"), "at the start")
+        try test.eq(not_found, sut.rfind_pattern("BB AA".as_bytes()))
+        try test.eq(not_found, sut.rfind_pattern(b""), "empty haystack")
+    })
+    suite.test("rune_pred with runes of 1 to 4 bytes", fun() !void {
+        let text = "aä€𝄞𝄞€äa".as_bytes()
+        try test.eq(Option(Range(0, 1)), pattern.rune_pred(fun(r) { r == 'a' }).lfind_pattern(text))
+        try test.eq(Option(Range(1, 3)), pattern.rune_pred(fun(r) { r == 'ä' }).lfind_pattern(text))
+        try test.eq(Option(Range(3, 6)), pattern.rune_pred(fun(r) { r == '€' }).lfind_pattern(text))
+        try test.eq(Option(Range(6, 10)), pattern.rune_pred(fun(r) { r == '𝄞' }).lfind_pattern(text))
+
+        try test.eq(Option(Range(19, 20)), pattern.rune_pred(fun(r) { r == 'a' }).rfind_pattern(text))
+        try test.eq(Option(Range(17, 19)), pattern.rune_pred(fun(r) { r == 'ä' }).rfind_pattern(text))
+        try test.eq(Option(Range(14, 17)), pattern.rune_pred(fun(r) { r == '€' }).rfind_pattern(text))
+        try test.eq(Option(Range(10, 14)), pattern.rune_pred(fun(r) { r == '𝄞' }).rfind_pattern(text))
     })
     suite.test("rune_pred anchored", fun() !void {
         let sut = pattern.rune_pred(fun(r) { r == 'ä' })
@@ -44,6 +61,11 @@ fun main() void {
         -- A search that is not anchored finds this.
         try test.eq(not_found, sut.lfind_pattern("bä".as_bytes(), anchored = true), "match one too late")
         try test.eq(not_found, sut.lfind_pattern(b"", anchored = true), "empty haystack")
+
+        try test.eq(Option(Range(1, 3)), sut.rfind_pattern("bä".as_bytes(), anchored = true))
+        -- A search that is not anchored finds this.
+        try test.eq(not_found, sut.rfind_pattern("äb".as_bytes(), anchored = true), "match one too early")
+        try test.eq(not_found, sut.rfind_pattern(b"", anchored = true), "empty haystack")
     })
     suite.test("any_of", fun() !void {
         let sut = pattern.any_of(b" \t")

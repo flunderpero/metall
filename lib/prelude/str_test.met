@@ -353,6 +353,9 @@ fun main() void {
         try test.eq(not_found, "aa bb aa".rfind("cc"))
         try test.eq(not_found, "".rfind("aa"), "empty haystack")
         try test.eq(Option(Range(8, 8)), "aa bb aa".rfind(""), "empty needle")
+
+        -- Test with `rune_pred`.
+        try test.eq(Option(Range(1, 2)), "aa BB".rfind(pattern.rune_pred(Rune.is_lower)))
     })
     suite.test("rfind anchored", fun() !void {
         let not_found = Option<Range>(None())
@@ -396,6 +399,8 @@ fun main() void {
         -- Test with explicit pattern (here: `pattern.any_of`)
         let it = "these are some words".rsplit(pattern.any_of(b" "))
         try test.eq(["words", "some", "are", "these"][..], collect(it, @local))
+        let by_euro = "tä€𝄞€b".rsplit(pattern.rune_pred(fun(r) { r == '€' }))
+        try test.eq(["b", "𝄞", "tä"][..], collect(by_euro, @local), "rune_pred")
 
         -- From now on use `Str` as the pattern because `Str` satisfies `RPattern`.
         try test.eq(["hello there"][..], collect("hello there".rsplit(":"), @local), "separator not found")
