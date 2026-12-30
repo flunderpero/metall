@@ -88,6 +88,13 @@ pub fun List.push_all(l &mut List, v []T) void {
     }
 }
 
+--- Implementation of `io.Writer`.
+
+    This is `push_all()` and never returns an error. ---
+pub fun List.write(l &mut List, data []T) !void {
+    l.push_all(data)
+}
+
 pub fun List.swap(l &mut List, i1 Int, i2 Int) void {
     let p1 = l.element(i1)
     let p2 = l.element(i2)

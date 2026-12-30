@@ -1,7 +1,6 @@
 use std.test
 use std.gearcdc.GearCDC
 use std.io
-use std.mem
 use std.list.List
 
 -- The table cling-sync uses for an all-zero key, which the expected blocks
@@ -218,11 +217,10 @@ pub fun main() void {
     reader_suite.test("reader returns all data in one read", fun() {
         let @local = Arena()
         let input = b"hello world, this is a test of the gear cdc chunking algorithm"
-        mut grower = mem.NoGrower<U8>()
-        mut src = io.Buffer.new(@local.slice(input.len, U8(0)), &mut grower)
+        mut src = io.Buffer.new(@local.slice(input.len, U8(0)))
         try src.write(input)
         mut buf = [64 of U8(0)]
-        mut sut = GearCDC<io.Buffer<U8, mem.NoGrower<U8>>>.new(&mut src, (1 << 3) - 1, 10, 20, zero_key_table, buf[..])
+        mut sut = GearCDC<io.Buffer<U8>>.new(&mut src, (1 << 3) - 1, 10, 20, zero_key_table, buf[..])
         mut out = [20 of U8(0)]
         let result = List<U8>.new(64, @local)
         for {

@@ -1,8 +1,7 @@
 use std.base64
 use std.crc32
-use std.io
 use std.jpeg
-use std.mem
+use std.list.List
 use std.rand
 use std.test
 
@@ -260,10 +259,9 @@ fun encode(
     icc_profile ?[]U8 = None(),
     comments ?[][]U8 = None(),
 ) ![]U8 {
-    mut grower = mem.ArenaGrower<U8>.new(100_000_000, 2.0, @a, U8(0))
-    mut out = io.Buffer.new(@a.slice(1024, U8(0)), &mut grower)
-    try jpeg.encode(&mut out, image, quality, subsampling, exif, icc_profile, comments)
-    out.as_slice().copy(@a)
+    let out = List<U8>.new(1024, @a)
+    try jpeg.encode(out, image, quality, subsampling, exif, icc_profile, comments)
+    out.to_slice(@a)
 }
 
 --- Return an image with soft waves in every channel. ---

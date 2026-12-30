@@ -2,7 +2,7 @@ use std.cmp
 use std.gzip
 use std.http
 use std.io
-use std.mem
+use std.list.List
 use std.net
 use std.test
 use std.time
@@ -54,7 +54,7 @@ pub fun FailingReader.read(r &mut FailingReader, buf []mut U8) ![]mut U8 {
 unsafe sync struct ServerState {
     listener &mut net.Listener
     replies [][]U8
-    log &mut io.Buffer<U8, mem.ArenaGrower<U8>>
+    log &mut List<U8>
 }
 
 --- The listener of a server that a test writes itself. ---
@@ -78,8 +78,7 @@ fun TestServer.start(replies [][]U8, @a Arena, ip []U8 = b"127.0.0.1") !TestServ
 --- Start a server on a listener that the test has made, so that the replies
     can name its port. ---
 fun TestServer.start_on(listener &mut net.Listener, replies [][]U8, @a Arena) !TestServer {
-    let grower = @a.new(mem.ArenaGrower<U8>.new(16 * 1024 * 1024, 2.0, @a, None()))
-    let log = @a.new(io.Buffer.new(@a.slice(1024, U8(0)), grower))
+    let log = List<U8>.new(1024, @a)
     let state = ServerState(listener, replies, log)
     let t = try thread.spawn(@a, @a.closure(fun[state]() !void { serve(state) }))
     TestServer((try listener.local_address()).port, state, t)
@@ -92,8 +91,7 @@ fun serve(state ServerState) !void {
         mut stream = try state.listener.accept()
         defer { _ = stream.close() }
         try state.log.write(b"[connect]")
-        mut grower = mem.ArenaGrower<U8>.new(1024 * 1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(64 * 1024, U8(0)))
         mut fields = [16 of http.Header(b"", b"")]
         for i < state.replies.len and state.replies[i].len > 0 {
             let head = try http.read_head(&mut stream, &mut buf, 64 * 1024) else { break }
@@ -121,7 +119,7 @@ fun TestServer.url(s TestServer, path Str, @a Arena) []U8 {
 fun TestServer.received(s TestServer, @a Arena) ![]U8 {
     try try s.thread.join()
     try s.state.listener.close()
-    s.state.log.as_slice().copy(@a)
+    s.state.log.to_slice(@a)
 }
 
 --- An `http.Server` that runs `handle()` in a thread of its own. ---
@@ -1156,8 +1154,7 @@ fun main() !void {
     let read_suite = test.Suite.new("read_head", @local)
     read_suite.test("happy path", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nbody")
         let head = try http.read_head(&mut r, &mut buf, 1024)
         try test.eq(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", head)
@@ -1165,24 +1162,21 @@ fun main() !void {
     })
     read_suite.test("the end of the head may be split across reads", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(4, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = OneByteReader(b"GET / HTTP/1.1\r\nHost: x\r\n\r\nX", 0)
         let head = try http.read_head(&mut r, &mut buf, 1024)
         try test.eq(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", head)
     })
     read_suite.test("empty lines in front of the head are skipped", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(b"\r\n\r\nGET / HTTP/1.1\r\n\r\n")
         let head = try http.read_head(&mut r, &mut buf, 1024)
         try test.eq(b"GET / HTTP/1.1\r\n\r\n", head)
     })
     read_suite.test("two heads in a row come out one after the other", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\n")
         let first = try http.read_head(&mut r, &mut buf, 1024)
         try test.eq(b"GET /1 HTTP/1.1\r\n\r\n", first)
@@ -1192,41 +1186,36 @@ fun main() !void {
     })
     read_suite.test("a head longer than max_len is an error", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\n\r\n")
         let head = try http.read_head(&mut r, &mut buf, 18)
         try test.eq(18, head.len, "a head of exactly max_len is fine")
-        mut long_buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut long_buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut long = io.SliceReader.new(b"GET /a HTTP/1.1\r\n\r\n")
         try test.err(http.read_head(&mut long, &mut long_buf, 18), http.ParseErr.head_too_long)
     })
     read_suite.test("a head that is already in the buffer still keeps to max_len", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         try buf.write(b"GET /a HTTP/1.1\r\n\r\n")
         mut r = io.SliceReader.new(b"")
         try test.err(http.read_head(&mut r, &mut buf, 18), http.ParseErr.head_too_long)
     })
     read_suite.test("empty lines in front of the head count toward max_len", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(b"\r\n\r\n\r\n\r\nGET / HTTP/1.1\r\n\r\n")
         try test.err(http.read_head(&mut r, &mut buf, 20), http.ParseErr.head_too_long)
     })
     read_suite.test("a line that ends in a bare LF is an error right away", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(b"GET / HTTP/1.1\nHost: x\n\n")
         try test.err(http.read_head(&mut r, &mut buf, 1024), http.ParseErr.malformed)
     })
     read_suite.test("the end of the input before and inside a head", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut nothing = io.SliceReader.new(b"")
         try test.err(http.read_head(&mut nothing, &mut buf, 1024), http.ParseErr.closed)
         mut part = io.SliceReader.new(b"GET / HTTP/1.1\r\n")
@@ -1236,26 +1225,23 @@ fun main() !void {
         -- Some clients send an empty line after a body and then close. No head
         -- has begun then, so a server should not count it as a broken request.
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut lines = io.SliceReader.new(b"\r\n\r\n")
         try test.err(http.read_head(&mut lines, &mut buf, 1024), http.ParseErr.closed)
         mut half = io.SliceReader.new(b"\r\n\r")
         try test.err(http.read_head(&mut half, &mut buf, 1024), http.ParseErr.incomplete, "half a line end")
     })
-    read_suite.test("the error of the grower comes through", fun() !void {
+    read_suite.test("a head that does not fit into the buffer is an error", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)))
         mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\n\r\n")
-        try test.err(http.read_head(&mut r, &mut buf, 1024), mem.GrowErr.refused)
+        try test.err(http.read_head(&mut r, &mut buf, 1024), io.IOErr.no_space)
     })
     read_suite.test("two reads may split the head anywhere", fun() !void {
         let @local = Arena()
         let data = b"\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\nbody"
         for split in 1..data.len {
-            mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(128, U8(0)))
             mut r = SplitReader(data, split, 0)
             let head = try http.read_head(&mut r, &mut buf, 1024)
             try test.eq(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", head)
@@ -1265,38 +1251,34 @@ fun main() !void {
         let @local = Arena()
         let data = b"GET / HTTP/1.1\r\nHost: x\r\n\r\n"
         for len in 1..data.len {
-            mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(128, U8(0)))
             mut r = io.SliceReader.new(data[0..len])
             try test.err(http.read_head(&mut r, &mut buf, 1024), http.ParseErr.incomplete)
         }
     })
     read_suite.test("more line ends without CR", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(4096, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut leading = io.SliceReader.new(b"\nGET / HTTP/1.1\r\n\r\n")
         try test.err(http.read_head(&mut leading, &mut buf, 1024), http.ParseErr.malformed, "in front of the head")
-        mut header_buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut header_buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut header = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\nA: 1\r\n\r\n")
         try test.err(http.read_head(&mut header, &mut header_buf, 1024), http.ParseErr.malformed, "in a header line")
-        mut end_buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut end_buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut end = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\r\n\n")
         try test.err(http.read_head(&mut end, &mut end_buf, 1024), http.ParseErr.malformed, "at the end")
     })
     read_suite.test("a bare LF is an error without more input", fun() !void {
         -- Waiting for more would give a slow client a free connection.
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = OneByteReader(b"GET / HTTP/1.1\nHost: x\r\n\r\n", 0)
         try test.err(http.read_head(&mut r, &mut buf, 1024), http.ParseErr.malformed)
         try test.eq(15, r.pos, "nothing is read after the LF")
     })
     read_suite.test("input without a line end stops at max_len", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(@local.slice(5000, U8('A')))
         try test.err(http.read_head(&mut r, &mut buf, 100), http.ParseErr.head_too_long)
         try test.eq(100, r.pos, "nothing is read beyond the limit")
@@ -1307,8 +1289,7 @@ fun main() !void {
         for i in 0..500 {
             data[2 * i] = '\r'
         }
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(data)
         try test.err(http.read_head(&mut r, &mut buf, 100), http.ParseErr.head_too_long)
         try test.eq(100, r.pos)
@@ -1319,48 +1300,53 @@ fun main() !void {
         for i in 0..200 {
             _ = data[5 * i..5 * i + 5].set(b"a:b\r\n")
         }
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = io.SliceReader.new(data)
         try test.err(http.read_head(&mut r, &mut buf, 100), http.ParseErr.head_too_long)
     })
     read_suite.test("the error of the reader comes through", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         mut r = FailingReader()
         try test.err(http.read_head(&mut r, &mut buf, 1024), io.IOErr.other)
     })
     read_suite.test("a head that is in the buffer needs no read", fun() !void {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1024, 2.0, @local, None())
-        mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(128, U8(0)))
         try buf.write(b"GET / HTTP/1.1\r\n\r\n")
         mut r = FailingReader()
         let head = try http.read_head(&mut r, &mut buf, 1024)
         try test.eq(b"GET / HTTP/1.1\r\n\r\n", head)
     })
     read_suite.test("a large buffer does not raise max_len", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [64 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
         try test.err(http.read_head(&mut r, &mut buf, 20), http.ParseErr.head_too_long)
         try test.eq(20, r.pos, "nothing is read beyond the limit")
     })
+    read_suite.test("at most 4 KiB are read at once", fun() !void {
+        -- A long body behind the head must not fill a large buffer.
+        let @local = Arena()
+        mut buf = io.Buffer.new(@local.slice(16 * 1024, U8(0)))
+        let data = @local.slice(10000, U8('x'))
+        _ = data.set(b"HTTP/1.1 200 OK\r\n\r\n")
+        mut r = io.SliceReader.new(data)
+        let head = try http.read_head(&mut r, &mut buf, 16 * 1024)
+        try test.eq(b"HTTP/1.1 200 OK\r\n\r\n", head)
+        try test.eq(4096, r.pos)
+    })
     read_suite.test("a small buffer is enough for a small head", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [18 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = io.SliceReader.new(b"GET / HTTP/1.1\r\n\r\nbody")
         let head = try http.read_head(&mut r, &mut buf, 1024)
         try test.eq(b"GET / HTTP/1.1\r\n\r\n", head)
         try test.eq(b"body", r.remaining(), "nothing is read that does not fit")
     })
     read_suite.test("the space of the message before can be used again", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [20 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = io.SliceReader.new(b"GET /1 HTTP/1.1\r\n\r\nGET /2 HTTP/1.1\r\n\r\nGET /3 HTTP/1.1\r\n\r\n")
         try test.eq(b"GET /1 HTTP/1.1\r\n\r\n", try http.read_head(&mut r, &mut buf, 20))
         buf.compact()
@@ -1862,8 +1848,7 @@ fun main() !void {
     let body_suite = test.Suite.new("BodyReader", @local)
     body_suite.test("happy path with Content-Length", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)))
         mut r = io.SliceReader.new(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
         mut fields = [4 of http.Header(b"", b"")]
         let req = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 512), fields[..])
@@ -1874,8 +1859,7 @@ fun main() !void {
     })
     body_suite.test("happy path with chunks", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)))
         mut r = io.SliceReader.new(b"POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")
         mut fields = [4 of http.Header(b"", b"")]
         let req = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 512), fields[..])
@@ -1885,8 +1869,7 @@ fun main() !void {
     })
     body_suite.test("happy path until the connection closes", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(24, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(24, U8(0)))
         mut r = io.SliceReader.new(b"HTTP/1.1 200 OK\r\n\r\nhello world")
         mut fields = [4 of http.Header(b"", b"")]
         let resp = try http.ResponseHead.parse(try http.read_head(&mut r, &mut buf, 24), fields[..], b"GET")
@@ -1897,9 +1880,8 @@ fun main() !void {
     body_suite.test("no body reads nothing from the connection", fun() !void {
         -- A read would wait for a request that the client only sends after the
         -- response.
-        mut grower = mem.NoGrower<U8>()
         mut memory = [8 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = FailingReader()
         mut sut = http.BodyReader.new(&mut r, &mut buf, 0)
         try test.ok(sut.is_done())
@@ -1911,8 +1893,7 @@ fun main() !void {
         let @local = Arena()
         let data = b"helloGET / HTTP/1.1"
         for buffered in 0..data.len + 1 {
-            mut grower = mem.NoGrower<U8>()
-            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(64, U8(0)))
             try buf.write(data[0..buffered])
             mut r = io.SliceReader.new(data[buffered..])
             mut sut = http.BodyReader.new(&mut r, &mut buf, 5)
@@ -1934,8 +1915,7 @@ fun main() !void {
         let @local = Arena()
         let data = b"5;a=\"b\"\r\nhello\r\n1\r\n \r\n05\r\nworld\r\n0;c\r\nX: y\r\n\r\nGET / HTTP/1.1"
         for buffered in 0..data.len + 1 {
-            mut grower = mem.NoGrower<U8>()
-            mut buf = io.Buffer.new(@local.slice(64, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(64, U8(0)))
             try buf.write(data[0..buffered])
             mut r = io.SliceReader.new(data[buffered..])
             mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
@@ -1957,8 +1937,7 @@ fun main() !void {
         let @local = Arena()
         let one_chunk = b"5\r\nhello\r\n0\r\n\r\nGET"
         for buffered in 0..one_chunk.len + 1 {
-            mut grower = mem.NoGrower<U8>()
-            mut buf = io.Buffer.new(@local.slice(32, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(32, U8(0)))
             try buf.write(one_chunk[0..buffered])
             mut r = io.SliceReader.new(one_chunk[buffered..])
             mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
@@ -1968,8 +1947,7 @@ fun main() !void {
         }
         let empty = b"0\r\n\r\nGET"
         for buffered in 0..empty.len + 1 {
-            mut grower = mem.NoGrower<U8>()
-            mut buf = io.Buffer.new(@local.slice(32, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(32, U8(0)))
             try buf.write(empty[0..buffered])
             mut r = io.SliceReader.new(empty[buffered..])
             mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
@@ -1981,8 +1959,7 @@ fun main() !void {
     body_suite.test("a chunked body reads with any size of buf", fun() !void {
         let @local = Arena()
         for size in 1..20 {
-            mut grower = mem.NoGrower<U8>()
-            mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(8, U8(0)))
             mut r = io.SliceReader.new(b"5\r\nhello\r\n6;a=b\r\n world\r\n0\r\nX: y\r\n\r\nGET")
             mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
             mut all = [11 of U8(0)]
@@ -2002,8 +1979,7 @@ fun main() !void {
     })
     body_suite.test("a chunked body reads when it comes byte by byte", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)))
         mut r = OneByteReader(b"5\r\nhello\r\n1\r\n!\r\n0\r\n\r\n", 0)
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
         try test.eq(b"hello!", try io.read_all(&mut sut, -1, @local))
@@ -2015,8 +1991,7 @@ fun main() !void {
         mut data = @local.slice(8 + 65536 + 7, U8('x'))
         _ = data[0..7].set(b"10000\r\n")
         _ = data[7 + 65536..].set(b"\r\n0\r\n\r\n"[0..7])
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)))
         mut r = io.SliceReader.new(data)
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
         let out = @local.slice(100000, U8(0))
@@ -2028,15 +2003,13 @@ fun main() !void {
         let @local = Arena()
         let data = b"5;a=b\r\nhello\r\n0\r\nX: y\r\n\r\n"
         for len in 0..data.len {
-            mut grower = mem.NoGrower<U8>()
-            mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(8, U8(0)))
             mut r = io.SliceReader.new(data[0..len])
             mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
             try test.err(io.read_all(&mut sut, -1, @local), http.ParseErr.incomplete, "chunked")
             try test.not_ok(sut.is_done())
         }
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)))
         mut r = io.SliceReader.new(b"hell")
         mut sut = http.BodyReader.new(&mut r, &mut buf, 5)
         try test.err(io.read_all(&mut sut, -1, @local), http.ParseErr.incomplete, "Content-Length")
@@ -2045,8 +2018,7 @@ fun main() !void {
     body_suite.test("an error is final", fun() !void {
         -- Reading on would take whatever follows as a part of the body.
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(8, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(8, U8(0)))
         mut r = io.SliceReader.new(b"x\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
         mut out = [32 of U8(0)]
@@ -2056,18 +2028,16 @@ fun main() !void {
         try test.not_ok(sut.is_done())
     })
     body_suite.test("the error of the reader comes through", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [8 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = FailingReader()
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.UntilClose())
         mut out = [8 of U8(0)]
         try test.err(sut.read(out[..]), io.IOErr.other)
     })
     body_suite.test("the largest sizes do not overflow", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [8 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut out = [8 of U8(0)]
         mut chunk = OneByteReader(b"7fffffffffffffff\r\nabc", 0)
         mut chunked = http.BodyReader.new(&mut chunk, &mut buf, http.Chunked())
@@ -2078,9 +2048,8 @@ fun main() !void {
         try test.eq(b"abc", try sized.read(out[..]))
     })
     body_suite.test("a read into an empty slice is not the end", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [8 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = io.SliceReader.new(b"hello")
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.UntilClose())
         mut out = [8 of U8(0)]
@@ -2089,9 +2058,8 @@ fun main() !void {
         try test.eq(b"hello", try sut.read(out[..]))
     })
     body_suite.test("skip_rest drops the body up to a limit", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [8 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = io.SliceReader.new(b"helloGET")
         mut sut = http.BodyReader.new(&mut r, &mut buf, 5)
         try test.not_ok(try sut.skip_rest(0))
@@ -2101,9 +2069,8 @@ fun main() !void {
         try test.eq(b"GET", r.remaining())
     })
     body_suite.test("skip_rest reads the end of a chunked body too", fun() !void {
-        mut grower = mem.NoGrower<U8>()
         mut memory = [8 of U8(0)]
-        mut buf = io.Buffer.new(memory[..], &mut grower)
+        mut buf = io.Buffer.new(memory[..])
         mut r = io.SliceReader.new(b"5\r\nhello\r\n0\r\nX: y\r\n\r\nGET")
         mut sut = http.BodyReader.new(&mut r, &mut buf, http.Chunked())
         mut out = [5 of U8(0)]
@@ -2122,8 +2089,7 @@ fun main() !void {
     connection_suite.test("one small buffer serves any number of requests", fun() !void {
         -- This is the loop of a server. The handler reads only the first body.
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(80, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(80, U8(0)))
         mut r = io.SliceReader.new(b"PUT /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nbodyPUT /2 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\nPUT /3 HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nxGET /4 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         mut fields = [4 of http.Header(b"", b"")]
         mut targets = [16 of U8(0)]
@@ -2145,8 +2111,7 @@ fun main() !void {
     })
     connection_suite.test("a chunked request and the request after it", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)))
         mut r = io.SliceReader.new(b"POST /1 HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ndata\r\n0\r\nA: b\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
         mut fields = [4 of http.Header(b"", b"")]
         let first = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..])
@@ -2162,8 +2127,7 @@ fun main() !void {
     })
     connection_suite.test("a request inside a body is not a request", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)))
         mut r = io.SliceReader.new(b"POST /1 HTTP/1.1\r\nHost: x\r\nContent-Length: 23\r\n\r\nGET /admin HTTP/1.1\r\n\r\n\r\nGET /2 HTTP/1.1\r\nHost: x\r\n\r\n")
         mut fields = [4 of http.Header(b"", b"")]
         let first = try http.RequestHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..])
@@ -2175,8 +2139,7 @@ fun main() !void {
     })
     connection_suite.test("a 100 response comes before the final one", fun() !void {
         let @local = Arena()
-        mut grower = mem.NoGrower<U8>()
-        mut buf = io.Buffer.new(@local.slice(512, U8(0)), &mut grower)
+        mut buf = io.Buffer.new(@local.slice(512, U8(0)))
         mut r = io.SliceReader.new(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
         mut fields = [4 of http.Header(b"", b"")]
         let interim = try http.ResponseHead.parse(try http.read_head(&mut r, &mut buf, 256), fields[..], b"POST")
@@ -2447,9 +2410,9 @@ fun main() !void {
         try test.eq(b"[connect]HEAD /1 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\n\r\n[connect]GET /2 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /3 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n[connect]GET /4 HTTP/1.1\r\nHost: x\r\nUser-Agent: Metall-http-client/0.1\r\nAccept-Encoding: gzip\r\n\r\n", try server.received(@local))
     })
     client_suite.test("bytes that still wait in the socket are never the next response", fun() !void {
-        -- The head is as long as the buffer of a new client, 4096 bytes. So
-        -- the client reads the second response neither with the head nor with
-        -- the body, and has to look at the socket to find it.
+        -- The head is 4096 bytes long, which is the most that the client reads at
+        -- once for a head. So the client reads the second response neither with
+        -- the head nor with the body, and has to look at the socket to find it.
         let @local = Arena()
         let tail = b"\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil"
         mut reply = @local.slice(4096 - 23 + tail.len, U8('a'))
@@ -2515,8 +2478,7 @@ fun main() !void {
         let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
             mut stream = try state.listener.accept()
             let @local = Arena()
-            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
-            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(64 * 1024, U8(0)))
             _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
             _ = try stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             buf.compact()
@@ -2541,8 +2503,7 @@ fun main() !void {
         let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
             mut stream = try state.listener.accept()
             let @local = Arena()
-            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
-            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(64 * 1024, U8(0)))
             _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
             try stream.write(b"HTTP/1.1 413 Content Too Large\r\nContent-Length: 7\r\n\r\ntoo big")
             try stream.close()
@@ -2569,8 +2530,7 @@ fun main() !void {
         let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
             mut stream = try state.listener.accept()
             let @local = Arena()
-            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
-            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(64 * 1024, U8(0)))
             _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
             try stream.write(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
             buf.compact()
@@ -2598,8 +2558,7 @@ fun main() !void {
         let t = try thread.spawn(@local, @local.closure(fun[state]() !void {
             mut stream = try state.listener.accept()
             let @local = Arena()
-            mut grower = mem.ArenaGrower<U8>.new(64 * 1024, 2.0, @local, None())
-            mut buf = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
+            mut buf = io.Buffer.new(@local.slice(64 * 1024, U8(0)))
             _ = try http.read_head(&mut stream, &mut buf, 64 * 1024)
             try stream.write(b"hello\r\n\r\n")
             try stream.close()
@@ -2732,12 +2691,17 @@ fun main() !void {
         _ = long[0..19].set(b"HTTP/1.1 200 OK\r\nA:")
         _ = long[20000 - 23..].set(b"\r\nContent-Length: 0\r\n\r\n")
         let reply []U8 = long
-        let server = try TestServer.start([reply, reply][..], @local)
+        let server = try TestServer.start([reply, reply, reply][..], @local)
         mut sut = http.Client.new(@local)
         defer { sut.close() }
         let resp = try sut.get(server.url("/", @local))
         try test.eq(19958, resp.headers.fields[0].value.len)
         sut.close()
+        mut exact = http.Client.new(@local, max_head_len = 20000)
+        defer { exact.close() }
+        let filled = try exact.get(server.url("/", @local))
+        try test.eq(19958, filled.headers.fields[0].value.len, "a head of exactly the limit")
+        exact.close()
         mut small = http.Client.new(@local, max_head_len = 19999)
         defer { small.close() }
         try test.err(small.get(server.url("/", @local)), http.ParseErr.head_too_long)

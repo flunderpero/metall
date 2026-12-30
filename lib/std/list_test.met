@@ -1,3 +1,4 @@
+use std.io
 use std.test
 use std.list.ArrayList
 use std.list.List
@@ -410,6 +411,14 @@ fun list_tests(suite &mut test.Suite) void {
         try test.eq(1, slice[0])
         _ = sut.pop()
         try test.eq([42, 2, 3, 4, 5, 6][..], sut.to_slice(@local))
+    })
+    suite.test("a List is an io.Writer", fun() !void {
+        let @local = Arena()
+        let sut = List<U8>.new(1, @local)
+        mut r = io.SliceReader.new(b"hello world")
+        mut buf = [4 of U8(0)]
+        try test.eq(11, try io.copy(&mut r, sut, buf[..]))
+        try test.eq(b"hello world", sut.to_slice(@local))
     })
     suite.test("iter", fun() !void {
         let @local = Arena()

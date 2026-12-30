@@ -1,7 +1,6 @@
 use std.ffi.Ptr
 use std.ffi
 use std.cmp
-use std.mem
 use std.list.List
 use std.posix
 
@@ -63,24 +62,27 @@ pub shape ReaderCloser<T> {
     pub fun ReaderCloser.close(r &mut ReaderCloser) !void
 }
 
-pub nocopy struct Buffer<T, G mem.HasGrow<T>> {
+--- A buffer of a fixed size that is written at the end and read from the start.
+
+    Use a `List` to collect data of any length. ---
+pub nocopy struct Buffer<T> {
     data []mut T
     read_pos Int
     write_pos Int
-    --- This function is called when the internal buffer needs to grow.
-
-        An error returned is propagated at `write`. ---
-    grow &mut G
 }
 
-pub fun Buffer.new(initial_buf []mut T, grow &mut G) Buffer {
-    Buffer(initial_buf, 0, 0, grow)
+--- Return an empty buffer that keeps its data in `memory`. ---
+pub fun Buffer.new(memory []mut T) Buffer {
+    Buffer(memory, 0, 0)
 }
 
---- Implementation of `io.Writer`. ---
+--- Implementation of `io.Writer`.
+
+    Return `IOErr.no_space` and write nothing if `data` does not fit behind
+    the data in the buffer. `compact()` makes room. ---
 pub fun Buffer.write(b &mut Buffer, data []T) !void {
-    if b.write_pos + data.len > b.data.len {
-        b.data = try b.grow.grow(b.data, b.write_pos + data.len)
+    if data.len > b.data.len - b.write_pos {
+        return IOErr.no_space
     }
     _ = b.data[b.write_pos..].set(data)
     b.write_pos += data.len
@@ -121,15 +123,16 @@ pub fun Buffer.as_slice(b &Buffer) noescape []T {
 --- Read once from `r` and append the data to the buffer.
 
     Return the number of bytes read. This is at most `max`, and 0 if `r` has no
-    more data. The buffer grows only if it is full, by up to 4096 bytes.
+    more data. Return `IOErr.no_space` if the buffer is full. `compact()` makes
+    room.
 
     This function panics if `max` is less than 1. ---
-pub fun Buffer.fill_from<R Reader<U8>, H mem.HasGrow<U8>>(b &mut Buffer<U8, H>, r &mut R, max Int) !Int {
+pub fun Buffer.fill_from<R Reader<U8>>(b &mut Buffer<U8>, r &mut R, max Int) !Int {
     if max < 1 {
         panic("Buffer.fill_from: `max` must be at least 1")
     }
     if b.write_pos == b.data.len {
-        b.data = try b.grow.grow(b.data, b.write_pos + cmp.min(4096, max))
+        return IOErr.no_space
     }
     let spare = b.data[b.write_pos..]
     let room = spare[..cmp.min(spare.len, max)]
@@ -144,7 +147,7 @@ pub fun Buffer.fill_from<R Reader<U8>, H mem.HasGrow<U8>>(b &mut Buffer<U8, H>, 
 --- Move the unread data to the front, so that the space of what was read is free again.
 
     A buffer that is written and read for a long time needs this, because it
-    grows otherwise. Every slice that came from the buffer before is invalid
+    fills up otherwise. Every slice that came from the buffer before is invalid
     afterwards. ---
 pub fun Buffer.compact(b &mut Buffer) void {
     let n = b.data.set(b.data[b.read_pos..b.write_pos])

@@ -1,53 +1,5 @@
-use std.cmp
 use std.ffi
 use std.ffi.PtrMut
-
-pub enum GrowErr Err = refused | limit_exceeded
-
-pub shape HasGrow<T> {
-    pub fun HasGrow.grow(g &mut HasGrow, current []mut T, min_len Int) ![]mut T
-}
-
-pub struct ArenaGrower<T> {
-    @a Arena
-    factor Float
-    limit Int
-    default ?T
-}
-
---- Construct a new ArenaGrower.
-
-    If `default` is `None` the new data will be allocated uninitialized (`Arena.grow_uninit`). ---
-pub fun ArenaGrower.new(limit Int, factor Float, @a Arena, default ?T) ArenaGrower {
-    ArenaGrower(@a, factor, limit, default)
-}
-
-pub fun ArenaGrower.grow(g &mut ArenaGrower, current []mut T, min_len Int) ![]mut T {
-    if min_len < current.len {
-        panic("ArenaGrower.grow: `min_len` can't be less that `current.len`")
-    }
-    let new_len = 
-        cmp.min(
-            cmp.max(
-                (current.len.to_float() * g.factor).to_int_clamped(),
-                min_len
-            ),
-            g.limit
-        )
-    if new_len < min_len {
-        return GrowErr.limit_exceeded
-    }
-    match g.default {
-        case None: unsafe g.@a.grow_uninit(current, new_len)
-        else default: g.@a.grow(current, new_len, default)
-    }
-}
-
-pub struct NoGrower<T> {}
-
-pub fun NoGrower.grow(g &mut NoGrower, current []mut T, min_len Int) ![]mut T {
-    GrowErr.refused
-}
 
 pub enum PoolErr Err = exhausted
 

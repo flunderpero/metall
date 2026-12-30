@@ -11,7 +11,6 @@ use std.http
 use std.io
 use std.json
 use std.list.List
-use std.mem
 use std.net
 use std.os
 use std.thread
@@ -298,7 +297,7 @@ enum LoadErr Err =
     program would take three times as long to compile. ---
 struct Conn {
     stream &mut net.Stream
-    buf &mut io.Buffer<U8, mem.NoGrower<U8>>
+    buf &mut io.Buffer<U8>
     fields []mut http.Header
     body []mut U8
 }
@@ -307,8 +306,7 @@ fun Conn.open(address net.Address, @a Arena) !Conn {
     let stream = @a.new(try net.Stream.connect(address))
     try stream.set_read_timeout(time.second.times(30))
     try stream.set_no_delay(true)
-    let grower = @a.new(mem.NoGrower<U8>())
-    let buf = @a.new(io.Buffer.new(@a.slice(2048, U8(0)), grower))
+    let buf = @a.new(io.Buffer.new(@a.slice(2048, U8(0))))
     Conn(stream, buf, @a.slice(16, http.Header(b"", b"")), @a.slice(4096, U8(0)))
 }
 

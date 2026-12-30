@@ -52,7 +52,7 @@
 use std.cmp
 use std.gzip
 use std.io
-use std.mem
+use std.list.List
 use std.net
 use std.scanner.Scanner
 #if not os.wasm
@@ -372,12 +372,12 @@ pub struct ResponseHead {
     a server.
 
     Return `ParseErr.head_too_long` if the head does not end within `max_len`
-    bytes. `b` only grows when it is full. If it cannot, the error of its
-    grower comes through. Return `ParseErr.closed` if `r` ends before a head
-    began, also after empty lines, and `ParseErr.incomplete` if it ends inside
-    a head. A line that ends in LF without CR is `ParseErr.malformed` right
-    away, so such a client does not wait for the limit. ---
-pub fun read_head<R io.Reader<U8>, G mem.HasGrow<U8>>(r &mut R, b &mut io.Buffer<U8, G>, max_len Int) ![]U8 {
+    bytes, and `IOErr.no_space` if `b` is full before that. Return
+    `ParseErr.closed` if `r` ends before a head began, also after empty lines,
+    and `ParseErr.incomplete` if it ends inside a head. A line that ends in LF
+    without CR is `ParseErr.malformed` right away, so such a client does not
+    wait for the limit. ---
+pub fun read_head<R io.Reader<U8>>(r &mut R, b &mut io.Buffer<U8>, max_len Int) ![]U8 {
     mut skipped = 0
     mut searched = 0
     for {
@@ -419,7 +419,10 @@ pub fun read_head<R io.Reader<U8>, G mem.HasGrow<U8>>(r &mut R, b &mut io.Buffer
         }
         searched = unread.len
         let left = max_len - skipped - unread.len
-        let n = try b.fill_from(r, left)
+        -- Read at most 4 KiB at once. The start of a long body would otherwise
+        -- fill all of `b`, and the system would have to provide memory that a
+        -- short head never touches.
+        let n = try b.fill_from(r, cmp.min(4096, left))
         if n == 0 {
             if unread.len == 0 {
                 return ParseErr.closed
@@ -934,9 +937,9 @@ fun ChunkedDecoder.min_remaining(d &ChunkedDecoder) Int {
 }
 
 --- Reads the body of a message, however its end is marked. ---
-pub nocopy struct BodyReader<R io.Reader<U8>, G mem.HasGrow<U8>> {
+pub nocopy struct BodyReader<R io.Reader<U8>> {
     r &mut R
-    b &mut io.Buffer<U8, G>
+    b &mut io.Buffer<U8>
     body_len BodyLen
     --- What is left of a body whose length is known. ---
     left Int
@@ -950,7 +953,7 @@ pub nocopy struct BodyReader<R io.Reader<U8>, G mem.HasGrow<U8>> {
     `b` is the buffer that the head was read into with `read_head()`. It may
     already hold the start of the body. The rest comes straight from `r`. The
     reader never takes anything that comes after the body. ---
-pub fun BodyReader.new(r &mut R, b &mut io.Buffer<U8, G>, body_len BodyLen) BodyReader<R, G> {
+pub fun BodyReader.new(r &mut R, b &mut io.Buffer<U8>, body_len BodyLen) BodyReader<R> {
     let left = match body_len {
         case Int n: n
         else: 0
@@ -1101,12 +1104,12 @@ pub nocopy struct Client {
 
         It has large buffers, so it is used again for every other one. ---
     secure ?&mut tls.Client<net.Stream>
-    buf &mut io.Buffer<U8, mem.ArenaGrower<U8>>
+    buf &mut io.Buffer<U8>
     fields []mut Header
     --- `None` until the first response in gzip.
 
         It has 113 KiB of buffers, so it is used again for every other one. ---
-    unzip ?&mut gzip.Decompressor<BodyReader<ClientStream, mem.ArenaGrower<U8>>>
+    unzip ?&mut gzip.Decompressor<BodyReader<ClientStream>>
     --- Whether the response so far allows another request on the connection. ---
     keep_alive Bool
     max_head_len Int
@@ -1157,9 +1160,9 @@ pub struct Response {
 --- Reads the body of a response, and decompresses it if the client has asked
     for gzip. ---
 pub nocopy struct ResponseBody {
-    raw &mut BodyReader<ClientStream, mem.ArenaGrower<U8>>
+    raw &mut BodyReader<ClientStream>
     --- `None` if the body is not decompressed. ---
-    unzip ?&mut gzip.Decompressor<BodyReader<ClientStream, mem.ArenaGrower<U8>>>
+    unzip ?&mut gzip.Decompressor<BodyReader<ClientStream>>
 }
 
 --- Read up to `buf.len` bytes of the body into `buf` and return the part of
@@ -1178,14 +1181,16 @@ pub fun ResponseBody.read(rb &mut ResponseBody, buf []mut U8) ![]mut U8 {
 
 --- Return a client that is not connected yet.
 
-    Its memory comes from `@a` and is used again for every request. It starts
-    with 8 KiB and grows only if a response has a head longer than 4 KiB, up
-    to `max_head_len`. The first response in gzip adds 113 KiB. The first
-    request with `https` adds 97 KiB and the roots of the system. The body of
-    a response is never kept. ---
+    Its memory comes from `@a` and is used again for every request. All of
+    `max_head_len` is allocated immediately for the head of a response, plus
+    4 KiB. The first response in gzip adds 113 KiB. The first request with
+    `https` adds 97 KiB and the roots of the system. The body of a response is
+    never kept.
+
+    A large `max_head_len` costs little, because most systems only provide
+    memory that is written to. A short head only touches the start of it. ---
 pub fun Client.new(@a Arena, max_head_len Int = default_max_response_head_len) Client {
-    let grower = @a.new(mem.ArenaGrower<U8>.new(max_head_len, 2.0, @a, None()))
-    let buf = @a.new(io.Buffer.new(unsafe @a.slice_uninit.<U8>(cmp.min(4096, max_head_len)), grower))
+    let buf = @a.new(io.Buffer.new(unsafe @a.slice_uninit.<U8>(max_head_len)))
     let fields = @a.slice(max_headers, Header(b"", b""))
     let host = unsafe @a.slice_uninit.<U8>(url.max_host_len + 2)
     Client(@a, None(), host, 0, 0, None(), buf, fields, None(), false, max_head_len, time.second.times(30), None())
@@ -1330,13 +1335,13 @@ pub fun Client.request(
     let given = Headers(headers)
     let ask_gzip = method != b"HEAD" and not given.has(b"accept-encoding") and not given.has(b"range")
 
-    mut grower = mem.ArenaGrower<U8>.new(Int.max_value, 2.0, @local, None())
-    mut head = io.Buffer.new(unsafe @local.slice_uninit.<U8>(256), &mut grower)
-    try write_request_head(&mut head, method, u, default_port, body.len, given, ask_gzip)
+    let out = List<U8>.new(256, @local)
+    try write_request_head(out, method, u, default_port, body.len, given, ask_gzip)
+    let head = out.to_slice(@local)
     -- The arguments may point into the response before, and reading the new
     -- response writes over it. The method is still needed then, and so is
     -- the host if the request goes out again on a new connection.
-    let method_copy = head.peek()[0..method.len]
+    let method_copy = head[0..method.len]
     let host = u.host.copy(@local)
     let wants_close = given.has_token(b"connection", b"close")
 
@@ -1349,7 +1354,7 @@ pub fun Client.request(
     let same_host = port == c.port and eq_ignore_case(host, c.host[0..c.host_len])
     let reuse = c.keep_alive and same_host and c.prepare_reuse(is_https)
     if reuse {
-        let result = c.exchange(method_copy, head.peek(), body, wants_close, ask_gzip)
+        let result = c.exchange(method_copy, head, body, wants_close, ask_gzip)
         let is_stale = match result {
             case Err e:
                 e == ParseErr.closed or e == net.NetErr.connection_reset or e == net.NetErr.broken_pipe or
@@ -1370,7 +1375,7 @@ pub fun Client.request(
         c.close()
         return e
     }
-    c.exchange(method_copy, head.peek(), body, wants_close, ask_gzip)
+    c.exchange(method_copy, head, body, wants_close, ask_gzip)
 }
 
 --- Return whether the connection can carry another request, and set its
@@ -1820,8 +1825,7 @@ fun Server.is_stopping(s Server) !Bool {
 --- Serve one connection after another until the channel is closed. ---
 fun Server.work(s Server, conns thread.Channel<net.Stream>) void {
     let @local = Arena()
-    mut grower = mem.NoGrower<U8>()
-    mut buf = io.Buffer.new(unsafe @local.slice_uninit.<U8>(default_max_request_head_len), &mut grower)
+    mut buf = io.Buffer.new(unsafe @local.slice_uninit.<U8>(default_max_request_head_len))
     let fields = @local.slice(max_headers, Header(b"", b""))
     for {
         let stream = try conns.receive() else { return void }
@@ -1849,7 +1853,7 @@ nocopy struct ServerConn {
 }
 
 --- Serve the requests of the connection until one side wants to close it. ---
-fun ServerConn.serve(c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>, fields []mut Header) !void {
+fun ServerConn.serve(c &mut ServerConn, buf &mut io.Buffer<U8>, fields []mut Header) !void {
     try c.stream.set_no_delay(true)
     try c.stream.set_write_timeout(c.server.io_timeout)
     mut is_first = true
@@ -1866,7 +1870,7 @@ fun ServerConn.serve(c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>
 
     Return false if the connection should be closed instead. ---
 fun ServerConn.wait_for_request(
-    c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>, is_first Bool) !Bool {
+    c &mut ServerConn, buf &mut io.Buffer<U8>, is_first Bool) !Bool {
     if buf.peek().len > 0 {
         return true
     }
@@ -1915,7 +1919,7 @@ fun ServerConn.give_up_worker(c &mut ServerConn) !Bool {
 
 --- Serve one request and return whether the connection can carry another one. ---
 fun ServerConn.serve_request(
-    c &mut ServerConn, buf &mut io.Buffer<U8, mem.NoGrower<U8>>, fields []mut Header) !Bool {
+    c &mut ServerConn, buf &mut io.Buffer<U8>, fields []mut Header) !Bool {
     let start = time.Instant.new()
     let head_nsec = c.server.head_timeout.to(time.nanosecond)
     let request_timeout = c.server.request_timeout.or_default(c.server.head_timeout)
@@ -1991,8 +1995,7 @@ fun ServerConn.refuse(c &mut ServerConn, err Err) !Bool {
     The head ends with the header lines in `own`. ---
 fun ServerConn.send_response(c &mut ServerConn, status Int, headers []Header, own []U8, body []U8) !void {
     let @local = Arena()
-    mut grower = mem.ArenaGrower<U8>.new(Int.max_value, 2.0, @local, None())
-    mut out = io.Buffer.new(unsafe @local.slice_uninit.<U8>(512), &mut grower)
+    let out = List<U8>.new(512, @local)
     try out.write(f"HTTP/1.1 {status} ".build(@local).as_bytes())
     try out.write(reason_phrase(status))
     try out.write(b"\r\n")
@@ -2015,9 +2018,9 @@ fun ServerConn.send_response(c &mut ServerConn, status Int, headers []Header, ow
     -- Go and Zig agree. Go copies both into a buffer of 4 KiB.
     if body.len <= 4096 {
         try out.write(body)
-        return c.send(out.peek())
+        return c.send(out.to_slice(@local))
     }
-    try c.send(out.peek())
+    try c.send(out.to_slice(@local))
     c.send(body)
 }
 
@@ -2092,7 +2095,7 @@ pub nocopy struct Request {
         Its parts point into memory that the next request overwrites. ---
     pub head RequestHead
     conn &mut ServerConn
-    body BodyReader<TimedReader, mem.NoGrower<U8>>
+    body BodyReader<TimedReader>
     --- Whether the client waits for `100 Continue` before it sends the body. ---
     expects_continue Bool
     sent Sent

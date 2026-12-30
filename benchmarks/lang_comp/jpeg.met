@@ -1,7 +1,7 @@
 use std.fs
 use std.io
 use std.jpeg
-use std.mem
+use std.list.List
 use std.os
 
 let decode_passes = 400
@@ -35,10 +35,9 @@ fun check(original []U8, pixels []U8, max_mean_error Int) void {
 }
 
 fun encode(image &jpeg.Image, @a Arena) ![]U8 {
-    mut grower = mem.ArenaGrower<U8>.new(16 * 1024 * 1024, 2.0, @a, U8(0))
-    mut out = io.Buffer.new(@a.slice(4096, U8(0)), &mut grower)
-    try jpeg.encode(&mut out, image, quality = 85, subsampling = jpeg.Subsampling.yuv420)
-    out.as_slice().copy(@a)
+    let out = List<U8>.new(4096, @a)
+    try jpeg.encode(out, image, quality = 85, subsampling = jpeg.Subsampling.yuv420)
+    out.to_slice(@a)
 }
 
 pub fun main() !void {

@@ -1,7 +1,7 @@
 use std.test
 use std.deflate
 use std.io
-use std.mem
+use std.list.List
 
 --- A reader that hands out `data` at most `step` bytes at a time. ---
 struct Trickle {
@@ -345,9 +345,8 @@ pub fun main() void {
     compressor_suite.test("input in pieces of any size", fun() {
         let @local = Arena()
         let data = mixed_input(@local)
-        mut grower = mem.ArenaGrower<U8>.new(1 << 30, 2.0, @local, None())
-        mut sink = io.Buffer.new(@local.slice(1024, U8(0)), &mut grower)
-        mut c = deflate.Compressor<io.Buffer<U8, mem.ArenaGrower<U8>>>.new(&mut sink, @local)
+        let sink = List<U8>.new(1024, @local)
+        mut c = deflate.Compressor<List<U8>>.new(sink, @local)
         let sizes = [1, 100, 5000, 70000]
         mut done = 0
         mut k = 0
@@ -358,19 +357,16 @@ pub fun main() void {
             k += 1
         }
         try c.close()
-        mut packed = @local.slice.<U8>(data.len, 0)
-        let stream = try sink.read(packed)
+        let stream = sink.to_slice(@local)
         mut back = @local.slice.<U8>(data.len, 0)
         try test.eq(data, try deflate.decompress(stream, back))
     })
     compressor_suite.test("nothing written", fun() {
         let @local = Arena()
-        mut grower = mem.ArenaGrower<U8>.new(1 << 30, 2.0, @local, None())
-        mut sink = io.Buffer.new(@local.slice(16, U8(0)), &mut grower)
-        mut c = deflate.Compressor<io.Buffer<U8, mem.ArenaGrower<U8>>>.new(&mut sink, @local)
+        let sink = List<U8>.new(16, @local)
+        mut c = deflate.Compressor<List<U8>>.new(sink, @local)
         try c.close()
-        mut packed = [16 of U8(0)]
-        let stream = try sink.read(packed[..])
+        let stream = sink.to_slice(@local)
         mut back = [1 of U8(0)]
         try test.eq(0, (try deflate.decompress(stream, back[..])).len)
     })
