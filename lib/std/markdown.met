@@ -529,7 +529,7 @@ fun HTMLWriter.write_url(w &mut HTMLWriter, url Str) void {
         -- `Str.fold_case()` would also turn `javaſcript:` into `javascript:`. No browser does that.
         mut start = [16 of U8(0)]
         for b, i in url.as_bytes()[..cmp.min(url.bytes_len(), start.len)] {
-            start[i] = if b.is_upper() { b + 32 } else { b }
+            start[i] = b.to_lower()
         }
         let s = start[..]
         -- The `;` keeps out a type that only starts like one of the four, like `image/png+xml`.

@@ -465,19 +465,6 @@ fun parent_domain(name []U8) []U8 {
     }
 }
 
-fun eq_ignore_case(a []U8, b []U8) Bool {
-    if a.len != b.len {
-        return false
-    }
-    for c, i in a {
-        let is_same_letter = c.is_alpha() and c | 0x20 == b[i] | 0x20
-        if c != b[i] and not is_same_letter {
-            return false
-        }
-    }
-    true
-}
-
 --- Check that the certificate can be used at the time `now` by a TLS server or by an issuer above it. ---
 fun Certificate.check_usable(c &Certificate, now Int) !void {
     when {
@@ -512,7 +499,11 @@ fun Certificate.check_host(c &Certificate, host []U8) !void {
                 -- label. Refuse a wildcard with a single label behind it, like
                 -- "*.com". webpki and OpenSSL agree. Go is less strict.
                 let is_wildcard = b.starts_with(b"*.") and b[2..].contains(b".")
-                let is_equal = if is_wildcard { eq_ignore_case(b[1..], parent) } else { eq_ignore_case(b, name) }
+                let is_equal = if is_wildcard {
+                    b[1..].eq_ignore_ascii_case(parent)
+                } else {
+                    b.eq_ignore_ascii_case(name)
+                }
                 entry.tag == name_dns and is_equal
             else address:
                 let is_equal = match address {
@@ -540,7 +531,7 @@ fun is_in_domain(name []U8, domain []U8, is_excluded Bool) Bool {
     if not is_host_name(without_wildcard) {
         return is_excluded
     }
-    let covers_domain = is_wildcard and eq_ignore_case(name[1..], parent_domain(domain))
+    let covers_domain = is_wildcard and name[1..].eq_ignore_ascii_case(parent_domain(domain))
     if domain.len == 0 or (is_excluded and covers_domain) {
         return true
     }
@@ -549,7 +540,7 @@ fun is_in_domain(name []U8, domain []U8, is_excluded Bool) Bool {
     }
     let start = name.len - domain.len
     let is_at_label = start == 0 or domain[0] == '.' or name[start - 1] == '.'
-    is_at_label and eq_ignore_case(name[start..], domain)
+    is_at_label and name[start..].eq_ignore_ascii_case(domain)
 }
 
 --- Return whether `ip` is in `network`, which is an address followed by its mask. ---

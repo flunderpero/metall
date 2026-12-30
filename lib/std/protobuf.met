@@ -2360,8 +2360,7 @@ fun Names.module_part(n Names, part Str, @a Arena) Str {
     let sw = StrWriter.new(part.bytes_len(), @a)
     for b in part.as_bytes() {
         let c = when {
-            case b.is_upper(): b + 32
-            case is_ident_char(b): b
+            case is_ident_char(b): b.to_lower()
             else: U8('_')
         }
         sw.write(Rune.from_u32_lossy(c.to_u32()))
@@ -2399,7 +2398,7 @@ fun snake_case(name Str, @a Arena) Str {
         if is_behind_lower or is_behind_upper and is_before_lower {
             sw.write("_")
         }
-        sw.write(Rune.from_u32_lossy(b.to_u32() + 32))
+        sw.write(Rune.from_u32_lossy(b.to_lower().to_u32()))
     }
     start_with_letter(sw.as_str(), "x", @a)
 }

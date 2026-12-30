@@ -1357,6 +1357,23 @@ fun main() void {
         try run_class(U8.is_upper, [upper][..])
         try run_class(U8.is_xdigit, [digit, b"abcdefABCDEF"][..])
     })
+    character_suite.test("to_lower and to_upper change only ASCII letters", fun() !void {
+        let lower = b"abcdefghijklmnopqrstuvwxyz"
+        let upper = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        for i in 0..26 {
+            try test.eq(lower[i], upper[i].to_lower())
+            try test.eq(lower[i], lower[i].to_lower())
+            try test.eq(upper[i], lower[i].to_upper())
+            try test.eq(upper[i], upper[i].to_upper())
+        }
+        for i in 0..256 {
+            let b = i.to_u8_clamped()
+            if not b.is_alpha() {
+                try test.eq(b, b.to_lower())
+                try test.eq(b, b.to_upper())
+            }
+        }
+    })
     _ = character_suite.run()
 
     let to_digit_suite = test.Suite.new("U8.to_digit", @local)

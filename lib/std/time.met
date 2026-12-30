@@ -534,12 +534,7 @@ fun read_name(s &mut Scanner, names []Str) !Int {
     let start = s.pos()
     for name, i in names {
         let text = try s.take(name.bytes_len()) else { continue }
-        mut is_equal = true
-        for c, j in name.as_bytes() {
-            -- A letter in upper case and the same one in lower case differ only in this bit.
-            is_equal = is_equal and (c | 0x20) == (text[j] | 0x20)
-        }
-        if is_equal {
+        if text.eq_ignore_ascii_case(name.as_bytes()) {
             return i
         }
         s.seek(start)

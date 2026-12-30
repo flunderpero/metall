@@ -116,16 +116,6 @@ fun main() void {
         try test.ok(x509.is_host_name(name[..253]))
         try test.not_ok(x509.is_host_name(name[..]))
     })
-    suite.test("only letters are compared without their case", fun() {
-        try test.ok(x509.eq_ignore_case(b"Example.COM", b"eXAMPLE.com"))
-        try test.not_ok(x509.eq_ignore_case(b"example.com", b"example.org"))
-        try test.not_ok(x509.eq_ignore_case(b"example.com", b"example.co"))
-        -- These bytes differ only in the bit that sets the case of a letter.
-        try test.not_ok(x509.eq_ignore_case(b"a\rb", b"a-b"))
-        try test.not_ok(x509.eq_ignore_case(b"a-b", b"a\rb"))
-        try test.not_ok(x509.eq_ignore_case(b"\x10", b"0"))
-        try test.not_ok(x509.eq_ignore_case(b"\x7f", b"_"))
-    })
 
     suite.test("a certificate is valid from the first to the last second", fun() {
         -- These are 2026-01-01 and 2027-01-01, 00:00:00 UTC.

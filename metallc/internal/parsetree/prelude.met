@@ -624,6 +624,13 @@ pub fun Str.eq(s Str, other Str) Bool {
     s.data == other.data
 }
 
+--- Compare two strings, but ignore the case of ASCII letters.
+
+    Use `fold_case()` to ignore the case of all letters. ---
+pub fun Str.eq_ignore_ascii_case(s Str, other Str) Bool {
+    s.data.eq_ignore_ascii_case(other.data)
+}
+
 pub fun Str.cmp(s Str, other Str) Ordering {
     s.data.cmp(other.data)
 }
@@ -1279,6 +1286,19 @@ pub fun Slice.eq<U HasEq>(s []U, other []U) Bool {
     return true
 }
 
+--- Compare two slices, but ignore the case of ASCII letters. ---
+pub fun Slice.eq_ignore_ascii_case(s []U8, other []U8) Bool {
+    if s.len != other.len {
+        return false
+    }
+    for b, i in s {
+        if b.to_lower() != other[i].to_lower() {
+            return false
+        }
+    }
+    true
+}
+
 fun Slice.le_u64(s []U8, at Int) U64 {
     let b = s[at..at + 8]
     b[0].to_u64() | b[1].to_u64() << 8 | b[2].to_u64() << 16 | b[3].to_u64() << 24 |
@@ -1691,6 +1711,11 @@ pub fun U8.is_space(u U8) Bool { u == ' ' or (u >= 9 and u <= 13) }
 pub fun U8.is_upper(u U8) Bool { u >= 'A' and u <= 'Z' }
 --- Check for a hexadecimal digit in upper or lower case. ---
 pub fun U8.is_xdigit(u U8) Bool { u.is_digit() or (u >= 'a' and u <= 'f') or (u >= 'A' and u <= 'F') }
+
+--- Return the lower case of an ASCII letter. Every other byte stays the same. ---
+pub fun U8.to_lower(u U8) U8 { if u.is_upper() { u + 32 } else { u } }
+--- Return the upper case of an ASCII letter. Every other byte stays the same. ---
+pub fun U8.to_upper(u U8) U8 { if u.is_lower() { u - 32 } else { u } }
 
 --- Return the value of an ASCII digit in `base`, or `None` if the byte is not
     a digit of that base.

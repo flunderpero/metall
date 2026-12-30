@@ -223,7 +223,7 @@ pub struct Headers {
 --- Return the value of the first line named `name`. ---
 pub fun Headers.get(h Headers, name []U8) ?[]U8 {
     for f in h.fields {
-        if eq_ignore_case(f.name, name) {
+        if f.name.eq_ignore_ascii_case(name) {
             return f.value
         }
     }
@@ -243,7 +243,7 @@ pub fun Headers.has(h Headers, name []U8) Bool {
 pub fun Headers.count(h Headers, name []U8) Int {
     mut n = 0
     for f in h.fields {
-        if eq_ignore_case(f.name, name) {
+        if f.name.eq_ignore_ascii_case(name) {
             n += 1
         }
     }
@@ -264,7 +264,7 @@ pub fun Headers.elements(h Headers, name []U8) ElementIter {
     regard to case, like `close` in `Connection: close`. ---
 pub fun Headers.has_token(h Headers, name []U8, token []U8) Bool {
     for e in h.elements(name) {
-        if eq_ignore_case(e, token) {
+        if e.eq_ignore_ascii_case(token) {
             return true
         }
     }
@@ -281,7 +281,7 @@ pub fun HeaderIter.next(it &mut HeaderIter) ?[]U8 {
     for it.pos < it.fields.len {
         let f = it.fields[it.pos]
         it.pos += 1
-        if eq_ignore_case(f.name, it.name) {
+        if f.name.eq_ignore_ascii_case(it.name) {
             return f.value
         }
     }
@@ -487,7 +487,7 @@ pub fun RequestHead.parse(head []U8, fields []mut Header) !RequestHead {
                     }
                     -- RFC 9110, 4.2.4 refuses a userinfo, which mostly serves to
                     -- make a link look like another site.
-                    let is_http = eq_ignore_case(scheme, b"http") or eq_ignore_case(scheme, b"https")
+                    let is_http = scheme.eq_ignore_ascii_case(b"http") or scheme.eq_ignore_ascii_case(b"https")
                     if is_http and u.userinfo.is_some() {
                         return ParseErr.invalid_target
                     }
@@ -689,7 +689,7 @@ fun is_chunked(h Headers) !Bool {
     if h.count(b"transfer-encoding") > 1 {
         return ParseErr.invalid_transfer_encoding
     }
-    if not eq_ignore_case(value, b"chunked") {
+    if not value.eq_ignore_ascii_case(b"chunked") {
         return ParseErr.unsupported_transfer_encoding
     }
     true
@@ -1305,8 +1305,8 @@ pub fun Client.request(
     let @local = Arena()
     let u = try url.URL.parse(url_)
     let scheme = try u.scheme else { return ClientErr.invalid_url }
-    let is_https = eq_ignore_case(scheme, b"https")
-    if not is_https and not eq_ignore_case(scheme, b"http") {
+    let is_https = scheme.eq_ignore_ascii_case(b"https")
+    if not is_https and not scheme.eq_ignore_ascii_case(b"http") {
         return ClientErr.unsupported_scheme
     }
     -- Refuse a URL with a user name. RFC 9110, 4.2.4 tells a recipient to
@@ -1351,7 +1351,7 @@ pub fun Client.request(
     -- Idempotency-Key header.
     let repeatable = method == b"GET" or method == b"HEAD" or method == b"PUT" or method == b"DELETE" or
         method == b"OPTIONS" or method == b"TRACE"
-    let same_host = port == c.port and eq_ignore_case(host, c.host[0..c.host_len])
+    let same_host = port == c.port and host.eq_ignore_ascii_case(c.host[0..c.host_len])
     let reuse = c.keep_alive and same_host and c.prepare_reuse(is_https)
     if reuse {
         let result = c.exchange(method_copy, head, body, wants_close, ask_gzip)
@@ -1542,7 +1542,7 @@ fun Client.read_response(c &mut Client, method []U8, close_after Bool, asked_gzi
         -- because the client did not ask for that. Go agrees. curl, urllib3
         -- and Node.js are less strict and undo every encoding in the list.
         let encoding = resp.headers.get(b"content-encoding").or_default(b"")
-        let is_gzip = eq_ignore_case(encoding, b"gzip") and resp.headers.count(b"content-encoding") == 1
+        let is_gzip = encoding.eq_ignore_ascii_case(b"gzip") and resp.headers.count(b"content-encoding") == 1
         if not asked_gzip or not is_gzip or conn.body.raw.is_done() {
             return Response(
                 resp.version, resp.status, resp.reason, resp.headers, length, conn.body)
@@ -1558,7 +1558,9 @@ fun Client.read_response(c &mut Client, method []U8, close_after Bool, asked_gzi
         -- .NET, tower-http and undici agree. curl and urllib3 keep them.
         mut n = 0
         for f in resp.headers.fields {
-            if not eq_ignore_case(f.name, b"content-encoding") and not eq_ignore_case(f.name, b"content-length") {
+            let is_dropped = f.name.eq_ignore_ascii_case(b"content-encoding") or
+                f.name.eq_ignore_ascii_case(b"content-length")
+            if not is_dropped {
                 c.fields[n] = f
                 n += 1
             }
@@ -1622,7 +1624,7 @@ fun write_request_head<W io.Writer<U8>>(
             return ClientErr.invalid_header
         }
         -- An empty User-Agent turns the default off. Go and curl agree.
-        if h.value.len == 0 and eq_ignore_case(h.name, b"user-agent") {
+        if h.value.len == 0 and h.name.eq_ignore_ascii_case(b"user-agent") {
             continue
         }
         try w.write(h.name)
@@ -2181,8 +2183,8 @@ fun Request.send_response(r &mut Request, status Int, headers []Header, sent Sen
         return ServerErr.invalid_status
     }
     for h in headers {
-        if not h.is_valid() or eq_ignore_case(h.name, b"connection") or
-            eq_ignore_case(h.name, b"content-length") or eq_ignore_case(h.name, b"transfer-encoding") {
+        if not h.is_valid() or h.name.eq_ignore_ascii_case(b"connection") or
+            h.name.eq_ignore_ascii_case(b"content-length") or h.name.eq_ignore_ascii_case(b"transfer-encoding") {
             return ServerErr.invalid_header
         }
     }
@@ -2331,20 +2333,4 @@ fun is_tchar(c U8) Bool {
         case '!' or '#' or '$' or '%' or '&' or 0x27 or '*' or '+' or '-' or '.' or '^' or '_' or '`' or '|' or '~': true
         else: false
     }
-}
-
-fun eq_ignore_case(a []U8, b []U8) Bool {
-    if a.len != b.len {
-        return false
-    }
-    for c, i in a {
-        if to_lower(c) != to_lower(b[i]) {
-            return false
-        }
-    }
-    true
-}
-
-fun to_lower(c U8) U8 {
-    if c >= 'A' and c <= 'Z' { c + 32 } else { c }
 }
