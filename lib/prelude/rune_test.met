@@ -168,43 +168,82 @@ fun main() void {
         try test.eq(true, 'a'.is_lower())
         try test.eq(true, 'z'.is_lower())
         try test.eq(false, 'A'.is_lower())
-        try test.eq(false, 'Z'.is_lower())
         try test.eq(false, ' '.is_lower())
+        try test.eq(true, 'ä'.is_lower())
+        try test.eq(true, 'ß'.is_lower())
+        try test.eq(true, 'я'.is_lower())
+        try test.eq(false, 'Ä'.is_lower())
+        try test.eq(false, '漢'.is_lower(), "a letter without a case")
+        -- Upper and lower case alternate here.
+        try test.eq(false, 'Ā'.is_lower())
+        try test.eq(true, 'ā'.is_lower())
+        try test.eq(false, 'Ă'.is_lower())
+        try test.eq(true, 'ă'.is_lower())
     })
     suite.test("is_upper", fun() !void {
         try test.eq(true, 'A'.is_upper())
         try test.eq(true, 'Z'.is_upper())
         try test.eq(false, 'a'.is_upper())
-        try test.eq(false, 'z'.is_upper())
         try test.eq(false, ' '.is_upper())
+        try test.eq(true, 'Ä'.is_upper())
+        try test.eq(true, 'ẞ'.is_upper())
+        try test.eq(true, 'Я'.is_upper())
+        try test.eq(false, 'ä'.is_upper())
+        try test.eq(false, '漢'.is_upper(), "a letter without a case")
+        -- Upper and lower case alternate here.
+        try test.eq(true, 'Ā'.is_upper())
+        try test.eq(false, 'ā'.is_upper())
+        try test.eq(true, 'Ă'.is_upper())
+        try test.eq(false, 'ă'.is_upper())
     })
     suite.test("is_digit", fun() !void {
         try test.eq(true, '0'.is_digit())
-        try test.eq(true, '5'.is_digit())
         try test.eq(true, '9'.is_digit())
-        try test.eq(false, 'A'.is_digit())
-        try test.eq(false, 'Z'.is_digit())
         try test.eq(false, 'a'.is_digit())
-        try test.eq(false, 'z'.is_digit())
         try test.eq(false, ' '.is_digit())
+        try test.eq(true, '٣'.is_digit(), "Arabic three")
+        try test.eq(false, '½'.is_digit())
+        try test.eq(false, '²'.is_digit())
     })
     suite.test("is_alpha", fun() !void {
-        try test.eq(false, ' '.is_alpha())
-        try test.eq(false, '0'.is_alpha())
-        try test.eq(false, '9'.is_alpha())
-        try test.eq(true, 'A'.is_alpha())
-        try test.eq(true, 'Z'.is_alpha())
         try test.eq(true, 'a'.is_alpha())
-        try test.eq(true, 'z'.is_alpha())
+        try test.eq(true, 'Z'.is_alpha())
+        try test.eq(false, '0'.is_alpha())
+        try test.eq(false, ' '.is_alpha())
+        try test.eq(true, 'ä'.is_alpha())
+        try test.eq(true, 'Я'.is_alpha())
+        try test.eq(true, '漢'.is_alpha())
+        try test.eq(false, '€'.is_alpha())
+        try test.eq(false, '٣'.is_alpha())
     })
     suite.test("is_alphanumeric", fun() !void {
-        try test.eq(false, ' '.is_alphanumeric())
-        try test.eq(true, '0'.is_alphanumeric())
-        try test.eq(true, '9'.is_alphanumeric())
-        try test.eq(true, 'A'.is_alphanumeric())
-        try test.eq(true, 'Z'.is_alphanumeric())
         try test.eq(true, 'a'.is_alphanumeric())
-        try test.eq(true, 'z'.is_alphanumeric())
+        try test.eq(true, '0'.is_alphanumeric())
+        try test.eq(true, 'ä'.is_alphanumeric())
+        try test.eq(true, '٣'.is_alphanumeric())
+        try test.eq(false, ' '.is_alphanumeric())
+        try test.eq(false, '€'.is_alphanumeric())
+    })
+    suite.test("the categories have as many runes as in Unicode 15.0.0", fun() !void {
+        -- The sums find a wrong rune that does not change the count.
+        fun check(is_in fun(Rune) Bool, count Int, sum Int) !void {
+            mut got_count = 0
+            mut got_sum = 0
+            for code in 0..0x110000 {
+                let r = try Rune.from_u32_checked(code.to_u32_wrapping()) else { continue }
+                if is_in(r) {
+                    got_count += 1
+                    got_sum += code
+                }
+            }
+            try test.eq(count, got_count)
+            try test.eq(sum, got_sum)
+        }
+        try check(Rune.is_punct, 8612, 560792066)
+        try check(Rune.is_lower, 2233, 103102186)
+        try check(Rune.is_upper, 1831, 85228200)
+        try check(Rune.is_alpha, 136104, 14773782966)
+        try check(Rune.is_digit, 680, 32783620)
     })
     suite.test("cmp", fun() !void {
         -- Runes compare by Unicode codepoint (the u32 value).
