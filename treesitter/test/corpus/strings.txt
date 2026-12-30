@@ -131,6 +131,31 @@ let s = f"hi {name}, n={n + 1}".build(@a)
         (allocator_identifier)))))
 
 ================================================================================
+A unicode escape in a format string is no interpolation
+================================================================================
+
+let s = f"{a}\u{E4}{b}"
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (let_binding
+    name: (identifier)
+    value: (format_string
+      (fstring_prefix)
+      (fstring_start)
+      (interpolation
+        (interp_start)
+        (identifier)
+        (interp_end))
+      (string_fragment)
+      (interpolation
+        (interp_start)
+        (identifier)
+        (interp_end))
+      (fstring_end))))
+
+================================================================================
 Format string interpolation with a format specifier
 ================================================================================
 

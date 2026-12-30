@@ -235,8 +235,12 @@ static bool scan_body(Scanner *s, TSLexer *lexer) {
         }
         if (c == '\\') {
             advance(lexer);
+            bool is_unicode = lexer->lookahead == 'u';
             if (!lexer->eof(lexer)) {
                 advance(lexer);
+            }
+            if (is_unicode && lexer->lookahead == '{') {
+                advance(lexer); // the brace of `\u{E4}` does not open an interpolation
             }
             lexer->mark_end(lexer);
             has_content = true;
