@@ -1819,27 +1819,73 @@ pub fun U32.from_ascii_str(s []U8, base Int = 10) !U32 {
     try (try U64.from_ascii_str(s, base)).to_u32_checked() else { return NumParseErr.out_of_range }
 }
 
+--- A decimal number that is short enough to be exact. The value is `digits / divisor`. ---
+struct ShortDecimal {
+    is_negative Bool
+    digits Int
+    divisor Int
+}
+
+--- Read a number like `-12.5`.
+
+    Return `None()` if `str` is anything else, also if it has an exponent or a `_`, if it is
+    longer than 18 bytes, or if `digits` would be above 2^53. ---
+fun ShortDecimal.parse(str []U8) ?ShortDecimal {
+    -- 18 digits always fit into an Int.
+    if str.len > 18 {
+        return None()
+    }
+    let has_sign = str.len > 0 and (str[0] == '-' or str[0] == '+')
+    let start = if has_sign { 1 } else { 0 }
+    mut digits = 0
+    mut divisor = 1
+    mut has_digit = false
+    mut has_point = false
+    for b in str[start..] {
+        when {
+            case b >= '0' and b <= '9':
+                digits = digits * 10 + (b - '0').to_int()
+                if has_point {
+                    divisor *= 10
+                }
+                has_digit = true
+            case b == '.' and not has_point: has_point = true
+            else: return None()
+        }
+    }
+    if not has_digit or digits > 1 << 53 {
+        return None()
+    }
+    ShortDecimal(has_sign and str[0] == '-', digits, divisor)
+}
+
 --- Parse a decimal or scientific-notation float (e.g. `1.5`, `-3.14e10`), or
     the signed words `inf`/`infinity`/`nan`.
 
     Correctly rounded to the nearest Float. ---
 pub fun Float.from_ascii_str(str []U8) !Float {
-    let @local = Arena()
+    match ShortDecimal.parse(str) {
+        case ShortDecimal d:
+            -- Both numbers are exact as a Float, so only the division rounds.
+            let v = d.digits.to_float() / d.divisor.to_float()
+            return if d.is_negative { -v } else { v }
+        case None: {}
+    }
+    mut scratch = [256 of U8(0)][..]
     -- Strip digit separators so strtod never sees them, but only for reasonable
     -- lengths (any real float literal fits) so a pathological input can't force
     -- a large copy. Longer strings pass through untouched.
-    let str = if str.len > 256 {
+    let str = if str.len > scratch.len {
         str
     } else {
-        mut buf = @local.slice.<U8>(str.len, 0)
         mut n = 0
         for b in str {
             if b != '_' {
-                buf[n] = b
+                scratch[n] = b
                 n += 1
             }
         }
-        buf[0..n]
+        scratch[0..n]
     }
     if str.len == 0 {
         return NumParseErr.empty
@@ -1873,22 +1919,28 @@ pub fun Float.from_ascii_str(str []U8) !Float {
 
     Correctly rounded to the nearest F32. ---
 pub fun F32.from_ascii_str(str []U8) !F32 {
-    let @local = Arena()
+    match ShortDecimal.parse(str) {
+        case ShortDecimal d if d.digits <= 1 << 24 and d.divisor <= 10_000_000_000:
+            -- Both numbers are exact as an F32, so only the division rounds.
+            let v = d.digits.to_f32() / d.divisor.to_f32()
+            return if d.is_negative { -v } else { v }
+        else: {}
+    }
+    mut scratch = [256 of U8(0)][..]
     -- Strip digit separators so strtof never sees them, but only for reasonable
     -- lengths (any real float literal fits) so a pathological input can't force
     -- a large copy. Longer strings pass through untouched.
-    let str = if str.len > 256 {
+    let str = if str.len > scratch.len {
         str
     } else {
-        mut buf = @local.slice.<U8>(str.len, 0)
         mut n = 0
         for b in str {
             if b != '_' {
-                buf[n] = b
+                scratch[n] = b
                 n += 1
             }
         }
-        buf[0..n]
+        scratch[0..n]
     }
     if str.len == 0 {
         return NumParseErr.empty

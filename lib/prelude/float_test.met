@@ -1,3 +1,4 @@
+use std.rand
 use std.test
 
 fun main() void {
@@ -234,6 +235,85 @@ fun main() void {
         try test.err(F32.from_ascii_str("1e39".as_bytes()), NumParseErr.out_of_range)
         try test.err(F32.from_ascii_str("-1e39".as_bytes()), NumParseErr.out_of_range)
         try test.err(F32.from_ascii_str("1e400".as_bytes()), NumParseErr.out_of_range)
+    })
+    from_ascii_suite.test("a sign can stand in front of any number", fun() !void {
+        try test.eq(Result(Float(1.5)), Float.from_ascii_str("+1.5".as_bytes()))
+        try test.eq(Result(Float(-0.5)), Float.from_ascii_str("-.5".as_bytes()))
+        try test.eq(Result(Float(-5.0)), Float.from_ascii_str("-5.".as_bytes()))
+        try test.eq((-0.0).to_bits(), (try Float.from_ascii_str("-0".as_bytes())).to_bits())
+        try test.eq((-0.0).to_bits(), (try Float.from_ascii_str("-0.00".as_bytes())).to_bits())
+        try test.eq(F32(-0.0).to_bits(), (try F32.from_ascii_str("-0".as_bytes())).to_bits())
+        try test.err(Float.from_ascii_str("+".as_bytes()), NumParseErr.malformed)
+        try test.err(Float.from_ascii_str("-.".as_bytes()), NumParseErr.malformed)
+        try test.err(Float.from_ascii_str("+-1".as_bytes()), NumParseErr.malformed)
+        try test.err(Float.from_ascii_str("1-".as_bytes()), NumParseErr.malformed)
+    })
+    from_ascii_suite.test("a _ between the digits is skipped", fun() !void {
+        let @local = Arena()
+        try test.eq(Result(Float(1000.5)), Float.from_ascii_str("1_000.5".as_bytes()))
+        try test.eq(Result(Float(1000.25)), Float.from_ascii_str("1_000.2_5".as_bytes()))
+        try test.err(Float.from_ascii_str("_".as_bytes()), NumParseErr.empty)
+        -- It is only skipped in a text of up to 256 bytes.
+        let zeros_252 = "0".repeat(252, @local)
+        let len_256 = f"{zeros_252}1_.5".build(@local)
+        try test.eq(Result(Float(1.5)), Float.from_ascii_str(len_256.as_bytes()))
+        let len_257 = f"{zeros_252}01_.5".build(@local)
+        try test.err(Float.from_ascii_str(len_257.as_bytes()), NumParseErr.malformed)
+    })
+    from_ascii_suite.test("spaces around a number are refused", fun() !void {
+        try test.err(Float.from_ascii_str(" 1".as_bytes()), NumParseErr.malformed)
+        try test.err(Float.from_ascii_str("1 ".as_bytes()), NumParseErr.malformed)
+        try test.err(F32.from_ascii_str("1 ".as_bytes()), NumParseErr.malformed)
+    })
+    from_ascii_suite.test("an integer that lies between two values rounds to the even one", fun() !void {
+        try test.eq(Result(Float(9007199254740992.0)), Float.from_ascii_str("9007199254740992".as_bytes()))
+        try test.eq(Result(Float(9007199254740992.0)), Float.from_ascii_str("9007199254740993".as_bytes()))
+        try test.eq(Result(Float(9007199254740996.0)), Float.from_ascii_str("9007199254740995".as_bytes()))
+        try test.eq(Result(F32(16777216.0)), F32.from_ascii_str("16777216".as_bytes()))
+        try test.eq(Result(F32(16777220.0)), F32.from_ascii_str("16777219".as_bytes()))
+    })
+    from_ascii_suite.test("a number with 18 or more digits is no overflow", fun() !void {
+        try test.eq(Result(Float(1e18)), Float.from_ascii_str("999999999999999999".as_bytes()))
+        try test.eq(Result(Float(1e19)), Float.from_ascii_str("9999999999999999999".as_bytes()))
+        try test.eq(Result(Float(1e-17)), Float.from_ascii_str(".00000000000000001".as_bytes()))
+        try test.eq(Result(Float(1e-18)), Float.from_ascii_str(".000000000000000001".as_bytes()))
+        try test.eq(Result(F32(1e-10)), F32.from_ascii_str("0.0000000001".as_bytes()))
+        try test.eq(Result(F32(1e-11)), F32.from_ascii_str("0.00000000001".as_bytes()))
+        -- The shortcut for short numbers would divide 57 by 10^12 here. That does not work,
+        -- because 10^12 is not exact as an F32 and the result would be rounded twice.
+        try test.eq(Result(F32(5.7e-11)), F32.from_ascii_str("0.000000000057".as_bytes()))
+    })
+    from_ascii_suite.test("the shortcut for short numbers gives the same bits as strtod", fun() !void {
+        -- The shortcut refuses an exponent, so the text with `e0` is always read by strtod.
+        -- If that changes, this test compares the shortcut with itself.
+        mut random = rand.PCG.new(1, 2)
+        mut buf = [32 of U8(0)][..]
+        for _ in 0..20_000 {
+            let digits = 1 + (random.u64() % 18).to_int_wrapping()
+            let point = (random.u64() % 20).to_int_wrapping()
+            mut len = 0
+            if random.u64() % 2 == 0 {
+                buf[len] = '-'
+                len += 1
+            }
+            for i in 0..digits {
+                if i == point {
+                    buf[len] = '.'
+                    len += 1
+                }
+                buf[len] = '0' + (random.u64() % 10).to_u8_wrapping()
+                len += 1
+            }
+            _ = buf[len..].set(b"e0")
+            let plain = buf[0..len]
+            let with_exponent = buf[0..len + 2]
+            let want = try Float.from_ascii_str(with_exponent)
+            let got = try Float.from_ascii_str(plain)
+            try test.eq(want.to_bits(), got.to_bits())
+            let want_f32 = try F32.from_ascii_str(with_exponent)
+            let got_f32 = try F32.from_ascii_str(plain)
+            try test.eq(want_f32.to_bits(), got_f32.to_bits())
+        }
     })
     _ = from_ascii_suite.run()
 
