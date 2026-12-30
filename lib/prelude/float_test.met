@@ -389,11 +389,14 @@ fun main() void {
     })
     _ = conv_suite.run()
 
-    -- Drive the bit-pattern tables (defined below) through the formatter. The
-    -- platform formatter (libc / the wasm harness) is shortest and round-trips,
-    -- but is not always the minimal-length string in the rare adjacent-bracket
-    -- case, so we assert the round-trip property rather than the exact string.
+    -- Drive the bit-pattern tables (defined below) through the formatter.
     let fmt_edge_suite = test.Suite.new("fmt_edge", @local)
+    fmt_edge_suite.test("Float formats with the fewest digits that read back to it", fun() !void {
+        let @local = Arena()
+        for c in fmt_float_cases() {
+            try test.eq(c.want, fmt_float(Float.from_bits(c.bits), @local))
+        }
+    })
     fmt_edge_suite.test("Float format round-trips", fun() !void {
         let @local = Arena()
         for c in fmt_float_cases() {
@@ -719,10 +722,9 @@ fun fmt_f32(v F32, @a Arena) Str {
     itself under test. Sign-bit-set patterns are >= 2^63 and so are written
     U64(...), because a bare decimal literal only lexes up to the signed-64 max.
 
-    Each `want` records the shortest round-tripping decimal for the value, kept
-    as documentation of the expected form. The parse table asserts the exact
-    resulting bits; the format suites assert that formatting then re-parsing
-    recovers the same value. ---
+    Each `want` is the shortest round-tripping decimal for the value. The parse
+    table asserts the exact resulting bits. The format suites assert the exact text,
+    and that parsing it again recovers the same value. ---
 struct FmtCase {
     bits U64   -- the double's 64 bits, e.g. 0x3FF0000000000000 = 1.0
     want Str   -- the exact string the formatter must produce
@@ -806,7 +808,9 @@ fun fmt_float_cases() []FmtCase {
         FmtCase(4463067230724161536, "2.3283064365386963e-10"),
         FmtCase(4463067230724161537, "2.328306436538697e-10"),
         FmtCase(4463067230724161535, "2.328306436538696e-10"),
-        FmtCase(4499096027743125504, "5.960464477539063e-08"),
+        -- 5.960464477539063e-08 is shorter and reads back too. We do not find it, because
+        -- with 16 digits snprintf rounds this tie down to ...062e-08, which does not.
+        FmtCase(4499096027743125504, "5.9604644775390625e-08"),
         FmtCase(4499096027743125505, "5.960464477539064e-08"),
         FmtCase(4499096027743125503, "5.960464477539062e-08"),
         FmtCase(4535124824762089472, "1.52587890625e-05"),
@@ -844,6 +848,16 @@ fun fmt_float_cases() []FmtCase {
         FmtCase(4503599627370495, "2.225073858507201e-308"),     -- largest subnormal
         FmtCase(U64(18444492273895866368), "NaN"),               -- NaN with the sign bit set
         FmtCase(4762856772683597824, "2.6914849015632812e+10"),  -- shortest-decimal tie, rounds to even
+        -- Numbers with up to 15 digits are written without libc if they need no exponent.
+        FmtCase(4587366580439587226, "0.05"),
+        FmtCase(4593560419847042606, "0.123456789012345"),
+        FmtCase(4696837146684686327, "999999.999999999"),
+        FmtCase(U64(13906592336005785759), "-123456.789012345"),
+        FmtCase(4548686775598975835, "0.000123456789012345"),
+        FmtCase(4548686775598975860, "0.00012345678901234567"),
+        FmtCase(4697904772475256832, "1.2e+06"),
+        FmtCase(4907451598986591408, "1.23456789012345e+20"),
+        FmtCase(3, "1.5e-323"),                    -- with 15 digits this is 1.48219693752374e-323
     ][..]
 }
 
@@ -886,6 +900,10 @@ fun fmt_f32_cases() []FmtCase {
         -- Float and then narrowed, it would become the second one.
         FmtCase(363742205, "7.038531e-26"),
         FmtCase(363742206, "7.0385313e-26"),
+        FmtCase(927552412, "1.2e-05"),
+        FmtCase(1039980160, "0.123456"),
+        FmtCase(1039980254, "0.1234567"),
+        FmtCase(11, "1.5e-44"),                 -- with 6 digits this is 1.54143e-44
     ][..]
 }
 

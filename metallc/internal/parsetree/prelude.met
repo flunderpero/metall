@@ -1859,6 +1859,33 @@ fun ShortDecimal.parse(str []U8) ?ShortDecimal {
     ShortDecimal(has_sign and str[0] == '-', digits, divisor)
 }
 
+--- Return the number with the fewest digits that reads back as `v`.
+
+    Return `None()` if it has more than 15 digits, or if `Float.fmt()` writes it with an
+    exponent. `v` must be finite. ---
+fun ShortDecimal.from_float(v Float) ?ShortDecimal {
+    let is_negative = v.to_bits() >> 63 == 1
+    let v = v.abs()
+    if v != 0.0 and (v < 0.0001 or v >= 1_000_000.0) {
+        return None()
+    }
+    mut divisor = 1
+    for {
+        let scaled = v * divisor.to_float()
+        let digits = scaled.round().to_int_clamped()
+        -- Both numbers are exact as a Float, so this is how `Float.from_ascii_str()` reads
+        -- them. No other number with up to 15 digits reads as the same Float.
+        if digits.to_float() / divisor.to_float() == v {
+            return ShortDecimal(is_negative, digits, divisor)
+        }
+        -- One digit more would be the 16th. This also keeps `divisor` below 10^19.
+        if scaled >= 100_000_000_000_000.0 {
+            return None()
+        }
+        divisor *= 10
+    }
+}
+
 --- Parse a decimal or scientific-notation float (e.g. `1.5`, `-3.14e10`), or
     the signed words `inf`/`infinity`/`nan`.
 
@@ -2135,38 +2162,70 @@ pub fun Float.fmt_into(v Float, dst []mut U8, precision Int = -1, width Int = 0,
             else: return None()
         }
     else:
-        -- Shortest: smallest significant-digit count whose %e reads back to v.
-        mut sd = 1
-        mut elen = 0
-        for sd <= 17 {
-            elen = unsafe __snprintf_float(v, sd - 1, 'e', &mut scratch[0], scratch.len)
-            mut consumed = 0
-            if (unsafe __strtod(&scratch[0], elen, &mut consumed)) == v {
-                break
-            }
-            sd += 1
-        }
-        -- The %e form ends in "e±DD...". Read the signed decimal exponent.
-        mut ei = 0
-        for scratch[ei] != 'e' {
-            ei += 1
-        }
-        mut dexp = 0
-        mut di = ei + 2
-        for di < elen {
-            dexp = dexp * 10 + (scratch[di] - '0').to_int()
-            di += 1
-        }
-        if scratch[ei + 1] == '-' {
-            dexp = -dexp
-        }
-        -- Scientific when the exponent is < -4 or >= 6, positional otherwise.
-        if dexp < -4 or dexp >= 6 {
-            scratch[0..elen]
-        } else {
-            let frac = if sd - 1 - dexp > 0 { sd - 1 - dexp } else { 0 }
-            let flen = unsafe __snprintf_float(v, frac, 'f', &mut scratch[0], scratch.len)
-            scratch[0..flen]
+        -- Shortest: the fewest digits that read back to v.
+        match ShortDecimal.from_float(v) {
+            case ShortDecimal d:
+                mut n = 0
+                if d.is_negative {
+                    scratch[0] = '-'
+                    n = 1
+                }
+                n += try (d.digits / d.divisor).fmt_into(scratch[n..])
+                if d.divisor > 1 {
+                    scratch[n] = '.'
+                    n += 1
+                }
+                mut unit = d.divisor / 10
+                for unit > 0 {
+                    scratch[n] = '0' + (d.digits / unit % 10).to_u8_wrapping()
+                    n += 1
+                    unit /= 10
+                }
+                scratch[0..n]
+            case None:
+                -- A number with up to 15 digits is always among the texts with 15 digits, just
+                -- with zeros at the end. Only below the smallest normal Float this is not so.
+                mut sd = if v.abs() < 2.2250738585072014e-308 { 1 } else { 15 }
+                mut elen = 0
+                for sd <= 17 {
+                    elen = unsafe __snprintf_float(v, sd - 1, 'e', &mut scratch[0], scratch.len)
+                    mut consumed = 0
+                    if (unsafe __strtod(&scratch[0], elen, &mut consumed)) == v {
+                        break
+                    }
+                    sd += 1
+                }
+                -- The %e form ends in "e±DD...". Read the signed decimal exponent.
+                mut ei = 0
+                for scratch[ei] != 'e' {
+                    ei += 1
+                }
+                mut dexp = 0
+                mut di = ei + 2
+                for di < elen {
+                    dexp = dexp * 10 + (scratch[di] - '0').to_int()
+                    di += 1
+                }
+                if scratch[ei + 1] == '-' {
+                    dexp = -dexp
+                }
+                mut end = ei
+                for sd > 1 and scratch[end - 1] == '0' {
+                    end -= 1
+                    sd -= 1
+                }
+                if scratch[end - 1] == '.' {
+                    end -= 1
+                }
+                -- Scientific when the exponent is < -4 or >= 6, positional otherwise.
+                if dexp < -4 or dexp >= 6 {
+                    let exponent_len = scratch[end..].set(scratch[ei..elen])
+                    scratch[0..end + exponent_len]
+                } else {
+                    let frac = if sd - 1 - dexp > 0 { sd - 1 - dexp } else { 0 }
+                    let flen = unsafe __snprintf_float(v, frac, 'f', &mut scratch[0], scratch.len)
+                    scratch[0..flen]
+                }
         }
     }
     -- Right-justify into `width` with leading spaces.
@@ -2194,8 +2253,11 @@ pub fun F32.fmt_into(v F32, dst []mut U8, precision Int = -1, width Int = 0, fil
 fun F32.to_shortest_float(v F32) Float {
     mut scratch = [48 of U8(0)][..]
     mut consumed = 0
-    -- 9 digits are enough for every F32.
-    for digits in 1..10 {
+    -- A number with up to 6 digits is always among the texts with 6 digits, just with zeros
+    -- at the end. Only below the smallest normal F32 this is not so. 9 digits are enough for
+    -- every F32.
+    let first = if v.abs() < 1.1754944e-38 { 1 } else { 6 }
+    for digits in first..10 {
         let len = unsafe __snprintf_float(v.to_float(), digits - 1, 'e', &mut scratch[0], scratch.len)
         -- The digits are read as an F32 in one step, like `F32.from_ascii_str`
         -- reads them. The Float of the same digits can lie halfway between two
