@@ -67,6 +67,32 @@ fun main() void {
         try test.eq(json.Value("\u{E4}\u{20AC}\u{1F600}"), try json.decode(b"\"\u{E4}\u{20AC}\u{1F600}\"", @local))
         try test.eq(json.Value("\x7f"), try json.decode(b"\"\x7f\"", @local))
     })
+    decode_suite.test("strings around a length of 8 bytes", fun() {
+        let @local = Arena()
+        try test.eq(json.Value("1234567"), try json.decode(b#""1234567""#, @local))
+        try test.eq(json.Value("12345678"), try json.decode(b#""12345678""#, @local))
+        try test.eq(json.Value("123456789"), try json.decode(b#""123456789""#, @local))
+        try test.eq(json.Value("1234567890123456"), try json.decode(b#""1234567890123456""#, @local))
+        try test.eq(json.Value("12345678901234567"), try json.decode(b#""12345678901234567""#, @local))
+        -- The characters right next to those that end a string or need an escape.
+        try test.eq(json.Value(" !#$[]^~\x7f"), try json.decode(b"\" !#$[]^~\x7f\"", @local))
+    })
+    decode_suite.test("a special character at every place of a long string", fun() {
+        let @local = Arena()
+        for i in 0..17 {
+            let before = "a".repeat(i, @local)
+            let after = " ".repeat(16 - i, @local)
+            let quote = f#""#{before}\\"#{after}""#.build(@local)
+            try test.eq(json.Value(f"{before}\"{after}".build(@local)), try json.decode(quote.as_bytes(), @local))
+            let backslash = f#""#{before}\\\\#{after}""#.build(@local)
+            try test.eq(json.Value(f"{before}\\{after}".build(@local)), try json.decode(backslash.as_bytes(), @local))
+            let umlaut = f"\"{before}\u{E4}{after}\"".build(@local)
+            try test.eq(json.Value(f"{before}\u{E4}{after}".build(@local)), try json.decode(umlaut.as_bytes(), @local))
+            -- The string ends in front of `after`, and only spaces may follow it.
+            let end = f"\"{before}\"{after}".build(@local)
+            try test.eq(json.Value(before), try json.decode(end.as_bytes(), @local))
+        }
+    })
     decode_suite.test("escapes", fun() {
         let @local = Arena()
         try test.eq(json.Value("\" \\ / \x08 \x0c \n \r \t"), try json.decode(b#""\\" \\\\ \\/ \\b \\f \\n \\r \\t""#, @local))
@@ -732,6 +758,22 @@ fun main() void {
         try test.err(json.decode(b"\"a\tb\"", @local), json.DecodeErr.syntax)
         try test.err(json.decode(b"\"a\x00b\"", @local), json.DecodeErr.syntax)
         try test.err(json.decode(b"\"a\x1fb\"", @local), json.DecodeErr.syntax)
+    })
+    reject_suite.test("a control character or a malformed byte at every place of a long string", fun() {
+        let @local = Arena()
+        for i in 0..17 {
+            let doc = @local.slice(19, U8('a'))
+            doc[0] = '"'
+            doc[18] = '"'
+            doc[1 + i] = 0x00
+            try test.err(json.decode(doc, @local), json.DecodeErr.syntax)
+            doc[1 + i] = 0x1F
+            try test.err(json.decode(doc, @local), json.DecodeErr.syntax)
+            doc[1 + i] = 0x80
+            try test.err(json.decode(doc, @local), json.DecodeErr.malformed_utf8)
+            doc[1 + i] = 0xFF
+            try test.err(json.decode(doc, @local), json.DecodeErr.malformed_utf8)
+        }
     })
     reject_suite.test("escapes", fun() {
         let @local = Arena()
