@@ -83,7 +83,7 @@ build arch="":
     fi
     just -f "{{justfile()}}" genflags "$goarch"
 
-# Use the LLVM build of another checkout, for a new git worktree.
+# Use the LLVM build and the CLAUDE.md of another checkout, for a new git worktree.
 link from="../metall":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -91,6 +91,7 @@ link from="../metall":
     [ -d "{{from}}/.build/llvm-static" ] || { echo "no LLVM build in {{from}}" >&2; exit 1; }
     [ ! -e .build ] || { echo ".build already exists" >&2; exit 1; }
     ln -s "{{from}}/.build" .build
+    ln -s "{{from}}/CLAUDE.md" CLAUDE.md
     just -f "{{justfile()}}" genflags
 
 # Generate metallc/internal/backend/cgoflags_<goos>_<goarch>.go (gitignored): the
