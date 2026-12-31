@@ -13,6 +13,10 @@ build_dir := ".build/linux-" + host_arch
 _root := parent_directory(justfile_directory())
 _workdir := "/src/" + file_name(justfile_directory())
 
+# On a Linux host only `keep-id` lets the host user write to the mount. On macOS
+# every user can, and `keep-id` makes about 3 of 100 containers fail to start.
+_user_args := if os() == "macos" { "--user $(id -u):$(id -g)" } else { "--userns=keep-id" }
+
 # Default: list available recipes.
 default:
     @just --justfile {{justfile()}} --list
@@ -50,10 +54,23 @@ _build_image:
     RUN apt-get update \
         && apt-get install -y --no-install-recommends valgrind libc6-dbg \
         && apt-get clean && rm -rf /var/lib/apt/lists/*
+    # The glob tests compare our matches with the ones of git. Debian's git 2.39
+    # lets "lib**/x" match "lib/a/x", which git fixed in 2.52.
+    ARG GIT_VERSION=2.98.0
+    RUN set -eux; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends zlib1g-dev; \
+        apt-get clean; rm -rf /var/lib/apt/lists/*; \
+        curl -fsSLo /tmp/git.txz "https://mirrors.edge.kernel.org/pub/software/scm/git/git-${GIT_VERSION}.tar.xz"; \
+        mkdir /tmp/git; tar -C /tmp/git -xJf /tmp/git.txz --strip-components=1; \
+        make -C /tmp/git -j"$(nproc)" prefix=/usr/local NO_RUST=1 NO_CURL=1 NO_EXPAT=1 NO_OPENSSL=1 NO_GETTEXT=1 NO_PERL=1 NO_PYTHON=1 NO_TCLTK=1 install; \
+        rm -rf /tmp/git /tmp/git.txz
     DOCKERFILE
 
 # Run `just <args>` inside the linux podman container. metallc links LLVM in
 # process, so run `just linux-{{host_arch}} build-llvm` once before testing.
+# The container runs as the host user, because root ignores permission bits and
+# the tests for them would check nothing. That user has no home in the image.
 run *args: _build_image
     #!/usr/bin/env bash
     set -euo pipefail
@@ -62,6 +79,8 @@ run *args: _build_image
     mkdir -p {{build_dir}}/go-mod {{build_dir}}/go-build
     echo ">>> Running just {{args}} ({{platform}})"
     podman run --rm --platform "{{platform}}" \
+        {{_user_args}} \
+        -e HOME=/tmp \
         -v "{{_root}}:/src" \
         -w "{{_workdir}}" \
         -e "GOMODCACHE={{_workdir}}/{{build_dir}}/go-mod" \
