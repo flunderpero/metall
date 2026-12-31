@@ -1,4 +1,5 @@
 use std.fs
+use std.image
 use std.io
 use std.jpeg
 use std.list.List
@@ -34,9 +35,9 @@ fun check(original []U8, pixels []U8, max_mean_error Int) void {
     }
 }
 
-fun encode(image &jpeg.Image, @a Arena) ![]U8 {
+fun encode(img &image.Image, @a Arena) ![]U8 {
     let out = List<U8>.new(4096, @a)
-    try jpeg.encode(out, image, quality = 85, subsampling = jpeg.Subsampling.yuv420)
+    try jpeg.encode(out, img, quality = 85, subsampling = jpeg.Subsampling.yuv420)
     out.to_slice(@a)
 }
 
@@ -54,8 +55,8 @@ pub fun main() !void {
         mut total = 0
         for _ in 0..decode_passes {
             let @pass = Arena()
-            let image = try jpeg.decode(data, @pass)
-            total += image.pixels.len
+            let img = try jpeg.decode(data, @pass)
+            total += img.pixels.len
         }
         let mean = means(photo.pixels)
         f"{photo.width} {photo.height} {total} {mean[0]} {mean[1]} {mean[2]}".build(@a)
@@ -79,8 +80,8 @@ pub fun main() !void {
                 let start = ((top + y) * photo.width + left) * 3
                 _ = tile[y * small_size * 3..].set(photo.pixels[start..start + small_size * 3])
             }
-            let image = jpeg.Image(small_size, small_size, jpeg.PixelFormat.rgb, tile)
-            let packed = try encode(&image, @pass)
+            let img = image.Image(small_size, small_size, image.PixelFormat.rgb, tile)
+            let packed = try encode(&img, @pass)
             let back = try jpeg.decode(packed, @pass)
             check(tile, back.pixels, 12)
             total += back.pixels.len

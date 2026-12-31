@@ -1,5 +1,6 @@
 use std.base64
 use std.crc32
+use std.image
 use std.jpeg
 use std.list.List
 use std.rand
@@ -224,7 +225,7 @@ fun find_segment(data []U8, marker U8) Int {
 }
 
 --- Decode `progressive_head` with `scans` behind it. ---
-fun decode_scans(scans [][]U8, @a Arena, allow_damage Bool = false) !jpeg.Image {
+fun decode_scans(scans [][]U8, @a Arena, allow_damage Bool = false) !image.Image {
     let @local = Arena()
     let data = load(progressive_head, @local).concat(scans, @local)
     jpeg.decode(data, @a, allow_damage = allow_damage)
@@ -234,24 +235,24 @@ fun decode_scans(scans [][]U8, @a Arena, allow_damage Bool = false) !jpeg.Image 
 fun check_damaged(data []U8, want U32) !void {
     let @local = Arena()
     try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
-    let image = try jpeg.decode(data, @local, allow_damage = true)
-    try test.eq(want, crc32.crc32(image.pixels))
+    let img = try jpeg.decode(data, @local, allow_damage = true)
+    try test.eq(want, crc32.crc32(img.pixels))
 }
 
 --- Decode one of the images above and check the format and the checksum of its pixels. ---
-fun check_pixels(text Str, format jpeg.PixelFormat, want U32, allow_damage Bool = false) !void {
+fun check_pixels(text Str, format image.PixelFormat, want U32, allow_damage Bool = false) !void {
     let @local = Arena()
-    let image = try jpeg.decode(load(text, @local), @local, allow_damage = allow_damage)
-    try test.eq(17, image.width)
-    try test.eq(13, image.height)
-    try test.ok(format == image.format)
-    try test.eq(17 * 13 * format.size, image.pixels.len)
-    try test.eq(want, crc32.crc32(image.pixels))
+    let img = try jpeg.decode(load(text, @local), @local, allow_damage = allow_damage)
+    try test.eq(17, img.width)
+    try test.eq(13, img.height)
+    try test.ok(format == img.format)
+    try test.eq(17 * 13 * format.size, img.pixels.len)
+    try test.eq(want, crc32.crc32(img.pixels))
 }
 
 --- Encode an image into memory. ---
 fun encode(
-    image &jpeg.Image,
+    img &image.Image,
     @a Arena,
     quality Int = 75,
     subsampling ?jpeg.Subsampling = None(),
@@ -260,12 +261,12 @@ fun encode(
     comments ?[][]U8 = None(),
 ) ![]U8 {
     let out = List<U8>.new(1024, @a)
-    try jpeg.encode(out, image, quality, subsampling, exif, icc_profile, comments)
+    try jpeg.encode(out, img, quality, subsampling, exif, icc_profile, comments)
     out.to_slice(@a)
 }
 
 --- Return an image with soft waves in every channel. ---
-fun waves(width Int, height Int, format jpeg.PixelFormat, @a Arena) jpeg.Image {
+fun waves(width Int, height Int, format image.PixelFormat, @a Arena) image.Image {
     let pixels = @a.slice.<U8>(width * height * format.size, 0)
     for i in 0..pixels.len {
         let pixel = i / format.size
@@ -275,21 +276,21 @@ fun waves(width Int, height Int, format jpeg.PixelFormat, @a Arena) jpeg.Image {
         let wave = (x * 0.11 + channel).sin() * 60.0 + (y * 0.07 - channel).cos() * 50.0
         pixels[i] = (128.0 + wave).to_int_clamped().to_u8_clamped()
     }
-    jpeg.Image(width, height, format, pixels)
+    image.Image(width, height, format, pixels)
 }
 
 --- Return an image that does not compress. ---
-fun noise(width Int, height Int, format jpeg.PixelFormat, @a Arena) jpeg.Image {
+fun noise(width Int, height Int, format image.PixelFormat, @a Arena) image.Image {
     mut random = rand.PCG.new(1, 2)
     let pixels = @a.slice.<U8>(width * height * format.size, 0)
     for i in 0..pixels.len {
         pixels[i] = (random.u64() >> 56).to_u8_wrapping()
     }
-    jpeg.Image(width, height, format, pixels)
+    image.Image(width, height, format, pixels)
 }
 
 --- Fail unless the channels of the two images differ by at most `limit` on average. ---
-fun check_similar(want &jpeg.Image, got &jpeg.Image, limit Float) !void {
+fun check_similar(want &image.Image, got &image.Image, limit Float) !void {
     try test.eq(want.width, got.width)
     try test.eq(want.height, got.height)
     try test.ok(want.format == got.format)
@@ -305,8 +306,8 @@ fun check_similar(want &jpeg.Image, got &jpeg.Image, limit Float) !void {
 --- Return the orientation of an image that has `exif` as its EXIF data. ---
 fun orientation_of(exif []U8) !?Int {
     let @local = Arena()
-    let image = waves(8, 8, jpeg.PixelFormat.gray, @local)
-    let data = try encode(&image, @local, exif = exif)
+    let img = waves(8, 8, image.PixelFormat.gray, @local)
+    let data = try encode(&img, @local, exif = exif)
     let info = try jpeg.Info.parse(data, @local)
     let orientation ?Int = info.orientation()
     orientation
@@ -317,89 +318,105 @@ pub fun main() void {
 
     let decode_suite = test.Suite.new("decode", @local)
     decode_suite.test("subsampling 4:4:4", fun() {
-        try check_pixels(yuv444, jpeg.PixelFormat.rgb, 0xdeafe4e0)
+        try check_pixels(yuv444, image.PixelFormat.rgb, 0xdeafe4e0)
     })
     decode_suite.test("subsampling 4:2:2", fun() {
-        try check_pixels(yuv422, jpeg.PixelFormat.rgb, 0x1981b7a1)
+        try check_pixels(yuv422, image.PixelFormat.rgb, 0x1981b7a1)
     })
     decode_suite.test("subsampling 4:4:0", fun() {
-        try check_pixels(yuv440, jpeg.PixelFormat.rgb, 0x47634e58)
+        try check_pixels(yuv440, image.PixelFormat.rgb, 0x47634e58)
     })
     decode_suite.test("subsampling 4:2:0", fun() {
-        try check_pixels(yuv420, jpeg.PixelFormat.rgb, 0xf6436ec7)
+        try check_pixels(yuv420, image.PixelFormat.rgb, 0xf6436ec7)
     })
     decode_suite.test("subsampling 4:1:1", fun() {
-        try check_pixels(yuv411, jpeg.PixelFormat.rgb, 0xf0276d42)
+        try check_pixels(yuv411, image.PixelFormat.rgb, 0xf0276d42)
     })
     decode_suite.test("restart markers", fun() {
-        try check_pixels(restart_markers, jpeg.PixelFormat.rgb, 0xf6436ec7)
+        try check_pixels(restart_markers, image.PixelFormat.rgb, 0xf6436ec7)
     })
     decode_suite.test("one scan per component", fun() {
-        try check_pixels(separate_scans, jpeg.PixelFormat.rgb, 0xf6436ec7)
+        try check_pixels(separate_scans, image.PixelFormat.rgb, 0xf6436ec7)
     })
     decode_suite.test("gray", fun() {
-        try check_pixels(gray, jpeg.PixelFormat.gray, 0x2e197d38)
+        try check_pixels(gray, image.PixelFormat.gray, 0x2e197d38)
     })
     decode_suite.test("progressive 4:2:0", fun() {
-        try check_pixels(progressive, jpeg.PixelFormat.rgb, 0xf6436ec7)
+        try check_pixels(progressive, image.PixelFormat.rgb, 0xf6436ec7)
     })
     decode_suite.test("progressive 4:4:4", fun() {
-        try check_pixels(progressive_444, jpeg.PixelFormat.rgb, 0xdeafe4e0)
+        try check_pixels(progressive_444, image.PixelFormat.rgb, 0xdeafe4e0)
     })
     decode_suite.test("progressive gray", fun() {
-        try check_pixels(progressive_gray, jpeg.PixelFormat.gray, 0x2e197d38)
+        try check_pixels(progressive_gray, image.PixelFormat.gray, 0x2e197d38)
     })
     decode_suite.test("progressive with restart markers", fun() {
-        try check_pixels(progressive_restart, jpeg.PixelFormat.rgb, 0xf6436ec7)
+        try check_pixels(progressive_restart, image.PixelFormat.rgb, 0xf6436ec7)
     })
     decode_suite.test("progressive scans that were written by hand", fun() {
         let @local = Arena()
-        let image = try decode_scans([dc_scan, ac_scan, refining_scan, end_of_image][..], @local)
-        try test.eq(8, image.width)
-        try test.eq(8, image.height)
-        try test.eq(U32(0x4eeffbf4), crc32.crc32(image.pixels))
+        let img = try decode_scans([dc_scan, ac_scan, refining_scan, end_of_image][..], @local)
+        try test.eq(8, img.width)
+        try test.eq(8, img.height)
+        try test.eq(U32(0x4eeffbf4), crc32.crc32(img.pixels))
     })
     -- The scans behind the first one of each component only add detail.
     decode_suite.test("a progressive image is complete without its last scans", fun() {
         let @local = Arena()
-        let image = try decode_scans([dc_scan, end_of_image][..], @local)
-        try test.eq(U32(0x4eeffbf4), crc32.crc32(image.pixels))
+        let img = try decode_scans([dc_scan, end_of_image][..], @local)
+        try test.eq(U32(0x4eeffbf4), crc32.crc32(img.pixels))
     })
     decode_suite.test("RGB without YCbCr", fun() {
-        try check_pixels(rgb, jpeg.PixelFormat.rgb, 0xaaf7c22c)
+        try check_pixels(rgb, image.PixelFormat.rgb, 0xaaf7c22c)
     })
     decode_suite.test("CMYK", fun() {
-        try check_pixels(cmyk, jpeg.PixelFormat.rgb, 0x3c1f6a8c)
+        try check_pixels(cmyk, image.PixelFormat.rgb, 0x3c1f6a8c)
     })
     decode_suite.test("YCCK", fun() {
-        try check_pixels(ycck, jpeg.PixelFormat.rgb, 0xba742c8e)
+        try check_pixels(ycck, image.PixelFormat.rgb, 0xba742c8e)
     })
     decode_suite.test("a color image as gray is its brightness", fun() {
         let @local = Arena()
-        let image = try jpeg.decode(load(yuv420, @local), @local, format = jpeg.PixelFormat.gray)
-        try test.eq(17 * 13, image.pixels.len)
-        try test.eq(U32(0x2e197d38), crc32.crc32(image.pixels))
+        let img = try jpeg.decode(load(yuv420, @local), @local, format = image.PixelFormat.gray)
+        try test.eq(17 * 13, img.pixels.len)
+        try test.eq(U32(0x2e197d38), crc32.crc32(img.pixels))
     })
     decode_suite.test("a color image as RGBA is opaque", fun() {
         let @local = Arena()
         let want = try jpeg.decode(load(yuv420, @local), @local)
-        let image = try jpeg.decode(load(yuv420, @local), @local, format = jpeg.PixelFormat.rgba)
-        try test.eq(17 * 13 * 4, image.pixels.len)
+        let img = try jpeg.decode(load(yuv420, @local), @local, format = image.PixelFormat.rgba)
+        try test.eq(17 * 13 * 4, img.pixels.len)
         for i in 0..17 * 13 {
-            try test.eq(want.pixels[i * 3..i * 3 + 3], image.pixels[i * 4..i * 4 + 3])
-            try test.eq(U8(255), image.pixels[i * 4 + 3])
+            try test.eq(want.pixels[i * 3..i * 3 + 3], img.pixels[i * 4..i * 4 + 3])
+            try test.eq(U8(255), img.pixels[i * 4 + 3])
+        }
+    })
+    decode_suite.test("formats that JPEG does not have are converted", fun() {
+        let @local = Arena()
+        let data = load(yuv444, @local)
+        let gray = try jpeg.decode(data, @local, format = image.PixelFormat.gray)
+        let rgb = try jpeg.decode(data, @local)
+        for format in [image.PixelFormat.gray_alpha, image.PixelFormat.gray_16, image.PixelFormat.gray_alpha_16][..] {
+            let img = try jpeg.decode(data, @local, format = format)
+            try test.ok(format == img.format)
+            try test.eq(gray.convert(format, @local).pixels, img.pixels)
+        }
+        for format in [image.PixelFormat.rgb_16, image.PixelFormat.rgba_16][..] {
+            let img = try jpeg.decode(data, @local, format = format)
+            try test.ok(format == img.format)
+            try test.eq(rgb.convert(format, @local).pixels, img.pixels)
         }
     })
     decode_suite.test("a gray image as RGB repeats its brightness", fun() {
         let @local = Arena()
-        let image = try jpeg.decode(load(gray, @local), @local, format = jpeg.PixelFormat.rgb)
-        try test.eq([U8(167), 167, 167, 195, 195, 195][..], image.pixels[0..6])
+        let img = try jpeg.decode(load(gray, @local), @local, format = image.PixelFormat.rgb)
+        try test.eq([U8(167), 167, 167, 195, 195, 195][..], img.pixels[0..6])
     })
     decode_suite.test("the image is complete without its last marker", fun() {
         let @local = Arena()
         let data = load(yuv420, @local)
-        let image = try jpeg.decode(data[0..data.len - 2], @local)
-        try test.eq(U32(0xf6436ec7), crc32.crc32(image.pixels))
+        let img = try jpeg.decode(data[0..data.len - 2], @local)
+        try test.eq(U32(0xf6436ec7), crc32.crc32(img.pixels))
     })
     _ = decode_suite.run()
 
@@ -472,8 +489,8 @@ pub fun main() void {
         let allowed = @local.slice.<[]U8>(501, refining_scan)
         allowed[0] = dc_scan
         allowed[500] = end_of_image
-        let image = try decode_scans(allowed, @local)
-        try test.eq(U32(0x4eeffbf4), crc32.crc32(image.pixels))
+        let img = try decode_scans(allowed, @local)
+        try test.eq(U32(0x4eeffbf4), crc32.crc32(img.pixels))
         let too_many = @local.slice.<[]U8>(502, refining_scan)
         too_many[0] = dc_scan
         too_many[501] = end_of_image
@@ -543,15 +560,15 @@ pub fun main() void {
     -- `do_block_smoothing` turned off, unless a comment says something else.
     let damage_suite = test.Suite.new("decode with allow_damage", @local)
     damage_suite.test("images without damage are the same", fun() {
-        try check_pixels(yuv444, jpeg.PixelFormat.rgb, 0xdeafe4e0, allow_damage = true)
-        try check_pixels(yuv420, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
-        try check_pixels(restart_markers, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
-        try check_pixels(separate_scans, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
-        try check_pixels(gray, jpeg.PixelFormat.gray, 0x2e197d38, allow_damage = true)
-        try check_pixels(gray_restart, jpeg.PixelFormat.gray, 0x2e197d38, allow_damage = true)
-        try check_pixels(cmyk, jpeg.PixelFormat.rgb, 0x3c1f6a8c, allow_damage = true)
-        try check_pixels(progressive, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
-        try check_pixels(progressive_restart, jpeg.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(yuv444, image.PixelFormat.rgb, 0xdeafe4e0, allow_damage = true)
+        try check_pixels(yuv420, image.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(restart_markers, image.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(separate_scans, image.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(gray, image.PixelFormat.gray, 0x2e197d38, allow_damage = true)
+        try check_pixels(gray_restart, image.PixelFormat.gray, 0x2e197d38, allow_damage = true)
+        try check_pixels(cmyk, image.PixelFormat.rgb, 0x3c1f6a8c, allow_damage = true)
+        try check_pixels(progressive, image.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
+        try check_pixels(progressive_restart, image.PixelFormat.rgb, 0xf6436ec7, allow_damage = true)
     })
     damage_suite.test("an image that is cut off keeps its first blocks", fun() {
         let @local = Arena()
@@ -564,9 +581,9 @@ pub fun main() void {
         let data = load(gray_restart, @local)
         let want = try jpeg.decode(data, @local)
         -- The first row of blocks is complete here.
-        let image = try jpeg.decode(data[0..find_marker(data, 0xD2)], @local, allow_damage = true)
-        try test.eq(want.pixels[0..8 * 17], image.pixels[0..8 * 17])
-        try test.eq(@local.slice.<U8>(5 * 17, 128), image.pixels[8 * 17..])
+        let img = try jpeg.decode(data[0..find_marker(data, 0xD2)], @local, allow_damage = true)
+        try test.eq(want.pixels[0..8 * 17], img.pixels[0..8 * 17])
+        try test.eq(@local.slice.<U8>(5 * 17, 128), img.pixels[8 * 17..])
     })
     damage_suite.test("an image is without colors if their scans are cut off", fun() {
         let @local = Arena()
@@ -587,14 +604,14 @@ pub fun main() void {
         let want = try jpeg.decode(data, @local)
         data[find_marker(data, 0xD0) + 1] = 0
         try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
-        let image = try jpeg.decode(data, @local, allow_damage = true)
+        let img = try jpeg.decode(data, @local, allow_damage = true)
         for y in 0..8 {
             let row = y * 17
-            try test.eq(want.pixels[row..row + 8], image.pixels[row..row + 8])
-            try test.eq([8 of U8(128)][..], image.pixels[row + 8..row + 16])
-            try test.eq(want.pixels[row + 16], image.pixels[row + 16])
+            try test.eq(want.pixels[row..row + 8], img.pixels[row..row + 8])
+            try test.eq([8 of U8(128)][..], img.pixels[row + 8..row + 16])
+            try test.eq(want.pixels[row + 16], img.pixels[row + 16])
         }
-        try test.eq(want.pixels[8 * 17..], image.pixels[8 * 17..])
+        try test.eq(want.pixels[8 * 17..], img.pixels[8 * 17..])
     })
     -- libjpeg only finds its way back if at most 2 markers are missing.
     damage_suite.test("the block behind many missing restart markers is right", fun() {
@@ -605,11 +622,11 @@ pub fun main() void {
         data[find_marker(data, 0xD1) + 1] = 0
         data[find_marker(data, 0xD2) + 1] = 0
         data[find_marker(data, 0xD3) + 1] = 0
-        let image = try jpeg.decode(data, @local, allow_damage = true)
+        let img = try jpeg.decode(data, @local, allow_damage = true)
         for y in 8..13 {
             let row = y * 17
-            try test.eq([16 of U8(128)][..], image.pixels[row..row + 16])
-            try test.eq(want.pixels[row + 16], image.pixels[row + 16])
+            try test.eq([16 of U8(128)][..], img.pixels[row..row + 16])
+            try test.eq(want.pixels[row + 16], img.pixels[row + 16])
         }
     })
     -- libjpeg takes the wrong marker for a real one and loses other blocks.
@@ -620,12 +637,12 @@ pub fun main() void {
         let first_marker = find_marker(data, 0xD0)
         _ = data[first_marker - 8..].set(b"\xFF\xD2")
         try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
-        let image = try jpeg.decode(data, @local, allow_damage = true)
+        let img = try jpeg.decode(data, @local, allow_damage = true)
         for y in 0..8 {
             let row = y * 17
-            try test.eq(want.pixels[row + 8..row + 17], image.pixels[row + 8..row + 17])
+            try test.eq(want.pixels[row + 8..row + 17], img.pixels[row + 8..row + 17])
         }
-        try test.eq(want.pixels[8 * 17..], image.pixels[8 * 17..])
+        try test.eq(want.pixels[8 * 17..], img.pixels[8 * 17..])
     })
     damage_suite.test("bits that are no Huffman code", fun() {
         let @local = Arena()
@@ -687,10 +704,10 @@ pub fun main() void {
         let frame = find_segment(data, 0xC0)
         _ = data[frame + 1..].set(b"\x10\x00")
         try test.err(jpeg.decode(data, @local), jpeg.DecodeErr.malformed)
-        let image = try jpeg.decode(data, @local, allow_damage = true)
-        try test.eq(4096, image.height)
-        try test.eq(want.pixels, image.pixels[0..want.pixels.len])
-        try test.eq(U8(128), image.pixels[image.pixels.len - 1])
+        let img = try jpeg.decode(data, @local, allow_damage = true)
+        try test.eq(4096, img.height)
+        try test.eq(want.pixels, img.pixels[0..want.pixels.len])
+        try test.eq(U8(128), img.pixels[img.pixels.len - 1])
     })
     damage_suite.test("damage in front of the pixels is an error", fun() {
         let @local = Arena()
@@ -708,89 +725,116 @@ pub fun main() void {
     damage_suite.test("the example of the documentation", fun() {
         let @local = Arena()
         let data = load(yuv444, @local)[0..400]
-        let image = match jpeg.decode(data, @local) {
+        let img = match jpeg.decode(data, @local) {
             case Err: try jpeg.decode(data, @local, allow_damage = true)
-            else image: image
+            else img: img
         }
-        try test.eq(U32(0x5cca2008), crc32.crc32(image.pixels))
+        try test.eq(U32(0x5cca2008), crc32.crc32(img.pixels))
     })
     _ = damage_suite.run()
 
     let encode_suite = test.Suite.new("encode", @local)
     encode_suite.test("every format", fun() {
-        for format in [jpeg.PixelFormat.gray, jpeg.PixelFormat.rgb, jpeg.PixelFormat.rgba][..] {
+        for format in [image.PixelFormat.gray, image.PixelFormat.rgb, image.PixelFormat.rgba][..] {
             let @local = Arena()
-            mut image = waves(100, 75, format, @local)
-            if format == jpeg.PixelFormat.rgba {
+            mut img = waves(100, 75, format, @local)
+            if format == image.PixelFormat.rgba {
                 for i in 0..100 * 75 {
-                    image.pixels[i * 4 + 3] = 255
+                    img.pixels[i * 4 + 3] = 255
                 }
             }
-            let data = try encode(&image, @local, quality = 90)
+            let data = try encode(&img, @local, quality = 90)
             let got = try jpeg.decode(data, @local, format = format)
-            try check_similar(&image, &got, 2.0)
+            try check_similar(&img, &got, 2.0)
         }
+    })
+    -- The images with alpha are transparent, and this does not make a difference.
+    encode_suite.test("formats that JPEG does not have are converted", fun() {
+        let @local = Arena()
+        let gray = waves(20, 20, image.PixelFormat.gray, @local)
+        let gray_alpha = gray.convert(image.PixelFormat.gray_alpha, @local)
+        let gray_16 = gray.convert(image.PixelFormat.gray_16, @local)
+        let gray_alpha_16 = gray.convert(image.PixelFormat.gray_alpha_16, @local)
+        for i in 0..20 * 20 {
+            gray_alpha.pixels[i * 2 + 1] = 0
+            gray_alpha_16.pixels[i * 4 + 2] = 0
+            gray_alpha_16.pixels[i * 4 + 3] = 0
+        }
+        let want_gray = try encode(&gray, @local)
+        try test.eq(want_gray, try encode(&gray_alpha, @local))
+        try test.eq(want_gray, try encode(&gray_16, @local))
+        try test.eq(want_gray, try encode(&gray_alpha_16, @local))
+        let rgb = waves(20, 20, image.PixelFormat.rgb, @local)
+        let rgb_16 = rgb.convert(image.PixelFormat.rgb_16, @local)
+        let rgba_16 = rgb.convert(image.PixelFormat.rgba_16, @local)
+        for i in 0..20 * 20 {
+            rgba_16.pixels[i * 8 + 6] = 0
+            rgba_16.pixels[i * 8 + 7] = 0
+        }
+        let want_rgb = try encode(&rgb, @local)
+        try test.eq(want_rgb, try encode(&rgb_16, @local))
+        try test.eq(want_rgb, try encode(&rgba_16, @local))
     })
     encode_suite.test("every subsampling", fun() {
         let @local = Arena()
-        let image = waves(100, 75, jpeg.PixelFormat.rgb, @local)
-        let full = try encode(&image, @local, quality = 85, subsampling = jpeg.Subsampling.yuv444)
-        let half = try encode(&image, @local, quality = 85, subsampling = jpeg.Subsampling.yuv420)
+        let img = waves(100, 75, image.PixelFormat.rgb, @local)
+        let full = try encode(&img, @local, quality = 85, subsampling = jpeg.Subsampling.yuv444)
+        let half = try encode(&img, @local, quality = 85, subsampling = jpeg.Subsampling.yuv420)
         let full_image = try jpeg.decode(full, @local)
         let half_image = try jpeg.decode(half, @local)
-        try check_similar(&image, &full_image, 2.0)
-        try check_similar(&image, &half_image, 2.5)
+        try check_similar(&img, &full_image, 2.0)
+        try check_similar(&img, &half_image, 2.5)
         try test.lt_int(half.len, full.len)
     })
     encode_suite.test("the subsampling follows the quality", fun() {
         let @local = Arena()
-        let image = waves(40, 40, jpeg.PixelFormat.rgb, @local)
-        let half = try encode(&image, @local, quality = 89, subsampling = jpeg.Subsampling.yuv420)
-        let full = try encode(&image, @local, quality = 90, subsampling = jpeg.Subsampling.yuv444)
-        try test.eq(half, try encode(&image, @local, quality = 89))
-        try test.eq(full, try encode(&image, @local, quality = 90))
+        let img = waves(40, 40, image.PixelFormat.rgb, @local)
+        let half = try encode(&img, @local, quality = 89, subsampling = jpeg.Subsampling.yuv420)
+        let full = try encode(&img, @local, quality = 90, subsampling = jpeg.Subsampling.yuv444)
+        try test.eq(half, try encode(&img, @local, quality = 89))
+        try test.eq(full, try encode(&img, @local, quality = 90))
     })
     -- These sizes fill the last block or MCU in every possible way.
     encode_suite.test("every size up to 18 by 18", fun() {
         for width in 1..19 {
             for height in 1..19 {
                 let @local = Arena()
-                let image = waves(width, height, jpeg.PixelFormat.rgb, @local)
-                let data = try encode(&image, @local, quality = 95, subsampling = jpeg.Subsampling.yuv420)
+                let img = waves(width, height, image.PixelFormat.rgb, @local)
+                let data = try encode(&img, @local, quality = 95, subsampling = jpeg.Subsampling.yuv420)
                 let got = try jpeg.decode(data, @local)
-                try check_similar(&image, &got, 6.0)
+                try check_similar(&img, &got, 6.0)
             }
         }
     })
     encode_suite.test("a higher quality is closer and larger", fun() {
         let @local = Arena()
-        let image = noise(64, 64, jpeg.PixelFormat.gray, @local)
-        let low = try encode(&image, @local, quality = 1)
-        let middle = try encode(&image, @local, quality = 75)
-        let high = try encode(&image, @local, quality = 100)
+        let img = noise(64, 64, image.PixelFormat.gray, @local)
+        let low = try encode(&img, @local, quality = 1)
+        let middle = try encode(&img, @local, quality = 75)
+        let high = try encode(&img, @local, quality = 100)
         try test.lt_int(low.len, middle.len)
         try test.lt_int(middle.len, high.len)
         let got = try jpeg.decode(high, @local)
-        try check_similar(&image, &got, 0.6)
+        try check_similar(&img, &got, 0.6)
     })
     encode_suite.test("a quality out of range is the nearest one", fun() {
         let @local = Arena()
-        let image = waves(20, 20, jpeg.PixelFormat.rgb, @local)
-        try test.eq(try encode(&image, @local, quality = 1), try encode(&image, @local, quality = -5))
-        try test.eq(try encode(&image, @local, quality = 100), try encode(&image, @local, quality = 101))
+        let img = waves(20, 20, image.PixelFormat.rgb, @local)
+        try test.eq(try encode(&img, @local, quality = 1), try encode(&img, @local, quality = -5))
+        try test.eq(try encode(&img, @local, quality = 100), try encode(&img, @local, quality = 101))
     })
     encode_suite.test("a size that JPEG cannot store", fun() {
         let @local = Arena()
-        let empty = jpeg.Image(0, 0, jpeg.PixelFormat.gray, @local.slice.<U8>(0, 0))
-        let wide = jpeg.Image(65536, 1, jpeg.PixelFormat.gray, @local.slice.<U8>(65536, 0))
+        let empty = image.Image(0, 0, image.PixelFormat.gray, @local.slice.<U8>(0, 0))
+        let wide = image.Image(65536, 1, image.PixelFormat.gray, @local.slice.<U8>(65536, 0))
         try test.err(encode(&empty, @local), jpeg.EncodeErr.invalid_size)
         try test.err(encode(&wide, @local), jpeg.EncodeErr.invalid_size)
     })
     encode_suite.test("pixels that do not match the size panic", fun() {
         try test.panics(fun() !void {
             let @local = Arena()
-            let image = jpeg.Image(2, 2, jpeg.PixelFormat.rgb, @local.slice.<U8>(11, 0))
-            _ = try encode(&image, @local)
+            let img = image.Image(2, 2, image.PixelFormat.rgb, @local.slice.<U8>(11, 0))
+            _ = try encode(&img, @local)
         }, "jpeg.encode: pixels does not match")
     })
     _ = encode_suite.run()
@@ -801,16 +845,16 @@ pub fun main() void {
         let color = try jpeg.Info.parse(load(yuv420, @local), @local)
         try test.eq(17, color.width)
         try test.eq(13, color.height)
-        try test.ok(color.format == jpeg.PixelFormat.rgb)
+        try test.ok(color.format == image.PixelFormat.rgb)
         let no_color = try jpeg.Info.parse(load(gray, @local), @local)
-        try test.ok(no_color.format == jpeg.PixelFormat.gray)
+        try test.ok(no_color.format == image.PixelFormat.gray)
     })
     info_suite.test("a progressive image", fun() {
         let @local = Arena()
         let info = try jpeg.Info.parse(load(progressive, @local), @local)
         try test.eq(17, info.width)
         try test.eq(13, info.height)
-        try test.ok(info.format == jpeg.PixelFormat.rgb)
+        try test.ok(info.format == image.PixelFormat.rgb)
     })
     -- Such a marker has no segment. `decode()` skips it, and so do Go and libjpeg.
     info_suite.test("a restart marker in front of the frame", fun() {
@@ -820,8 +864,8 @@ pub fun main() void {
         let info = try jpeg.Info.parse(joined, @local)
         try test.eq(17, info.width)
         try test.eq(13, info.height)
-        let image = try jpeg.decode(joined, @local)
-        try test.eq(U32(0xf6436ec7), crc32.crc32(image.pixels))
+        let img = try jpeg.decode(joined, @local)
+        try test.eq(U32(0xf6436ec7), crc32.crc32(img.pixels))
     })
     info_suite.test("nothing but pixels", fun() {
         let @local = Arena()
@@ -835,12 +879,12 @@ pub fun main() void {
     })
     info_suite.test("everything that encode() writes", fun() {
         let @local = Arena()
-        let image = waves(20, 20, jpeg.PixelFormat.rgb, @local)
+        let img = waves(20, 20, image.PixelFormat.rgb, @local)
         let exif = b"II*\0\x08\0\0\0\0\0"
         let comments = [b"first", b"", b"third"]
         -- This needs three segments.
-        let profile []U8 = noise(150_000, 1, jpeg.PixelFormat.gray, @local).pixels
-        let data = try encode(&image, @local, exif = exif, icc_profile = profile, comments = comments[..])
+        let profile []U8 = noise(150_000, 1, image.PixelFormat.gray, @local).pixels
+        let data = try encode(&img, @local, exif = exif, icc_profile = profile, comments = comments[..])
         let info = try jpeg.Info.parse(data, @local)
         try test.eq(20, info.width)
         try test.eq(Option(exif), info.exif)
@@ -850,10 +894,10 @@ pub fun main() void {
     })
     info_suite.test("the longest metadata", fun() {
         let @local = Arena()
-        let image = waves(8, 8, jpeg.PixelFormat.gray, @local)
+        let img = waves(8, 8, image.PixelFormat.gray, @local)
         let bytes []U8 = @local.slice.<U8>(16_707_346, 7)
         let data = try encode(
-            &image, @local, exif = bytes[0..65527], icc_profile = bytes[0..16_707_345], comments = [bytes[0..65533]][..])
+            &img, @local, exif = bytes[0..65527], icc_profile = bytes[0..16_707_345], comments = [bytes[0..65533]][..])
         let info = try jpeg.Info.parse(data, @local)
         try test.eq(Option(bytes[0..65527]), info.exif)
         try test.eq(65533, info.comments[0].len)
@@ -861,14 +905,14 @@ pub fun main() void {
             case None: return test.AssertErr.mismatch
             else p: try test.eq(16_707_345, p.len)
         }
-        try test.err(encode(&image, @local, exif = bytes[0..65528]), jpeg.EncodeErr.exif_too_long)
-        try test.err(encode(&image, @local, icc_profile = bytes), jpeg.EncodeErr.icc_profile_too_long)
-        try test.err(encode(&image, @local, comments = [bytes[0..65534]][..]), jpeg.EncodeErr.comment_too_long)
+        try test.err(encode(&img, @local, exif = bytes[0..65528]), jpeg.EncodeErr.exif_too_long)
+        try test.err(encode(&img, @local, icc_profile = bytes), jpeg.EncodeErr.icc_profile_too_long)
+        try test.err(encode(&img, @local, comments = [bytes[0..65534]][..]), jpeg.EncodeErr.comment_too_long)
     })
     info_suite.test("a color profile with a missing part", fun() {
         let @local = Arena()
-        let image = waves(8, 8, jpeg.PixelFormat.gray, @local)
-        mut data = (try encode(&image, @local, icc_profile = b"profile")).copy(@local)
+        let img = waves(8, 8, image.PixelFormat.gray, @local)
+        mut data = (try encode(&img, @local, icc_profile = b"profile")).copy(@local)
         -- Say that this is part 1 of 2.
         data[find_segment(data, 0xE2) + 13] = 2
         let info = try jpeg.Info.parse(data, @local)

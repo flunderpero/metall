@@ -1,0 +1,83 @@
+use std.image
+use std.test
+
+--- Check what one pixel is in another format. ---
+fun check(pixel []U8, from image.PixelFormat, want []U8, to image.PixelFormat) !void {
+    let @local = Arena()
+    let img = image.Image(1, 1, from, pixel.copy(@local))
+    let got = img.convert(to, @local)
+    try test.eq(1, got.width)
+    try test.eq(1, got.height)
+    try test.ok(to == got.format)
+    try test.eq(want, got.pixels)
+}
+
+pub fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("convert", @local)
+    suite.test("the same format is a copy", fun() {
+        let @local = Arena()
+        let img = image.Image(2, 1, image.PixelFormat.gray, b"\x01\x02".copy(@local))
+        let same = img.convert(image.PixelFormat.gray, @local)
+        same.pixels[0] = 9
+        try test.eq(b"\x01\x02", img.pixels)
+        try test.eq(b"\x09\x02", same.pixels)
+    })
+    suite.test("gray", fun() {
+        let gray = image.PixelFormat.gray
+        try check(b"\x07", gray, b"\x07\xFF", image.PixelFormat.gray_alpha)
+        try check(b"\x07", gray, b"\x07\x07\x07", image.PixelFormat.rgb)
+        try check(b"\x07", gray, b"\x07\x07\x07\xFF", image.PixelFormat.rgba)
+        try check(b"\x07", gray, b"\x07\x07", image.PixelFormat.gray_16)
+        try check(b"\x07", gray, b"\x07\x07\xFF\xFF", image.PixelFormat.gray_alpha_16)
+        try check(b"\x07", gray, b"\x07\x07\x07\x07\x07\x07", image.PixelFormat.rgb_16)
+        try check(b"\x07", gray, b"\x07\x07\x07\x07\x07\x07\xFF\xFF", image.PixelFormat.rgba_16)
+    })
+    suite.test("RGB", fun() {
+        let rgb = image.PixelFormat.rgb
+        try check(b"\x01\x02\x03", rgb, b"\x01\x02\x03\xFF", image.PixelFormat.rgba)
+        try check(b"\x01\x02\x03", rgb, b"\x01\x01\x02\x02\x03\x03", image.PixelFormat.rgb_16)
+        try check(b"\x01\x02\x03", rgb, b"\x02\xFF", image.PixelFormat.gray_alpha)
+    })
+    -- The eye sees green as brighter than red, and red as brighter than blue.
+    suite.test("the brightness of a color", fun() {
+        let rgb = image.PixelFormat.rgb
+        let gray = image.PixelFormat.gray
+        try check([U8(255), 0, 0][..], rgb, [U8(76)][..], gray)
+        try check([U8(0), 255, 0][..], rgb, [U8(150)][..], gray)
+        try check([U8(0), 0, 255][..], rgb, [U8(29)][..], gray)
+        try check([U8(255), 255, 255][..], rgb, [U8(255)][..], gray)
+    })
+    -- The color of a transparent pixel is not black, it stays what it is.
+    suite.test("alpha is dropped without a change to the colors", fun() {
+        try check(b"\x01\x02\x03\0", image.PixelFormat.rgba, b"\x01\x02\x03", image.PixelFormat.rgb)
+        try check(b"\x01\x02\x03\x80", image.PixelFormat.rgba, b"\x02\x80", image.PixelFormat.gray_alpha)
+        try check(b"\x07\0", image.PixelFormat.gray_alpha, b"\x07", image.PixelFormat.gray)
+    })
+    -- 0x0181 is 1.498 in 8 bits and 0x0182 is 1.502.
+    suite.test("16 bits are rounded to 8 bits", fun() {
+        let gray_16 = image.PixelFormat.gray_16
+        try check(b"\x01\x81", gray_16, b"\x01", image.PixelFormat.gray)
+        try check(b"\x01\x82", gray_16, b"\x02", image.PixelFormat.gray)
+        try check(b"\xFF\xFF", gray_16, b"\xFF", image.PixelFormat.gray)
+        try check(
+            b"\x12\x34\x56\x78\x9A\xBC\xDE\xF0", image.PixelFormat.rgba_16, b"\x12\x56\x9A\xDE", image.PixelFormat.rgba)
+    })
+    suite.test("16 bits keep both bytes in another format with 16 bits", fun() {
+        let gray_16 = image.PixelFormat.gray_16
+        try check(b"\x12\x34", gray_16, b"\x12\x34\xFF\xFF", image.PixelFormat.gray_alpha_16)
+        try check(b"\x12\x34", gray_16, b"\x12\x34\x12\x34\x12\x34", image.PixelFormat.rgb_16)
+        try check(
+            b"\x12\x34\x56\x78\x9A\xBC", image.PixelFormat.rgb_16, b"\x12\x34\x56\x78\x9A\xBC\xFF\xFF",
+            image.PixelFormat.rgba_16)
+        try check(b"\x12\x34\x56\x78", image.PixelFormat.gray_alpha_16, b"\x12\x34", gray_16)
+    })
+    suite.test("rows that are too short for the pixels panic", fun() {
+        try test.panics(fun() !void {
+            mut out = [1 of U8(0)]
+            image.convert_pixels(b"\x01\x02", image.PixelFormat.gray, out[..], image.PixelFormat.gray)
+        }, "out of bounds")
+    })
+    _ = suite.run()
+}

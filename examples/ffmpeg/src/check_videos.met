@@ -6,8 +6,8 @@ use local.libav
 use local.thumbnail.Thumbnail
 use local.video
 use std.fs
+use std.image
 use std.io
-use std.jpeg
 use std.list.List
 use std.os
 use std.test
@@ -139,12 +139,12 @@ fun milliseconds(n Int) time.Duration {
 --- Check that the pixel at the given place has nearly the color `want`.
 
     The place goes from 0 to 100 in both directions. ---
-fun check_pixel(image jpeg.Image, x Int, y Int, want []Int) !void {
+fun check_pixel(img image.Image, x Int, y Int, want []Int) !void {
     let @local = Arena()
-    let column = image.width * x / 100
-    let row = image.height * y / 100
-    let at = (row * image.width + column) * 3
-    let got = image.pixels[at..at + 3]
+    let column = img.width * x / 100
+    let row = img.height * y / 100
+    let at = (row * img.width + column) * 3
+    let got = img.pixels[at..at + 3]
     for channel in 0..3 {
         let distance = (got[channel].to_int() - want[channel]).abs()
         let msg = f"the pixel at {x}%, {y}% is {got} instead of {want}".build(@local)

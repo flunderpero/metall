@@ -3,7 +3,7 @@
     `Thumbnail.extract()` turns a keyframe of a video into a small image. ---
 use std.cmp
 use std.fs
-use std.jpeg
+use std.image
 use std.time
 use local.libav
 
@@ -12,7 +12,7 @@ pub enum ThumbnailErr Err =
     | no_frame
 
 pub struct Thumbnail {
-    pub image jpeg.Image
+    pub image image.Image
     --- Where the picture is in the video, or `None` if the file does not say it. ---
     pub time ?time.Duration
 }
@@ -218,7 +218,7 @@ fun find_keyframe(path fs.Path, at Int, from ?Int, until ?Int, start_anywhere Bo
     let height = cmp.max(1, (info.height.to_float() * scale).round().to_int_clamped())
     let @local = Arena()
     let stored = try best.to_rgb(video, width, height, @local)
-    let image = turn(stored, video.orientation(), @a)
+    let img = turn(stored, video.orientation(), @a)
     let position ?time.Duration = match info.shown_at {
         case None: None()
         else t: time.nanosecond.times(video.to_nanoseconds(t))
@@ -227,23 +227,23 @@ fun find_keyframe(path fs.Path, at Int, from ?Int, until ?Int, start_anywhere Bo
         case None: false
         else t: t > limit
     }
-    Search(Thumbnail(image, position), is_after, started_at, true)
+    Search(Thumbnail(img, position), is_after, started_at, true)
 }
 
 --- Return a copy of an RGB image that is turned and mirrored. ---
-fun turn(image jpeg.Image, o libav.Orientation, @a Arena) jpeg.Image {
-    let width = if o.is_sideways { image.height } else { image.width }
-    let height = if o.is_sideways { image.width } else { image.height }
-    let pixels = @a.slice.<U8>(image.pixels.len, 0)
+fun turn(img image.Image, o libav.Orientation, @a Arena) image.Image {
+    let width = if o.is_sideways { img.height } else { img.width }
+    let height = if o.is_sideways { img.width } else { img.height }
+    let pixels = @a.slice.<U8>(img.pixels.len, 0)
     for y in 0..height {
         for x in 0..width {
             let from_x = if o.is_sideways { y } else { x }
             let from_y = if o.is_sideways { x } else { y }
-            let source_x = if o.flip_x { image.width - 1 - from_x } else { from_x }
-            let source_y = if o.flip_y { image.height - 1 - from_y } else { from_y }
-            let source = (source_y * image.width + source_x) * 3
-            _ = pixels[(y * width + x) * 3..].set(image.pixels[source..source + 3])
+            let source_x = if o.flip_x { img.width - 1 - from_x } else { from_x }
+            let source_y = if o.flip_y { img.height - 1 - from_y } else { from_y }
+            let source = (source_y * img.width + source_x) * 3
+            _ = pixels[(y * width + x) * 3..].set(img.pixels[source..source + 3])
         }
     }
-    jpeg.Image(width, height, image.format, pixels)
+    image.Image(width, height, img.format, pixels)
 }

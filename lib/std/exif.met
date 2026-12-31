@@ -1,0 +1,47 @@
+--- # EXIF
+
+    Read EXIF data, which cameras and phones store in JPEG and PNG files. It is a TIFF file without
+    pixels. ---
+
+--- Return how the image has to be turned for viewing, a number from 1 to 8.
+
+    1 means that the pixels are upright already. 3, 6 and 8 mean that they have to be turned
+    clockwise by 180, 90 and 270 degrees. 2, 4, 5 and 7 are mirrored as well.
+
+    Return `None` if the data has no valid orientation. ---
+pub fun orientation(tiff []U8) ?Int {
+    if tiff.len < 8 {
+        return None()
+    }
+    let little = tiff.starts_with(b"II")
+    if not little and not tiff.starts_with(b"MM") {
+        return None()
+    }
+    let number = fun[tiff, little](at Int, len Int) Int {
+        mut n = 0
+        for k in 0..len {
+            let b = if little { tiff[at + len - 1 - k] } else { tiff[at + k] }
+            n = (n << 8) | b.to_int()
+        }
+        n
+    }
+    let directory = number(4, 4)
+    if number(2, 2) != 42 or directory + 2 > tiff.len {
+        return None()
+    }
+    for k in 0..number(directory, 2) {
+        let entry = directory + 2 + k * 12
+        if entry + 12 > tiff.len {
+            return None()
+        }
+        -- The tag 0x0112 with one value of the type 3, a 16-bit number.
+        if number(entry, 2) == 0x0112 {
+            let value = number(entry + 8, 2)
+            if number(entry + 2, 2) != 3 or number(entry + 4, 4) != 1 or value < 1 or value > 8 {
+                return None()
+            }
+            return value
+        }
+    }
+    None()
+}

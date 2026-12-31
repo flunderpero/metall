@@ -1,0 +1,107 @@
+--- # Image
+
+    The pixels of an image in memory. The modules that read, write or draw images share these
+    types. ---
+
+--- How the pixels of an `Image` are stored.
+
+    `size` is the number of bytes of a pixel, `channels` the number of its values and `depth` the
+    number of bits of a value. A value of 16 bits has its high byte first, as in a PNG file. ---
+pub enum PixelFormat(size Int, channels Int, depth Int) U8 =
+    --- One value of brightness, 0 is black. ---
+    | gray(1, 1, 8) = 1
+    --- Red, green, blue. ---
+    | rgb(3, 3, 8) = 2
+    --- Red, green, blue, alpha.
+
+        An alpha of 0 is transparent. The colors are not premultiplied with alpha. ---
+    | rgba(4, 4, 8) = 3
+    --- Brightness and alpha. ---
+    | gray_alpha(2, 2, 8) = 4
+    --- The same as `gray` with 16 bits. ---
+    | gray_16(2, 1, 16) = 5
+    --- The same as `gray_alpha` with 16 bits per value. ---
+    | gray_alpha_16(4, 2, 16) = 6
+    --- The same as `rgb` with 16 bits per value. ---
+    | rgb_16(6, 3, 16) = 7
+    --- The same as `rgba` with 16 bits per value. ---
+    | rgba_16(8, 4, 16) = 8
+
+--- An image in memory.
+
+    The rows follow each other from top to bottom without a gap. The pixel in column `x` and row
+    `y` starts at `(y * width + x) * format.size`. ---
+pub struct Image {
+    pub width Int
+    pub height Int
+    pub format PixelFormat
+    pub pixels []mut U8
+}
+
+--- Return a copy of the image in another format, see `convert_pixels()`. ---
+pub fun Image.convert(i &Image, format PixelFormat, @a Arena) Image {
+    let pixels = @a.slice.<U8>(i.width * i.height * format.size, 0)
+    convert_pixels(i.pixels, i.format, pixels, format)
+    Image(i.width, i.height, format, pixels)
+}
+
+--- Convert pixels from one format to another one.
+
+    Colors become their brightness in a gray format. Alpha is dropped if the new format has none,
+    and it is opaque if the old format has none. 16 bits are rounded to 8 bits.
+
+    Panics if `out` is too short. ---
+pub fun convert_pixels(pixels []U8, from PixelFormat, out []mut U8, to PixelFormat) void {
+    if from == to {
+        _ = out[..pixels.len].set(pixels)
+        return void
+    }
+    let count = pixels.len / from.size
+    -- Many programs want RGBA, and this is much faster than the loop below.
+    if from == PixelFormat.rgb and to == PixelFormat.rgba {
+        for i in 0..count {
+            let pixel = pixels[i * 3..i * 3 + 3]
+            let target = out[i * 4..i * 4 + 4]
+            target[0] = pixel[0]
+            target[1] = pixel[1]
+            target[2] = pixel[2]
+            target[3] = 255
+        }
+        return void
+    }
+    for i in 0..count {
+        let pixel = pixels[i * from.size..(i + 1) * from.size]
+        -- Every value has 16 bits here.
+        mut v = [4 of 0]
+        for k in 0..from.channels {
+            v[k] = if from.depth == 16 {
+                (pixel[k * 2].to_int() << 8) | pixel[k * 2 + 1].to_int()
+            } else {
+                pixel[k].to_int() * 257
+            }
+        }
+        let has_colors = from.channels >= 3
+        mut rgb = if has_colors { [v[0], v[1], v[2]] } else { [v[0], v[0], v[0]] }
+        let alpha = when from.channels {
+            case 2: v[1]
+            case 4: v[3]
+            else: 65535
+        }
+        if to.channels < 3 {
+            if has_colors {
+                rgb[0] = (rgb[0] * 19595 + rgb[1] * 38470 + rgb[2] * 7471 + 32768) >> 16
+            }
+            rgb[1] = alpha
+        }
+        let values = [rgb[0], rgb[1], rgb[2], alpha]
+        let target = out[i * to.size..(i + 1) * to.size]
+        for k in 0..to.channels {
+            if to.depth == 16 {
+                target[k * 2] = (values[k] >> 8).to_u8_wrapping()
+                target[k * 2 + 1] = values[k].to_u8_wrapping()
+            } else {
+                target[k] = ((values[k] * 255 + 32895) >> 16).to_u8_wrapping()
+            }
+        }
+    }
+}

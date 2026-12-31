@@ -1,0 +1,58 @@
+use std.exif
+use std.test
+
+pub fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("orientation", @local)
+    suite.test("both byte orders", fun() {
+        -- A tag for the maker of the camera stands in front of the orientation.
+        let little = b"II*\0\x08\0\0\0\x02\0\x0F\x01\x02\0\x02\0\0\0A\0\0\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0"
+        let big = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0"
+        try test.eq(Option(6), exif.orientation(little))
+        try test.eq(Option(8), exif.orientation(big))
+    })
+    suite.test("a value out of range", fun() {
+        let none ?Int = None()
+        let zero = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x00\0\0"
+        let nine = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x09\0\0"
+        try test.eq(none, exif.orientation(zero))
+        try test.eq(none, exif.orientation(nine))
+    })
+    suite.test("a value that is no 16-bit number", fun() {
+        let none ?Int = None()
+        let long = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x04\0\0\0\x01\0\0\0\x06"
+        try test.eq(none, exif.orientation(long))
+    })
+    suite.test("two values", fun() {
+        let none ?Int = None()
+        let two = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x02\0\x06\0\0"
+        try test.eq(none, exif.orientation(two))
+    })
+    -- A TIFF file has the number 42 behind its byte order. BigTIFF has 43, and its numbers are longer.
+    suite.test("another kind of file", fun() {
+        let none ?Int = None()
+        let big_tiff = b"MM\0+\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0"
+        try test.eq(none, exif.orientation(big_tiff))
+    })
+    suite.test("no orientation", fun() {
+        let none ?Int = None()
+        let maker_only = b"II*\0\x08\0\0\0\x01\0\x0F\x01\x02\0\x02\0\0\0A\0\0\0"
+        try test.eq(none, exif.orientation(maker_only))
+    })
+    suite.test("data that ends too early", fun() {
+        let none ?Int = None()
+        -- The directory says that it has 2 entries, but the data ends before the first one does.
+        let cut_off = b"MM\0*\0\0\0\x08\0\x02\x01\x12\0\x03\0\0\0\x01\0"
+        let directory_outside = b"MM\0*\xFF\xFF\xFF\xFF\0\x01"
+        try test.eq(none, exif.orientation(cut_off))
+        try test.eq(none, exif.orientation(directory_outside))
+        try test.eq(none, exif.orientation(b"MM\0*"))
+        try test.eq(none, exif.orientation(b""))
+    })
+    suite.test("no TIFF data", fun() {
+        let none ?Int = None()
+        try test.eq(none, exif.orientation(b"no TIFF data"))
+    })
+    _ = suite.run()
+}

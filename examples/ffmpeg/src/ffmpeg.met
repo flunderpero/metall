@@ -10,8 +10,8 @@ use std.ffi
 use std.ffi.Ptr
 use std.ffi.PtrMut
 use std.fs
+use std.image
 use std.io
-use std.jpeg
 use std.posix
 
 pub enum FFmpegErr Err =
@@ -438,7 +438,7 @@ fun Frame.read_info(f Frame, s Stream) ShimFrameInfo {
 --- Scale the picture to the given size and convert it to RGB.
 
     An HDR picture gets the smaller range of a normal screen. ---
-pub fun Frame.to_rgb(f Frame, s Stream, width Int, height Int, @a Arena) !jpeg.Image {
+pub fun Frame.to_rgb(f Frame, s Stream, width Int, height Int, @a Arena) !image.Image {
     let rgb = Frame.new()
     defer { rgb.free() }
     unsafe shim_describe_rgb(rgb.handle, f.handle, width.to_i32_clamped(), height.to_i32_clamped())
@@ -456,7 +456,7 @@ pub fun Frame.to_rgb(f Frame, s Stream, width Int, height Int, @a Arena) !jpeg.I
         let row = unsafe info.data.offset(y * info.stride.to_int()).as_slice(row_len)
         _ = pixels[y * row_len..].set(row)
     }
-    jpeg.Image(width, height, jpeg.PixelFormat.rgb, pixels)
+    image.Image(width, height, image.PixelFormat.rgb, pixels)
 }
 
 --- How the pixels of a frame are stored. The numbers are those of FFmpeg. ---
