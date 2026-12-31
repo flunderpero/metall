@@ -1,0 +1,1336 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+#if not os.wasm
+use std.os
+#end
+use std.test
+use std.webp
+
+--- Writes the bits of a lossless image, the lowest bit of a byte first. ---
+struct BitWriter {
+    bytes []mut U8
+    count Int
+}
+
+fun BitWriter.new(@a Arena) &mut BitWriter {
+    @a.new(BitWriter(@a.slice.<U8>(8192, 0), 0))
+}
+
+fun BitWriter.put(w &mut BitWriter, value Int, bits Int) void {
+    for i in 0..bits {
+        let bit = ((value >> i) & 1) << (w.count % 8)
+        w.bytes[w.count / 8] = w.bytes[w.count / 8] | bit.to_u8_wrapping()
+        w.count += 1
+    }
+}
+
+--- Write a code with one symbol, which then takes no bits. ---
+fun BitWriter.one(w &mut BitWriter, symbol Int) void {
+    w.put(1, 1)
+    w.put(0, 1)
+    w.put(1, 1)
+    w.put(symbol, 8)
+}
+
+--- Write a code with these lengths, one for each symbol. ---
+fun BitWriter.lengths(w &mut BitWriter, lens []U8) void {
+    w.put(0, 1)
+    -- The lengths have a code themselves. Here each length from 0 to 15 has 4 bits. The other three
+    -- symbols repeat lengths and are not used.
+    w.put(19 - 4, 4)
+    for bits in [U8(0), 0, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4][..] {
+        w.put(bits.to_int(), 3)
+    }
+    -- This is the number of lengths that follow, with 10 bits.
+    w.put(1, 1)
+    w.put(4, 3)
+    w.put(lens.len - 2, 10)
+    for len in lens {
+        w.symbol(len.to_int(), 4)
+    }
+}
+
+--- Write the code of a symbol. It has its first bit highest. ---
+fun BitWriter.symbol(w &mut BitWriter, code Int, bits Int) void {
+    for i in 0..bits {
+        w.put(code >> (bits - 1 - i), 1)
+    }
+}
+
+--- Write a code for `count` symbols where the first 256 have 8 bits, and the others are not used. ---
+fun BitWriter.all(w &mut BitWriter, count Int) void {
+    mut lens = [300 of U8(0)]
+    for i in 0..256 {
+        lens[i] = 8
+    }
+    w.lengths(lens[..count])
+}
+
+--- Write a code for `count` symbols where only these two are used, which are the bits 0 and 1. ---
+fun BitWriter.either(w &mut BitWriter, count Int, first Int, second Int) void {
+    mut lens = [300 of U8(0)]
+    lens[first] = 1
+    lens[second] = 1
+    w.lengths(lens[..count])
+}
+
+--- Write the codes that `pixel()` needs. ---
+fun BitWriter.codes(w &mut BitWriter) void {
+    w.all(280)
+    w.all(256)
+    w.all(256)
+    w.all(256)
+    w.one(0)
+}
+
+--- Write a pixel with 8 bits for each channel. ---
+fun BitWriter.pixel(w &mut BitWriter, argb Int) void {
+    w.symbol((argb >> 8) & 0xFF, 8)
+    w.symbol((argb >> 16) & 0xFF, 8)
+    w.symbol(argb & 0xFF, 8)
+    w.symbol((argb >> 24) & 0xFF, 8)
+}
+
+--- Write an image for a transform that has the same pixel everywhere. ---
+fun BitWriter.uniform(w &mut BitWriter, argb Int) void {
+    -- There is no color cache.
+    w.put(0, 1)
+    w.one((argb >> 8) & 0xFF)
+    w.one((argb >> 16) & 0xFF)
+    w.one(argb & 0xFF)
+    w.one((argb >> 24) & 0xFF)
+    w.one(0)
+}
+
+fun le16(v Int, @a Arena) []U8 {
+    [v.to_u8_wrapping(), (v >> 8).to_u8_wrapping()][..].copy(@a)
+}
+
+fun le24(v Int, @a Arena) []U8 {
+    [v.to_u8_wrapping(), (v >> 8).to_u8_wrapping(), (v >> 16).to_u8_wrapping()][..].copy(@a)
+}
+
+fun le32(v Int, @a Arena) []U8 {
+    le16(v, @a).concat([le16(v >> 16, @a)][..], @a)
+}
+
+--- Return a chunk with the right length. ---
+fun chunk(kind []U8, data []U8, @a Arena) []U8 {
+    let padding = if data.len % 2 == 1 { b"\0" } else { b"" }
+    kind.concat([le32(data.len, @a), data, padding][..], @a)
+}
+
+--- Return a file with these chunks. ---
+fun file(chunks [][]U8, @a Arena) []U8 {
+    let kind = b"WEBP".copy(@a)
+    let body = kind.concat(chunks, @a)
+    chunk(b"RIFF", body, @a)
+}
+
+--- Return the chunk of a lossless image with the bits that `w` has behind the header. ---
+fun lossless(width Int, height Int, has_alpha Bool, w &BitWriter, @a Arena) []U8 {
+    let alpha = if has_alpha { 1 << 28 } else { 0 }
+    let size = le32((width - 1) | ((height - 1) << 14) | alpha, @a)
+    let data = b"\x2F".concat([size, w.bytes[..(w.count + 7) / 8]][..], @a)
+    chunk(b"VP8L", data, @a)
+}
+
+--- Return a lossless image without any compression. ---
+fun plain(width Int, height Int, has_alpha Bool, pixels []Int, @a Arena) []U8 {
+    let w = BitWriter.new(@a)
+    -- There are no transforms, there is no color cache, and there is one group of codes.
+    w.put(0, 3)
+    w.codes()
+    for p in pixels {
+        w.pixel(p)
+    }
+    file([lossless(width, height, has_alpha, w, @a)][..], @a)
+}
+
+--- Return the chunk in front of everything else in files with more than an image.
+
+    The flags are 0x20 for a color profile, 0x10 for alpha, 0x08 for EXIF data, 0x04 for XMP data and 0x02
+    for an animation. ---
+fun vp8x(flags U8, width Int, height Int, @a Arena) []U8 {
+    let data = [flags, U8(0), 0, 0][..].concat([le24(width - 1, @a), le24(height - 1, @a)][..], @a)
+    chunk(b"VP8X", data, @a)
+}
+
+--- Return a frame of an animation.
+
+    The flags are 1 if the frame is removed when the next one comes, and 2 if it replaces what is there
+    instead of covering it with its alpha. ---
+fun anmf(left Int, top Int, width Int, height Int, flags U8, chunks [][]U8, @a Arena) []U8 {
+    let place = le24(left / 2, @a).concat([
+        le24(top / 2, @a), le24(width - 1, @a), le24(height - 1, @a), b"\x64\0\0", [flags][..],
+    ][..], @a)
+    let data = place.concat(chunks, @a)
+    chunk(b"ANMF", data, @a)
+}
+
+--- Return an animation of 4 by 1 pixels. ---
+fun animation(frames [][]U8, @a Arena) []U8 {
+    let front = vp8x(0x12, 4, 1, @a).concat([chunk(b"ANIM", b"\0\0\0\0\0\0", @a)][..], @a)
+    let all = front.concat(frames, @a)
+    file([all][..], @a)
+}
+
+--- Return a photo of 2 by 2 pixels that `cwebp` compressed. ---
+let lossy_data = b"\x70\x01\x00\x9D\x01\x2A\x02\x00\x02\x00\x02\x40\x38\x25\x9C\x00\x02\x0F\xE8\x00\x00\xFE\x6A\xD6\x9E\xA6\x49\x84\x41\xF5\xDB\x27\x78\x80\x00\x00"
+--- These are its RGBA pixels. ---
+let lossy_rgba = b"\xBA\xAE\xB0\xFF\x95\x89\x8B\xFF\xBA\xAE\xB0\xFF\x95\x89\x8B\xFF"
+
+fun lossy_with(at Int, value U8, @a Arena) []U8 {
+    let data = lossy_data.copy(@a)
+    data[at] = value
+    file([chunk(b"VP8 ", data, @a)][..], @a)
+}
+
+fun check(data []U8, format image.PixelFormat, want []U8) !void {
+    let @local = Arena()
+    let img = try webp.decode(data, @local, format = format)
+    try test.eq(want, img.pixels)
+    try test.ok(format == img.format)
+    -- Files without damage look the same with `allow_damage`.
+    let same = try webp.decode(data, @local, format = format, allow_damage = true)
+    try test.eq(want, same.pixels)
+}
+
+--- Check that `data` is an error, and that `allow_damage` gives the RGBA pixels `want`. ---
+fun check_damaged(data []U8, want []U8) !void {
+    let @local = Arena()
+    try test.err(webp.decode(data, @local), webp.DecodeErr.malformed)
+    let img = try webp.decode(data, @local, format = image.PixelFormat.rgba, allow_damage = true)
+    try test.eq(want, img.pixels)
+}
+
+--- Check that `data` is an error with `allow_damage` too. ---
+fun check_malformed(data []U8) !void {
+    let @local = Arena()
+    try test.err(webp.decode(data, @local), webp.DecodeErr.malformed)
+    try test.err(webp.decode(data, @local, allow_damage = true), webp.DecodeErr.malformed)
+}
+
+--- Check the lower row of 3 by 2 pixels if each pixel is guessed with `mode`.
+
+    The upper row is always the same, and what is added to the guess too. ---
+fun check_guess(mode Int, want []U8) !void {
+    let @local = Arena()
+    let w = BitWriter.new(@local)
+    -- The transform has one block of 4 by 4 pixels.
+    w.put(1, 1)
+    w.put(0, 2)
+    w.put(0, 3)
+    w.uniform(mode << 8)
+    w.put(0, 3)
+    w.codes()
+    w.pixel(0x81503010)
+    w.pixel(0xF020C0F0)
+    w.pixel(0x01020304)
+    w.pixel(0x01020304)
+    w.pixel(0xFE05FD07)
+    w.pixel(0x10F02030)
+    let data = file([lossless(3, 2, true, w, @local)][..], @local)
+    let img = try webp.decode(data, @local)
+    try test.eq(want, img.pixels[12..])
+}
+
+--- Check the alpha of an image of 2 by 2 pixels. ---
+fun check_alpha(alpha []U8, want [4]U8) !void {
+    let @local = Arena()
+    let data = file([
+        vp8x(0x10, 2, 2, @local), chunk(b"ALPH", alpha, @local), chunk(b"VP8 ", lossy_data, @local),
+    ][..], @local)
+    let gray_alpha = image.PixelFormat.gray_alpha
+    let img = try webp.decode(data, @local, format = gray_alpha)
+    try test.eq(want[..], [img.pixels[1], img.pixels[3], img.pixels[5], img.pixels[7]][..])
+    let same = try webp.decode(data, @local, format = gray_alpha, allow_damage = true)
+    try test.eq(img.pixels, same.pixels)
+    try test.ok(image.PixelFormat.rgba == (try webp.decode(data, @local)).format)
+}
+
+--- Check that an image is an error if the code for green has these lengths. ---
+fun check_code(lens []U8) !void {
+    let @local = Arena()
+    let w = BitWriter.new(@local)
+    w.put(0, 3)
+    mut all = [280 of U8(0)]
+    _ = all[..].set(lens)
+    w.lengths(all[..])
+    for _ in 0..4 {
+        w.one(0)
+    }
+    try check_malformed(file([lossless(1, 1, false, w, @local)][..], @local))
+}
+
+--- Return a lossless image with one row of pixels that are all the same. ---
+fun pixels(count Int, argb Int, @a Arena) []U8 {
+    let w = BitWriter.new(@a)
+    w.put(0, 1)
+    w.put(0, 1)
+    w.uniform(argb)
+    lossless(count, 1, true, w, @a)
+}
+
+--- Check the brightness and the alpha of the pixels of a frame. ---
+fun check_frame(data []U8, index Int, want []U8) !void {
+    let @local = Arena()
+    let img = try webp.decode(data, @local, format = image.PixelFormat.gray_alpha, frame = index)
+    try test.eq(want, img.pixels)
+}
+
+--- Check that no wrong byte makes the decoder panic, and that `allow_damage` changes nothing if the image is
+    still right. ---
+fun check_every_byte(data []U8) !void {
+    for i in 0..data.len {
+        for value in [U8(0), 1, 127, 128, 255][..] {
+            let @pass = Arena()
+            let bad = data.copy(@pass)
+            bad[i] = value
+            let damaged = webp.decode(bad, @pass, allow_damage = true, max_size = 1_000_000)
+            match webp.decode(bad, @pass, max_size = 1_000_000) {
+                case Err:
+                else img: try test.eq(img.pixels, (try damaged).pixels)
+            }
+        }
+    }
+}
+
+--- This is EXIF data that says that the image has to be turned to the right. ---
+let orientation_6 = b"II\x2A\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0"
+
+fun with_everything(@a Arena) []U8 {
+    file([
+        vp8x(0x2C, 2, 2, @a),
+        chunk(b"ICCP", b"a profile", @a),
+        chunk(b"VP8 ", lossy_data, @a),
+        chunk(b"EXIF", orientation_6, @a),
+        chunk(b"XMP ", b"<xmp/>", @a),
+    ][..], @a)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]U8 {
+    try fs.read_file(fs.Path.from_str(f"test/webp/{path}".build(@a)), @a)
+}
+
+--- Decode a sample and compare its RGBA pixels with the ones of libwebp. ---
+fun check_file(path Str, format image.PixelFormat, width Int, height Int, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let rgba = image.PixelFormat.rgba
+    let img = try webp.decode(data, @local, format = rgba)
+    try test.eq(width, img.width, path)
+    try test.eq(height, img.height, path)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+
+    let same = try webp.decode(data, @local, format = rgba, allow_damage = true)
+    try test.ok(img.pixels == same.pixels, path)
+    let info = try webp.Info.parse(data)
+    try test.ok(format == info.format, path)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+}
+
+--- Check the RGBA pixels of all frames of a sample. ---
+fun check_frames(path Str, want []U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try webp.Info.parse(data)
+    try test.eq(want.len, info.frame_count, path)
+    for sum, i in want {
+        let img = try webp.decode(data, @local, frame = i)
+        try test.eq(sum, crc32.crc32(img.pixels), path)
+    }
+    try test.err(webp.decode(data, @local, frame = want.len), webp.DecodeErr.no_such_frame)
+}
+
+--- Return how many pixels at the start are the same. ---
+fun same_pixels(a &image.Image, b &image.Image) Int {
+    let size = a.format.size
+    for i in 0..a.width * a.height {
+        if a.pixels[i * size..(i + 1) * size] != b.pixels[i * size..(i + 1) * size] {
+            return i
+        }
+    }
+    a.width * a.height
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let lossless_suite = test.Suite.new("lossless", @local)
+    lossless_suite.test("the smallest image", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 1)
+        w.put(0, 1)
+        w.uniform(0xFF0A141E)
+        let data = file([lossless(1, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x0A\x14\x1E")
+    })
+    lossless_suite.test("every channel", fun() {
+        let @local = Arena()
+        let data = plain(2, 1, true, [0x01020304, 0xFFFEFDFC][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\x02\x03\x04\x01\xFE\xFD\xFC\xFF")
+    })
+    lossless_suite.test("the format depends on the alpha", fun() {
+        let @local = Arena()
+        let transparent = plain(1, 1, true, [0x00020304][..], @local)
+        try test.ok(image.PixelFormat.rgba == (try webp.decode(transparent, @local)).format)
+        let opaque = plain(1, 1, false, [0xFF020304][..], @local)
+        try test.ok(image.PixelFormat.rgb == (try webp.decode(opaque, @local)).format)
+    })
+    lossless_suite.test("other formats", fun() {
+        let @local = Arena()
+        let data = plain(2, 1, true, [0x80FFFFFF, 0x00FF0000][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\xFF\xFF\xFF\xFF\0\0")
+        try check(data, image.PixelFormat.gray, b"\xFF\x4C")
+        try check(data, image.PixelFormat.gray_alpha, b"\xFF\x80\x4C\0")
+        try check(data, image.PixelFormat.gray_alpha_16, b"\xFF\xFF\x80\x80\x4C\x8B\0\0")
+    })
+    -- These pixels are the ones of libwebp.
+    lossless_suite.test("every way to guess a pixel", fun() {
+        try check_guess(0, b"\x52\x33\x14\x81\x05\xFD\x07\xFD\xF0\x20\x30\x0F")
+        try check_guess(1, b"\x52\x33\x14\x81\x57\x30\x1B\x7F\x47\x50\x4B\x8F")
+        try check_guess(2, b"\x52\x33\x14\x81\x75\xED\x07\x6E\x62\x13\x34\x81")
+        try check_guess(3, b"\x52\x33\x14\x81\x77\xF0\x0B\x6F\x42\x53\x44\x91")
+        try check_guess(4, b"\x52\x33\x14\x81\x55\x2D\x17\x7E\x60\x10\x30\x80")
+        try check_guess(5, b"\x52\x33\x14\x81\x6E\xBE\x0D\x72\x59\xD5\x3A\x85")
+        try check_guess(6, b"\x52\x33\x14\x81\x56\x2E\x19\x7E\x53\xAF\x3C\x87")
+        try check_guess(7, b"\x52\x33\x14\x81\x66\x8E\x11\x76\x5C\xE0\x3A\x83")
+        try check_guess(8, b"\x52\x33\x14\x81\x65\x8D\x0F\x76\x61\x11\x32\x80")
+        try check_guess(9, b"\x52\x33\x14\x81\x76\xEE\x09\x6E\x52\xB3\x3C\x89")
+        try check_guess(10, b"\x52\x33\x14\x81\x66\x8E\x11\x76\x56\xC9\x3A\x86")
+        try check_guess(11, b"\x52\x33\x14\x81\x75\xED\x07\x6E\x65\x0D\x37\x7E")
+        try check_guess(12, b"\x52\x33\x14\x81\x77\xF0\x0B\x6F\x69\x13\x3F\x80")
+        try check_guess(13, b"\x52\x33\x14\x81\x6E\xBE\x0E\x72\x60\xEC\x3D\x81")
+        -- The format does not define these.
+        try check_guess(14, b"\x52\x33\x14\x81\x05\xFD\x07\xFD\xF0\x20\x30\x0F")
+        try check_guess(15, b"\x52\x33\x14\x81\x05\xFD\x07\xFD\xF0\x20\x30\x0F")
+    })
+    lossless_suite.test("red and blue without green", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(1, 1)
+        w.put(2, 2)
+        w.put(0, 3)
+        w.codes()
+        w.pixel(0xFF010203)
+        w.pixel(0xFFF0F0F0)
+        let data = file([lossless(2, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x03\x02\x05\xE0\xF0\xE0")
+    })
+    lossless_suite.test("red and blue without a part of green and red", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(1, 1)
+        w.put(1, 2)
+        w.put(0, 3)
+        -- The factors have 5 bits behind the point: green counts 1.0 times for red and -0.5 times for
+        -- blue, and red counts 2.0 times for blue.
+        w.uniform(0xFF40F020)
+        w.put(0, 3)
+        w.codes()
+        w.pixel(0xFF102030)
+        w.pixel(0xFF10E030)
+        let data = file([lossless(2, 1, false, w, @local)][..], @local)
+        -- 32 + 16 is 48, and 48 - 16 + 96 is 128. A green of 224 counts as -32, so red is -16.
+        try check(data, image.PixelFormat.rgb, b"\x30\x20\x80\xF0\xE0\x20")
+    })
+    lossless_suite.test("a palette", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(1, 1)
+        w.put(3, 2)
+        w.put(2, 8)
+        -- Three colors, each one as the difference to the last.
+        w.put(0, 1)
+        w.codes()
+        w.pixel(0xFF010101)
+        w.pixel(0x00010203)
+        w.pixel(0x00010203)
+        w.put(0, 3)
+        w.codes()
+        -- Four pixels are in one, and the first one has the lowest bits. There is no fourth color.
+        w.pixel(0xFF00E400)
+        w.pixel(0xFF000100)
+        let data = file([lossless(5, 1, true, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgba,
+            b"\x01\x01\x01\xFF\x02\x03\x04\xFF\x03\x05\x07\xFF\0\0\0\0\x02\x03\x04\xFF")
+    })
+    lossless_suite.test("a copy of the pixel on the left", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        -- Green is 7, or this is a copy of 4 pixels. The distance is always the second closest.
+        w.either(280, 7, 256 + 3)
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        w.one(1)
+        w.put(0b10, 2)
+        let data = file([lossless(5, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x07\x02\x01\x07\x02\x01\x07\x02\x01\x07\x02\x01\x07\x02")
+    })
+    lossless_suite.test("a copy of the row above", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.either(280, 7, 256 + 1)
+        w.all(256)
+        w.one(0)
+        w.one(255)
+        w.one(0)
+        w.put(0, 1)
+        w.symbol(1, 8)
+        w.put(0, 1)
+        w.symbol(2, 8)
+        w.put(1, 1)
+        let data = file([lossless(2, 2, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x07\0\x02\x07\0\x01\x07\0\x02\x07\0")
+    })
+    lossless_suite.test("a copy with a distance as a number", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.either(280, 7, 256)
+        w.all(256)
+        w.one(0)
+        w.one(255)
+        w.one(13)
+        w.put(0, 1)
+        w.symbol(1, 8)
+        w.put(0, 1)
+        w.symbol(2, 8)
+        -- 97 + 25 is the number 122, and the first 120 are the closest pixels.
+        w.put(1, 1)
+        w.put(25, 5)
+        let data = file([lossless(3, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x07\0\x02\x07\0\x01\x07\0")
+    })
+    lossless_suite.test("a close pixel that is outside of a narrow image", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.either(280, 7, 256)
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        -- The pixel above on the right would be this one itself.
+        w.one(3)
+        w.put(0b10, 2)
+        let data = file([lossless(1, 2, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x07\x02\x01\x07\x02")
+    })
+    lossless_suite.test("a color from the cache", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 1)
+        w.put(1, 1)
+        w.put(1, 4)
+        w.put(0, 1)
+        -- The cache has two places. The color is in the second one, and the first one is empty.
+        mut lens = [282 of U8(0)]
+        lens[7] = 1
+        lens[280] = 2
+        lens[281] = 2
+        w.lengths(lens[..])
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        w.one(0)
+        w.symbol(0b0, 1)
+        w.symbol(0b10, 2)
+        w.symbol(0b11, 2)
+        let data = file([lossless(3, 1, true, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\x01\x07\x02\xFF\0\0\0\0\x01\x07\x02\xFF")
+    })
+    lossless_suite.test("the largest color cache", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 1)
+        w.put(1, 1)
+        w.put(11, 4)
+        w.put(0, 1)
+        w.one(2)
+        w.one(1)
+        w.one(3)
+        w.one(255)
+        w.one(0)
+        let data = file([lossless(1, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x02\x03")
+    })
+    lossless_suite.test("a code with up to 15 bits", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        -- Symbol 0 has 1 bit, symbol 1 has 2 bits and so on. The last two have 15 bits.
+        mut lens = [280 of U8(0)]
+        for i in 0..15 {
+            lens[i] = (i + 1).to_u8_wrapping()
+        }
+        lens[15] = 15
+        w.lengths(lens[..])
+        w.one(2)
+        w.one(3)
+        w.one(255)
+        w.one(0)
+        w.symbol(0b0, 1)
+        w.symbol(0b111_1111_1110, 11)
+        w.symbol(0b111_1111_0, 8)
+        w.symbol(0b111_1111_1111_1110, 15)
+        w.symbol(0b111_1111_1111_1111, 15)
+        w.symbol(0b1_1111_1110, 9)
+        let data = file([lossless(6, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb,
+            b"\x02\0\x03\x02\x0A\x03\x02\x07\x03\x02\x0E\x03\x02\x0F\x03\x02\x08\x03")
+    })
+    lossless_suite.test("a code that starts with a repeated length", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.one(2)
+        -- The only symbol for lengths is 16, which repeats the last one. That is 8 at the start. It comes
+        -- 42 times with 6 lengths and once with 4 lengths.
+        w.put(0, 1)
+        w.put(9 - 4, 4)
+        w.put(0, 24)
+        w.put(1, 3)
+        w.put(0, 1)
+        for _ in 0..42 {
+            w.put(3, 2)
+        }
+        w.put(1, 2)
+        w.one(3)
+        w.one(255)
+        w.one(0)
+        w.symbol(0x65, 8)
+        let data = file([lossless(1, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x65\x02\x03")
+    })
+    lossless_suite.test("blocks with codes of their own", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 2)
+        w.put(1, 1)
+        w.put(0, 3)
+        -- The first 4 pixels have the first group of codes, and the last one has the second.
+        w.put(0, 1)
+        w.either(280, 0, 1)
+        w.one(0)
+        w.one(0)
+        w.one(0)
+        w.one(0)
+        w.put(0b10, 2)
+        w.one(7)
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        w.one(0)
+        w.one(8)
+        w.one(3)
+        w.one(4)
+        w.one(255)
+        w.one(0)
+        let data = file([lossless(5, 1, false, w, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x07\x02\x01\x07\x02\x01\x07\x02\x01\x07\x02\x03\x08\x04")
+    })
+    lossless_suite.test("the size limit", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 1)
+        w.put(0, 1)
+        w.uniform(0xFF0A141E)
+        let data = file([lossless(1, 1, false, w, @local)][..], @local)
+        -- 3 bytes for the result, 180 for the codes, and 4 each for the pixel and for its row.
+        try test.eq(3, (try webp.decode(data, @local, max_size = 191)).pixels.len)
+        try test.err(webp.decode(data, @local, max_size = 190), webp.DecodeErr.too_large)
+        try test.err(webp.decode(data, @local, max_size = 0), webp.DecodeErr.too_large)
+        try test.err(webp.decode(data, @local, max_size = 190, allow_damage = true), webp.DecodeErr.too_large)
+        -- A few bytes can ask for this many pixels.
+        let huge = file([lossless(16384, 16384, false, w, @local)][..], @local)
+        try test.err(webp.decode(huge, @local), webp.DecodeErr.too_large)
+    })
+    lossless_suite.test("the size limit counts the codes", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 2)
+        w.put(1, 1)
+        w.put(0, 3)
+        -- The only block has the last group of codes that can exist, so there are 65536 groups.
+        w.uniform(0x00FFFF00)
+        let data = file([lossless(1, 1, false, w, @local)][..], @local)
+        try test.err(webp.decode(data, @local, max_size = 10_000_000), webp.DecodeErr.too_large)
+    })
+    lossless_suite.test("codes that make no sense", fun() {
+        let @local = Arena()
+        -- Nobody uses one half of the bits.
+        try check_code([U8(2), 2][..])
+        -- Three symbols cannot have one bit each.
+        try check_code([U8(1), 1, 1][..])
+        try check_code([U8(0), 0, 0][..])
+        -- The lengths go on behind the last symbol: this repeats a zero 138 times.
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.put(0, 1)
+        w.put(0, 4)
+        w.put(0b000_000_001_000, 12)
+        w.put(0, 1)
+        for _ in 0..3 {
+            w.put(127, 7)
+        }
+        try check_malformed(file([lossless(1, 1, false, w, @local)][..], @local))
+        -- There are lengths for more symbols than there are.
+        let w2 = BitWriter.new(@local)
+        w2.put(0, 3)
+        w2.put(0, 1)
+        w2.put(0, 4)
+        w2.put(0b000_000_001_000, 12)
+        w2.put(1, 1)
+        w2.put(4, 3)
+        w2.put(279, 10)
+        try check_malformed(file([lossless(1, 1, false, w2, @local)][..], @local))
+    })
+    lossless_suite.test("a header that makes no sense", fun() {
+        let @local = Arena()
+        let data = plain(1, 1, true, [0x01020304][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\x02\x03\x04\x01")
+        -- The first byte is always the same.
+        let other_kind = data.copy(@local)
+        other_kind[20] = 0x2E
+        try check_malformed(other_kind)
+        let version_1 = data.copy(@local)
+        version_1[24] = version_1[24] | 0x20
+        try check_malformed(version_1)
+        try check_malformed(file([chunk(b"VP8L", b"\x2F\0\0\0", @local)][..], @local))
+    })
+    lossless_suite.test("a color cache with a size that is not allowed", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 1)
+        w.put(1, 1)
+        w.put(0, 4)
+        w.put(0, 1)
+        w.codes()
+        try check_malformed(file([lossless(1, 1, false, w, @local)][..], @local))
+        let w2 = BitWriter.new(@local)
+        w2.put(0, 1)
+        w2.put(1, 1)
+        w2.put(12, 4)
+        w2.put(0, 1)
+        w2.codes()
+        try check_malformed(file([lossless(1, 1, false, w2, @local)][..], @local))
+    })
+    lossless_suite.test("the same transform twice", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0b101, 3)
+        w.put(0b101, 3)
+        w.put(0, 3)
+        w.codes()
+        w.pixel(0xFF010203)
+        try check_malformed(file([lossless(1, 1, false, w, @local)][..], @local))
+    })
+    _ = lossless_suite.run()
+
+    let lossy_suite = test.Suite.new("lossy", @local)
+    lossy_suite.test("a small image", fun() {
+        let @local = Arena()
+        let data = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\xBA\xAE\xB0\x95\x89\x8B\xBA\xAE\xB0\x95\x89\x8B")
+        try test.ok(image.PixelFormat.rgb == (try webp.decode(data, @local)).format)
+    })
+    lossy_suite.test("the hint for scaling is ignored", fun() {
+        let @local = Arena()
+        try check(lossy_with(7, 0x40, @local), image.PixelFormat.rgb, b"\xBA\xAE\xB0\x95\x89\x8B\xBA\xAE\xB0\x95\x89\x8B")
+    })
+    lossy_suite.test("other formats", fun() {
+        let @local = Arena()
+        let data = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        try check(data, image.PixelFormat.gray, b"\xB2\x8D\xB2\x8D")
+        try check(data, image.PixelFormat.rgba, lossy_rgba)
+    })
+    -- No program that we know writes files like the next four, so they were built by hand. The checksums are
+    -- the ones of dwebp.
+    lossy_suite.test("segments that change the strength of the filter", fun() {
+        let @local = Arena()
+        let data = b"\x10\x03\x00\x9D\x01\x2A\x40\x00\x20\x00\x38\x12\xB5\x1F\x00\x55\x05\x00\x00\x03\x0D\xF7\x13\x1A\x4B\xFB\xA3\xDE\x6F\x7F\xF2\x98\x00\x00\x00"
+        let img = try webp.decode(
+            file([chunk(b"VP8 ", data, @local)][..], @local), @local, format = image.PixelFormat.rgba)
+        -- The second segment has no filter, so the edge between its blocks stays sharp.
+        try test.eq(b"\x80\x82\x7F\xFF", img.pixels[(14 * 64 + 24) * 4..][..4])
+        try test.eq(b"\x85\x82\x86\xFF", img.pixels[(16 * 64 + 24) * 4..][..4])
+        try test.eq(U32(0xbb7e89a5), crc32.crc32(img.pixels))
+    })
+    lossy_suite.test("segments without numbers of their own have no filter", fun() {
+        let @local = Arena()
+        let data = b"\xF0\x01\x00\x9D\x01\x2A\x20\x00\x20\x00\x30\x3C\x01\x40\x00\x00\xC3\x7D\xC5\xCF\xEE\x53\x00\x00\x00\x00"
+        let img = try webp.decode(
+            file([chunk(b"VP8 ", data, @local)][..], @local), @local, format = image.PixelFormat.rgba)
+        -- The image asks for a strong filter, but the strength of a segment does not count from it. So
+        -- the edge between the two upper blocks stays sharp.
+        try test.eq(b"\x85\x82\x86\xFF", img.pixels[(12 * 32 + 15) * 4..][..4])
+        try test.eq(b"\x81\x81\x81\xFF", img.pixels[(12 * 32 + 16) * 4..][..4])
+        try test.eq(U32(0xb923e26e), crc32.crc32(img.pixels))
+    })
+    lossy_suite.test("steps of their own for each kind of coefficient", fun() {
+        let @local = Arena()
+        let data = b"\x90\x01\x00\x9D\x01\x2A\x10\x00\x10\x00\x00\x00\x51\x3D\x57\xE5\xB8\x00\x06\xE0\x00\x00\xE3\xA0\x66\xBF\xF2\x97\xBE\x00\x00\x00\x00"
+        let img = try webp.decode(
+            file([chunk(b"VP8 ", data, @local)][..], @local), @local, format = image.PixelFormat.rgba)
+        try test.eq(U32(0x0227d5d2), crc32.crc32(img.pixels))
+    })
+    lossy_suite.test("a step of its own for the first coefficient of a small block", fun() {
+        let @local = Arena()
+        -- The block is made of blocks of 4 by 4 pixels. Only they use this step.
+        let data = b"\x50\x01\x00\x9D\x01\x2A\x10\x00\x10\x00\x00\x00\x51\xF8\x00\x00\x00\x00\x00\x00\xD9\x5F\x8E\xAD\x98\x14\xF0\x07\xE3\x6D\xBD\x00\x00\x00\x00"
+        let img = try webp.decode(
+            file([chunk(b"VP8 ", data, @local)][..], @local), @local, format = image.PixelFormat.rgba)
+        try test.eq(U32(0xbc5f141a), crc32.crc32(img.pixels))
+    })
+    lossy_suite.test("alpha with every filter", fun() {
+        try check_alpha(b"\x00\x0A\x14\x1E\x28", [U8(10), 20, 30, 40])
+        try check_alpha(b"\x04\x0A\x14\x1E\x28", [U8(10), 30, 40, 80])
+        try check_alpha(b"\x08\x0A\x14\x1E\x28", [U8(10), 30, 40, 70])
+        try check_alpha(b"\x0C\x0A\x14\x1E\x28", [U8(10), 30, 40, 100])
+        -- The sum is more than 255 or less than 0. The guess is cut, and the alpha starts over.
+        try check_alpha(b"\x0C\x0A\xF0\xF0\x05", [U8(10), 250, 250, 4])
+        try check_alpha(b"\x0C\xF0\x20\x20\x05", [U8(240), 16, 16, 5])
+    })
+    lossy_suite.test("alpha that is compressed", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.codes()
+        -- Only green counts.
+        w.pixel(0x01020A03)
+        w.pixel(0x01021403)
+        w.pixel(0x01021E03)
+        w.pixel(0x01022803)
+        let packed = b"\x01".concat([w.bytes[..(w.count + 7) / 8]][..], @local)
+        try check_alpha(packed, [U8(10), 20, 30, 40])
+        packed[0] = 0x05
+        try check_alpha(packed, [U8(10), 30, 40, 80])
+    })
+    lossy_suite.test("alpha with fewer levels", fun() {
+        -- This is only a hint that the program that wrote the file has changed the alpha.
+        try check_alpha(b"\x10\x0A\x14\x1E\x28", [U8(10), 20, 30, 40])
+    })
+    lossy_suite.test("the size limit", fun() {
+        let @local = Arena()
+        let data = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        -- 12 bytes for the result, 384 for a block of 16 by 16 pixels and 200 for its rows.
+        try test.eq(12, (try webp.decode(data, @local, max_size = 596)).pixels.len)
+        try test.err(webp.decode(data, @local, max_size = 595), webp.DecodeErr.too_large)
+        try test.err(webp.decode(data, @local, max_size = 595, allow_damage = true), webp.DecodeErr.too_large)
+        -- Alpha that needs too much memory is not left out.
+        let with_alpha = file([
+            vp8x(0x10, 2, 2, @local), chunk(b"ALPH", b"\0\x01\x02\x03\x04", @local), chunk(b"VP8 ", lossy_data, @local),
+        ][..], @local)
+        try test.err(webp.decode(with_alpha, @local, max_size = 19, allow_damage = true), webp.DecodeErr.too_large)
+    })
+    lossy_suite.test("a header that makes no sense", fun() {
+        let @local = Arena()
+        -- The first bits are 0 for a complete image, the profile, 1 for an image that is shown, and the
+        -- length of the first part.
+        try check_malformed(lossy_with(0, 0x71, @local))
+        try check_malformed(lossy_with(0, 0x78, @local))
+        try check_malformed(lossy_with(0, 0x60, @local))
+        try check_malformed(lossy_with(3, 0x9E, @local))
+        -- The width and the height.
+        try check_malformed(lossy_with(6, 0, @local))
+        try check_malformed(lossy_with(8, 0, @local))
+        try check_malformed(file([chunk(b"VP8 ", lossy_data[..9], @local)][..], @local))
+    })
+    _ = lossy_suite.run()
+
+    let file_suite = test.Suite.new("files", @local)
+    file_suite.test("chunks that nobody knows", fun() {
+        let @local = Arena()
+        let img = chunk(b"VP8 ", lossy_data, @local)
+        let own = chunk(b"abcd", b"12345", @local)
+        try check(file([vp8x(0, 2, 2, @local), own, img, own][..], @local), image.PixelFormat.gray, b"\xB2\x8D\xB2\x8D")
+    })
+    file_suite.test("an odd length without the byte behind it", fun() {
+        let @local = Arena()
+        let img = chunk(b"VP8 ", lossy_data, @local)
+        let data = file([img, chunk(b"EXIF", b"123", @local)][..], @local)
+        let short = data[..data.len - 1].copy(@local)
+        short[4] -= 1
+        try check(short, image.PixelFormat.gray, b"\xB2\x8D\xB2\x8D")
+    })
+    file_suite.test("more data behind the file", fun() {
+        let @local = Arena()
+        let data = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        let more = data.concat([b"something else"][..], @local)
+        try check(more, image.PixelFormat.gray, b"\xB2\x8D\xB2\x8D")
+    })
+    file_suite.test("no WebP", fun() {
+        let @local = Arena()
+        try check_malformed(b"")
+        try check_malformed(b"RIFF\x04\0\0\0WEBP")
+        try check_malformed(b"RIFF\x04\0\0\0WAVE")
+        let other_kind = plain(1, 1, true, [0x01020304][..], @local).copy(@local)
+        other_kind[9] = 0
+        try check_malformed(other_kind)
+        try check_malformed(b"\x89PNG\r\n\x1A\n\0\0\0\0\0\0\0\0")
+    })
+    file_suite.test("cut off anywhere", fun() {
+        let @local = Arena()
+        let lossy = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        for len in 0..lossy.len {
+            try test.err(webp.decode(lossy[..len], @local), webp.DecodeErr.malformed)
+        }
+        let lossless = plain(3, 1, false, [0xFF010203, 0xFF040506, 0xFF070809][..], @local)
+        for len in 0..lossless.len {
+            try test.err(webp.decode(lossless[..len], @local), webp.DecodeErr.malformed)
+        }
+    })
+    file_suite.test("a size in front of the image that is not its own", fun() {
+        let @local = Arena()
+        let img = chunk(b"VP8 ", lossy_data, @local)
+        try check_damaged(file([vp8x(0, 3, 2, @local), img][..], @local), lossy_rgba)
+    })
+    file_suite.test("alpha that makes no sense", fun() {
+        let @local = Arena()
+        let front = vp8x(0x10, 2, 2, @local)
+        let img = chunk(b"VP8 ", lossy_data, @local)
+        -- The method, the hint for fewer levels, and missing values.
+        try check_damaged(file([front, chunk(b"ALPH", b"\x02\x01\x02\x03\x04", @local), img][..], @local), lossy_rgba)
+        try check_damaged(file([front, chunk(b"ALPH", b"\x20\x01\x02\x03\x04", @local), img][..], @local), lossy_rgba)
+        try check_damaged(file([front, chunk(b"ALPH", b"", @local), img][..], @local), lossy_rgba)
+        try check_damaged(file([front, chunk(b"ALPH", b"\x01\xFF", @local), img][..], @local), lossy_rgba)
+    })
+    _ = file_suite.run()
+
+    let damage_suite = test.Suite.new("decode with allow_damage", @local)
+    damage_suite.test("lossless pixels that are missing are black", fun() {
+        let @local = Arena()
+        let data = plain(3, 1, false, [0xFF010203, 0xFF040506, 0xFF070809][..], @local)
+        try check_damaged(data[..data.len - 6], b"\x01\x02\x03\xFF\0\0\0\0\0\0\0\0")
+        let img = try webp.decode(data[..data.len - 6], @local, allow_damage = true)
+        try test.eq(b"\x01\x02\x03\0\0\0\0\0\0", img.pixels)
+    })
+    damage_suite.test("transforms for the pixels that are there", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        -- Green is subtracted, and each pixel is the difference to the one on the left.
+        w.put(1, 1)
+        w.put(2, 2)
+        w.put(1, 1)
+        w.put(0, 2)
+        w.put(0, 3)
+        w.uniform(0x00000100)
+        w.put(0, 3)
+        w.codes()
+        w.pixel(0x00000100)
+        w.pixel(0x00000100)
+        w.pixel(0x00000100)
+        w.pixel(0x00000100)
+        w.count -= 40
+        let data = file([lossless(2, 2, true, w, @local)][..], @local)
+        try check_damaged(data, b"\x01\x01\x01\xFF\x02\x02\x02\xFF\0\0\0\0\0\0\0\0")
+    })
+    damage_suite.test("a palette with several pixels in one", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(1, 1)
+        w.put(3, 2)
+        w.put(1, 8)
+        w.put(0, 1)
+        w.codes()
+        w.pixel(0xFF010101)
+        w.pixel(0x00010101)
+        w.put(0, 3)
+        w.codes()
+        w.pixel(0xFF00AA00)
+        w.pixel(0xFF000100)
+        w.count -= 32
+        let data = file([lossless(9, 1, false, w, @local)][..], @local)
+        try test.err(webp.decode(data, @local), webp.DecodeErr.malformed)
+        let img = try webp.decode(data, @local, format = image.PixelFormat.gray, allow_damage = true)
+        try test.eq(b"\x01\x02\x01\x02\x01\x02\x01\x02\0", img.pixels)
+    })
+    damage_suite.test("a copy that starts in front of the image", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.either(280, 7, 256)
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        -- This is the pixel above.
+        w.one(0)
+        w.put(0b10, 2)
+        let data = file([lossless(2, 1, true, w, @local)][..], @local)
+        try check_damaged(data, b"\x01\x07\x02\xFF\0\0\0\0")
+    })
+    damage_suite.test("a copy that ends behind the image", fun() {
+        let @local = Arena()
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.either(280, 7, 256 + 3)
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        w.one(1)
+        w.put(0b10, 2)
+        let data = file([lossless(4, 1, true, w, @local)][..], @local)
+        try check_damaged(data, b"\x01\x07\x02\xFF\0\0\0\0\0\0\0\0\0\0\0\0")
+    })
+    damage_suite.test("a lossy image without its only block", fun() {
+        let @local = Arena()
+        -- The first part has 11 bytes behind a header of 10 bytes.
+        let data = file([chunk(b"VP8 ", lossy_data[..21], @local)][..], @local)
+        try check_damaged(data, b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0")
+    })
+    damage_suite.test("a chunk with a wrong length", fun() {
+        let @local = Arena()
+        let img = chunk(b"VP8 ", lossy_data, @local)
+        let data = file([vp8x(0x08, 2, 2, @local), img, chunk(b"EXIF", b"1234", @local)][..], @local)
+        -- The first one starts at 12, and the image at 30.
+        let shorter = data.copy(@local)
+        shorter[34] = 20
+        try check_damaged(shorter, lossy_rgba)
+        let longer = data.copy(@local)
+        longer[37] = 1
+        try check_damaged(longer, lossy_rgba)
+        let front = data.copy(@local)
+        front[16] = 200
+        try check_damaged(front, lossy_rgba)
+        let whole = data.copy(@local)
+        whole[4] = 0
+        try check_damaged(whole, lossy_rgba)
+    })
+    damage_suite.test("damage in front of the pixels is an error", fun() {
+        let @local = Arena()
+        let data = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        try check_malformed(data[..11])
+        try check_malformed(data[..29])
+        let other_kind = data.copy(@local)
+        other_kind[12] = 0
+        try check_malformed(other_kind)
+        try check_malformed(file([vp8x(0, 2, 2, @local)[..14]][..], @local))
+    })
+    damage_suite.test("every wrong byte of a small image", fun() {
+        let @local = Arena()
+        try check_every_byte(file([chunk(b"VP8 ", lossy_data, @local)][..], @local))
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.either(280, 7, 256 + 3)
+        w.one(1)
+        w.one(2)
+        w.one(255)
+        w.one(1)
+        w.put(0b10, 2)
+        try check_every_byte(file([lossless(5, 1, false, w, @local)][..], @local))
+    })
+    damage_suite.test("the example of the documentation", fun() {
+        let @local = Arena()
+        let data = plain(3, 1, false, [0xFF010203, 0xFF040506, 0xFF070809][..], @local)
+        let cut = data[..data.len - 6]
+        let img = match webp.decode(cut, @local) {
+            case Err: try webp.decode(cut, @local, allow_damage = true)
+            else img: img
+        }
+        try test.eq(9, img.pixels.len)
+    })
+    _ = damage_suite.run()
+
+    let frame_suite = test.Suite.new("decode a frame", @local)
+    frame_suite.test("what happens to a frame when the next one comes", fun() {
+        let @local = Arena()
+        let data = animation([
+            anmf(0, 0, 4, 1, 0, [pixels(4, 0xFF0A0A0A, @local)][..], @local),
+            -- This one is removed again.
+            anmf(2, 0, 2, 1, 1, [pixels(2, 0xFF141414, @local)][..], @local),
+            anmf(0, 0, 1, 1, 0, [pixels(1, 0xFF1E1E1E, @local)][..], @local),
+        ][..], @local)
+        try check_frame(data, 0, b"\x0A\xFF\x0A\xFF\x0A\xFF\x0A\xFF")
+        try check_frame(data, 1, b"\x0A\xFF\x0A\xFF\x14\xFF\x14\xFF")
+        try check_frame(data, 2, b"\x1E\xFF\x0A\xFF\0\0\0\0")
+        try test.err(webp.decode(data, @local, frame = 3), webp.DecodeErr.no_such_frame)
+        try test.err(webp.decode(data, @local, frame = -1), webp.DecodeErr.no_such_frame)
+        -- The first one is what you get if you do not ask for one.
+        let first = try webp.decode(data, @local)
+        try test.ok(image.PixelFormat.rgba == first.format)
+        try test.eq((try webp.decode(data, @local, frame = 0)).pixels, first.pixels)
+    })
+    frame_suite.test("a frame with alpha", fun() {
+        let @local = Arena()
+        let data = animation([
+            anmf(0, 0, 2, 1, 0, [pixels(2, 0xFF0A0A0A, @local)][..], @local),
+            -- The first two pixels are half of each color. The others have nothing below them.
+            anmf(0, 0, 4, 1, 0, [pixels(4, 0x80646464, @local)][..], @local),
+            anmf(0, 0, 1, 1, 0, [pixels(1, 0x00FFFFFF, @local)][..], @local),
+            anmf(0, 0, 1, 1, 2, [pixels(1, 0x00FFFFFF, @local)][..], @local),
+        ][..], @local)
+        try check_frame(data, 1, b"\x37\xFF\x37\xFF\x64\x80\x64\x80")
+        try check_frame(data, 2, b"\x37\xFF\x37\xFF\x64\x80\x64\x80")
+        try check_frame(data, 3, b"\xFF\0\x37\xFF\x64\x80\x64\x80")
+    })
+    frame_suite.test("a lossy frame with alpha", fun() {
+        let @local = Arena()
+        let alpha = chunk(b"ALPH", b"\0\xFF\0\xFF\0", @local)
+        let front = vp8x(0x12, 3, 3, @local)
+        let frame = anmf(0, 0, 2, 2, 0, [alpha, chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        let img = try webp.decode(file([front, frame][..], @local), @local, format = image.PixelFormat.rgba)
+        try test.eq(b"\xBA\xAE\xB0\xFF", img.pixels[..4])
+        try test.eq(b"\0\0\0\0\0\0\0\0", img.pixels[4..12])
+        try test.eq(b"\xBA\xAE\xB0\xFF", img.pixels[12..16])
+    })
+    frame_suite.test("a file without an animation", fun() {
+        let @local = Arena()
+        let data = file([chunk(b"VP8 ", lossy_data, @local)][..], @local)
+        try test.err(webp.decode(data, @local, frame = 0), webp.DecodeErr.no_such_frame)
+        -- An animation without frames has no picture at all.
+        try check_malformed(animation([][..], @local))
+    })
+    frame_suite.test("a chunk that nobody knows between the frames", fun() {
+        let @local = Arena()
+        let first = anmf(0, 0, 4, 1, 0, [pixels(4, 0xFF0A0A0A, @local)][..], @local)
+        let second = anmf(0, 0, 1, 1, 0, [pixels(1, 0xFF141414, @local)][..], @local)
+        let data = animation([first, chunk(b"abcd", b"12345", @local), second][..], @local)
+        try check_frame(data, 1, b"\x14\xFF\x0A\xFF\x0A\xFF\x0A\xFF")
+        -- The length of the first frame is not taken for a wrong one.
+        let gray = image.PixelFormat.gray
+        let img = try webp.decode(data, @local, format = gray, frame = 1, allow_damage = true)
+        try test.eq(b"\x14\x0A\x0A\x0A", img.pixels)
+    })
+    frame_suite.test("a frame that makes no sense", fun() {
+        let @local = Arena()
+        let one = pixels(1, 0xFF0A0A0A, @local)
+        -- It ends outside of the image, has another size than its pixels, or no pixels.
+        try check_malformed(animation([anmf(4, 0, 1, 1, 0, [one][..], @local)][..], @local))
+        try check_malformed(animation([anmf(0, 2, 1, 1, 0, [one][..], @local)][..], @local))
+        try check_malformed(animation([anmf(0, 0, 2, 1, 0, [one][..], @local)][..], @local))
+        try check_malformed(animation([anmf(0, 0, 1, 1, 0, [][..], @local)][..], @local))
+        try check_malformed(animation([chunk(b"ANMF", b"123456789012345", @local)][..], @local))
+        -- The whole image has too many pixels.
+        try check_malformed(file([vp8x(2, 65536, 65536, @local), anmf(0, 0, 1, 1, 0, [one][..], @local)][..], @local))
+        -- The size of the image is missing.
+        try check_malformed(file([anmf(0, 0, 1, 1, 0, [one][..], @local)][..], @local))
+    })
+    frame_suite.test("the size limit", fun() {
+        let @local = Arena()
+        let frame = anmf(0, 0, 1, 1, 0, [pixels(1, 0xFF0A0A0A, @local)][..], @local)
+        let data = animation([frame, frame, frame][..], @local)
+        -- 16 bytes for the image, 16 for the result, and 192 for one frame, no matter how many there are.
+        try test.eq(16, (try webp.decode(data, @local, frame = 2, max_size = 224)).pixels.len)
+        try test.err(webp.decode(data, @local, frame = 0, max_size = 223), webp.DecodeErr.too_large)
+    })
+    frame_suite.test("only the last frame can be damaged", fun() {
+        let @local = Arena()
+        let good = anmf(0, 0, 1, 1, 0, [pixels(1, 0xFF0A0A0A, @local)][..], @local)
+        let w = BitWriter.new(@local)
+        w.put(0, 3)
+        w.codes()
+        w.pixel(0xFF141414)
+        let bad = anmf(2, 0, 2, 1, 0, [lossless(2, 1, true, w, @local)][..], @local)
+        let data = animation([good, bad, good][..], @local)
+        try test.err(webp.decode(data, @local, frame = 1), webp.DecodeErr.malformed)
+        let format = image.PixelFormat.gray_alpha
+        let img = try webp.decode(data, @local, format = format, frame = 1, allow_damage = true)
+        try test.eq(b"\x0A\xFF\0\0\x14\xFF\0\0", img.pixels)
+        try test.err(webp.decode(data, @local, frame = 2, allow_damage = true), webp.DecodeErr.malformed)
+    })
+    frame_suite.test("a frame with a wrong length", fun() {
+        let @local = Arena()
+        let first = anmf(0, 0, 1, 1, 0, [pixels(1, 0xFF0A0A0A, @local)][..], @local).copy(@local)
+        let second = anmf(2, 0, 1, 1, 0, [pixels(1, 0xFF141414, @local)][..], @local)
+        first[5] = 1
+        let data = animation([first, second][..], @local)
+        try test.err(webp.decode(data, @local, frame = 1), webp.DecodeErr.malformed)
+        let format = image.PixelFormat.gray_alpha
+        let img = try webp.decode(data, @local, format = format, frame = 1, allow_damage = true)
+        try test.eq(b"\x0A\xFF\0\0\x14\xFF\0\0", img.pixels)
+    })
+    _ = frame_suite.run()
+
+    let info_suite = test.Suite.new("Info", @local)
+    info_suite.test("nothing but pixels", fun() {
+        let @local = Arena()
+        let info = try webp.Info.parse(file([chunk(b"VP8 ", lossy_data, @local)][..], @local))
+        try test.eq(2, info.width)
+        try test.eq(2, info.height)
+        try test.ok(image.PixelFormat.rgb == info.format)
+        try test.eq(0, info.frame_count)
+        try test.ok(info.exif.is_none())
+        try test.ok(info.icc_profile.is_none())
+        try test.ok(info.xmp.is_none())
+        try test.ok(info.orientation().is_none())
+    })
+    info_suite.test("everything", fun() {
+        let @local = Arena()
+        let info = try webp.Info.parse(with_everything(@local))
+        try test.eq(b"a profile", info.icc_profile.or_default(b""))
+        try test.eq(orientation_6, info.exif.or_default(b""))
+        try test.eq(Option(6), info.orientation())
+        try test.eq(b"<xmp/>", info.xmp.or_default(b""))
+    })
+    info_suite.test("EXIF data with the header from JPEG", fun() {
+        let @local = Arena()
+        let data = b"Exif\0\0".concat([orientation_6][..], @local)
+        let info = try webp.Info.parse(
+            file([chunk(b"VP8 ", lossy_data, @local), chunk(b"EXIF", data, @local)][..], @local))
+        try test.eq(orientation_6, info.exif.or_default(b""))
+    })
+    info_suite.test("an animation", fun() {
+        let @local = Arena()
+        let frame = anmf(0, 0, 1, 1, 0, [pixels(1, 0xFF0A0A0A, @local)][..], @local)
+        let info = try webp.Info.parse(animation([frame, frame, frame][..], @local))
+        try test.eq(4, info.width)
+        try test.eq(1, info.height)
+        try test.eq(3, info.frame_count)
+        try test.ok(image.PixelFormat.rgba == info.format)
+    })
+    info_suite.test("a file that is cut off", fun() {
+        let @local = Arena()
+        let data = with_everything(@local)
+        let cut = data[..data.len - 20]
+        try test.err(webp.Info.parse(cut), webp.DecodeErr.malformed)
+        let info = try webp.Info.parse(cut, allow_damage = true)
+        try test.eq(2, info.width)
+        try test.eq(b"a profile", info.icc_profile.or_default(b""))
+        -- Even the start of the image is enough.
+        let start = try webp.Info.parse(data[..66], allow_damage = true)
+        try test.eq(2, start.width)
+        try test.ok(start.exif.is_none())
+    })
+    _ = info_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    -- Every checksum was made with `dwebp` 1.6 from the RGBA pixels that it decodes. So the decoder is
+    -- checked against a program that was not written alongside it.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("lossy files from cwebp", fun() {
+        try check_file("own/no-filter.webp", image.PixelFormat.rgb, 75, 53, 0x1bc08b7f)
+        try check_file("own/one-segment.webp", image.PixelFormat.rgb, 75, 53, 0xe7a32c84)
+        try check_file("own/quality-0.webp", image.PixelFormat.rgb, 75, 53, 0x59442414)
+        try check_file("own/quality-100.webp", image.PixelFormat.rgb, 75, 53, 0xd5925a50)
+        try check_file("own/quality-60.webp", image.PixelFormat.rgb, 75, 53, 0xf152cacd)
+        try check_file("own/filter-sharpness-1.webp", image.PixelFormat.rgb, 75, 53, 0x6fed6cfe)
+        try check_file("own/filter-sharpness-4.webp", image.PixelFormat.rgb, 75, 53, 0xf6a626cb)
+        try check_file("own/filter-sharpness-7.webp", image.PixelFormat.rgb, 75, 53, 0xe44fc400)
+        try check_file("own/simple-filter.webp", image.PixelFormat.rgb, 75, 53, 0x47af5e57)
+        try check_file("own/strong-filter.webp", image.PixelFormat.rgb, 75, 53, 0x80ba7f6e)
+    })
+    samples_suite.test("lossy files from libvpx", fun() {
+        try check_file("own/libvpx-8-parts.webp", image.PixelFormat.rgb, 150, 200, 0xf45d4e4c)
+        try check_file("own/libvpx-profile-1.webp", image.PixelFormat.rgb, 75, 53, 0x19d27027)
+        try check_file("own/libvpx-profile-2.webp", image.PixelFormat.rgb, 75, 53, 0xbc2437b1)
+        try check_file("own/libvpx-profile-3.webp", image.PixelFormat.rgb, 75, 53, 0xbc2437b1)
+        try check_file("own/libvpx-segments.webp", image.PixelFormat.rgb, 75, 53, 0x6babafb9)
+        try check_file("own/libvpx.webp", image.PixelFormat.rgb, 75, 53, 0x0da634f9)
+    })
+    samples_suite.test("lossy images with sizes around a block", fun() {
+        try check_file("own/size-15x17.webp", image.PixelFormat.rgb, 15, 17, 0xac90783b)
+        try check_file("own/size-16x1.webp", image.PixelFormat.rgb, 16, 1, 0x270ff4dd)
+        try check_file("own/size-16x16.webp", image.PixelFormat.rgb, 16, 16, 0x8c3670bc)
+        try check_file("own/size-17x15.webp", image.PixelFormat.rgb, 17, 15, 0x4431d972)
+        try check_file("own/size-1x1.webp", image.PixelFormat.rgb, 1, 1, 0xb94ab42a)
+        try check_file("own/size-1x16.webp", image.PixelFormat.rgb, 1, 16, 0x1dfe55c7)
+        try check_file("own/size-2x2.webp", image.PixelFormat.rgb, 2, 2, 0x35ee8154)
+        try check_file("own/size-33x3.webp", image.PixelFormat.rgb, 33, 3, 0xfe8a4e15)
+    })
+    samples_suite.test("lossy files with alpha", fun() {
+        try check_file("own/alpha-fewer-levels.webp", image.PixelFormat.rgba, 75, 53, 0x5a7911d2)
+        try check_file("own/alpha-gradient.webp", image.PixelFormat.rgba, 75, 53, 0x492783b0)
+        try check_file("own/alpha-raw.webp", image.PixelFormat.rgba, 75, 53, 0x2d242b0c)
+        try check_file("own/alpha.webp", image.PixelFormat.rgba, 75, 53, 0x2d242b0c)
+    })
+    samples_suite.test("lossless files from cwebp", fun() {
+        try check_file("own/lossless-1-colors.webp", image.PixelFormat.rgb, 75, 53, 0xf63ce934)
+        try check_file("own/lossless-16-colors.webp", image.PixelFormat.rgb, 75, 53, 0xe6195c61)
+        try check_file("own/lossless-17-colors.webp", image.PixelFormat.rgb, 75, 53, 0xc6896b83)
+        try check_file("own/lossless-2-colors.webp", image.PixelFormat.rgb, 75, 53, 0xabc0c5f7)
+        try check_file("own/lossless-256-colors.webp", image.PixelFormat.rgb, 75, 53, 0x7fb02b44)
+        try check_file("own/lossless-4-colors.webp", image.PixelFormat.rgb, 75, 53, 0x8e87557b)
+        try check_file("own/lossless-alpha.webp", image.PixelFormat.rgba, 75, 53, 0x12502001)
+        try check_file("own/lossless-fast.webp", image.PixelFormat.rgb, 75, 53, 0xc588ac48)
+        try check_file("own/lossless-near.webp", image.PixelFormat.rgb, 75, 53, 0x058b1f8a)
+        try check_file("own/lossless-slow.webp", image.PixelFormat.rgb, 75, 53, 0xc588ac48)
+        try check_file("own/lossless.webp", image.PixelFormat.rgb, 75, 53, 0xc588ac48)
+    })
+    samples_suite.test("files from the tests of Go", fun() {
+        try check_file("go/blue-purple-pink.lossy.webp", image.PixelFormat.rgb, 150, 100, 0x9c4998df)
+        try check_file("go/gopher-doc.1bpp.lossless.webp", image.PixelFormat.rgb, 75, 100, 0x40783162)
+        try check_file("go/gopher-doc.2bpp.lossless.webp", image.PixelFormat.rgb, 75, 100, 0x0a787d50)
+        try check_file("go/gopher-doc.4bpp.lossless.webp", image.PixelFormat.rgb, 75, 100, 0xb2f5cd03)
+        try check_file("go/gopher-doc.8bpp.lossless.webp", image.PixelFormat.rgb, 75, 100, 0x2ae87fed)
+        try check_file("go/gopher-doc.skip-hgroup.lossless.webp", image.PixelFormat.rgb, 75, 100, 0x2ae87fed)
+        try check_file("go/gopher-doc.with-alpha.lossless.webp", image.PixelFormat.rgba, 75, 100, 0x02438036)
+        try check_file("go/yellow_rose.lossy-with-alpha.webp", image.PixelFormat.rgba, 400, 301, 0xd4524bd7)
+    })
+    samples_suite.test("files from the tests of image-webp", fun() {
+        try check_file("image_webp/color_index.webp", image.PixelFormat.rgba, 30, 30, 0xfa03f692)
+        try check_file("image_webp/dark.webp", image.PixelFormat.rgb, 1, 1, 0x57d23760)
+        try check_file("image_webp/lossless_indexed_1bit_palette.webp", image.PixelFormat.rgb, 230, 128, 0x08ef5d34)
+        try check_file("image_webp/lossless_indexed_2bit_palette.webp", image.PixelFormat.rgb, 230, 128, 0x6f8d670d)
+    })
+    samples_suite.test("metadata does not change the pixels", fun() {
+        try check_file("own/metadata.webp", image.PixelFormat.rgb, 75, 53, 0x58fe5c5b)
+    })
+    -- These checksums were made with Pillow 12, which uses libwebp.
+    samples_suite.test("frames", fun() {
+        try check_frames("own/animation.webp", [U32(0xa817dc14), 0xfbe576dc, 0xdba27d96, 0x1131d7e4][..])
+        try check_frames("image_webp/dispose_background.webp", [
+            U32(0x6bd33e5d), 0x0dea98d9, 0x08400c12, 0x6ac3e2bf, 0x333ebc0e, 0xb283e4ef,
+        ][..])
+        -- Pillow makes the background of the first two frames opaque, because the file says that it has no
+        -- alpha. Browsers leave it transparent, and we do that too.
+        try check_frames("image_webp/reset_animation.webp", [U32(0x3fcdeaaf), 0x1b68b240, 0x0b9a85a3][..])
+    })
+    samples_suite.test("the metadata that Pillow writes", fun() {
+        let @local = Arena()
+        let info = try webp.Info.parse(try read_sample("own/metadata.webp", @local))
+        try test.eq(Option(6), info.orientation())
+        try test.eq(b"<x:xmpmeta xmlns:x='adobe:ns:meta/'/>", info.xmp.or_default(b""))
+        let icc_profile = info.icc_profile.or_default(b"")
+        try test.eq(588, icc_profile.len)
+        try test.eq(U32(0x281c2727), crc32.crc32(icc_profile))
+    })
+    samples_suite.test("a lossy file that is cut off", fun() {
+        let @local = Arena()
+        let data = try read_sample("own/quality-100.webp", @local)
+        let half = data[..data.len / 2]
+        try test.err(webp.decode(half, @local), webp.DecodeErr.malformed)
+        let whole = try webp.decode(data, @local)
+        let img = try webp.decode(half, @local, allow_damage = true)
+        -- The 16 rows of the first blocks are right except for the last one, because the edge to the blocks
+        -- below is not the same.
+        try test.gte_int(same_pixels(&whole, &img), 15 * 75)
+        try test.eq(b"\0\0\0", img.pixels[img.pixels.len - 3..])
+    })
+    samples_suite.test("a lossless file that is cut off", fun() {
+        let @local = Arena()
+        let data = try read_sample("own/lossless.webp", @local)
+        let half = data[..data.len / 2]
+        try test.err(webp.decode(half, @local), webp.DecodeErr.malformed)
+        let whole = try webp.decode(data, @local)
+        let img = try webp.decode(half, @local, allow_damage = true)
+        try test.gte_int(same_pixels(&whole, &img), 23 * 75)
+        try test.eq(b"\0\0\0", img.pixels[img.pixels.len - 3..])
+    })
+    samples_suite.test("a lossy file with one of its parts cut off", fun() {
+        let @local = Arena()
+        let data = try read_sample("own/libvpx-8-parts.webp", @local)
+        -- The last part has only the eighth row of blocks, and there are 13 rows.
+        let cut = data[..data.len - 10]
+        try test.err(webp.decode(cut, @local), webp.DecodeErr.malformed)
+        let whole = try webp.decode(data, @local)
+        let img = try webp.decode(cut, @local, allow_damage = true)
+        try test.gte_int(same_pixels(&whole, &img), 105 * 150)
+        -- The rows below are decoded too.
+        try test.neq(b"\0\0\0", img.pixels[img.pixels.len - 3..])
+    })
+
+    _ = samples_suite.run()
+    #end
+}

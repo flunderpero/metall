@@ -1,0 +1,2561 @@
+--- # WebP
+
+    Decode WebP images with `decode()`: lossy ones from RFC 6386, lossless ones from RFC 9649, both
+    with alpha, and the frames of animations. `Info.parse()` reads the size, the EXIF data and the
+    color profile without decoding the pixels.
+
+    A lossy image gives exactly the same pixels as libwebp, which Chrome uses. ---
+use std.cmp
+use std.exif
+use std.image
+
+pub enum DecodeErr Err =
+    --- The data is not a WebP image, it is damaged, or it is cut off. ---
+    | malformed
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+    --- The file has no animation, or its animation has no frame with this number. ---
+    | no_such_frame
+
+fun le16(b []U8, at Int) Int {
+    b[at].to_int() | (b[at + 1].to_int() << 8)
+}
+
+fun le24(b []U8, at Int) Int {
+    le16(b, at) | (b[at + 2].to_int() << 16)
+}
+
+fun le32(b []U8, at Int) Int {
+    le16(b, at) | (le16(b, at + 2) << 16)
+}
+
+fun div_ceil(a Int, b Int) Int {
+    (a + b - 1) / b
+}
+
+--- What a WebP file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself. It is `rgba` if the file has alpha or an animation,
+        and `rgb` otherwise. ---
+    pub format image.PixelFormat
+    --- This is how many frames the animation has, or 0 without an animation. ---
+    pub frame_count Int
+    --- The EXIF data, which is a TIFF file without pixels. ---
+    pub exif ?[]U8
+    --- The ICC color profile.
+
+        The colors of an image without a profile are sRGB. `decode()` does not convert the colors, so
+        an image with another profile looks wrong if it is shown as sRGB. ---
+    pub icc_profile ?[]U8
+    --- The XMP data, which is XML. ---
+    pub xmp ?[]U8
+}
+
+--- Read everything except the pixels.
+
+    The EXIF data, the color profile and the XMP data are slices of `data`.
+
+    They can stand behind the pixels, so a file that is cut off is an error. With `allow_damage` you get
+    what is there. The size of the image is always needed. ---
+pub fun Info.parse(data []U8, allow_damage Bool = false) !Info {
+    let head = try Head.parse(data, allow_damage)
+    let format = match head.picture {
+        case None: image.PixelFormat.rgba
+        else p: p.format()
+    }
+    mut info = Info(head.width, head.height, format, 0, None(), None(), None())
+    mut chunks = try Chunks.new(data, allow_damage)
+    for {
+        let chunk = match try chunks.next() {
+            case None: break
+            else c: c
+        }
+        when chunk.kind {
+            case b"ANMF":
+                if head.picture.is_none() {
+                    info.frame_count += 1
+                }
+            case b"EXIF":
+                -- Some programs write the header that EXIF data has in a JPEG file.
+                if info.exif.is_none() {
+                    info.exif = chunk.data.strip_prefix(b"Exif\0\0").or_default(chunk.data)
+                }
+            case b"ICCP":
+                if info.icc_profile.is_none() {
+                    info.icc_profile = chunk.data
+                }
+            case b"XMP ":
+                if info.xmp.is_none() {
+                    info.xmp = chunk.data
+                }
+            else:
+        }
+    }
+    info
+}
+
+--- Return how the image has to be turned for viewing, see `exif.orientation()`.
+
+    `decode()` leaves the pixels as they are. ---
+pub fun Info.orientation(i &Info) ?Int {
+    match i.exif {
+        case None: None()
+        else e: exif.orientation(e)
+    }
+}
+
+--- One part of a file. ---
+struct Chunk {
+    --- These are 4 letters or spaces. ---
+    kind []U8
+    data []U8
+}
+
+--- The chunks of a file or of a frame. ---
+struct Chunks {
+    data []U8
+    pos Int
+    allow_damage Bool
+}
+
+fun Chunks.new(data []U8, allow_damage Bool) !Chunks {
+    if data.len < 12 or not data.starts_with(b"RIFF") or data[8..12] != b"WEBP" {
+        return DecodeErr.malformed
+    }
+    if allow_damage {
+        return Chunks(data, 12, true)
+    }
+    let end = le32(data, 4) + 8
+    if end < 12 or end > data.len {
+        return DecodeErr.malformed
+    }
+    Chunks(data[..end], 12, false)
+}
+
+--- Move behind the next chunk and return it, or `None` at the end. ---
+fun Chunks.next(c &mut Chunks) !?Chunk {
+    let rest = c.data[c.pos..]
+    if rest.len < 8 {
+        let none ?Chunk = None()
+        return none
+    }
+    let kind = rest[..4]
+    let len = le32(rest, 4)
+    let is_right = len <= rest.len - 8 and
+        (not c.allow_damage or is_chunk_start(rest[cmp.min(8 + len + len % 2, rest.len)..]))
+    if is_right {
+        -- A chunk with an odd length has one more byte behind it, but some programs leave it out at the
+        -- end of the file.
+        c.pos += cmp.min(8 + len + len % 2, rest.len)
+        return Option(Chunk(kind, rest[8..8 + len]))
+    }
+    if not c.allow_damage {
+        return DecodeErr.malformed
+    }
+    -- The length is wrong, or the file is cut off. So the chunk ends in front of the next one that we
+    -- know. A frame has chunks inside of it, which do not end it.
+    for at in 8..rest.len - 3 {
+        let next = rest[at..]
+        let is_inside = next.starts_with(b"VP8") or next.starts_with(b"ALPH")
+        if is_known_kind(next) and not (kind == b"ANMF" and is_inside) {
+            c.pos += at
+            return Option(Chunk(kind, rest[8..at]))
+        }
+    }
+    c.pos = c.data.len
+    Option(Chunk(kind, rest[8..]))
+}
+
+--- Return whether a chunk or the end of the file can be here.
+
+    Programs may add chunks of their own. The length of such a chunk has to lead to one that we know. ---
+fun is_chunk_start(data []U8) Bool {
+    if data.len < 8 or is_known_kind(data) {
+        return true
+    }
+    let len = le32(data, 4)
+    if len > data.len - 8 {
+        return false
+    }
+    let next = data[cmp.min(8 + len + len % 2, data.len)..]
+    next.len < 8 or is_known_kind(next)
+}
+
+fun is_known_kind(data []U8) Bool {
+    when data[..4] {
+        case b"VP8 " or b"VP8L" or b"VP8X" or b"ALPH" or b"ANIM" or b"ANMF" or b"ICCP" or b"EXIF" or b"XMP ": true
+        else: false
+    }
+}
+
+--- The compressed pixels of an image or of a frame. ---
+struct Picture {
+    width Int
+    height Int
+    is_lossless Bool
+    has_alpha Bool
+    data []U8
+    --- This is the `ALPH` chunk of a lossy image. ---
+    alpha ?[]U8
+}
+
+--- Read the size from the first bytes of a `VP8 ` or `VP8L` chunk. ---
+fun Picture.parse(chunk &Chunk, alpha ?[]U8) !Picture {
+    let data = chunk.data
+    if chunk.kind == b"VP8L" {
+        if data.len < 5 or data[0] != 0x2F {
+            return DecodeErr.malformed
+        }
+        let bits = le32(data, 1)
+        -- The highest 3 bits are the version, and there is only version 0.
+        if bits >> 29 != 0 {
+            return DecodeErr.malformed
+        }
+        let has_alpha = (bits >> 28) & 1 == 1
+        return Picture((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1, true, has_alpha, data[5..], None())
+    }
+    if data.len < 10 or data[3..6] != b"\x9D\x01\x2A" {
+        return DecodeErr.malformed
+    }
+    let bits = le24(data, 0)
+    -- The highest 2 bits of each number are a hint for scaling, which nobody uses.
+    let width = le16(data, 6) & 0x3FFF
+    let height = le16(data, 8) & 0x3FFF
+    let is_key_frame = bits & 1 == 0
+    let is_shown = (bits >> 4) & 1 == 1
+    if not is_key_frame or not is_shown or (bits >> 1) & 7 > 3 or width == 0 or height == 0 {
+        return DecodeErr.malformed
+    }
+    Picture(width, height, false, alpha.is_some(), data, alpha)
+}
+
+fun Picture.format(p &Picture) image.PixelFormat {
+    if p.has_alpha { image.PixelFormat.rgba } else { image.PixelFormat.rgb }
+}
+
+--- What stands in front of the first pixels. ---
+struct Head {
+    width Int
+    height Int
+    --- This is `None` for an animation. ---
+    picture ?Picture
+}
+
+fun Head.parse(data []U8, allow_damage Bool) !Head {
+    mut chunks = try Chunks.new(data, allow_damage)
+    mut width = 0
+    mut height = 0
+    mut alpha ?[]U8 = None()
+    for {
+        let chunk = match try chunks.next() {
+            case None: return DecodeErr.malformed
+            else c: c
+        }
+        when chunk.kind {
+            case b"VP8X":
+                if chunk.data.len < 10 {
+                    return DecodeErr.malformed
+                }
+                width = le24(chunk.data, 4) + 1
+                height = le24(chunk.data, 7) + 1
+                if width * height >= 1 << 32 {
+                    return DecodeErr.malformed
+                }
+            case b"ALPH": alpha = chunk.data
+            case b"ANMF":
+                if width == 0 {
+                    return DecodeErr.malformed
+                }
+                return Head(width, height, None())
+            case b"VP8 " or b"VP8L":
+                let picture = try Picture.parse(&chunk, alpha)
+                let is_same_size = width == 0 or (width == picture.width and height == picture.height)
+                if not is_same_size and not allow_damage {
+                    return DecodeErr.malformed
+                }
+                return Head(picture.width, picture.height, picture)
+            else:
+        }
+    }
+}
+
+--- Decoding may still take this many bytes.
+
+    A few bytes can ask for a huge image, or for thousands of tables. Everything that takes memory is
+    paid from here first. ---
+struct Budget { left Int }
+
+--- Pay for `count` things of `size` bytes. ---
+fun Budget.spend(b &mut Budget, count Int, size Int) !void {
+    if count * size > b.left {
+        return DecodeErr.too_large
+    }
+    b.left -= count * size
+}
+
+--- Decode an image.
+
+    Without a `format` the result is `rgba` if the file has alpha or an animation, and `rgb` otherwise.
+    If you ask for a format without alpha, the alpha is dropped, and transparent pixels get the color
+    that they have in the file. Colors become their brightness in a gray format.
+
+    The colors are not converted to sRGB if the file has a color profile, see `Info.icc_profile`, and the
+    image is not turned, see `Info.orientation()`.
+
+    You get the first frame of an animation. Ask for a `frame` from 0 to `Info.frame_count - 1` to get
+    the picture that is on the screen then. All frames in front of it are decoded for this. The background
+    is transparent. The file can have a color for it, but browsers do not use it either.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and of
+    everything that decoding needs on the way, except for about 20 KB that every image needs. Return
+    `DecodeErr.too_large` if the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match webp.decode(data, @a) {
+            case Err: try webp.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts are black, or transparent if the format has alpha. Alpha that is missing itself is
+    opaque. WebP has no checksums, so damage that changes only the colors goes unnoticed, and everything
+    behind it can be wrong. Damage at the start of the pixels can still be an error, because the size and
+    the tables for the rest are there. Damage to a frame in front of the one that you ask for is always an
+    error. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    frame ?Int = None(),
+) !image.Image {
+    let head = try Head.parse(data, allow_damage)
+    mut budget = Budget(max_size)
+    match head.picture {
+        case None: decode_frame(data, &head, frame.or_default(0), format, allow_damage, &mut budget, @a)
+        else p:
+            if frame.is_some() {
+                return DecodeErr.no_such_frame
+            }
+            p.decode(format.or_default(p.format()), allow_damage, &mut budget, @a)
+    }
+}
+
+--- Decode all frames up to the one with the number `index` and return what is on the screen then. ---
+fun decode_frame(
+    data []U8,
+    head &Head,
+    index Int,
+    format ?image.PixelFormat,
+    allow_damage Bool,
+    budget &mut Budget,
+    @a Arena,
+) !image.Image {
+    let @local = Arena()
+    let rgba = image.PixelFormat.rgba
+    let format = format.or_default(rgba)
+    if index < 0 {
+        return DecodeErr.no_such_frame
+    }
+    -- The screen and the result.
+    try budget.spend(head.width * head.height, rgba.size + format.size)
+    let screen = @local.slice.<U8>(head.width * head.height * rgba.size, 0)
+    mut chunks = try Chunks.new(data, allow_damage)
+    mut number = 0
+    for {
+        let chunk = match try chunks.next() {
+            case None: return DecodeErr.no_such_frame
+            else c: c
+        }
+        if chunk.kind != b"ANMF" {
+            continue
+        }
+        if chunk.data.len < 16 {
+            return DecodeErr.malformed
+        }
+        let left = le24(chunk.data, 0) * 2
+        let top = le24(chunk.data, 3) * 2
+        let is_cleared = chunk.data[15] & 1 == 1
+        let is_blended = chunk.data[15] & 2 == 0
+        -- A few bytes can ask for a frame as large as the image. That is fine once, but not for every
+        -- frame of a long animation. So the ones in front have to be complete.
+        let allow_damage = allow_damage and number == index
+        let picture = try find_picture(chunk.data[16..], allow_damage)
+        let width = le24(chunk.data, 6) + 1
+        let height = le24(chunk.data, 9) + 1
+        let is_same_size = picture.width == width and picture.height == height
+        if not is_same_size or left + picture.width > head.width or top + picture.height > head.height {
+            return DecodeErr.malformed
+        }
+
+        let @pass = Arena()
+        -- The memory of a frame is free again when the next one comes.
+        mut frame_budget = budget.*
+        let img = try picture.decode(rgba, allow_damage, &mut frame_budget, @pass)
+        let row_len = img.width * rgba.size
+        for y in 0..img.height {
+            let at = ((top + y) * head.width + left) * rgba.size
+            let below = screen[at..at + row_len]
+            let row = img.pixels[y * row_len..(y + 1) * row_len]
+            when {
+            case is_cleared and number < index:
+                for i in 0..row_len {
+                    below[i] = 0
+                }
+            case is_blended: image.blend_pixels(row, below, rgba)
+            else: _ = below.set(row)
+            }
+        }
+        if number == index {
+            let result = image.Image(head.width, head.height, rgba, screen)
+            return result.convert(format, @a)
+        }
+        number += 1
+    }
+}
+
+--- Return the picture of a frame. ---
+fun find_picture(data []U8, allow_damage Bool) !Picture {
+    mut chunks = Chunks(data, 0, allow_damage)
+    mut alpha ?[]U8 = None()
+    for {
+        let chunk = match try chunks.next() {
+            case None: return DecodeErr.malformed
+            else c: c
+        }
+        when chunk.kind {
+            case b"ALPH": alpha = chunk.data
+            case b"VP8 " or b"VP8L": return Picture.parse(&chunk, alpha)
+            else:
+        }
+    }
+}
+
+fun Picture.decode(
+    p &Picture,
+    format image.PixelFormat,
+    allow_damage Bool,
+    budget &mut Budget,
+    @a Arena,
+) !image.Image {
+    try budget.spend(p.width * p.height, format.size)
+    let pixels = @a.slice.<U8>(p.width * p.height * format.size, 0)
+    mut img = image.Image(p.width, p.height, format, pixels)
+    if p.is_lossless {
+        try decode_lossless(p, allow_damage, budget, &mut img)
+    } else {
+        try decode_lossy(p, allow_damage, budget, &mut img)
+    }
+    img
+}
+
+--- Reads the bits of a lossless image, the lowest bit of a byte first. ---
+struct BitReader {
+    data []U8
+    pos Int
+    --- These are the next `count` bits. The bits above them are zero or already hold the input that
+        follows. ---
+    bits U64
+    count Int
+    --- This many of the last bits are zeros, because the input has ended. ---
+    padding Int
+}
+
+fun BitReader.new(data []U8) BitReader {
+    BitReader(data, 0, 0, 0, 0)
+}
+
+--- Fill `bits` up to at least 56 bits. ---
+fun BitReader.fill(r &mut BitReader) void {
+    if r.pos + 8 <= r.data.len {
+        let b = r.data[r.pos..r.pos + 8]
+        let next = b[0].to_u64() | (b[1].to_u64() << 8) | (b[2].to_u64() << 16) | (b[3].to_u64() << 24) |
+            (b[4].to_u64() << 32) | (b[5].to_u64() << 40) | (b[6].to_u64() << 48) | (b[7].to_u64() << 56)
+        let bytes = (63 - r.count) >> 3
+        r.bits = r.bits | (next << r.count.to_u64_wrapping())
+        r.pos += bytes
+        r.count += bytes * 8
+        return void
+    }
+    for r.count <= 56 {
+        if r.pos < r.data.len {
+            r.bits = r.bits | (r.data[r.pos].to_u64() << r.count.to_u64_wrapping())
+            r.pos += 1
+        } else {
+            r.padding += 8
+        }
+        r.count += 8
+    }
+}
+
+--- Return whether bits were taken that are not in the data. ---
+fun BitReader.is_past_end(r &BitReader) Bool {
+    r.padding > r.count
+}
+
+fun BitReader.skip(r &mut BitReader, n Int) void {
+    r.bits = r.bits >> n.to_u64_wrapping()
+    r.count -= n
+}
+
+--- Take the next `n` bits, at most 32, as a number. ---
+fun BitReader.take(r &mut BitReader, n Int) Int {
+    if r.count < n {
+        r.fill()
+    }
+    let value = (r.bits & ((U64(1) << n.to_u64_wrapping()) - 1)).to_int_wrapping()
+    r.skip(n)
+    value
+}
+
+let max_code_len = 15
+--- The first table of a code has entries for this many bits. ---
+let root_bits = 8
+let link = U32(0x80000000)
+
+--- A Huffman code. ---
+struct Code {
+    --- An entry is a symbol above the length of its code, which has 8 bits.
+
+        A longer code has a second table. Then the entry has the position of that table, the number of
+        bits that it needs, and `link`. ---
+    table []U32
+    mask U64
+}
+
+--- Take the next symbol. This needs 15 bits. ---
+fun Code.read(c &Code, r &mut BitReader) Int {
+    mut entry = c.table[(r.bits & c.mask).to_int_wrapping()]
+    if entry & link != 0 {
+        r.skip(root_bits)
+        let index = r.bits & ((U64(1) << (entry & 0xFF).to_u64()) - 1)
+        entry = c.table[((entry & 0x7FFFFFFF) >> 8).to_int() + index.to_int_wrapping()]
+    }
+    r.skip((entry & 0xFF).to_int())
+    (entry >> 8).to_int()
+}
+
+--- Build the code for symbols with the given code lengths, where 0 means unused.
+
+    Codes that leave bits unused are an error, and so are lengths that no code can have. A code with one
+    symbol needs no bits at all. ---
+fun Code.new(lens []U8, budget &mut Budget, @a Arena) !Code {
+    mut counts = [16 of 0]
+    for l in lens {
+        counts[l.to_int()] += 1
+    }
+    let used = lens.len - counts[0]
+    counts[0] = 0
+    if used == 0 {
+        return DecodeErr.malformed
+    }
+    mut offsets = [17 of 0]
+    mut left = 1
+    mut max_len = 0
+    for len in 1..max_code_len + 1 {
+        offsets[len + 1] = offsets[len] + counts[len]
+        left = left * 2 - counts[len]
+        if left < 0 {
+            return DecodeErr.malformed
+        }
+        if counts[len] > 0 {
+            max_len = len
+        }
+    }
+    mut symbols = [2328 of U16(0)]
+    for l, symbol in lens {
+        if l != 0 {
+            symbols[offsets[l.to_int()]] = symbol.to_u16_wrapping()
+            offsets[l.to_int()] += 1
+        }
+    }
+    if used == 1 {
+        try budget.spend(1, 4)
+        return Code(@a.slice.<U32>(1, symbols[0].to_u32() << 8), 0)
+    }
+    if left != 0 {
+        return DecodeErr.malformed
+    }
+
+    let root = cmp.min(max_len, root_bits)
+    -- The tables of one code cannot be longer than this, even if it uses all of the 2328 symbols.
+    mut table = [4096 of U32(0)]
+    mut size = 1 << root
+    -- This is the code of the next symbol with its first bit lowest, as it stands in the data.
+    mut code = 0
+    mut next = 0
+    mut second = 0
+    mut second_bits = 0
+    mut prefix = -1
+    for len in 1..max_len + 1 {
+        for counts[len] > 0 {
+            let symbol = symbols[next].to_u32() << 8
+            next += 1
+            if len <= root {
+                mut at = code
+                for at < 1 << root {
+                    table[at] = symbol | len.to_u32_wrapping()
+                    at += 1 << len
+                }
+            } else {
+                if code & ((1 << root) - 1) != prefix {
+                    -- The codes that start with the same bits follow each other. So this one has the
+                    -- second table to itself until its codes fill it.
+                    prefix = code & ((1 << root) - 1)
+                    second = size
+                    second_bits = len - root
+                    mut free = 1 << second_bits
+                    for second_bits < max_len - root {
+                        free -= counts[root + second_bits]
+                        if free <= 0 {
+                            break
+                        }
+                        second_bits += 1
+                        free = free * 2
+                    }
+                    size += 1 << second_bits
+                    table[prefix] = link | (second << 8).to_u32_wrapping() | second_bits.to_u32_wrapping()
+                }
+                mut at = code >> root
+                for at < 1 << second_bits {
+                    table[second + at] = symbol | (len - root).to_u32_wrapping()
+                    at += 1 << (len - root)
+                }
+            }
+            counts[len] -= 1
+            -- Add 1 to the code, where the highest bit is the last one.
+            mut bit = 1 << (len - 1)
+            for code & bit != 0 {
+                bit = bit >> 1
+            }
+            code = if bit == 0 { 0 } else { (code & (bit - 1)) + bit }
+        }
+    }
+    try budget.spend(size, 4)
+    Code(table[..size].copy(@a), ((1 << root) - 1).to_u64_wrapping())
+}
+
+--- This is the order of the lengths for the code of the code lengths. ---
+let code_length_order = [U8(17), 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+--- Read a code with symbols from 0 to `count - 1`.
+
+    There are at most 2328 symbols: 256 for green, 24 for the length of a copy and 2048 for the color
+    cache. ---
+fun Code.parse(r &mut BitReader, count Int, budget &mut Budget, @a Arena) !Code {
+    mut lens = [2328 of U8(0)]
+    if r.take(1) == 1 {
+        -- A code with one or two symbols.
+        let has_two = r.take(1) == 1
+        let first_bits = if r.take(1) == 1 { 8 } else { 1 }
+        lens[r.take(first_bits)] = 1
+        if has_two {
+            lens[r.take(8)] = 1
+        }
+        return Code.new(lens[..count], budget, @a)
+    }
+    let @local = Arena()
+    mut length_lens = [19 of U8(0)]
+    for k in 0..r.take(4) + 4 {
+        length_lens[code_length_order[k].to_int()] = r.take(3).to_u8_wrapping()
+    }
+    let length_code = try Code.new(length_lens[..], budget, @local)
+    mut left = count
+    if r.take(1) == 1 {
+        let bits = 2 + 2 * r.take(3)
+        left = 2 + r.take(bits)
+        if left > count {
+            return DecodeErr.malformed
+        }
+    }
+    mut at = 0
+    mut last = U8(8)
+    for at < count and left > 0 {
+        left -= 1
+        if r.count < max_code_len {
+            r.fill()
+        }
+        let symbol = length_code.read(r)
+        if symbol < 16 {
+            lens[at] = symbol.to_u8_wrapping()
+            if symbol != 0 {
+                last = lens[at]
+            }
+            at += 1
+            continue
+        }
+        let repeat = when symbol {
+            case 16: 3 + r.take(2)
+            case 17: 3 + r.take(3)
+            else: 11 + r.take(7)
+        }
+        if at + repeat > count {
+            return DecodeErr.malformed
+        }
+        if symbol == 16 {
+            for k in at..at + repeat {
+                lens[k] = last
+            }
+        }
+        at += repeat
+    }
+    if r.is_past_end() {
+        return DecodeErr.malformed
+    }
+    Code.new(lens[..count], budget, @a)
+}
+
+--- The codes for a part of an image. ---
+struct Group {
+    --- This is for green, the lengths of copies and the positions in the color cache. ---
+    green Code
+    red Code
+    blue Code
+    alpha Code
+    distance Code
+    --- This is the pixel without its green if the other channels do not change. ---
+    rest ?U32
+}
+
+fun Group.parse(r &mut BitReader, cache_size Int, budget &mut Budget, @a Arena) !Group {
+    let green = try Code.parse(r, 256 + 24 + cache_size, budget, @a)
+    let red = try Code.parse(r, 256, budget, @a)
+    let blue = try Code.parse(r, 256, budget, @a)
+    let alpha = try Code.parse(r, 256, budget, @a)
+    let distance = try Code.parse(r, 40, budget, @a)
+    let is_fixed = red.mask == 0 and blue.mask == 0 and alpha.mask == 0
+    -- The symbol is above the 8 bits of its length.
+    let rest = (alpha.table[0] << 16) | (red.table[0] << 8) | (blue.table[0] >> 8)
+    Group(green, red, blue, alpha, distance, if is_fixed { Option(rest) } else { None() })
+}
+
+--- The size of a `Group` in memory, rounded up. ---
+let group_size = 160
+
+--- Pixels as numbers of 32 bits: alpha is highest, then red, green and blue. ---
+struct Pixels {
+    width Int
+    height Int
+    data []mut U32
+    --- This many pixels are there. It is less than all of them if the data is damaged. ---
+    count Int
+}
+
+--- Decode an image without its transforms.
+
+    Only the image itself can have more than one group of codes. The images that belong to a transform and
+    the one that says which group is where cannot, so they are never damaged with `allow_damage`. ---
+fun Pixels.parse(
+    r &mut BitReader,
+    width Int,
+    height Int,
+    is_main Bool,
+    allow_damage Bool,
+    budget &mut Budget,
+    @a Arena,
+) !Pixels {
+    let @local = Arena()
+    mut cache_bits = 0
+    if r.take(1) == 1 {
+        cache_bits = r.take(4)
+        if cache_bits < 1 or cache_bits > 11 {
+            return DecodeErr.malformed
+        }
+    }
+    let cache_size = if cache_bits > 0 { 1 << cache_bits } else { 0 }
+    let cache = @local.slice.<U32>(cache_size, 0)
+    let cache_shift = (32 - cache_bits).to_u32_wrapping()
+
+    -- Each block of the image can have its own group of codes.
+    mut block_bits = 0
+    mut blocks_per_row = 0
+    mut blocks []U32 = []
+    mut group_count = 1
+    if is_main and r.take(1) == 1 {
+        block_bits = 2 + r.take(3)
+        blocks_per_row = div_ceil(width, 1 << block_bits)
+        let block_rows = div_ceil(height, 1 << block_bits)
+        let numbers = try Pixels.parse(r, blocks_per_row, block_rows, false, false, budget, @local)
+        for i in 0..numbers.data.len {
+            -- The number is in red and green.
+            let number = (numbers.data[i] >> 8) & 0xFFFF
+            numbers.data[i] = number
+            group_count = cmp.max(group_count, number.to_int() + 1)
+        }
+        blocks = numbers.data
+    }
+    try budget.spend(group_count, group_size)
+    let first = try Group.parse(r, cache_size, budget, @local)
+    let groups = @local.slice.<Group>(group_count, first)
+    for i in 1..group_count {
+        groups[i] = try Group.parse(r, cache_size, budget, @local)
+    }
+    if r.is_past_end() {
+        return DecodeErr.malformed
+    }
+
+    try budget.spend(width * height, 4)
+    let data = @a.slice.<U32>(width * height, 0)
+    mut at = 0
+    -- The pixels up to here are in the color cache.
+    mut cached = 0
+    mut is_right = true
+    for at < data.len and is_right {
+        mut group = &groups[0]
+        mut end = data.len
+        if group_count > 1 {
+            let y = at / width
+            let x = at - y * width
+            group = &groups[blocks[(y >> block_bits) * blocks_per_row + (x >> block_bits)].to_int()]
+            end = y * width + cmp.min(((x >> block_bits) + 1) << block_bits, width)
+        }
+        for at < end {
+            if r.count < 32 {
+                r.fill()
+            }
+            let symbol = group.green.read(r)
+            if symbol < 256 {
+                let green = symbol.to_u32_wrapping() << 8
+                data[at] = match group.rest {
+                    case U32 rest: rest | green
+                    case None:
+                        let red = group.red.read(r).to_u32_wrapping()
+                        if r.count < 32 {
+                            r.fill()
+                        }
+                        let blue = group.blue.read(r).to_u32_wrapping()
+                        let alpha = group.alpha.read(r).to_u32_wrapping()
+                        (alpha << 24) | (red << 16) | green | blue
+                }
+                if r.is_past_end() {
+                    is_right = false
+                    break
+                }
+                at += 1
+                continue
+            }
+            if symbol >= 256 + 24 {
+                -- The cache only has to be right when it is used, so the pixels are added here.
+                for i in cached..at {
+                    let pixel = data[i]
+                    cache[((pixel *% 0x1E35A7BD) >> cache_shift).to_int()] = pixel
+                }
+                cached = at
+                if r.is_past_end() {
+                    is_right = false
+                    break
+                }
+                data[at] = cache[symbol - 256 - 24]
+                at += 1
+                continue
+            }
+            let len = read_prefixed(r, symbol - 256)
+            if r.count < 48 {
+                r.fill()
+            }
+            let distance = to_distance(read_prefixed(r, group.distance.read(r)), width)
+            if r.is_past_end() or distance > at or len > data.len - at {
+                is_right = false
+                break
+            }
+            for i in at..at + len {
+                data[i] = data[i - distance]
+            }
+            at += len
+            -- This can end in another block.
+            break
+        }
+    }
+    if not is_right and not allow_damage {
+        return DecodeErr.malformed
+    }
+    Pixels(width, height, data, at)
+}
+
+--- Take the rest of a length or a distance that starts with `symbol`. ---
+fun read_prefixed(r &mut BitReader, symbol Int) Int {
+    if symbol < 4 {
+        return symbol + 1
+    }
+    let bits = (symbol - 2) >> 1
+    ((2 + (symbol & 1)) << bits) + r.take(bits) + 1
+}
+
+--- These are the distances to the closest pixels, with the most common ones first.
+
+    The high 4 bits are the number of rows up, and the low 4 bits are 8 minus the number of pixels to
+    the right. ---
+let near_distances = [
+    U8(0x18), 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29, 0x16, 0x1A, 0x26, 0x2A,
+    0x38, 0x05, 0x37, 0x39, 0x15, 0x1B, 0x36, 0x3A, 0x25, 0x2B, 0x48, 0x04,
+    0x47, 0x49, 0x14, 0x1C, 0x35, 0x3B, 0x46, 0x4A, 0x24, 0x2C, 0x58, 0x45,
+    0x4B, 0x34, 0x3C, 0x03, 0x57, 0x59, 0x13, 0x1D, 0x56, 0x5A, 0x23, 0x2D,
+    0x44, 0x4C, 0x55, 0x5B, 0x33, 0x3D, 0x68, 0x02, 0x67, 0x69, 0x12, 0x1E,
+    0x66, 0x6A, 0x22, 0x2E, 0x54, 0x5C, 0x43, 0x4D, 0x65, 0x6B, 0x32, 0x3E,
+    0x78, 0x01, 0x77, 0x79, 0x53, 0x5D, 0x11, 0x1F, 0x64, 0x6C, 0x42, 0x4E,
+    0x76, 0x7A, 0x21, 0x2F, 0x75, 0x7B, 0x31, 0x3F, 0x63, 0x6D, 0x52, 0x5E,
+    0x00, 0x74, 0x7C, 0x41, 0x4F, 0x10, 0x20, 0x62, 0x6E, 0x30, 0x73, 0x7D,
+    0x51, 0x5F, 0x40, 0x72, 0x7E, 0x61, 0x6F, 0x50, 0x71, 0x7F, 0x60, 0x70,
+]
+
+fun to_distance(code Int, width Int) Int {
+    if code > 120 {
+        return code - 120
+    }
+    let near = near_distances[code - 1].to_int()
+    -- The pixel can be out of the image if it is narrow.
+    cmp.max((near >> 4) * width + 8 - (near & 15), 1)
+}
+
+enum TransformKind U8 =
+    --- Each pixel is the difference to a guess from its neighbors. ---
+    | predict = 0
+    --- Red and blue are differences to a part of green and red. ---
+    | cross_color = 1
+    --- Red and blue are differences to green. ---
+    | subtract_green = 2
+    --- Green is the position of the color in a palette. ---
+    | palette = 3
+
+--- Something that was done to the pixels to compress them better. ---
+struct Transform {
+    kind TransformKind
+    --- This is the width of the image in front of the transform. ---
+    width Int
+    --- Each value in `data` is for a block with this many bits for its side. A palette with few colors
+        has `1 << bits` pixels in one. ---
+    bits Int
+    data []U32
+}
+
+--- Decode the data of a lossless image behind its size. ---
+fun Pixels.decode(
+    data []U8,
+    width Int,
+    height Int,
+    allow_damage Bool,
+    budget &mut Budget,
+    @a Arena,
+) !Pixels {
+    let @local = Arena()
+    mut r = BitReader.new(data)
+    let nothing = Transform(TransformKind.predict, 0, 0, [])
+    mut transforms = [4 of nothing]
+    mut count = 0
+    mut packed_width = width
+    for r.take(1) == 1 {
+        let kind = when r.take(2) {
+            case 0: TransformKind.predict
+            case 1: TransformKind.cross_color
+            case 2: TransformKind.subtract_green
+            else: TransformKind.palette
+        }
+        for i in 0..count {
+            if transforms[i].kind == kind {
+                return DecodeErr.malformed
+            }
+        }
+        mut transform = Transform(kind, packed_width, 0, [])
+        match kind {
+            case TransformKind.predict or TransformKind.cross_color:
+                transform.bits = 2 + r.take(3)
+                let columns = div_ceil(packed_width, 1 << transform.bits)
+                let rows = div_ceil(height, 1 << transform.bits)
+                transform.data = (try Pixels.parse(&mut r, columns, rows, false, false, budget, @local)).data
+            case TransformKind.palette:
+                let color_count = r.take(8) + 1
+                let packed = try Pixels.parse(&mut r, color_count, 1, false, false, budget, @local)
+                -- Colors that are not in the palette are transparent.
+                let colors = @local.slice.<U32>(256, 0)
+                mut last = U32(0)
+                for i in 0..color_count {
+                    last = add_pixels(last, packed.data[i])
+                    colors[i] = last
+                }
+                transform.data = colors
+                transform.bits = when {
+                case color_count > 16: 0
+                case color_count > 4: 1
+                case color_count > 2: 2
+                else: 3
+                }
+                packed_width = div_ceil(packed_width, 1 << transform.bits)
+            case TransformKind.subtract_green:
+        }
+        transforms[count] = transform
+        count += 1
+    }
+    if packed_width < width {
+        -- The packed pixels and the others are needed at the same time.
+        try budget.spend(width * height, 4)
+    }
+    mut result = try Pixels.parse(&mut r, packed_width, height, true, allow_damage, budget, @a)
+    for i in 0..count {
+        result = transforms[count - 1 - i].undo(result, @a)
+    }
+    result
+}
+
+--- Undo the transform.
+
+    This changes the pixels, or returns new ones if a palette has several of them in one. ---
+fun Transform.undo(t &Transform, p Pixels, @a Arena) Pixels {
+    let width = t.width
+    let rows = div_ceil(p.count, p.width)
+    let blocks_per_row = div_ceil(width, 1 << t.bits)
+    let data = p.data
+    match t.kind {
+        case TransformKind.subtract_green:
+            for i in 0..data.len {
+                let pixel = data[i]
+                let green = (pixel >> 8) & 0xFF
+                let red_blue = (pixel & 0x00FF00FF) + ((green << 16) | green)
+                data[i] = (pixel & 0xFF00FF00) | (red_blue & 0x00FF00FF)
+            }
+        case TransformKind.cross_color:
+            for y in 0..rows {
+                let row = data[y * width..(y + 1) * width]
+                for block in 0..blocks_per_row {
+                    let parts = t.data[(y >> t.bits) * blocks_per_row + block]
+                    let end = cmp.min((block + 1) << t.bits, width)
+                    undo_cross_color(row[block << t.bits..end], parts)
+                }
+            }
+        case TransformKind.predict:
+            for y in 0..rows {
+                -- There are no neighbors above the first row and to the left of the first column.
+                if y == 0 {
+                    data[0] = add_pixels(data[0], 0xFF000000)
+                    undo_guess.<1>(data, 1, width, width)
+                    continue
+                }
+                let start = y * width
+                data[start] = add_pixels(data[start], data[start - width])
+                for block in 0..blocks_per_row {
+                    let mode = (t.data[(y >> t.bits) * blocks_per_row + block] >> 8) & 15
+                    let from = start + cmp.max(block << t.bits, 1)
+                    let end = start + cmp.min((block + 1) << t.bits, width)
+                    -- These loops are much faster if the compiler knows the mode.
+                    when mode {
+                        case 1: undo_guess.<1>(data, from, end, width)
+                        case 2: undo_guess.<2>(data, from, end, width)
+                        case 3: undo_guess.<3>(data, from, end, width)
+                        case 4: undo_guess.<4>(data, from, end, width)
+                        case 5: undo_guess.<5>(data, from, end, width)
+                        case 6: undo_guess.<6>(data, from, end, width)
+                        case 7: undo_guess.<7>(data, from, end, width)
+                        case 8: undo_guess.<8>(data, from, end, width)
+                        case 9: undo_guess.<9>(data, from, end, width)
+                        case 10: undo_guess.<10>(data, from, end, width)
+                        case 11: undo_guess.<11>(data, from, end, width)
+                        case 12: undo_guess.<12>(data, from, end, width)
+                        case 13: undo_guess.<13>(data, from, end, width)
+                        -- RFC 9649 does not define 14 and 15. libwebp handles them like 0.
+                        else: undo_guess.<0>(data, from, end, width)
+                    }
+                }
+            }
+        case TransformKind.palette:
+            let out = if t.bits > 0 { @a.slice.<U32>(width * p.height, 0) } else { data }
+            let pixel_bits = (8 >> t.bits).to_u32_wrapping()
+            let mask = (U32(1) << pixel_bits) - 1
+            let palette = t.data[..256]
+            for y in 0..rows {
+                let packed = data[y * p.width..(y + 1) * p.width]
+                let row = out[y * width..(y + 1) * width]
+                for x in 0..width {
+                    let positions = (packed[x >> t.bits] >> 8) & 0xFF
+                    let shift = (x & ((1 << t.bits) - 1)).to_u32_wrapping() * pixel_bits
+                    row[x] = palette[((positions >> shift) & mask).to_int()]
+                }
+            }
+            let full_rows = p.count / p.width
+            let rest = cmp.min((p.count - full_rows * p.width) << t.bits, width)
+            return Pixels(width, p.height, out, full_rows * width + rest)
+    }
+    p
+}
+
+fun undo_cross_color(row []mut U32, parts U32) void {
+    let green_to_red = parts.to_i8_wrapping().to_i32()
+    let green_to_blue = (parts >> 8).to_i8_wrapping().to_i32()
+    let red_to_blue = (parts >> 16).to_i8_wrapping().to_i32()
+    for i in 0..row.len {
+        let pixel = row[i]
+        let green = (pixel >> 8).to_i8_wrapping().to_i32()
+        let red = (pixel >> 16).to_i32_wrapping() +% ((green_to_red *% green) >> 5)
+        let from_red = (red_to_blue *% red.to_i8_wrapping().to_i32()) >> 5
+        let blue = pixel.to_i32_wrapping() +% ((green_to_blue *% green) >> 5) +% from_red
+        row[i] = (pixel & 0xFF00FF00) | ((red.to_u32_wrapping() & 0xFF) << 16) | (blue.to_u32_wrapping() & 0xFF)
+    }
+}
+
+--- Add each channel on its own. ---
+fun add_pixels(a U32, b U32) U32 {
+    (((a & 0xFF00FF00) +% (b & 0xFF00FF00)) & 0xFF00FF00) | (((a & 0x00FF00FF) +% (b & 0x00FF00FF)) & 0x00FF00FF)
+}
+
+--- Return the average of each channel, rounded down. ---
+fun average(a U32, b U32) U32 {
+    (((a ^ b) & 0xFEFEFEFE) >> 1) +% (a & b)
+}
+
+--- Add the guess for each pixel from `from` to `end`, which are in the same row. ---
+fun undo_guess<mode Int>(data []mut U32, from Int, end Int, width Int) void {
+    if from >= end {
+        return void
+    }
+    mut left = data[from - 1]
+    let row = data[from..end]
+    if mode < 2 {
+        for i in 0..row.len {
+            left = add_pixels(row[i], if mode == 0 { U32(0xFF000000) } else { left })
+            row[i] = left
+        }
+        return void
+    }
+    let corners = data[from - width - 1..][..row.len]
+    let tops = data[from - width..][..row.len]
+    -- The pixel above the last one on the right is the first one of this row.
+    let rights = data[from - width + 1..][..row.len]
+    for i in 0..row.len {
+        let top = tops[i]
+        let guess = when mode {
+            case 2: top
+            case 3: rights[i]
+            case 4: corners[i]
+            case 5: average(average(left, rights[i]), top)
+            case 6: average(left, corners[i])
+            case 7: average(left, top)
+            case 8: average(corners[i], top)
+            case 9: average(top, rights[i])
+            case 10: average(average(left, corners[i]), average(top, rights[i]))
+            case 11: closest(left, top, corners[i])
+            case 12: gradient(left, top, corners[i], false)
+            else:
+                let middle = average(left, top)
+                gradient(middle, middle, corners[i], true)
+        }
+        left = add_pixels(row[i], guess)
+        row[i] = left
+    }
+}
+
+fun channel(pixel U32, shift U32) I32 {
+    ((pixel >> shift) & 0xFF).to_i32_wrapping()
+}
+
+--- Return the one of `left` and `top` that is closer to `left + top - corner`. ---
+fun closest(left U32, top U32, corner U32) U32 {
+    mut sum = I32(0)
+    for k in 0..4 {
+        let shift = k.to_u32_wrapping() * 8
+        let c = channel(corner, shift)
+        sum += (channel(left, shift) - c).abs() - (channel(top, shift) - c).abs()
+    }
+    if sum <= 0 { top } else { left }
+}
+
+--- Return `a + b - corner` for each channel, or `a + (b - corner) / 2`. ---
+fun gradient(a U32, b U32, corner U32, half Bool) U32 {
+    mut result = U32(0)
+    for k in 0..4 {
+        let shift = k.to_u32_wrapping() * 8
+        let step = channel(b, shift) - channel(corner, shift)
+        let value = channel(a, shift) + if half { step / 2 } else { step }
+        result = result | (value.to_u8_clamped().to_u32() << shift)
+    }
+    result
+}
+
+fun decode_lossless(p &Picture, allow_damage Bool, budget &mut Budget, img &mut image.Image) !void {
+    let @local = Arena()
+    let pixels = try Pixels.decode(p.data, p.width, p.height, allow_damage, budget, @local)
+    let rgba = image.PixelFormat.rgba
+    try budget.spend(p.width, 4)
+    let row = @local.slice.<U8>(p.width * 4, 0)
+    let size = img.format.size
+    for y in 0..div_ceil(pixels.count, p.width) {
+        let source = pixels.data[y * p.width..cmp.min((y + 1) * p.width, pixels.count)]
+        let bytes = row[..source.len * 4]
+        for x in 0..source.len {
+            let pixel = source[x]
+            let target = bytes[x * 4..x * 4 + 4]
+            target[0] = (pixel >> 16).to_u8_wrapping()
+            target[1] = (pixel >> 8).to_u8_wrapping()
+            target[2] = pixel.to_u8_wrapping()
+            target[3] = (pixel >> 24).to_u8_wrapping()
+        }
+        let start = y * p.width * size
+        image.convert_pixels(bytes, rgba, img.pixels[start..start + source.len * size], img.format)
+    }
+}
+
+--- Decodes the bits of a lossy image, which are compressed with an arithmetic code.
+
+    RFC 6386 calls it the boolean entropy decoder. ---
+struct BoolReader {
+    data []U8
+    pos Int
+    --- This is the part of the input that is read, without what the decoded bits took from it. The next
+        byte is the highest one. ---
+    value U64
+    --- This is the size of the interval, from 128 to 255. ---
+    range U64
+    --- This many bits are there in addition to the 8 that the next bit needs. ---
+    count Int
+    --- The input has ended, and a zero byte was read behind it. ---
+    is_past_end Bool
+}
+
+fun BoolReader.new(data []U8) BoolReader {
+    BoolReader(data, 0, 0, 255, -8, false)
+}
+
+fun BoolReader.fill(r &mut BoolReader) void {
+    if r.pos + 8 > r.data.len {
+        r.fill_at_end()
+        return void
+    }
+    let b = r.data[r.pos..r.pos + 8]
+    let next = (b[0].to_u64() << 48) | (b[1].to_u64() << 40) | (b[2].to_u64() << 32) | (b[3].to_u64() << 24) |
+        (b[4].to_u64() << 16) | (b[5].to_u64() << 8) | b[6].to_u64()
+    r.value = r.value | (next << (0 - r.count).to_u64_wrapping())
+    r.pos += 7
+    r.count += 56
+}
+
+fun BoolReader.fill_at_end(r &mut BoolReader) void {
+    if r.pos < r.data.len {
+        r.value = r.value | (r.data[r.pos].to_u64() << (48 - r.count).to_u64_wrapping())
+        r.pos += 1
+    } else {
+        r.is_past_end = true
+    }
+    r.count += 8
+}
+
+extern("llvm.ctlz.i64") fun leading_zeros(v U64, zero_is_poison Bool) U64
+
+--- Decode a bit that is 0 with a probability of `chance` out of 256. ---
+fun BoolReader.bit(r &mut BoolReader, chance U8) Bool {
+    if r.count < 0 {
+        r.fill()
+    }
+    let split = 1 +% (((r.range -% 1) *% chance.to_u64()) >> 8)
+    let low = split << 56
+    let is_set = r.value >= low
+    let range = if is_set { r.range -% split } else { split }
+    let value = if is_set { r.value -% low } else { r.value }
+    -- Make the range at least 128 again.
+    let zeros = unsafe leading_zeros(range, false)
+    let shift = (zeros -% 56) & 7
+    r.range = range << shift
+    r.value = value << shift
+    r.count -= shift.to_int_wrapping()
+    is_set
+}
+
+--- Decode a number with `n` bits. ---
+fun BoolReader.number(r &mut BoolReader, n Int) Int {
+    mut value = 0
+    for _ in 0..n {
+        value = value * 2 + if r.bit(128) { 1 } else { 0 }
+    }
+    value
+}
+
+--- Decode a number with `n` bits and a sign, or 0 if a first bit says that there is none. ---
+fun BoolReader.optional(r &mut BoolReader, n Int) Int {
+    if not r.bit(128) {
+        return 0
+    }
+    let value = r.number(n)
+    if r.bit(128) { -value } else { value }
+}
+
+--- These are the steps for the first coefficient of a block. ---
+let dc_steps = [
+    U8(4), 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17,
+    18, 19, 20, 20, 21, 21, 22, 22, 23, 23, 24, 25, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43,
+    44, 45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58,
+    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74,
+    75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
+    91, 93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118,
+    122, 124, 126, 128, 130, 132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
+]
+
+--- These are the steps for the other coefficients. ---
+let ac_steps = [
+    U16(4), 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35,
+    36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51,
+    52, 53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76,
+    78, 80, 82, 84, 86, 88, 90, 92, 94, 96, 98, 100, 102, 104, 106, 108,
+    110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140, 143, 146, 149, 152,
+    155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205, 209,
+    213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+]
+
+--- The probabilities for coefficients depend on the kind of the block, on the position of the coefficient
+    and on whether the ones in front of it are 0. There are 11 for each of these cases. ---
+let default_chances = [
+    U8(128), 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 253, 136, 254, 255, 228, 219, 128, 128, 128, 128, 128,
+    189, 129, 242, 255, 227, 213, 255, 219, 128, 128, 128, 106, 126, 227, 252, 214, 209, 255, 255, 128, 128, 128,
+    1, 98, 248, 255, 236, 226, 255, 255, 128, 128, 128, 181, 133, 238, 254, 221, 234, 255, 154, 128, 128, 128,
+    78, 134, 202, 247, 198, 180, 255, 219, 128, 128, 128, 1, 185, 249, 255, 243, 255, 128, 128, 128, 128, 128,
+    184, 150, 247, 255, 236, 224, 128, 128, 128, 128, 128, 77, 110, 216, 255, 236, 230, 128, 128, 128, 128, 128,
+    1, 101, 251, 255, 241, 255, 128, 128, 128, 128, 128, 170, 139, 241, 252, 236, 209, 255, 255, 128, 128, 128,
+    37, 116, 196, 243, 228, 255, 255, 255, 128, 128, 128, 1, 204, 254, 255, 245, 255, 128, 128, 128, 128, 128,
+    207, 160, 250, 255, 238, 128, 128, 128, 128, 128, 128, 102, 103, 231, 255, 211, 171, 128, 128, 128, 128, 128,
+    1, 152, 252, 255, 240, 255, 128, 128, 128, 128, 128, 177, 135, 243, 255, 234, 225, 128, 128, 128, 128, 128,
+    80, 129, 211, 255, 194, 224, 128, 128, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    246, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    198, 35, 237, 223, 193, 187, 162, 160, 145, 155, 62, 131, 45, 198, 221, 172, 176, 220, 157, 252, 221, 1,
+    68, 47, 146, 208, 149, 167, 221, 162, 255, 223, 128, 1, 149, 241, 255, 221, 224, 255, 255, 128, 128, 128,
+    184, 141, 234, 253, 222, 220, 255, 199, 128, 128, 128, 81, 99, 181, 242, 176, 190, 249, 202, 255, 255, 128,
+    1, 129, 232, 253, 214, 197, 242, 196, 255, 255, 128, 99, 121, 210, 250, 201, 198, 255, 202, 128, 128, 128,
+    23, 91, 163, 242, 170, 187, 247, 210, 255, 255, 128, 1, 200, 246, 255, 234, 255, 128, 128, 128, 128, 128,
+    109, 178, 241, 255, 231, 245, 255, 255, 128, 128, 128, 44, 130, 201, 253, 205, 192, 255, 255, 128, 128, 128,
+    1, 132, 239, 251, 219, 209, 255, 165, 128, 128, 128, 94, 136, 225, 251, 218, 190, 255, 255, 128, 128, 128,
+    22, 100, 174, 245, 186, 161, 255, 199, 128, 128, 128, 1, 182, 249, 255, 232, 235, 128, 128, 128, 128, 128,
+    124, 143, 241, 255, 227, 234, 128, 128, 128, 128, 128, 35, 77, 181, 251, 193, 211, 255, 205, 128, 128, 128,
+    1, 157, 247, 255, 236, 231, 255, 255, 128, 128, 128, 121, 141, 235, 255, 225, 227, 255, 255, 128, 128, 128,
+    45, 99, 188, 251, 195, 217, 255, 224, 128, 128, 128, 1, 1, 251, 255, 213, 255, 128, 128, 128, 128, 128,
+    203, 1, 248, 255, 255, 128, 128, 128, 128, 128, 128, 137, 1, 177, 255, 224, 255, 128, 128, 128, 128, 128,
+    253, 9, 248, 251, 207, 208, 255, 192, 128, 128, 128, 175, 13, 224, 243, 193, 185, 249, 198, 255, 255, 128,
+    73, 17, 171, 221, 161, 179, 236, 167, 255, 234, 128, 1, 95, 247, 253, 212, 183, 255, 255, 128, 128, 128,
+    239, 90, 244, 250, 211, 209, 255, 255, 128, 128, 128, 155, 77, 195, 248, 188, 195, 255, 255, 128, 128, 128,
+    1, 24, 239, 251, 218, 219, 255, 205, 128, 128, 128, 201, 51, 219, 255, 196, 186, 128, 128, 128, 128, 128,
+    69, 46, 190, 239, 201, 218, 255, 228, 128, 128, 128, 1, 191, 251, 255, 255, 128, 128, 128, 128, 128, 128,
+    223, 165, 249, 255, 213, 255, 128, 128, 128, 128, 128, 141, 124, 248, 255, 255, 128, 128, 128, 128, 128, 128,
+    1, 16, 248, 255, 255, 128, 128, 128, 128, 128, 128, 190, 36, 230, 255, 236, 255, 128, 128, 128, 128, 128,
+    149, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 1, 226, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    247, 192, 255, 128, 128, 128, 128, 128, 128, 128, 128, 240, 128, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    1, 134, 252, 255, 255, 128, 128, 128, 128, 128, 128, 213, 62, 250, 255, 255, 128, 128, 128, 128, 128, 128,
+    55, 93, 255, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    202, 24, 213, 235, 186, 191, 220, 160, 240, 175, 255, 126, 38, 182, 232, 169, 184, 228, 174, 255, 187, 128,
+    61, 46, 138, 219, 151, 178, 240, 170, 255, 216, 128, 1, 112, 230, 250, 199, 191, 247, 159, 255, 255, 128,
+    166, 109, 228, 252, 211, 215, 255, 174, 128, 128, 128, 39, 77, 162, 232, 172, 180, 245, 178, 255, 255, 128,
+    1, 52, 220, 246, 198, 199, 249, 220, 255, 255, 128, 124, 74, 191, 243, 183, 193, 250, 221, 255, 255, 128,
+    24, 71, 130, 219, 154, 170, 243, 182, 255, 255, 128, 1, 182, 225, 249, 219, 240, 255, 224, 128, 128, 128,
+    149, 150, 226, 252, 216, 205, 255, 171, 128, 128, 128, 28, 108, 170, 242, 183, 194, 254, 223, 255, 255, 128,
+    1, 81, 230, 252, 204, 203, 255, 192, 128, 128, 128, 123, 102, 209, 247, 188, 196, 255, 233, 128, 128, 128,
+    20, 95, 153, 243, 164, 173, 255, 203, 128, 128, 128, 1, 222, 248, 255, 216, 213, 128, 128, 128, 128, 128,
+    168, 175, 246, 252, 235, 205, 255, 255, 128, 128, 128, 47, 116, 215, 255, 211, 212, 255, 255, 128, 128, 128,
+    1, 121, 236, 253, 212, 214, 255, 255, 128, 128, 128, 141, 84, 213, 252, 201, 202, 255, 219, 128, 128, 128,
+    42, 80, 160, 240, 162, 185, 255, 205, 128, 128, 128, 1, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+    244, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128, 238, 1, 255, 128, 128, 128, 128, 128, 128, 128, 128,
+]
+
+--- These are the probabilities that one of the above changes in an image. ---
+let change_chances = [
+    U8(255), 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 176, 246, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 241, 252, 255, 255, 255, 255, 255, 255, 255, 255, 249, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 244, 252, 255, 255, 255, 255, 255, 255, 255, 255, 234, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 246, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    239, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    251, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 254, 255, 255, 255, 255, 255, 255, 250, 255, 254, 255, 254, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    217, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 225, 252, 241, 253, 255, 255, 254, 255, 255, 255, 255,
+    234, 250, 241, 250, 253, 255, 253, 254, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    223, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 238, 253, 254, 254, 255, 255, 255, 255, 255, 255, 255,
+    255, 248, 254, 255, 255, 255, 255, 255, 255, 255, 255, 249, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    247, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    186, 251, 250, 255, 255, 255, 255, 255, 255, 255, 255, 234, 251, 244, 254, 255, 255, 255, 255, 255, 255, 255,
+    251, 251, 243, 253, 254, 255, 254, 255, 255, 255, 255, 255, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    236, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 253, 253, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 254, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    248, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 250, 254, 252, 254, 255, 255, 255, 255, 255, 255, 255,
+    248, 254, 249, 253, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    246, 253, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 254, 251, 254, 254, 255, 255, 255, 255, 255, 255,
+    255, 254, 252, 255, 255, 255, 255, 255, 255, 255, 255, 248, 254, 253, 255, 255, 255, 255, 255, 255, 255, 255,
+    253, 255, 254, 254, 255, 255, 255, 255, 255, 255, 255, 255, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    245, 251, 254, 255, 255, 255, 255, 255, 255, 255, 255, 253, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 251, 253, 255, 255, 255, 255, 255, 255, 255, 255, 252, 253, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 252, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    249, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 253, 255, 255, 255, 255, 255, 255, 255, 255, 250, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    254, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+--- This is the group of probabilities for each position. The last one is never used. ---
+let bands = [U8(0), 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+let zigzag = [U8(0), 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+--- These are the ways to guess the pixels of a block from the pixels around it.
+
+    Blocks of 16 by 16 pixels and of 8 by 8 pixels have only the first four. ---
+let mode_average = 0
+let mode_gradient = 1
+let mode_down = 2
+let mode_right = 3
+let mode_down_right = 4
+let mode_vertical_right = 5
+let mode_down_left = 6
+let mode_vertical_left = 7
+let mode_horizontal_down = 8
+let mode_horizontal_up = 9
+
+--- These are the probabilities for the mode of a block of 4 by 4 pixels.
+
+    They depend on the modes of the block above and of the one on the left. There are 9 for each pair. ---
+let small_mode_chances = [
+    U8(231), 120, 48, 89, 115, 113, 120, 152, 112, 152, 179, 64, 126, 170, 118, 46, 70, 95,
+    175, 69, 143, 80, 85, 82, 72, 155, 103, 56, 58, 10, 171, 218, 189, 17, 13, 152,
+    114, 26, 17, 163, 44, 195, 21, 10, 173, 121, 24, 80, 195, 26, 62, 44, 64, 85,
+    144, 71, 10, 38, 171, 213, 144, 34, 26, 170, 46, 55, 19, 136, 160, 33, 206, 71,
+    63, 20, 8, 114, 114, 208, 12, 9, 226, 81, 40, 11, 96, 182, 84, 29, 16, 36,
+    134, 183, 89, 137, 98, 101, 106, 165, 148, 72, 187, 100, 130, 157, 111, 32, 75, 80,
+    66, 102, 167, 99, 74, 62, 40, 234, 128, 41, 53, 9, 178, 241, 141, 26, 8, 107,
+    74, 43, 26, 146, 73, 166, 49, 23, 157, 65, 38, 105, 160, 51, 52, 31, 115, 128,
+    104, 79, 12, 27, 217, 255, 87, 17, 7, 87, 68, 71, 44, 114, 51, 15, 186, 23,
+    47, 41, 14, 110, 182, 183, 21, 17, 194, 66, 45, 25, 102, 197, 189, 23, 18, 22,
+    88, 88, 147, 150, 42, 46, 45, 196, 205, 43, 97, 183, 117, 85, 38, 35, 179, 61,
+    39, 53, 200, 87, 26, 21, 43, 232, 171, 56, 34, 51, 104, 114, 102, 29, 93, 77,
+    39, 28, 85, 171, 58, 165, 90, 98, 64, 34, 22, 116, 206, 23, 34, 43, 166, 73,
+    107, 54, 32, 26, 51, 1, 81, 43, 31, 68, 25, 106, 22, 64, 171, 36, 225, 114,
+    34, 19, 21, 102, 132, 188, 16, 76, 124, 62, 18, 78, 95, 85, 57, 50, 48, 51,
+    193, 101, 35, 159, 215, 111, 89, 46, 111, 60, 148, 31, 172, 219, 228, 21, 18, 111,
+    112, 113, 77, 85, 179, 255, 38, 120, 114, 40, 42, 1, 196, 245, 209, 10, 25, 109,
+    88, 43, 29, 140, 166, 213, 37, 43, 154, 61, 63, 30, 155, 67, 45, 68, 1, 209,
+    100, 80, 8, 43, 154, 1, 51, 26, 71, 142, 78, 78, 16, 255, 128, 34, 197, 171,
+    41, 40, 5, 102, 211, 183, 4, 1, 221, 51, 50, 17, 168, 209, 192, 23, 25, 82,
+    138, 31, 36, 171, 27, 166, 38, 44, 229, 67, 87, 58, 169, 82, 115, 26, 59, 179,
+    63, 59, 90, 180, 59, 166, 93, 73, 154, 40, 40, 21, 116, 143, 209, 34, 39, 175,
+    47, 15, 16, 183, 34, 223, 49, 45, 183, 46, 17, 33, 183, 6, 98, 15, 32, 183,
+    57, 46, 22, 24, 128, 1, 54, 17, 37, 65, 32, 73, 115, 28, 128, 23, 128, 205,
+    40, 3, 9, 115, 51, 192, 18, 6, 223, 87, 37, 9, 115, 59, 77, 64, 21, 47,
+    104, 55, 44, 218, 9, 54, 53, 130, 226, 64, 90, 70, 205, 40, 41, 23, 26, 57,
+    54, 57, 112, 184, 5, 41, 38, 166, 213, 30, 34, 26, 133, 152, 116, 10, 32, 134,
+    39, 19, 53, 221, 26, 114, 32, 73, 255, 31, 9, 65, 234, 2, 15, 1, 118, 73,
+    75, 32, 12, 51, 192, 255, 160, 43, 51, 88, 31, 35, 67, 102, 85, 55, 186, 85,
+    56, 21, 23, 111, 59, 205, 45, 37, 192, 55, 38, 70, 124, 73, 102, 1, 34, 98,
+    125, 98, 42, 88, 104, 85, 117, 175, 82, 95, 84, 53, 89, 128, 100, 113, 101, 45,
+    75, 79, 123, 47, 51, 128, 81, 171, 1, 57, 17, 5, 71, 102, 57, 53, 41, 49,
+    38, 33, 13, 121, 57, 73, 26, 1, 85, 41, 10, 67, 138, 77, 110, 90, 47, 114,
+    115, 21, 2, 10, 102, 255, 166, 23, 6, 101, 29, 16, 10, 85, 128, 101, 196, 26,
+    57, 18, 10, 102, 102, 213, 34, 20, 43, 117, 20, 15, 36, 163, 128, 68, 1, 26,
+    102, 61, 71, 37, 34, 53, 31, 243, 192, 69, 60, 71, 38, 73, 119, 28, 222, 37,
+    68, 45, 128, 34, 1, 47, 11, 245, 171, 62, 17, 19, 70, 146, 85, 55, 62, 70,
+    37, 43, 37, 154, 100, 163, 85, 160, 1, 63, 9, 92, 136, 28, 64, 32, 201, 85,
+    75, 15, 9, 9, 64, 255, 184, 119, 16, 86, 6, 28, 5, 64, 255, 25, 248, 1,
+    56, 8, 17, 132, 137, 255, 55, 116, 128, 58, 15, 20, 82, 135, 57, 26, 121, 40,
+    164, 50, 31, 137, 154, 133, 25, 35, 218, 51, 103, 44, 131, 131, 123, 31, 6, 158,
+    86, 40, 64, 135, 148, 224, 45, 183, 128, 22, 26, 17, 131, 240, 154, 14, 1, 209,
+    45, 16, 21, 91, 64, 222, 7, 1, 197, 56, 21, 39, 155, 60, 138, 23, 102, 213,
+    83, 12, 13, 54, 192, 255, 68, 47, 28, 85, 26, 85, 85, 128, 128, 32, 146, 171,
+    18, 11, 7, 63, 144, 171, 4, 4, 246, 35, 27, 10, 146, 174, 171, 12, 26, 128,
+    190, 80, 35, 99, 180, 80, 126, 54, 45, 85, 126, 47, 87, 176, 51, 41, 20, 32,
+    101, 75, 128, 139, 118, 146, 116, 128, 85, 56, 41, 15, 176, 236, 85, 37, 9, 62,
+    71, 30, 17, 119, 118, 255, 17, 18, 138, 101, 38, 60, 138, 55, 70, 43, 26, 142,
+    146, 36, 19, 30, 171, 255, 97, 27, 20, 138, 45, 61, 62, 219, 1, 81, 188, 64,
+    32, 41, 20, 117, 151, 142, 20, 21, 163, 112, 19, 12, 61, 195, 128, 48, 4, 24,
+]
+
+--- These are the pixels of a block of 4 by 4 pixels for the modes from `mode_down` on.
+
+    Each one is a position in the averages that `guess_4()` makes. ---
+let edge_positions = [
+    U8(22), 23, 24, 25, 22, 23, 24, 25, 22, 23, 24, 25, 22, 23, 24, 25,
+    20, 20, 20, 20, 19, 19, 19, 19, 18, 18, 18, 18, 17, 17, 17, 17,
+    21, 22, 23, 24, 20, 21, 22, 23, 19, 20, 21, 22, 18, 19, 20, 21,
+    5, 6, 7, 8, 21, 22, 23, 24, 20, 5, 6, 7, 19, 21, 22, 23,
+    23, 24, 25, 26, 24, 25, 26, 27, 25, 26, 27, 28, 26, 27, 28, 29,
+    6, 7, 8, 9, 23, 24, 25, 26, 7, 8, 9, 27, 24, 25, 26, 28,
+    4, 21, 22, 23, 3, 20, 4, 21, 2, 19, 3, 20, 1, 18, 2, 19,
+    3, 19, 2, 18, 2, 18, 1, 17, 1, 17, 0, 0, 0, 0, 0, 0,
+]
+
+--- How strong the edges of the blocks are smoothed. ---
+struct Smoothing {
+    --- This is 0 if the edges stay as they are. ---
+    limit I16
+    inner_limit I16
+    --- A larger difference next to an edge belongs to the image. ---
+    contrast I16
+}
+
+--- The settings for some of the blocks of an image. ---
+struct Segment {
+    --- These are the steps of the coefficients. The first of each two is for the first coefficient. ---
+    luma [2]I32
+    averages [2]I32
+    color [2]I32
+    --- The second one is for blocks that are made of blocks of 4 by 4 pixels. ---
+    smoothing [2]Smoothing
+}
+
+--- A lossy image has blocks of 16 by 16 pixels. The work space has one of them with the pixels above it and
+    on its left, which are 26 rows with 32 bytes. The brightness comes first, and the two colors stand next
+    to each other below it. ---
+let work_stride = 32
+let work_luma = 40
+let work_u = 17 * 32 + 40
+let work_v = 17 * 32 + 56
+
+--- The state of the decoder of a lossy image. ---
+struct Lossy {
+    --- These are the numbers of blocks. ---
+    columns Int
+    rows Int
+    head BoolReader
+    --- The coefficients of the rows are in up to 8 parts, and the rows take turns. ---
+    parts []mut BoolReader
+    segments [4]Segment
+    --- These are the probabilities for the segment of a block, if there are segments. ---
+    segment_chances ?[3]U8
+    --- This is the probability that a block has coefficients, if blocks without them are marked. ---
+    skip_chance ?U8
+    is_simple Bool
+    chances [1056]U8
+    luma []mut U8
+    u []mut U8
+    v []mut U8
+}
+
+fun clamp(v Int, low Int, high Int) Int {
+    cmp.max(low, cmp.min(v, high))
+}
+
+--- Read everything in front of the first block. ---
+fun Lossy.new(p &Picture, allow_damage Bool, budget &mut Budget, @a Arena) !Lossy {
+    let head_len = le24(p.data, 0) >> 5
+    mut rest = p.data[10..]
+    if head_len > rest.len and not allow_damage {
+        return DecodeErr.malformed
+    }
+    mut r = BoolReader.new(rest[..cmp.min(head_len, rest.len)])
+    rest = rest[cmp.min(head_len, rest.len)..]
+    -- The color space, and a promise that no color is out of range. libwebp uses neither.
+    _ = r.number(2)
+
+    let has_segments = r.bit(128)
+    mut segment_chances ?[3]U8 = None()
+    -- Segments without numbers of their own count from 0 and not from the numbers of the image. This gives
+    -- the same pixels as libwebp.
+    mut is_absolute = has_segments
+    mut quality = [4 of 0]
+    mut levels = [4 of 0]
+    if has_segments {
+        let has_map = r.bit(128)
+        if r.bit(128) {
+            is_absolute = r.bit(128)
+            for i in 0..4 {
+                quality[i] = r.optional(7)
+            }
+            for i in 0..4 {
+                levels[i] = r.optional(6)
+            }
+        }
+        if has_map {
+            mut chances = [3 of U8(255)]
+            for i in 0..3 {
+                if r.bit(128) {
+                    chances[i] = r.number(8).to_u8_wrapping()
+                }
+            }
+            segment_chances = chances
+        }
+    }
+
+    let is_simple = r.bit(128)
+    let level = r.number(6)
+    let sharpness = r.number(3)
+    mut level_change = 0
+    mut small_level_change = 0
+    if r.bit(128) and r.bit(128) {
+        -- Only the first number of each four is for an image, the others are for videos.
+        level_change = r.optional(6)
+        for _ in 0..3 {
+            _ = r.optional(6)
+        }
+        small_level_change = r.optional(6)
+        for _ in 0..3 {
+            _ = r.optional(6)
+        }
+    }
+
+    let part_count = 1 << r.number(2)
+    let parts = @a.slice.<BoolReader>(part_count, BoolReader.new(b""))
+    let sizes = rest[..cmp.min((part_count - 1) * 3, rest.len)]
+    if sizes.len < (part_count - 1) * 3 and not allow_damage {
+        return DecodeErr.malformed
+    }
+    rest = rest[sizes.len..]
+    for i in 0..part_count {
+        -- The last part has no size. libwebp shortens a part that is too long too, and a block without
+        -- data is an error later.
+        let has_size = (i + 1) * 3 <= sizes.len
+        let len = if has_size { cmp.min(le24(sizes, i * 3), rest.len) } else { rest.len }
+        parts[i] = BoolReader.new(rest[..len])
+        rest = rest[len..]
+    }
+
+    let base = r.number(7)
+    let luma_first = r.optional(4)
+    let averages_first = r.optional(4)
+    let averages_rest = r.optional(4)
+    let color_first = r.optional(4)
+    let color_rest = r.optional(4)
+    let none = Smoothing(0, 0, 0)
+    mut segments = [4 of Segment([2 of I32(0)], [2 of I32(0)], [2 of I32(0)], [none, none])]
+    for i in 0..4 {
+        let s = &mut segments[i]
+        let q = if is_absolute { quality[i] } else { base + quality[i] }
+        s.luma = [dc_steps[clamp(q + luma_first, 0, 127)].to_i32(), ac_steps[clamp(q, 0, 127)].to_i32()]
+        let step = ac_steps[clamp(q + averages_rest, 0, 127)].to_i32() * 155 / 100
+        s.averages = [dc_steps[clamp(q + averages_first, 0, 127)].to_i32() * 2, cmp.max(step, 8)]
+        s.color = [
+            dc_steps[clamp(q + color_first, 0, 117)].to_i32(), ac_steps[clamp(q + color_rest, 0, 127)].to_i32(),
+        ]
+        if level == 0 {
+            continue
+        }
+        for k in 0..2 {
+            let own = if is_absolute { levels[i] } else { level + levels[i] }
+            let strength = clamp(own + level_change + k * small_level_change, 0, 63)
+            if strength == 0 {
+                continue
+            }
+            mut inner = strength
+            if sharpness > 0 {
+                inner = cmp.min(inner >> if sharpness > 4 { 2 } else { 1 }, 9 - sharpness)
+            }
+            inner = cmp.max(inner, 1)
+            let contrast = if strength >= 40 { 2 } else { if strength >= 15 { 1 } else { 0 } }
+            s.smoothing[k] = Smoothing(
+                (strength * 2 + inner).to_i16_wrapping(), inner.to_i16_wrapping(), contrast.to_i16_wrapping())
+        }
+    }
+
+    -- This is only for videos.
+    _ = r.bit(128)
+    mut chances = default_chances
+    for i in 0..chances.len {
+        if r.bit(change_chances[i]) {
+            chances[i] = r.number(8).to_u8_wrapping()
+        }
+    }
+    mut skip_chance ?U8 = None()
+    if r.bit(128) {
+        skip_chance = r.number(8).to_u8_wrapping()
+    }
+    if r.is_past_end {
+        return DecodeErr.malformed
+    }
+
+    let columns = div_ceil(p.width, 16)
+    let rows = div_ceil(p.height, 16)
+    try budget.spend(columns * rows, 384)
+    -- The buffers for rows in `read_blocks()` and `write_pixels()`.
+    try budget.spend(columns, 200)
+    let luma = @a.slice.<U8>(columns * rows * 256, 0)
+    -- This is the value for no color.
+    let u = @a.slice.<U8>(columns * rows * 64, 128)
+    let v = @a.slice.<U8>(columns * rows * 64, 128)
+    Lossy(columns, rows, r, parts, segments, segment_chances, skip_chance, is_simple, chances, luma, u, v)
+}
+
+--- Decode all blocks and return how many there are. With `allow_damage` it can be less than all of them. ---
+fun Lossy.read_blocks(d &mut Lossy, allow_damage Bool) !Int {
+    let @local = Arena()
+    let stride = d.columns * 16
+    mut work = [832 of U8(0)]
+    -- The last row of the blocks above, before their edges were smoothed.
+    let above_luma = @local.slice.<U8>(stride, 127)
+    let above_u = @local.slice.<U8>(stride / 2, 127)
+    let above_v = @local.slice.<U8>(stride / 2, 127)
+    -- The modes and whether there are coefficients, for each block of 4 by 4 pixels above and on the left.
+    -- A block of 16 by 16 pixels has 4 of them for the brightness, 2 for each color, and one for the
+    -- averages.
+    let above_modes = @local.slice.<U8>(d.columns * 4, 0)
+    let above_filled = @local.slice.<U8>(d.columns * 9, 0)
+    let smoothings = @local.slice.<Smoothing>(d.columns, Smoothing(0, 0, 0))
+    let has_inner = @local.slice.<Bool>(d.columns, false)
+    mut coefficients = [400 of I16(0)]
+    mut ends = [25 of 0]
+
+    for row in 0..d.rows {
+        let part = &mut d.parts[row & (d.parts.len - 1)]
+        mut left_modes = [4 of U8(0)]
+        mut left_filled = [9 of U8(0)]
+        -- The pixels outside of the image are 127 above it and 129 on its left.
+        for y in 0..17 {
+            work[work_luma - 33 + y * work_stride] = if row == 0 and y == 0 { 127 } else { 129 }
+        }
+        for y in 0..9 {
+            let edge = if row == 0 and y == 0 { U8(127) } else { U8(129) }
+            work[work_u - 33 + y * work_stride] = edge
+            work[work_v - 33 + y * work_stride] = edge
+        }
+        mut done = 0
+        for column in 0..d.columns {
+            let r = &mut d.head
+            let segment_number = match d.segment_chances {
+                case None: 0
+                else c:
+                    if r.bit(c[0]) {
+                        if r.bit(c[2]) { 3 } else { 2 }
+                    } else {
+                        if r.bit(c[1]) { 1 } else { 0 }
+                    }
+            }
+            let segment = &d.segments[segment_number]
+            let is_marked_empty = match d.skip_chance {
+                case None: false
+                else chance: r.bit(chance)
+            }
+            let modes_above = above_modes[column * 4..column * 4 + 4]
+            let is_small = not r.bit(145)
+            mut modes = [16 of 0]
+            if is_small {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let above = modes_above[x].to_int()
+                        let pair = above * 10 + left_modes[y].to_int()
+                        let mode = r.small_mode(small_mode_chances[pair * 9..][..9])
+                        modes[y * 4 + x] = mode
+                        modes_above[x] = mode.to_u8_wrapping()
+                        left_modes[y] = mode.to_u8_wrapping()
+                    }
+                }
+            } else {
+                modes[0] = if r.bit(156) {
+                    if r.bit(128) { mode_gradient } else { mode_right }
+                } else {
+                    if r.bit(163) { mode_down } else { mode_average }
+                }
+                for i in 0..4 {
+                    modes_above[i] = modes[0].to_u8_wrapping()
+                    left_modes[i] = modes[0].to_u8_wrapping()
+                }
+            }
+            let color_mode = when {
+            case not r.bit(142): mode_average
+            case not r.bit(114): mode_down
+            case r.bit(183): mode_gradient
+            else: mode_right
+            }
+            if r.is_past_end {
+                break
+            }
+
+            let filled = above_filled[column * 9..column * 9 + 9]
+            mut is_empty = true
+            if is_marked_empty {
+                -- The averages stay as they are if this block has none.
+                for i in 0..if is_small { 8 } else { 9 } {
+                    filled[i] = 0
+                    left_filled[i] = 0
+                }
+                ends = [25 of 0]
+            } else {
+                for i in 0..400 {
+                    coefficients[i] = 0
+                }
+                is_empty = d.read_coefficients(
+                    part, segment, is_small, filled, &mut left_filled, &mut coefficients, &mut ends)
+                if part.is_past_end {
+                    if not allow_damage {
+                        return DecodeErr.malformed
+                    }
+                    mut has_more = false
+                    for p in d.parts {
+                        has_more = has_more or not p.is_past_end and p.data.len > 0
+                    }
+                    if not has_more {
+                        break
+                    }
+                    -- The rows of another part still have data. The guess alone is good enough to go on.
+                    is_empty = true
+                    ends = [25 of 0]
+                }
+            }
+
+            load_edges(&mut work, row, column, d.columns, above_luma, above_u, above_v)
+            if is_small {
+                for i in 0..16 {
+                    let at = work_luma + (i >> 2) * 4 * work_stride + (i & 3) * 4
+                    guess_4(&mut work, at, modes[i])
+                    add_block(&mut work, at, &coefficients, i, ends[i])
+                }
+            } else {
+                guess.<16>(&mut work, work_luma, modes[0], row > 0, column > 0)
+                for i in 0..16 {
+                    let at = work_luma + (i >> 2) * 4 * work_stride + (i & 3) * 4
+                    add_block(&mut work, at, &coefficients, i, ends[i])
+                }
+            }
+            guess.<8>(&mut work, work_u, color_mode, row > 0, column > 0)
+            guess.<8>(&mut work, work_v, color_mode, row > 0, column > 0)
+            for i in 0..4 {
+                let offset = (i >> 1) * 4 * work_stride + (i & 1) * 4
+                add_block(&mut work, work_u + offset, &coefficients, 16 + i, ends[16 + i])
+                add_block(&mut work, work_v + offset, &coefficients, 20 + i, ends[20 + i])
+            }
+
+            _ = above_luma[column * 16..].set(work[work_luma + 15 * work_stride..][..16])
+            _ = above_u[column * 8..].set(work[work_u + 7 * work_stride..][..8])
+            _ = above_v[column * 8..].set(work[work_v + 7 * work_stride..][..8])
+            for y in 0..16 {
+                let start = (row * 16 + y) * stride + column * 16
+                _ = d.luma[start..start + 16].set(work[work_luma + y * work_stride..][..16])
+            }
+            for y in 0..8 {
+                let start = (row * 8 + y) * stride / 2 + column * 8
+                _ = d.u[start..start + 8].set(work[work_u + y * work_stride..][..8])
+                _ = d.v[start..start + 8].set(work[work_v + y * work_stride..][..8])
+            }
+            smoothings[column] = segment.smoothing[if is_small { 1 } else { 0 }]
+            has_inner[column] = is_small or not is_empty
+            done += 1
+        }
+        -- The guesses for the next row use the pixels as they were, so the edges are smoothed here.
+        for column in 0..done {
+            d.smooth(row, column, smoothings[column], has_inner[column])
+        }
+        if done < d.columns {
+            if not allow_damage {
+                return DecodeErr.malformed
+            }
+            return row * d.columns + done
+        }
+    }
+    d.rows * d.columns
+}
+
+--- Decode the mode of a block of 4 by 4 pixels. ---
+fun BoolReader.small_mode(r &mut BoolReader, chances []U8) Int {
+    when {
+    case not r.bit(chances[0]): mode_average
+    case not r.bit(chances[1]): mode_gradient
+    case not r.bit(chances[2]): mode_down
+    case not r.bit(chances[3]):
+        when {
+        case not r.bit(chances[4]): mode_right
+        case not r.bit(chances[5]): mode_down_right
+        else: mode_vertical_right
+        }
+    case not r.bit(chances[6]): mode_down_left
+    case not r.bit(chances[7]): mode_vertical_left
+    case not r.bit(chances[8]): mode_horizontal_down
+    else: mode_horizontal_up
+    }
+}
+
+--- Read the coefficients of a block of 16 by 16 pixels and return whether all of them are 0.
+
+    `ends` gets the position behind the last coefficient of each block of 4 by 4 pixels, 16 of them for the
+    brightness and 4 for each color. ---
+fun Lossy.read_coefficients(
+    d &Lossy,
+    r &mut BoolReader,
+    segment &Segment,
+    is_small Bool,
+    above []mut U8,
+    left &mut [9]U8,
+    out &mut [400]I16,
+    ends &mut [25]Int,
+) Bool {
+    mut is_empty = true
+    mut first = 0
+    if not is_small {
+        -- The averages of the 16 blocks are compressed as a block of their own.
+        first = 1
+        let chances = d.chances[264..528]
+        let end = r.block(chances, (above[8] + left[8]).to_int(), 0, segment.averages, out[384..400])
+        above[8] = if end > 0 { 1 } else { 0 }
+        left[8] = above[8]
+        undo_averages(out)
+    }
+    let chances = if is_small { d.chances[792..1056] } else { d.chances[0..264] }
+    for y in 0..4 {
+        for x in 0..4 {
+            let i = y * 4 + x
+            let context = (above[x] + left[y]).to_int()
+            let end = r.block(chances, context, first, segment.luma, out[i * 16..i * 16 + 16])
+            above[x] = if end > first { 1 } else { 0 }
+            left[y] = above[x]
+            ends[i] = if end > 1 { end } else { if out[i * 16] != 0 { 1 } else { 0 } }
+            is_empty = is_empty and ends[i] == 0
+        }
+    }
+    let color_chances = d.chances[528..792]
+    for color in 0..2 {
+        for y in 0..2 {
+            for x in 0..2 {
+                let i = 16 + color * 4 + y * 2 + x
+                let a = 4 + color * 2 + x
+                let l = 4 + color * 2 + y
+                let context = (above[a] + left[l]).to_int()
+                let end = r.block(color_chances, context, 0, segment.color, out[i * 16..i * 16 + 16])
+                above[a] = if end > 0 { 1 } else { 0 }
+                left[l] = above[a]
+                ends[i] = if end > 1 { end } else { if out[i * 16] != 0 { 1 } else { 0 } }
+                is_empty = is_empty and ends[i] == 0
+            }
+        }
+    }
+    is_empty
+}
+
+--- These are the probabilities for the bits of large coefficients. ---
+let large_3 = [U8(173), 148, 140]
+let large_4 = [U8(176), 155, 140, 135]
+let large_5 = [U8(180), 157, 141, 134, 130]
+let large_6 = [U8(254), 254, 243, 230, 196, 177, 153, 140, 133, 130, 129]
+
+--- Decode the coefficients of a block of 4 by 4 pixels from position `first` on.
+
+    `context` is the number of blocks next to it that have coefficients. Return the position behind the last
+    one. ---
+fun BoolReader.block(
+    r &mut BoolReader, chances []U8, context Int, first Int, steps [2]I32, out []mut I16) Int {
+    let chances = chances[..264]
+    let out = out[..16]
+    mut n = first
+    mut at = bands[n].to_int() * 33 + context * 11
+    for n < 16 {
+        if not r.bit(chances[at]) {
+            return n
+        }
+        for not r.bit(chances[at + 1]) {
+            n += 1
+            if n == 16 {
+                return 16
+            }
+            at = bands[n].to_int() * 33
+        }
+        mut value = 1
+        let next = bands[n + 1].to_int() * 33
+        if r.bit(chances[at + 2]) {
+            value = r.large(chances[at..at + 11])
+            at = next + 22
+        } else {
+            at = next + 11
+        }
+        if r.bit(128) {
+            value = -value
+        }
+        let step = if n > 0 { steps[1] } else { steps[0] }
+        out[zigzag[n].to_int()] = (value.to_i32_wrapping() *% step).to_i16_wrapping()
+        n += 1
+    }
+    16
+}
+
+--- Decode a coefficient that is larger than 1, without its sign. ---
+fun BoolReader.large(r &mut BoolReader, chances []U8) Int {
+    if not r.bit(chances[3]) {
+        if not r.bit(chances[4]) {
+            return 2
+        }
+        return if r.bit(chances[5]) { 4 } else { 3 }
+    }
+    if not r.bit(chances[6]) {
+        if not r.bit(chances[7]) {
+            return if r.bit(159) { 6 } else { 5 }
+        }
+        let high = if r.bit(165) { 2 } else { 0 }
+        return 7 + high + if r.bit(145) { 1 } else { 0 }
+    }
+    if not r.bit(chances[8]) {
+        if not r.bit(chances[9]) {
+            return 11 + r.bits(large_3[..])
+        }
+        return 19 + r.bits(large_4[..])
+    }
+    if not r.bit(chances[10]) {
+        return 35 + r.bits(large_5[..])
+    }
+    67 + r.bits(large_6[..])
+}
+
+fun BoolReader.bits(r &mut BoolReader, chances []U8) Int {
+    mut value = 0
+    for chance in chances {
+        value = value * 2 + if r.bit(chance) { 1 } else { 0 }
+    }
+    value
+}
+
+--- Turn the averages, which are the last 16 coefficients, into the first coefficient of each block. ---
+fun undo_averages(c &mut [400]I16) void {
+    mut t = [16 of I32(0)]
+    for i in 0..4 {
+        let a = c[384 + i].to_i32() +% c[396 + i].to_i32()
+        let b = c[388 + i].to_i32() +% c[392 + i].to_i32()
+        let e = c[388 + i].to_i32() -% c[392 + i].to_i32()
+        let f = c[384 + i].to_i32() -% c[396 + i].to_i32()
+        t[i] = a +% b
+        t[4 + i] = f +% e
+        t[8 + i] = a -% b
+        t[12 + i] = f -% e
+    }
+    for i in 0..4 {
+        let first = t[i * 4] +% 3
+        let a = first +% t[i * 4 + 3]
+        let b = t[i * 4 + 1] +% t[i * 4 + 2]
+        let e = t[i * 4 + 1] -% t[i * 4 + 2]
+        let f = first -% t[i * 4 + 3]
+        c[i * 64] = ((a +% b) >> 3).to_i16_wrapping()
+        c[i * 64 + 16] = ((f +% e) >> 3).to_i16_wrapping()
+        c[i * 64 + 32] = ((a -% b) >> 3).to_i16_wrapping()
+        c[i * 64 + 48] = ((f -% e) >> 3).to_i16_wrapping()
+    }
+}
+
+--- Put the pixels around the next block into the work space. ---
+fun load_edges(
+    work &mut [832]U8,
+    row Int,
+    column Int,
+    columns Int,
+    above_luma []U8,
+    above_u []U8,
+    above_v []U8,
+) void {
+    if column > 0 {
+        -- The right side of the last block is on the left now, with the pixel in the corner.
+        for y in 0..17 {
+            let at = work_luma - work_stride + y * work_stride
+            work[at - 1] = work[at + 15]
+        }
+        for y in 0..9 {
+            let at = y * work_stride - work_stride
+            work[work_u + at - 1] = work[work_u + at + 7]
+            work[work_v + at - 1] = work[work_v + at + 7]
+        }
+    }
+    let above = above_luma[column * 16..column * 16 + 16]
+    _ = work[work_luma - work_stride..].set(above)
+    _ = work[work_u - work_stride..].set(above_u[column * 8..column * 8 + 8])
+    _ = work[work_v - work_stride..].set(above_v[column * 8..column * 8 + 8])
+    -- Some guesses use 4 more pixels on the right. The blocks below take the same ones, because the pixels
+    -- next to them are not decoded yet.
+    for i in 0..4 {
+        let pixel = when {
+        case row == 0: U8(127)
+        case column + 1 < columns: above_luma[column * 16 + 16 + i]
+        else: above[15]
+        }
+        for y in 0..4 {
+            work[work_luma - work_stride + y * 4 * work_stride + 16 + i] = pixel
+        }
+    }
+}
+
+--- Guess a block of `size` by `size` pixels from the pixels around it. ---
+fun guess<size Int>(work &mut [832]U8, at Int, mode Int, has_above Bool, has_left Bool) void {
+    mut above = [size of U8(0)]
+    _ = above[..].set(work[at - work_stride..][..size])
+    when mode {
+        case mode_average:
+            mut sum = 0
+            mut count = 0
+            if has_above {
+                count += size
+                for i in 0..size {
+                    sum += above[i].to_int()
+                }
+            }
+            if has_left {
+                count += size
+                for y in 0..size {
+                    sum += work[at + y * work_stride - 1].to_int()
+                }
+            }
+            let average = if count == 0 { U8(128) } else { ((sum + count / 2) / count).to_u8_wrapping() }
+            for y in 0..size {
+                let line = work[at + y * work_stride..][..size]
+                for x in 0..size {
+                    line[x] = average
+                }
+            }
+        case mode_down:
+            for y in 0..size {
+                _ = work[at + y * work_stride..].set(above[..])
+            }
+        case mode_right:
+            for y in 0..size {
+                let left = work[at + y * work_stride - 1]
+                let line = work[at + y * work_stride..][..size]
+                for x in 0..size {
+                    line[x] = left
+                }
+            }
+        else:
+            let corner = work[at - work_stride - 1].to_i16()
+            for y in 0..size {
+                let step = work[at + y * work_stride - 1].to_i16() -% corner
+                let line = work[at + y * work_stride..][..size]
+                for x in 0..size {
+                    line[x] = (above[x].to_i16() +% step).to_u8_clamped()
+                }
+            }
+    }
+}
+
+--- Guess a block of 4 by 4 pixels from the pixels around it. ---
+fun guess_4(work &mut [832]U8, at Int, mode Int) void {
+    if mode == mode_average {
+        mut sum = 4
+        for i in 0..4 {
+            sum += work[at - work_stride + i].to_int() + work[at + i * work_stride - 1].to_int()
+        }
+        for y in 0..4 {
+            for x in 0..4 {
+                work[at + y * work_stride + x] = (sum >> 3).to_u8_wrapping()
+            }
+        }
+        return void
+    }
+    if mode == mode_gradient {
+        guess.<4>(work, at, mode, true, true)
+        return void
+    }
+    -- The pixels on the left from bottom to top, the corner, and the 8 pixels above. The first and the last
+    -- one stand there twice.
+    mut edge = [15 of 0]
+    for i in 0..4 {
+        edge[4 - i] = work[at + i * work_stride - 1].to_int()
+    }
+    edge[0] = edge[1]
+    for i in 0..9 {
+        edge[5 + i] = work[at - work_stride - 1 + i].to_int()
+    }
+    edge[14] = edge[13]
+    -- The averages of two neighbors come first, then the ones of three with a double weight in the middle.
+    mut averages = [32 of U8(0)]
+    for i in 0..14 {
+        averages[i] = ((edge[i] + edge[i + 1] + 1) >> 1).to_u8_wrapping()
+    }
+    for i in 1..14 {
+        averages[16 + i] = ((edge[i - 1] + 2 * edge[i] + edge[i + 1] + 2) >> 2).to_u8_wrapping()
+    }
+    let positions = edge_positions[(mode - mode_down) * 16..][..16]
+    for y in 0..4 {
+        for x in 0..4 {
+            work[at + y * work_stride + x] = averages[positions[y * 4 + x].to_int()]
+        }
+    }
+}
+
+--- Add what the coefficients of block `number` say to the guess.
+
+    `end` is the position behind its last coefficient. ---
+fun add_block(work &mut [832]U8, at Int, coefficients &[400]I16, number Int, end Int) void {
+    if end == 0 {
+        return void
+    }
+    let c = coefficients[number * 16..][..16]
+    if end == 1 {
+        let step = (c[0].to_i32() + 4) >> 3
+        for y in 0..4 {
+            let line = work[at + y * work_stride..][..4]
+            for x in 0..4 {
+                line[x] = (line[x].to_i32() + step).to_u8_clamped()
+            }
+        }
+        return void
+    }
+    mut t = [16 of I32(0)]
+    for i in 0..4 {
+        let o = inverse_dct_4(c[i].to_i32(), c[4 + i].to_i32(), c[8 + i].to_i32(), c[12 + i].to_i32())
+        for k in 0..4 {
+            t[i * 4 + k] = o[k]
+        }
+    }
+    for y in 0..4 {
+        let o = inverse_dct_4(t[y] +% 4, t[4 + y], t[8 + y], t[12 + y])
+        let line = work[at + y * work_stride..][..4]
+        for x in 0..4 {
+            line[x] = (line[x].to_i32() +% (o[x] >> 3)).to_u8_clamped()
+        }
+    }
+}
+
+--- The one-dimensional inverse DCT of 4 values. The constants have 16 bits behind the point. ---
+fun inverse_dct_4(a I32, b I32, c I32, d I32) [4]I32 {
+    let sum = a +% c
+    let difference = a -% c
+    let odd = ((b *% 35468) >> 16) -% ((d *% 20091) >> 16) -% d
+    let even = ((b *% 20091) >> 16) +% b +% ((d *% 35468) >> 16)
+    [sum +% even, difference +% odd, difference -% odd, sum -% even]
+}
+
+--- Smooth the edges of a block of 16 by 16 pixels.
+
+    The left and the upper edge are first, because the next blocks smooth the others. A block with
+    `has_inner` also has edges between its blocks of 4 by 4 pixels. ---
+fun Lossy.smooth(d &mut Lossy, row Int, column Int, s Smoothing, has_inner Bool) void {
+    if s.limit == 0 {
+        return void
+    }
+    let stride = d.columns * 16
+    let luma = row * 16 * stride + column * 16
+    let color = row * 4 * stride + column * 8
+    let outer = Smoothing(s.limit + 4, s.inner_limit, s.contrast)
+    if column > 0 {
+        d.smooth_vertical(luma, color, true, true, outer)
+    }
+    if has_inner {
+        for i in 1..4 {
+            d.smooth_vertical(luma + i * 4, color + 4, i == 1, false, s)
+        }
+    }
+    if row > 0 {
+        d.smooth_horizontal(luma, color, true, true, outer)
+    }
+    if has_inner {
+        for i in 1..4 {
+            d.smooth_horizontal(luma + i * 4 * stride, color + 2 * stride, i == 1, false, s)
+        }
+    }
+}
+
+--- Smooth the edges on the left of the pixels at `luma` and `color`. ---
+fun Lossy.smooth_vertical(d &mut Lossy, luma Int, color Int, has_color Bool, is_outer Bool, s Smoothing) void {
+    let stride = d.columns * 16
+    mut lines = [128 of I16(0)]
+    for y in 0..16 {
+        let pixels = d.luma[luma + y * stride - 4..][..8]
+        for k in 0..8 {
+            lines[k * 16 + y] = pixels[k].to_i16()
+        }
+    }
+    smooth_lines(&mut lines, s, is_outer, d.is_simple)
+    for y in 0..16 {
+        let pixels = d.luma[luma + y * stride - 4..][..8]
+        for k in 1..7 {
+            pixels[k] = lines[k * 16 + y].to_u8_wrapping()
+        }
+    }
+    if d.is_simple or not has_color {
+        return void
+    }
+    for y in 0..8 {
+        let u = d.u[color + y * stride / 2 - 4..][..8]
+        let v = d.v[color + y * stride / 2 - 4..][..8]
+        for k in 0..8 {
+            lines[k * 16 + y] = u[k].to_i16()
+            lines[k * 16 + 8 + y] = v[k].to_i16()
+        }
+    }
+    smooth_lines(&mut lines, s, is_outer, false)
+    for y in 0..8 {
+        let u = d.u[color + y * stride / 2 - 4..][..8]
+        let v = d.v[color + y * stride / 2 - 4..][..8]
+        for k in 1..7 {
+            u[k] = lines[k * 16 + y].to_u8_wrapping()
+            v[k] = lines[k * 16 + 8 + y].to_u8_wrapping()
+        }
+    }
+}
+
+--- Smooth the edges above the pixels at `luma` and `color`. ---
+fun Lossy.smooth_horizontal(d &mut Lossy, luma Int, color Int, has_color Bool, is_outer Bool, s Smoothing) void {
+    let stride = d.columns * 16
+    mut lines = [128 of I16(0)]
+    for k in 0..8 {
+        let pixels = d.luma[luma + (k - 4) * stride..][..16]
+        let line = lines[k * 16..][..16]
+        for x in 0..16 {
+            line[x] = pixels[x].to_i16()
+        }
+    }
+    smooth_lines(&mut lines, s, is_outer, d.is_simple)
+    for k in 1..7 {
+        let pixels = d.luma[luma + (k - 4) * stride..][..16]
+        let line = lines[k * 16..][..16]
+        for x in 0..16 {
+            pixels[x] = line[x].to_u8_wrapping()
+        }
+    }
+    if d.is_simple or not has_color {
+        return void
+    }
+    for k in 0..8 {
+        let u = d.u[color + (k - 4) * stride / 2..][..8]
+        let v = d.v[color + (k - 4) * stride / 2..][..8]
+        let line = lines[k * 16..][..16]
+        for x in 0..8 {
+            line[x] = u[x].to_i16()
+            line[8 + x] = v[x].to_i16()
+        }
+    }
+    smooth_lines(&mut lines, s, is_outer, false)
+    for k in 1..7 {
+        let u = d.u[color + (k - 4) * stride / 2..][..8]
+        let v = d.v[color + (k - 4) * stride / 2..][..8]
+        let line = lines[k * 16..][..16]
+        for x in 0..8 {
+            u[x] = line[x].to_u8_wrapping()
+            v[x] = line[8 + x].to_u8_wrapping()
+        }
+    }
+}
+
+fun clamp_i8(v I16) I16 {
+    cmp.max(I16(-128), cmp.min(v, I16(127)))
+}
+
+--- Smooth 16 places of an edge.
+
+    `lines` has the 4 lines of pixels in front of the edge and the 4 behind it. There are no branches in the
+    loop, so LLVM turns it into vector instructions. ---
+fun smooth_lines(lines &mut [128]I16, s Smoothing, is_outer Bool, is_simple Bool) void {
+    let limit = s.limit * 2 + 1
+    let inner_limit = if is_simple { I16(255) } else { s.inner_limit }
+    -- The simple method treats every edge as one with a high contrast.
+    let contrast = if is_simple { I16(-1) } else { s.contrast }
+    for i in 0..16 {
+        let p3 = lines[i]
+        let p2 = lines[16 + i]
+        let p1 = lines[32 + i]
+        let p0 = lines[48 + i]
+        let q0 = lines[64 + i]
+        let q1 = lines[80 + i]
+        let q2 = lines[96 + i]
+        let q3 = lines[112 + i]
+        let before = cmp.max(cmp.max((p3 -% p2).abs(), (p2 -% p1).abs()), (p1 -% p0).abs())
+        let behind = cmp.max(cmp.max((q3 -% q2).abs(), (q2 -% q1).abs()), (q1 -% q0).abs())
+        let edge = (p0 -% q0).abs() *% 4 +% (p1 -% q1).abs()
+        let is_smooth = edge <= limit and cmp.max(before, behind) <= inner_limit
+        let is_sharp = cmp.max((p1 -% p0).abs(), (q1 -% q0).abs()) > contrast
+
+        let outer = clamp_i8(p1 -% q1)
+        let step = clamp_i8(3 *% (q0 -% p0) +% if is_outer or is_sharp { outer } else { 0 })
+        -- These change only the two pixels at the edge, or two more if there is no high contrast.
+        let near_q = clamp_i8(step +% 4) >> 3
+        let near_p = clamp_i8(step +% 3) >> 3
+        let far = if is_sharp { I16(0) } else { (near_q +% 1) >> 1 }
+        -- These change 3 pixels on each side.
+        let wide_0 = (27 *% step +% 63) >> 7
+        let wide_1 = (18 *% step +% 63) >> 7
+        let wide_2 = (9 *% step +% 63) >> 7
+
+        let is_wide = is_outer and not is_sharp
+        let step_p0 = if is_wide { wide_0 } else { near_p }
+        let step_q0 = if is_wide { wide_0 } else { near_q }
+        let step_1 = if is_wide { wide_1 } else { if is_outer { I16(0) } else { far } }
+        let step_2 = if is_wide { wide_2 } else { I16(0) }
+        lines[16 + i] = clamp_pixel(p2 +% if is_smooth { step_2 } else { 0 })
+        lines[32 + i] = clamp_pixel(p1 +% if is_smooth { step_1 } else { 0 })
+        lines[48 + i] = clamp_pixel(p0 +% if is_smooth { step_p0 } else { 0 })
+        lines[64 + i] = clamp_pixel(q0 -% if is_smooth { step_q0 } else { 0 })
+        lines[80 + i] = clamp_pixel(q1 -% if is_smooth { step_1 } else { 0 })
+        lines[96 + i] = clamp_pixel(q2 -% if is_smooth { step_2 } else { 0 })
+    }
+}
+
+fun clamp_pixel(v I16) I16 {
+    cmp.max(I16(0), cmp.min(v, I16(255)))
+}
+
+--- Decode the alpha of a lossy image. Each row has `width` bytes. ---
+fun decode_alpha(
+    chunk []U8,
+    width Int,
+    height Int,
+    allow_damage Bool,
+    budget &mut Budget,
+    @a Arena,
+) ![]U8 {
+    let @local = Arena()
+    if chunk.len < 1 or chunk[0] & 3 > 1 or (chunk[0] >> 4) & 3 > 1 {
+        return DecodeErr.malformed
+    }
+    let is_compressed = chunk[0] & 3 == 1
+    let filter = (chunk[0] >> 2) & 3
+    let data = chunk[1..]
+    try budget.spend(width * height, 1)
+    let alpha = @a.slice.<U8>(width * height, 255)
+    mut count = 0
+    if is_compressed {
+        -- This memory is free again after this function.
+        mut own_budget = budget.*
+        let pixels = try Pixels.decode(data, width, height, allow_damage, &mut own_budget, @local)
+        count = pixels.count
+        for i in 0..count {
+            alpha[i] = (pixels.data[i] >> 8).to_u8_wrapping()
+        }
+    } else {
+        count = cmp.min(data.len, alpha.len)
+        if count < alpha.len and not allow_damage {
+            return DecodeErr.malformed
+        }
+        _ = alpha.set(data[..count])
+    }
+    if filter == 0 {
+        return alpha
+    }
+    for y in 0..div_ceil(count, width) {
+        let start = y * width
+        let row = alpha[start..cmp.min(start + width, count)]
+        -- The first row has nothing above it, and the first column nothing on its left.
+        mut left = if y > 0 { alpha[start - width] } else { U8(0) }
+        mut corner = left
+        for x in 0..row.len {
+            let above = if y > 0 { alpha[start - width + x] } else { left }
+            let guess = when {
+            case y == 0 or x == 0 or filter == 1: left
+            case filter == 2: above
+            else: (left.to_i32() + above.to_i32() - corner.to_i32()).to_u8_clamped()
+            }
+            left = row[x] +% guess
+            row[x] = left
+            corner = above
+        }
+    }
+    alpha
+}
+
+fun decode_lossy(p &Picture, allow_damage Bool, budget &mut Budget, img &mut image.Image) !void {
+    let @local = Arena()
+    mut alpha ?[]U8 = None()
+    match p.alpha {
+        case None:
+        else chunk:
+            match decode_alpha(chunk, p.width, p.height, allow_damage, budget, @local) {
+                case Err e:
+                    -- Without its alpha the image is opaque.
+                    if e == DecodeErr.too_large or not allow_damage {
+                        return e
+                    }
+                else a: alpha = a
+            }
+    }
+    mut d = try Lossy.new(p, allow_damage, budget, @local)
+    let count = try d.read_blocks(allow_damage)
+    let full_rows = cmp.min(count / d.columns * 16, p.height)
+    d.write_pixels(0, full_rows, p.width, alpha, img)
+    let rest = count % d.columns
+    if rest > 0 {
+        d.write_pixels(full_rows, cmp.min(full_rows + 16, p.height), cmp.min(rest * 16, p.width), alpha, img)
+    }
+}
+
+--- Convert the first `width` pixels of the rows from `start` to `end`. ---
+fun Lossy.write_pixels(
+    d &Lossy,
+    start Int,
+    end Int,
+    width Int,
+    alpha ?[]U8,
+    img &mut image.Image,
+) void {
+    let @local = Arena()
+    let stride = d.columns * 16
+    let has_alpha = img.format.channels == 2 or img.format.channels == 4
+    let direct = if has_alpha { image.PixelFormat.rgba } else { image.PixelFormat.rgb }
+    let size = img.format.size
+    -- The colors have half the width. The ones between them are interpolated. All rows here are rounded up
+    -- to groups of 16 pixels.
+    let sums = @local.slice.<I16>(stride / 2 + 2, 0)
+    let u = @local.slice.<U8>(stride, 0)
+    let v = @local.slice.<U8>(stride, 0)
+    let no_alpha = @local.slice.<U8>(stride, 255)
+    let alpha_row = @local.slice.<U8>(stride, 255)
+    let packed = @local.slice.<U8>(stride * 4, 0)
+    let color_width = div_ceil(width, 2)
+    let last_color_row = div_ceil(img.height, 2) - 1
+    for y in start..end {
+        let near = (y / 2) * stride / 2
+        let far = clamp(if y % 2 == 0 { y / 2 - 1 } else { y / 2 + 1 }, 0, last_color_row) * stride / 2
+        spread_color(d.u[near..][..color_width], d.u[far..][..color_width], sums, u)
+        spread_color(d.v[near..][..color_width], d.v[far..][..color_width], sums, v)
+        let luma = d.luma[y * stride..(y + 1) * stride]
+        let a = match alpha {
+            case None: no_alpha
+            else a:
+                _ = alpha_row.set(a[y * img.width..][..width])
+                alpha_row
+        }
+        for group in 0..div_ceil(width, 16) {
+            let at = group * 16
+            if has_alpha {
+                join_16.<4>(luma[at..][..16], u[at..][..16], v[at..][..16], a[at..][..16], packed[at * 4..][..64])
+            } else {
+                join_16.<3>(luma[at..][..16], u[at..][..16], v[at..][..16], a[at..][..16], packed[at * 3..][..48])
+            }
+        }
+        let out = img.pixels[y * img.width * size..][..width * size]
+        image.convert_pixels(packed[..width * direct.size], direct, out, img.format)
+    }
+}
+
+--- Double the width of a row of a color. Each new pixel is the average of the 4 pixels around it, and the
+    weights are 9, 3, 3 and 1. ---
+fun spread_color(near []U8, far []U8, sums []mut I16, out []mut U8) void {
+    let len = near.len
+    let sums = sums[..len + 2]
+    for i in 0..len {
+        sums[i + 1] = near[i].to_i16() * 3 + far[i].to_i16()
+    }
+    sums[0] = sums[1]
+    sums[len + 1] = sums[len]
+    let out = out[..len * 2]
+    for i in 0..len {
+        let middle = sums[i + 1] *% 3 +% 8
+        out[i * 2] = ((middle +% sums[i]) >> 4).to_u8_wrapping()
+        out[i * 2 + 1] = ((middle +% sums[i + 2]) >> 4).to_u8_wrapping()
+    }
+}
+
+--- Convert 16 pixels and join their channels, with the same numbers as libwebp. ---
+fun join_16<size Int>(luma []U8, u []U8, v []U8, alpha []U8, out []mut U8) void {
+    let luma = luma[..16]
+    let u = u[..16]
+    let v = v[..16]
+    let alpha = alpha[..16]
+    let out = out[..16 * size]
+    mut red = [16 of U8(0)]
+    mut green = [16 of U8(0)]
+    mut blue = [16 of U8(0)]
+    for i in 0..16 {
+        let l = (luma[i].to_i32() *% 19077) >> 8
+        let b = u[i].to_i32()
+        let r = v[i].to_i32()
+        red[i] = ((l +% ((r *% 26149) >> 8) -% 14234) >> 6).to_u8_clamped()
+        green[i] = ((l -% ((b *% 6419) >> 8) -% ((r *% 13320) >> 8) +% 8708) >> 6).to_u8_clamped()
+        blue[i] = ((l +% ((b *% 33050) >> 8) -% 17685) >> 6).to_u8_clamped()
+    }
+    for i in 0..16 {
+        out[i * size] = red[i]
+        out[i * size + 1] = green[i]
+        out[i * size + 2] = blue[i]
+        if size == 4 {
+            out[i * size + 3] = alpha[i]
+        }
+    }
+}

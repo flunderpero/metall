@@ -19,6 +19,8 @@ pub enum FileFormat U8 =
     | jpeg2000 = 3
     --- See `std.gif`. ---
     | gif = 4
+    --- See `std.webp`. ---
+    | webp = 5
 
 --- Tell from the first bytes which kind of image file the data is.
 
@@ -30,6 +32,7 @@ pub enum FileFormat U8 =
             case image.FileFormat.jpeg: try jpeg.decode(data, @a)
             case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
             case image.FileFormat.gif: try gif.decode(data, @a)
+            case image.FileFormat.webp: try webp.decode(data, @a)
         }
     ---
 pub fun detect(data []U8) ?FileFormat {
@@ -40,6 +43,8 @@ pub fun detect(data []U8) ?FileFormat {
     case data.starts_with(b"\x00\x00\x00\x0CjP  \r\n\x87\n"): FileFormat.jpeg2000
     case data.starts_with(b"\xFF\x4F\xFF\x51"): FileFormat.jpeg2000
     case data.starts_with(b"GIF87a") or data.starts_with(b"GIF89a"): FileFormat.gif
+    -- The size of the file stands between the two. Other files start with `RIFF` too, for example WAV.
+    case data.len >= 12 and data.starts_with(b"RIFF") and data[8..12] == b"WEBP": FileFormat.webp
     else: None()
     }
 }
@@ -120,6 +125,17 @@ pub fun convert_pixels(pixels []U8, from PixelFormat, out []mut U8, to PixelForm
         }
         return void
     }
+    -- The same goes for decoders that have RGBA inside.
+    if from == PixelFormat.rgba and to == PixelFormat.rgb {
+        for i in 0..count {
+            let pixel = pixels[i * 4..i * 4 + 4]
+            let target = out[i * 3..i * 3 + 3]
+            target[0] = pixel[0]
+            target[1] = pixel[1]
+            target[2] = pixel[2]
+        }
+        return void
+    }
     for i in 0..count {
         let pixel = pixels[i * from.size..(i + 1) * from.size]
         -- Every value has 16 bits here.
@@ -152,6 +168,46 @@ pub fun convert_pixels(pixels []U8, from PixelFormat, out []mut U8, to PixelForm
                 target[k * 2 + 1] = values[k].to_u8_wrapping()
             } else {
                 target[k] = ((values[k] * 255 + 32895) >> 16).to_u8_wrapping()
+            }
+        }
+    }
+}
+
+--- Draw pixels over others with their alpha.
+
+    `format` is the format of both and has to be `rgba` or `rgba_16`. Panics if `out` is too short. ---
+pub fun blend_pixels(pixels []U8, out []mut U8, format PixelFormat) void {
+    let size = format.size
+    let is_16 = format.depth == 16
+    let max = if is_16 { 65535 } else { 255 }
+    let value = fun[is_16](pixel []U8, k Int) Int {
+        if is_16 { (pixel[k * 2].to_int() << 8) | pixel[k * 2 + 1].to_int() } else { pixel[k].to_int() }
+    }
+    for x in 0..pixels.len / size {
+        let top = pixels[x * size..(x + 1) * size]
+        let below = out[x * size..(x + 1) * size]
+        let alpha = value(top, 3)
+        let rest = value(below, 3) * (max - alpha)
+        if alpha == 0 {
+            continue
+        }
+        if rest == 0 {
+            _ = below.set(top)
+            continue
+        }
+        -- This is the new alpha times `max`.
+        let total = alpha * max + rest
+        for k in 0..4 {
+            let mixed = if k == 3 {
+                (total + max / 2) / max
+            } else {
+                (value(top, k) * alpha * max + value(below, k) * rest + total / 2) / total
+            }
+            if is_16 {
+                below[k * 2] = (mixed >> 8).to_u8_wrapping()
+                below[k * 2 + 1] = mixed.to_u8_wrapping()
+            } else {
+                below[k] = mixed.to_u8_wrapping()
             }
         }
     }

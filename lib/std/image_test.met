@@ -5,6 +5,7 @@ use std.jpeg2000
 use std.list.List
 use std.png
 use std.test
+use std.webp
 
 --- Check what one pixel is in another format. ---
 fun check(pixel []U8, from image.PixelFormat, want []U8, to image.PixelFormat) !void {
@@ -103,6 +104,29 @@ pub fun main() void {
     })
     _ = suite.run()
 
+    let blend_suite = test.Suite.new("blend_pixels", @local)
+    blend_suite.test("8 bits", fun() {
+        let @local = Arena()
+        let out = b"\x0A\x14\x1E\xFF\x0A\x14\x1E\xFF\x0A\x14\x1E\xFF\x0A\x14\x1E\0\x0A\x14\x1E\x80".copy(@local)
+        -- Opaque, transparent, half of each color, nothing below, and half over half.
+        image.blend_pixels(
+            b"\x64\x64\x64\xFF\x64\x64\x64\0\x64\x64\x64\x80\x64\x64\x64\x80\x64\x64\x64\x80", out, image.PixelFormat.rgba)
+        try test.eq(b"\x64\x64\x64\xFF\x0A\x14\x1E\xFF\x37\x3C\x41\xFF\x64\x64\x64\x80\x46\x49\x4D\xC0", out)
+    })
+    blend_suite.test("16 bits", fun() {
+        let @local = Arena()
+        let out = b"\x20\0\x20\0\x20\0\xFF\xFF".copy(@local)
+        image.blend_pixels(b"\x60\0\x40\0\0\0\x80\0", out, image.PixelFormat.rgba_16)
+        try test.eq(b"\x40\0\x30\0\x10\0\xFF\xFF", out)
+    })
+    blend_suite.test("too few pixels below panic", fun() {
+        try test.panics(fun() {
+            mut out = [4 of U8(0)]
+            image.blend_pixels(b"\x01\x02\x03\xFF\x01\x02\x03\xFF", out[..], image.PixelFormat.rgba)
+        }, "out of bounds")
+    })
+    _ = blend_suite.run()
+
     let detect_suite = test.Suite.new("detect", @local)
     detect_suite.test("the files that the encoders write", fun() {
         let @local = Arena()
@@ -125,6 +149,7 @@ pub fun main() void {
         try check_detect(b"\xFF\x4F\xFF\x51", image.FileFormat.jpeg2000)
         try check_detect(b"GIF87a", image.FileFormat.gif)
         try check_detect(b"GIF89a", image.FileFormat.gif)
+        try check_detect(b"RIFF\x24\0\0\0WEBP", image.FileFormat.webp)
     })
     detect_suite.test("other data and too few bytes", fun() {
         try test.ok(image.detect(b"").is_none())
@@ -137,6 +162,9 @@ pub fun main() void {
         try test.ok(image.detect(b"\xFF\x4F\xFF").is_none())
         -- An MP4 file starts with a box too.
         try test.ok(image.detect(b"\x00\x00\x00\x0Cftypisom").is_none())
+        -- A WAV file starts with the same letters as WebP.
+        try test.ok(image.detect(b"RIFF\x24\0\0\0WAVE").is_none())
+        try test.ok(image.detect(b"RIFF\x24\0\0\0WEB").is_none())
     })
     detect_suite.test("the example of the documentation", fun() {
         let @a = Arena()
@@ -150,6 +178,7 @@ pub fun main() void {
             case image.FileFormat.jpeg: try jpeg.decode(data, @a)
             case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
             case image.FileFormat.gif: try gif.decode(data, @a)
+            case image.FileFormat.webp: try webp.decode(data, @a)
         }
         try test.eq(b"\x07", img.pixels)
     })

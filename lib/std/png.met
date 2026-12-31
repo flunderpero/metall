@@ -766,18 +766,15 @@ fun decode_frame(
             let at = ((f.y + y) * head.width + f.x) * size
             let below = screen[at..at + row_len]
             let row = pixels[y * row_len..(y + 1) * row_len]
-            if number == index {
-                draw_row(row, below, size, f.blend)
-                continue
-            }
-            when f.dispose {
-                case 0: draw_row(row, below, size, f.blend)
-                case 1:
-                    for i in 0..row_len {
-                        below[i] = 0
-                    }
-                -- The next frame starts with what was there before this one.
-                else:
+            when {
+            case number < index and f.dispose == 1:
+                for i in 0..row_len {
+                    below[i] = 0
+                }
+            -- The next frame starts with what was there before this one.
+            case number < index and f.dispose == 2:
+            case f.blend: image.blend_pixels(row, below, canvas_format)
+            else: _ = below.set(row)
             }
         }
         if number == index {
@@ -785,47 +782,6 @@ fun decode_frame(
             return result.convert(format, @a)
         }
         number += 1
-    }
-}
-
---- Draw a row of RGBA pixels with `size` bytes each. ---
-fun draw_row(row []U8, out []mut U8, size Int, blend Bool) void {
-    if not blend {
-        _ = out.set(row)
-        return void
-    }
-    let depth = size / 4
-    let max = if depth == 2 { 65535 } else { 255 }
-    let value = fun[depth](pixel []U8, k Int) Int {
-        if depth == 2 { be16(pixel, k * 2) } else { pixel[k].to_int() }
-    }
-    for x in 0..row.len / size {
-        let top = row[x * size..(x + 1) * size]
-        let below = out[x * size..(x + 1) * size]
-        let alpha = value(top, 3)
-        let rest = value(below, 3) * (max - alpha)
-        if alpha == 0 {
-            continue
-        }
-        if rest == 0 {
-            _ = below.set(top)
-            continue
-        }
-        -- This is the new alpha times `max`.
-        let total = alpha * max + rest
-        for k in 0..4 {
-            let mixed = if k == 3 {
-                (total + max / 2) / max
-            } else {
-                (value(top, k) * alpha * max + value(below, k) * rest + total / 2) / total
-            }
-            if depth == 2 {
-                below[k * 2] = (mixed >> 8).to_u8_wrapping()
-                below[k * 2 + 1] = mixed.to_u8_wrapping()
-            } else {
-                below[k] = mixed.to_u8_wrapping()
-            }
-        }
     }
 }
 
