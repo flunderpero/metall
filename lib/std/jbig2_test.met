@@ -1,0 +1,336 @@
+use std.base64
+use std.cmp
+use std.jbig2
+use std.test
+
+-- All streams were made by a small encoder that was written for these tests. They are as small as
+-- possible, so that the expected pictures can be drawn.
+
+let picture = m"
+    ..########..
+    .#........#.
+    #..#....#..#
+    #..........#
+    #..#....#..#
+    #...####...#
+    .#........#.
+    ..########..
+    "
+
+let picture_data = m"
+    AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAAAAAAAAAAASYAAQAAACkAAAAMAAAACAAAAAAAAAAAAAAD//3/Av7+/jRWaT9qXuFr
+    C8ZkCj//rAAAAAkxAAEAAAAA
+    "
+
+--- This is a dictionary with the letters L and T for several tests.
+
+    The images refer to it, but do not have it in their own data. ---
+let letters = "AAAAAQAAAQAAAB0AAAP//f8C/v7+AAAAAgAAAAJVUh/rex8S41//rA=="
+
+--- Return the bytes of a test image. ---
+fun load(text Str, @a Arena) []mut U8 {
+    let @local = Arena()
+    let packed = @local.slice.<U8>(text.data.len, 0)
+    mut len = 0
+    for c in text.data {
+        if c != '\n' {
+            packed[len] = c
+            len += 1
+        }
+    }
+    let out = @a.slice.<U8>(len, 0)
+    let data = try base64.std.decode(packed[0..len], out) else { panic("a test image is not base64") }
+    out[0..data.len]
+}
+
+--- Return a text with a line for each row and a `#` for each black pixel. ---
+fun draw(rows []U8, width Int, @a Arena) Str {
+    let stride = (width + 7) >> 3
+    let height = rows.len / stride
+    let text = @a.slice.<U8>((width + 1) * height, '\n')
+    for y in 0..height {
+        for x in 0..width {
+            let bit = (rows[y * stride + (x >> 3)].to_int() >> (7 - (x & 7))) & 1
+            text[y * (width + 1) + x] = if bit == 0 { '#' } else { '.' }
+        }
+    }
+    let len = cmp.max(text.len - 1, 0)
+    try Str.from_utf8_checked(text[0..len], @a) else { panic("the text is not UTF-8") }
+}
+
+fun main() !void {
+    let @a = Arena()
+    let regions = test.Suite.new("jbig2: regions", @a)
+    regions.test("generic region", fun() {
+        let @local = Arena()
+        let data = load(picture_data, @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    regions.test("generic region with a moved pixel and repeated rows", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAAAAAAAAAAASYAAQAAACMAAAAMAAAACAAAAAAAAAAAAA77/3AsjNZdrwGLZfBeelP/
+            rA==
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    regions.test("generic region with the codes of fax machines", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAIAAAAAwAAAAAAAAAAAAAAAAAAASYAAQAAABUAAAAIAAAAAwAAAAAAAAAAAAEu/4A=
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 8, 3, @local)
+        try test.eq(m"
+            ..####..
+            ..####..
+            ..####..
+            ", draw(rows, 8, @local))
+    })
+    regions.test("generic region that does not know its size", fun() {
+        let @local = Arena()
+        -- The header of the first region says that it has 16 rows, but there are only 8. The second
+        -- region is below it.
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAAEAAAAAAAAAAAAAAAAAAAASYAAf////8AAAAMAAAAEAAAAAAAAAAAAAAD//3/Av7+/jRWaT9qXuFr
+            C8ZkCj//rAAAAAgAAAACJgABAAAAKQAAAAwAAAAIAAAAAAAAAAgAAAP//f8C/v7+NFZpP2pe4WsLxmQKP/+s
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 16, @local)
+        try test.eq(picture, draw(rows[0..16], 12, @local))
+        try test.eq(picture, draw(rows[16..32], 12, @local))
+    })
+    regions.test("refinement of another region", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAAAAAAAAAAASQAAQAAACkAAAAMAAAACAAAAAAAAAAAAAAD//3/Av7+/jRWaT9qXuFr
+            C8ZkCj//rAAAAAIqIAEBAAAAIwAAAAwAAAAIAAAAAAAAAAAAAP////9saOy+azkQFKHiP/+s
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(m"
+            ..#.####.#..
+            .#........#.
+            #..#....#..#
+            #..........#
+            #..#....#..#
+            #.########.#
+            .#........#.
+            ..########..
+            ", draw(rows, 12, @local))
+    })
+    regions.test("refinement of a part of the page", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAAAAAAAAAAASYAAQAAACkAAAAMAAAACAAAAAAAAAAAAAAD//3/Av7+/jRWaT9qXuFr
+            C8ZkCj//rAAAAAIqAAEAAAAWAAAABgAAAAMAAAACAAAABAQBVJ//rA==
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(m"
+            ..########..
+            .#........#.
+            #..#....#..#
+            #..........#
+            #..#....#..#
+            #.######...#
+            .#........#.
+            ..########..
+            ", draw(rows, 12, @local))
+    })
+    regions.test("halftone region", fun() {
+        let @local = Arena()
+        -- There are 4 patterns, from white to black. They are at 3 places next to each other in 2
+        -- rows.
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAAAAAAAAAAARAAAQAAABAABAQAAAADV0BHQsAvlf+sAAAAAhYgAQEAAAAqAAAADAAA
+            AAgAAAAAAAAAAAAAAAAAAwAAAAIAAAAAAAAAAAQAAAA10/+s
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(m"
+            ....#...#.#.
+            .........#.#
+            ......#.#.#.
+            .........#.#
+            #####.#.#...
+            ####.#.#....
+            #####.#...#.
+            ####.#.#....
+            ", draw(rows, 12, @local))
+    })
+    regions.test("operators", fun() {
+        let @local = Arena()
+        -- The second region inverts two rows. The third one is white and erases a part of two
+        -- others, and half of it is outside of the page.
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAAAAAAAAAAASYAAQAAACkAAAAMAAAACAAAAAAAAAAAAAAD//3/Av7+/jRWaT9qXuFr
+            C8ZkCj//rAAAAAImAAEAAAAfAAAADAAAAAIAAAAAAAAAAQIAA//9/wL+/v7/CX//rAAAAAMmAAEAAAAdAAAADAAAAAIAAAAGAAAA
+            BQEAA//9/wL+/v6f/6w=
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(m"
+            ..########..
+            #.########.#
+            .##.####.##.
+            #..........#
+            #..#....#..#
+            #...##......
+            .#..........
+            ..########..
+            ", draw(rows, 12, @local))
+    })
+    _ = regions.run()
+
+    let texts = test.Suite.new("jbig2: texts", @a)
+    texts.test("text in two strips", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAQAAAACgAAAAAAAAAAAAAAAAAAAgYgAQEAAAAeAAAAEAAAAAoAAAAAAAAAAAAAEAAAAASmKq3xr/+s
+            ", @local)
+        let rows = try jbig2.decode(data, load(letters, @local), 16, 10, @local)
+        try test.eq(m"
+            ................
+            #....#####.#....
+            #......#...#....
+            #......#...#....
+            ####...#...####.
+            ................
+            ...#####........
+            .....#..........
+            .....#..........
+            .....#..........
+            ", draw(rows, 16, @local))
+    })
+    texts.test("text that changes a letter", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAQAAAACgAAAAAAAAAAAAAAAAAAAgYgAQEAAAAnAAAAEAAAAAoAAAAAAAAAAAAAEv////8AAAADpjGQc/lK
+            v+5h3/+s
+            ", @local)
+        let rows = try jbig2.decode(data, load(letters, @local), 16, 10, @local)
+        try test.eq(m"
+            ................
+            #....#####.#....
+            #....##.##.#....
+            #....##.##.#....
+            ####.##.##.####.
+            ......###.......
+            ................
+            ................
+            ................
+            ................
+            ", draw(rows, 16, @local))
+    })
+    texts.test("text from top to bottom that is placed by the right corners", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAKAAAADAAAAAAAAAAAAAAAAAAAAgYgAQEAAAAdAAAACgAAAAwAAAAAAAAAAAAAcAAAAAKfW6e//6w=
+            ", @local)
+        let rows = try jbig2.decode(data, load(letters, @local), 10, 12, @local)
+        try test.eq(m"
+            ...#......
+            ...#......
+            ...#......
+            ...####...
+            ..........
+            ..#####...
+            ....#.....
+            ....#.....
+            ....#.....
+            ..........
+            ..........
+            ..........
+            ", draw(rows, 10, @local))
+    })
+    texts.test("dictionary and text with Huffman codes", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAQAAAABgAAAAAAAAAAAAAAAAAAAQAAAQAAABgAAQAAAAIAAAAC4cb8AI+AggCCAPIAAIAAAAACBiABAQAA
+            AC4AAAAQAAAABgAAAAAAAAAAAAARAAAAAAACAQAAAAAAAAAAAAAAAAAAAAAAQA+i
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 16, 6, @local)
+        try test.eq(m"
+            ................
+            .#####..#.......
+            ...#....#.......
+            ...#....#.......
+            ...#....####....
+            ................
+            ", draw(rows, 16, @local))
+    })
+    texts.test("dictionary with a symbol that is made of two others", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAABgAAAAAAAAAAAAAAAAAAAgAgAQEAAAAgAAID//3/Av7+/v////8AAAABAAAAAVU0EPn4JJBf/6wA
+            AAADBiACAQAAABsAAAAMAAAABgAAAAAAAAAAAAAQAAAAAaWv/6w=
+            ", @local)
+        let rows = try jbig2.decode(data, load(letters, @local), 12, 6, @local)
+        try test.eq(m"
+            ............
+            .#....#####.
+            .#......#...
+            .#......#...
+            .####...#...
+            ............
+            ", draw(rows, 12, @local))
+    })
+    _ = texts.run()
+
+    let files = test.Suite.new("jbig2: files", @a)
+    files.test("file header with all segment headers in front of the data", fun() {
+        let @local = Arena()
+        -- The data in a PDF file must not have a file header, but some data has one.
+        let data = load(m"
+            l0pCMg0KGgoAAAAAAQAAAAAwAAEAAAATAAAAASYAAQAAACkAAAADMwABAAAAAAAAAAwAAAAIAAAAAAAAAAAAAAAAAAAMAAAACAAA
+            AAAAAAAAAAAD//3/Av7+/jRWaT9qXuFrC8ZkCj//rA==
+            ", @local)
+        let rows = try jbig2.decode(data, b"", 12, 8, @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    files.test("page without regions", fun() {
+        let @local = Arena()
+        -- The header says that the page is black at first.
+        let data = load("AAAAADAAAQAAABMAAAAMAAAACAAAAAAAAAAABAAA", @local)
+        let rows = try jbig2.decode(data, b"", 12, 2, @local)
+        try test.eq(m"
+            ############
+            ############
+            ", draw(rows, 12, @local))
+    })
+    files.test("the rows in front of the damage are kept", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAMAAAAEAAAAAAAAAAAAAAAAAAAASYAAf////8AAAAMAAAAEAAAAAAAAAAAAAAD//3/Av7+/jRWaT9qXuFr
+            C8ZkCj//rAAAAAgAAAACJgABAAAAKQAAAAwAAAAIAAAAAAAAAAgAAAP//f8C/v7+NFZpP2pe4WsLxmQKP/+s
+            ", @local)
+        -- The second region is cut off in its header.
+        let rows = try jbig2.decode(data[0..100], b"", 12, 16, @local)
+        try test.eq(picture, draw(rows[0..16], 12, @local))
+        let white = @local.slice.<U8>(16, 0xFF)
+        try test.eq(white, rows[16..32])
+    })
+    files.test("damaged region", fun() {
+        let @local = Arena()
+        let data = load(picture_data, @local)
+        -- The region is 2 to the power of 31 pixels wide.
+        data[41] = 0x80
+        try test.err(jbig2.decode(data, b"", 12, 8, @local), jbig2.DecodeErr.malformed)
+    })
+    files.test("missing dictionary", fun() {
+        let @local = Arena()
+        let data = load(m"
+            AAAAADAAAQAAABMAAAAQAAAACgAAAAAAAAAAAAAAAAAAAgYgAQEAAAAeAAAAEAAAAAoAAAAAAAAAAAAAEAAAAASmKq3xr/+s
+            ", @local)
+        try test.err(jbig2.decode(data, b"", 16, 10, @local), jbig2.DecodeErr.malformed)
+    })
+    files.test("data that is not JBIG2", fun() {
+        let @local = Arena()
+        try test.err(jbig2.decode(b"", b"", 12, 8, @local), jbig2.DecodeErr.malformed)
+        try test.err(jbig2.decode(b"This is only a text.", b"", 12, 8, @local), jbig2.DecodeErr.malformed)
+    })
+    files.test("page that is too large", fun() {
+        let @local = Arena()
+        let data = load(picture_data, @local)
+        try test.err(jbig2.decode(data, b"", 65536, 1, @local), jbig2.DecodeErr.unsupported)
+        try test.err(jbig2.decode(data, b"", 65535, 65535, @local), jbig2.DecodeErr.unsupported)
+    })
+    _ = files.run()
+}
