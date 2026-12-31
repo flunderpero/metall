@@ -10,9 +10,16 @@ pub enum IOErr Err =
     | already_exists
     | not_a_directory
     | is_a_directory
+    | directory_not_empty
+    --- The two paths are on different file systems. ---
+    | cross_device
+    --- A path leads through too many symlinks, most likely because they form a loop. ---
+    | symlink_loop
     | no_space
     | name_too_long
     | invalid_path
+    --- The OS refuses the arguments, for example to move a directory into itself. ---
+    | invalid_argument
     | too_many_open_files
     | read_only_fs
     | would_block
@@ -28,6 +35,10 @@ pub fun IOErr.from_errno(e posix.Errno) IOErr {
     case e.value == posix.ErrnoKind.eexist.tag: IOErr.already_exists
     case e.value == posix.ErrnoKind.enotdir.tag: IOErr.not_a_directory
     case e.value == posix.ErrnoKind.eisdir.tag: IOErr.is_a_directory
+    case e.value == posix.ErrnoKind.enotempty.tag: IOErr.directory_not_empty
+    case e.value == posix.ErrnoKind.exdev.tag: IOErr.cross_device
+    case e.value == posix.ErrnoKind.eloop.tag: IOErr.symlink_loop
+    case e.value == posix.ErrnoKind.einval.tag: IOErr.invalid_argument
     case e.value == posix.ErrnoKind.enospc.tag: IOErr.no_space
     case e.value == posix.ErrnoKind.enametoolong.tag: IOErr.name_too_long
     case e.value == posix.ErrnoKind.emfile.tag: IOErr.too_many_open_files

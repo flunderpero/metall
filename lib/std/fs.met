@@ -6,6 +6,10 @@ use std.posix
 use std.io
 use std.hex
 use std.enums
+use std.list.List
+#if not os.wasm
+use std.time.DateTime
+#end
 
 --- The default path delimiter. ---
 let path_separator = [U8('/')][..]
@@ -340,7 +344,9 @@ pub enum FileOpenMode(mode_str Str) U8 =
         The stream position is undefined. ---
     | read_append_create("a+b")
 
---- Open a file. ---
+--- Open a file.
+
+    If `path` is a symlink, this opens its target. ---
 pub fun File.open(path Path, mode FileOpenMode, @a Arena) !&mut File {
     let @local = Arena()
     posix.reset_errno()
@@ -404,7 +410,9 @@ pub fun File.close(f &mut File) !void {
     }
 }
 
---- Overwrite the file with the given data. ---
+--- Overwrite the file with the given data.
+
+    If `path` is a symlink, this writes to its target, and creates the target if it is missing. ---
 pub fun write_file(path Path, data []U8) !void {
     let @local = Arena()
     let f = try File.open(path, FileOpenMode.write, @local)
@@ -412,7 +420,9 @@ pub fun write_file(path Path, data []U8) !void {
     try f.write(data)
 }
 
---- Read the entire file. ---
+--- Read the entire file.
+
+    If `path` is a symlink, this reads its target. ---
 pub fun read_file(path Path, @a Arena) ![]mut U8 {
     let @local = Arena()
     let f = try File.open(path, FileOpenMode.read, @local)
@@ -477,8 +487,8 @@ pub fun ReadDirIter.next(it &mut ReadDirIter) ?!DirEntry {
         return None()
     }
     posix.reset_errno()
-    let entry_ptr = unsafe readdir(it.dir)
-    if entry_ptr.is_null() {
+    let entry = unsafe readdir(it.dir)
+    if entry.is_null() {
         let errno = posix.errno()
         it.close()
         if errno.value == 0 {
@@ -486,29 +496,23 @@ pub fun ReadDirIter.next(it &mut ReadDirIter) ?!DirEntry {
         }
         return Result<DirEntry>(io.IOErr.from_errno(errno))
     }
-    -- todo: This copies the whole struct. We should access the fields we are interested in
-    --       directly either via hardcoded Ptr.offset or better 
-    --       using `ffi.field_offset.<Dirent>("name")`
-    let entry = unsafe entry_ptr.read()
-    #if os.darwin
-    let namelen = entry.namlen.to_int()
-    #end
-    #if os.linux
-    let namelen = unsafe strlen(ffi.slice_ptr(entry.name[..]))
-    #end
-    let name = unsafe it.@a.slice_uninit.<U8>(namelen)
-    _ = name.set(entry.name[0..namelen])
+    -- An entry is only as long as its name needs. The whole `struct dirent` can reach beyond the
+    -- memory of `readdir`, so read the fields one by one.
+    let name = unsafe ffi.from_cstr(entry.offset(dirent_name_offset))
     if name.eq(dot) or name.eq(dotdot) {
         return it.next()
     }
-    let file_type = match enums.from_tag.<FileType>(entry.type) {
+    let file_type = match enums.from_tag.<FileType>(unsafe entry.read_at.<U8>(dirent_type_offset)) {
         case None: FileType.unknown
         else t: t
     }
-    Result(DirEntry(Path(name), file_type))
+    Result(DirEntry(Path(name.copy(it.@a)), file_type))
 }
 
---- Read the entries of the given directory. ---
+--- Read the entries of the given directory.
+
+    If `path` is a symlink to a directory, this reads the entries of that directory. The entries
+    themselves are not resolved, so a symlink has the type `FileType.symlink`. ---
 pub fun read_dir(path Path, @a Arena) !ReadDirIter {
     let @local = Arena()
     posix.reset_errno()
@@ -520,42 +524,418 @@ pub fun read_dir(path Path, @a Arena) !ReadDirIter {
     ReadDirIter(dir, false, @a)
 }
 
--- On x86_64 macOS the plain symbols carry an older `dirent` whose inode is
--- 32 bits, not the one Dirent describes. arm64 has no `$INODE64` symbol.
+--- This is what the file system knows about a file. ---
+pub struct Stat {
+    pub type FileType
+    --- These are the permission bits, including setuid, setgid and sticky. ---
+    pub mode U32
+    --- This is the size in bytes. It only has a meaning for a regular file and a symlink. ---
+    pub size Int
+    pub uid U32
+    pub gid U32
+    --- Two paths name the same file if both `device` and `inode` are the same. ---
+    pub device U64
+    pub inode U64
+    --- This is when the content last changed, in UTC. ---
+    pub mtime DateTime
+    --- This is when the content or anything in this struct last changed, in UTC.
+
+        This is not the time when the file was created. ---
+    pub ctime DateTime
+}
+
+fun Stat.from_c(s CStat) Stat {
+    #if os.darwin
+    let mode = s.mode.to_u32()
+    let device = s.dev.to_u32_wrapping().to_u64()
+    #end
+    #if os.linux
+    let mode = s.mode
+    let device = s.dev
+    #end
+    -- The upper four bits of the mode are the type, with the same numbers that `readdir` uses.
+    let type_tag = (mode >> 12).to_u8_wrapping()
+    let file_type = match enums.from_tag.<FileType>(type_tag) {
+        case None: FileType.unknown
+        else t: t
+    }
+    Stat(
+        file_type,
+        mode & 0o7777,
+        s.size,
+        s.uid,
+        s.gid,
+        device,
+        s.ino,
+        DateTime.from_unix(s.mtime_sec, s.mtime_nsec),
+        DateTime.from_unix(s.ctime_sec, s.ctime_nsec),
+    )
+}
+
+--- Return what the file system knows about a file.
+
+    `resolve_symlink` only matters if `path` is a symlink. If it is `true`, this is about the target
+    of the symlink. If it is `false`, this is about the symlink itself. ---
+pub fun stat(path Path, resolve_symlink Bool) !Stat {
+    let @local = Arena()
+    let c_path = try path.to_cstr(@local)
+    -- Only an array can be uninitialized, so this is an array of one.
+    -- todo: We should be able to create an uninitialized struct, with `unsafe` 
+    --       and maybe only for ffi.
+    mut buf = unsafe [1 uninit CStat]
+    let c_buf = ffi.slice_ptr_mut(buf[..])
+    let res = if resolve_symlink { unsafe c_stat(c_path, c_buf) } else { unsafe c_lstat(c_path, c_buf) }
+    if res != 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+    Stat.from_c(buf[0])
+}
+
+--- Return whether `path` names something that exists.
+
+    `resolve_symlink` only matters if `path` is a symlink. If it is `true`, the target of the
+    symlink has to exist. If it is `false`, the symlink itself is enough.
+
+    Return an `Err` if we cannot find out, for example because a parent directory may not be
+    searched.
+
+    The answer can be outdated right away. So do not ask before you open or create a file, but
+    handle the error of that call. ---
+pub fun exists(path Path, resolve_symlink Bool) !Bool {
+    match stat(path, resolve_symlink) {
+        case Err e if e == io.IOErr.not_found or e == io.IOErr.not_a_directory: false
+        case Err e: e
+        else: true
+    }
+}
+
+--- Move a file or a directory to another path.
+
+    An existing file at `to` is replaced, and nobody ever sees `to` missing or half written. A
+    directory can only replace an empty directory.
+
+    A symlink at `from` is moved itself, and a symlink at `to` is replaced itself. Their targets
+    stay as they are.
+
+    Return `IOErr.directory_not_empty` if a directory should replace a directory with something
+    in it, `IOErr.invalid_argument` if a directory should be moved into itself, and
+    `IOErr.cross_device` if both paths are not on the same file system. ---
+pub fun rename(from Path, to Path) !void {
+    let @local = Arena()
+    let c_from = try from.to_cstr(@local)
+    let c_to = try to.to_cstr(@local)
+    let res = unsafe c_rename(c_from, c_to)
+    if res != 0 {
+        let errno = posix.errno()
+        -- POSIX allows EEXIST and ENOTEMPTY for a directory that is not empty, and the file
+        -- systems do not agree on one.
+        if errno.value == posix.ErrnoKind.eexist.tag {
+            return io.IOErr.directory_not_empty
+        }
+        return io.IOErr.from_errno(errno)
+    }
+}
+
+--- Delete a file.
+
+    A symlink is deleted itself, not its target.
+    Return `IOErr.is_a_directory` for a directory. ---
+pub fun delete_file(path Path) !void {
+    let @local = Arena()
+    let c_path = try path.to_cstr(@local)
+    let res = unsafe unlink(c_path)
+    if res != 0 {
+        let e = io.IOErr.from_errno(posix.errno())
+        #if os.darwin
+        -- macOS reports a directory as EPERM, which also stands for a missing permission.
+        if e == io.IOErr.permission_denied {
+            let s = try stat(path, resolve_symlink = false) else { return e }
+            if s.type == FileType.dir {
+                return io.IOErr.is_a_directory
+            }
+        }
+        #end
+        return e
+    }
+}
+
+--- Delete an empty directory.
+
+    Return `IOErr.directory_not_empty` if there is anything in it, and `IOErr.not_a_directory` for
+    a symlink, even if its target is a directory. Only a trailing separator asks for the target:
+    "link/" is the directory that "link" leads to. macOS deletes it, and Linux returns
+    `IOErr.not_a_directory`. ---
+pub fun delete_dir(path Path) !void {
+    let @local = Arena()
+    let c_path = try path.to_cstr(@local)
+    let res = unsafe rmdir(c_path)
+    if res != 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+}
+
+--- Delete a file, or a directory and everything in it.
+
+    It is not an error if `path` does not exist. Symlinks are deleted themselves, and their
+    targets stay as they are. This also holds if another process replaces a directory with a
+    symlink in the meantime. Only a trailing separator asks for the target: "link/" is the
+    directory that "link" leads to. macOS deletes it, and Linux returns
+    `IOErr.not_a_directory`.
+
+    This stops at the first error, and what was deleted until then is gone. Every level of
+    directories keeps a file open, so a very deep tree can fail with
+    `IOErr.too_many_open_files`.
+
+    Return `IOErr.invalid_path` and delete nothing if "." or ".." is written at the end, as in
+    "a/." or "../". A path like "a/" is fine. ---
+pub fun delete_tree(path Path) !void {
+    -- Refuse these paths before anything is deleted. The OS refuses to remove such a directory
+    -- as well, but only after we have emptied it. `rm` agrees. Go is less strict and refuses
+    -- only "." and "a/.". Rust and libc++ refuse none of them.
+    let name = path.raw.rtrim(path_separator)
+    if name.eq(dot) or name.eq(dotdot) or name.ends_with(b"/.") or name.ends_with(b"/..") {
+        return io.IOErr.invalid_path
+    }
+    delete_tree_at(at_fdcwd, path)
+}
+
+--- Delete `path`, which is relative to the open directory `parent`.
+
+    All paths below the root of the tree are single names. If we used whole paths, another
+    process could replace a directory with a symlink and make us delete files elsewhere. ---
+fun delete_tree_at(parent I32, path Path) !void {
+    let @local = Arena()
+    let c_path = try path.to_cstr(@local)
+    let unlinked = unsafe unlinkat(parent, c_path, 0)
+    if unlinked == 0 {
+        return void
+    }
+    let unlink_errno = posix.errno()
+    if unlink_errno.value == posix.ErrnoKind.enoent.tag {
+        return void
+    }
+    -- A directory is EISDIR on Linux and EPERM on macOS. EPERM can also be a missing permission.
+    if unlink_errno.value != posix.ErrnoKind.eisdir.tag and unlink_errno.value != posix.ErrnoKind.eperm.tag {
+        return io.IOErr.from_errno(unlink_errno)
+    }
+    let dir = unsafe openat(parent, c_path, open_dir_flags)
+    if dir < 0 {
+        let open_errno = posix.errno()
+        return when {
+            case open_errno.value == posix.ErrnoKind.enoent.tag: void
+            -- This is no directory, so `unlinkat` has failed for a reason of its own.
+            case open_errno.value == posix.ErrnoKind.enotdir.tag or open_errno.value == posix.ErrnoKind.eloop.tag:
+                io.IOErr.from_errno(unlink_errno)
+            else:
+                -- Delete an empty directory even if we may not read it. Go and GNU `rm` agree.
+                -- Rust, Zig and libc++ give up with the error of `openat`.
+                let removed = unsafe unlinkat(parent, c_path, at_removedir)
+                if removed == 0 { void } else { io.IOErr.from_errno(open_errno) }
+        }
+    }
+    let stream = unsafe fdopendir(dir)
+    if stream.is_null() {
+        let errno = posix.errno()
+        _ = unsafe c_close(dir)
+        return io.IOErr.from_errno(errno)
+    }
+    -- This closes `dir` too.
+    defer { _ = unsafe closedir(stream) }
+    -- `readdir` can skip entries if we delete others in between, so read all of them first.
+    -- `ReadDirIter` is no help here. It closes `dir` at the end, and we delete relative to `dir`.
+    let names = List<Path>.new(32, @local)
+    for {
+        posix.reset_errno()
+        let entry = unsafe readdir(stream)
+        if entry.is_null() {
+            let errno = posix.errno()
+            if errno.value != 0 {
+                return io.IOErr.from_errno(errno)
+            }
+            break
+        }
+        let name = unsafe ffi.from_cstr(entry.offset(dirent_name_offset))
+        if not name.eq(dot) and not name.eq(dotdot) {
+            names.push(Path(name.copy(@local)))
+        }
+    }
+    for name in names.iter() {
+        try delete_tree_at(dir, name)
+    }
+    let removed = unsafe unlinkat(parent, c_path, at_removedir)
+    if removed != 0 {
+        let errno = posix.errno()
+        if errno.value != posix.ErrnoKind.enoent.tag {
+            return io.IOErr.from_errno(errno)
+        }
+    }
+}
+
+--- Create a directory.
+
+    Return `IOErr.already_exists` if there is anything at `path`, also if it is a symlink without a
+    target.
+
+    The umask of the process takes away some of the permission bits in `mode`. ---
+pub fun create_dir(path Path, mode U32 = 0o777) !void {
+    let @local = Arena()
+    let c_path = try path.to_cstr(@local)
+    let res = unsafe mkdir(c_path, mode)
+    if res != 0 {
+        return io.IOErr.from_errno(posix.errno())
+    }
+}
+
+--- Create a directory and all of its missing parents.
+
+    It is not an error if the directory exists already, or if `path` is a symlink to a directory.
+    All new directories get the same `mode`, see `create_dir()`. ---
+pub fun create_dirs(path Path, mode U32 = 0o777) !void {
+    let parent = path.dir()
+    let created = match create_dir(path, mode) {
+        case Err e if e == io.IOErr.not_found and not parent.eq(path):
+            try create_dirs(parent, mode)
+            create_dir(path, mode)
+        else r: r
+    }
+    try created else e {
+        -- Accept an existing directory after any error, not only after `already_exists`. POSIX
+        -- does not say which error wins if several apply. Go and Rust agree.
+        let s = try stat(path, resolve_symlink = true) else { return e }
+        return if s.type == FileType.dir { void } else { e }
+    }
+}
+
+-- On x86_64 macOS the plain symbols carry an older `dirent` and `stat` whose inode is
+-- 32 bits, not the ones that the code below expects. arm64 has no `$INODE64` symbol.
 #if os.darwin and arch.x86_64
+extern("stat$INODE64") fun c_stat(path Ptr<U8>, buf PtrMut<CStat>) I32
+extern("lstat$INODE64") fun c_lstat(path Ptr<U8>, buf PtrMut<CStat>) I32
+extern("fdopendir$INODE64") fun fdopendir(fd I32) Ptr<void>
 extern("opendir$INODE64") fun opendir(name Ptr<U8>) Ptr<void>
-extern("readdir$INODE64") fun readdir(dirp Ptr<void>) Ptr<Dirent>
+extern("readdir$INODE64") fun readdir(dirp Ptr<void>) Ptr<U8>
 #end
 #if not (os.darwin and arch.x86_64)
+extern("stat") fun c_stat(path Ptr<U8>, buf PtrMut<CStat>) I32
+extern("lstat") fun c_lstat(path Ptr<U8>, buf PtrMut<CStat>) I32
+extern fun fdopendir(fd I32) Ptr<void>
 extern fun opendir(name Ptr<U8>) Ptr<void>
-extern fun readdir(dirp Ptr<void>) Ptr<Dirent>
+extern fun readdir(dirp Ptr<void>) Ptr<U8>
 #end
 extern fun closedir(dirp Ptr<void>) I32
+
+extern("rename") fun c_rename(from Ptr<U8>, to Ptr<U8>) I32
+extern("close") fun c_close(fd I32) I32
+extern fun mkdir(path Ptr<U8>, mode U32) I32
+extern fun unlink(path Ptr<U8>) I32
+extern fun rmdir(path Ptr<U8>) I32
+extern fun openat(parent I32, path Ptr<U8>, flags I32, ...) I32
+extern fun unlinkat(parent I32, path Ptr<U8>, flags I32) I32
 
 extern fun fopen(filename Ptr<U8>, mode Ptr<U8>) PtrMut<void>
 extern fun fclose(file PtrMut<void>) I32
 extern fun fread(buf PtrMut<U8>, sizeof Int, len Int, file PtrMut<void>) Int
 extern fun fwrite(buf Ptr<U8>, sizeof Int, len Int, file PtrMut<void>) Int
 
+-- These are the byte offsets of `d_type` and `d_name` in `struct dirent`.
+-- todo: It would be better to declare the struct and use `ffi.field_offset.<Dirent>("name")`.
 #if os.darwin
-struct Dirent {
+let dirent_type_offset = 20
+let dirent_name_offset = 21
+
+struct CStat {
+    dev I32
+    mode U16
+    nlink U16
     ino U64
-    seekoff Int
-    reclen U16
-    namlen U16
-    type U8
-    name [1024]U8
+    uid U32
+    gid U32
+    rdev I32
+    atime_sec Int
+    atime_nsec Int
+    mtime_sec Int
+    mtime_nsec Int
+    ctime_sec Int
+    ctime_nsec Int
+    birthtime_sec Int
+    birthtime_nsec Int
+    size Int
+    blocks Int
+    blksize I32
+    flags U32
+    gen U32
+    lspare I32
+    qspare [2]Int
 }
+
+-- `unlinkat` and `openat` resolve a path relative to an open directory. This value stands for the
+-- current directory instead.
+let at_fdcwd = I32(-2)
+-- This makes `unlinkat` delete an empty directory instead of a file.
+let at_removedir = I32(0x80)
+-- O_RDONLY, O_NOFOLLOW, O_DIRECTORY and O_CLOEXEC.
+let open_dir_flags = I32(0x100 | 0x100000 | 0x1000000)
 #end
 #if os.linux
-struct Dirent {
+let dirent_type_offset = 18
+let dirent_name_offset = 19
+
+-- `unlinkat` and `openat` resolve a path relative to an open directory. This value stands for the
+-- current directory instead.
+let at_fdcwd = I32(-100)
+-- This makes `unlinkat` delete an empty directory instead of a file.
+let at_removedir = I32(0x200)
+#end
+#if os.linux and arch.x86_64
+struct CStat {
+    dev U64
     ino U64
-    off Int
-    reclen U16
-    type U8
-    name [256]U8
+    nlink U64
+    mode U32
+    uid U32
+    gid U32
+    pad I32
+    rdev U64
+    size Int
+    blksize Int
+    blocks Int
+    atime_sec Int
+    atime_nsec Int
+    mtime_sec Int
+    mtime_nsec Int
+    ctime_sec Int
+    ctime_nsec Int
+    reserved [3]Int
 }
-extern fun strlen(s Ptr<U8>) Int
+
+-- O_RDONLY, O_NOFOLLOW, O_DIRECTORY and O_CLOEXEC.
+let open_dir_flags = I32(0x20000 | 0x10000 | 0x80000)
+#end
+#if os.linux and arch.aarch64
+struct CStat {
+    dev U64
+    ino U64
+    mode U32
+    nlink U32
+    uid U32
+    gid U32
+    rdev U64
+    pad U64
+    size Int
+    blksize I32
+    pad2 I32
+    blocks Int
+    atime_sec Int
+    atime_nsec Int
+    mtime_sec Int
+    mtime_nsec Int
+    ctime_sec Int
+    ctime_nsec Int
+    reserved [2]I32
+}
+
+-- O_RDONLY, O_NOFOLLOW, O_DIRECTORY and O_CLOEXEC.
+let open_dir_flags = I32(0x8000 | 0x4000 | 0x80000)
 #end
 
 #end

@@ -4,6 +4,9 @@ use std.io
 use std.os
 use std.iter
 use std.map.Map
+#if not os.wasm
+use std.time
+#end
 
 fun main() void {
     let @local = Arena()
@@ -409,6 +412,23 @@ fun main() void {
             ][..],
             files)
     })
+    -- So many entries fill the buffer of `readdir` more than once, and the last entry in it can end
+    -- right at the end of the buffer.
+    read_dir_suite.test("many entries", fun() !void {
+        let @local = Arena()
+        let mktemp = try os.run(["mktemp", "-d"][..], @local)
+        let dir = Str.from_utf8_lossy(mktemp, @local).trim()
+        defer { _ = os.run(["rm", "-rf", dir][..], @local) }
+        _ = try os.run(["sh", "-c", #"cd "$1" && seq 1 5000 | xargs touch"#, "sh", dir][..], @local)
+        mut it = try fs.read_dir(fs.Path.from_str(dir), @local)
+        defer { it.close() }
+        mut count = 0
+        for item in it {
+            _ = try item
+            count += 1
+        }
+        try test.eq(5000, count)
+    })
     read_dir_suite.test("path with a NUL byte", fun[@local]() !void {
         try test.err(fs.read_dir(fs.Path.from_str("a\x00b"), @local), io.IOErr.invalid_path)
     })
@@ -416,5 +436,452 @@ fun main() void {
         try test.err(fs.read_dir(fs.Path.from_str("does not exist at all"), @local), io.IOErr.not_found)
     })
     _= read_dir_suite.run()
+
+    -- The cases below work in a directory of their own, so that all paths can be short. It has a
+    -- parent of its own too, so even a broken `delete_tree("..")` only deletes what is ours.
+    let mktemp = try os.run(["mktemp", "-d"][..], @local) else { panic("mktemp failed") }
+    let temp_dir = Str.from_utf8_lossy(mktemp, @local).trim()
+    defer { _ = os.run(["rm", "-rf", temp_dir][..], @local) }
+    let work_dir = f"{temp_dir}/parent/work".build(@local)
+    _ = try os.run(["mkdir", "-p", work_dir][..], @local) else { panic("mkdir failed") }
+    try os.chdir(p(work_dir)) else { panic("chdir failed") }
+
+    let stat_suite = test.Suite.new("stat", @local)
+    stat_suite.test("a file", fun() !void {
+        let @local = Arena()
+        let before = time.unix_timestamp()
+        try fs.write_file(p("stat_file"), b"hello")
+        _ = try os.run(["chmod", "640", "stat_file"][..], @local)
+        _ = try os.run(["touch", "-d", "2026-01-02T03:04:05.25Z", "stat_file"][..], @local)
+        let s = try fs.stat(p("stat_file"), resolve_symlink = true)
+        let after = time.unix_timestamp()
+        try test.eq("regular", s.type.debug_name)
+        try test.eq(U32(0o640), s.mode)
+        try test.eq(5, s.size)
+        try test.eq(1767323045, s.mtime.to_unix())
+        try test.eq(250000000, s.mtime.nanosecond)
+        -- `touch` cannot set this one. The file system can use a clock that is a bit behind.
+        try test.gte_int(s.ctime.to_unix(), before - 1)
+        try test.lte_int(s.ctime.to_unix(), after)
+    })
+    stat_suite.test("the owner", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("stat_owner"), b"")
+        let ids = try os.run(["sh", "-c", "ls -ln stat_owner | awk '{print $3, $4}'"][..], @local)
+        let s = try fs.stat(p("stat_owner"), resolve_symlink = true)
+        try test.eq(Str.from_utf8_lossy(ids, @local).trim(), f"{s.uid} {s.gid}".build(@local))
+    })
+    stat_suite.test("the sticky bit", fun() !void {
+        let @local = Arena()
+        try fs.create_dir(p("stat_sticky"))
+        _ = try os.run(["chmod", "1750", "stat_sticky"][..], @local)
+        let s = try fs.stat(p("stat_sticky"), resolve_symlink = true)
+        try test.eq(U32(0o1750), s.mode)
+    })
+    stat_suite.test("other types", fun() !void {
+        let dir = try fs.stat(p("."), resolve_symlink = true)
+        try test.eq("dir", dir.type.debug_name)
+        let device = try fs.stat(p("/dev/null"), resolve_symlink = true)
+        try test.eq("char_device", device.type.debug_name)
+    })
+    stat_suite.test("device and inode identify a file", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("stat_a"), b"")
+        try fs.write_file(p("stat_other"), b"")
+        _ = try os.run(["ln", "stat_a", "stat_b"][..], @local)
+        let a = try fs.stat(p("stat_a"), resolve_symlink = true)
+        let b = try fs.stat(p("stat_b"), resolve_symlink = true)
+        let other = try fs.stat(p("stat_other"), resolve_symlink = true)
+        try test.eq(a.device, b.device)
+        try test.eq(a.inode, b.inode)
+        try test.eq(a.device, other.device)
+        try test.neq(a.inode, other.inode)
+        let dev_null = try fs.stat(p("/dev/null"), resolve_symlink = true)
+        try test.neq(a.device, dev_null.device, "another file system")
+    })
+    stat_suite.test("a symlink", fun() !void {
+        let @local = Arena()
+        try fs.create_dir(p("stat_dir"))
+        _ = try os.run(["ln", "-s", "stat_dir", "stat_link"][..], @local)
+        let target = try fs.stat(p("stat_link"), resolve_symlink = true)
+        try test.eq("dir", target.type.debug_name)
+        let link = try fs.stat(p("stat_link"), resolve_symlink = false)
+        try test.eq("symlink", link.type.debug_name)
+        try test.eq(8, link.size, "the length of the target")
+        -- "a" can name a symlink itself, but "a/" always names its target.
+        let trailing = try fs.stat(p("stat_link/"), resolve_symlink = false)
+        try test.eq("dir", trailing.type.debug_name)
+    })
+    stat_suite.test("a symlink without a target", fun() !void {
+        let @local = Arena()
+        _ = try os.run(["ln", "-s", "nowhere", "stat_dangling"][..], @local)
+        _ = try os.run(["ln", "-s", "stat_loop", "stat_loop"][..], @local)
+        try test.err(fs.stat(p("stat_dangling"), resolve_symlink = true), io.IOErr.not_found)
+        try test.err(fs.stat(p("stat_loop"), resolve_symlink = true), io.IOErr.symlink_loop)
+        let link = try fs.stat(p("stat_dangling"), resolve_symlink = false)
+        try test.eq("symlink", link.type.debug_name)
+    })
+    stat_suite.test("errors", fun() !void {
+        try fs.write_file(p("stat_err"), b"")
+        try test.err(fs.stat(p("missing"), resolve_symlink = true), io.IOErr.not_found)
+        try test.err(fs.stat(p(""), resolve_symlink = true), io.IOErr.not_found)
+        try test.err(fs.stat(p("stat_err/x"), resolve_symlink = true), io.IOErr.not_a_directory)
+        try test.err(fs.stat(p("a\x00b"), resolve_symlink = true), io.IOErr.invalid_path)
+        try test.err(fs.stat(p("missing"), resolve_symlink = false), io.IOErr.not_found)
+        try test.err(fs.stat(p("stat_err/x"), resolve_symlink = false), io.IOErr.not_a_directory)
+        try test.err(fs.stat(p("a\x00b"), resolve_symlink = false), io.IOErr.invalid_path)
+    })
+    stat_suite.test("exists", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("exists_file"), b"")
+        _ = try os.run(["ln", "-s", "nowhere", "exists_dangling"][..], @local)
+        _ = try os.run(["ln", "-s", "exists_loop", "exists_loop"][..], @local)
+        try test.eq(true, try fs.exists(p("exists_file"), resolve_symlink = true))
+        try test.eq(true, try fs.exists(p("."), resolve_symlink = true))
+        try test.eq(false, try fs.exists(p("missing"), resolve_symlink = true))
+        try test.eq(false, try fs.exists(p("missing/x"), resolve_symlink = true))
+        try test.eq(false, try fs.exists(p("exists_file/x"), resolve_symlink = true), "below a file")
+        try test.eq(false, try fs.exists(p("exists_dangling"), resolve_symlink = true), "a symlink without a target")
+        try test.err(fs.exists(p("exists_loop"), resolve_symlink = true), io.IOErr.symlink_loop)
+        try test.eq(true, try fs.exists(p("exists_file"), resolve_symlink = false))
+        try test.eq(false, try fs.exists(p("missing"), resolve_symlink = false))
+        try test.eq(false, try fs.exists(p("exists_file/x"), resolve_symlink = false), "below a file")
+        try test.eq(true, try fs.exists(p("exists_dangling"), resolve_symlink = false), "the symlink itself")
+        try test.eq(true, try fs.exists(p("exists_loop"), resolve_symlink = false), "the symlink itself")
+        try test.err(fs.exists(p("a\x00b"), resolve_symlink = true), io.IOErr.invalid_path)
+
+        try fs.create_dir(p("exists_locked"))
+        let s = try fs.stat(p("exists_locked"), resolve_symlink = true)
+        if s.uid == 0 {
+            -- root may search every directory.
+            return void
+        }
+        _ = try os.run(["chmod", "000", "exists_locked"][..], @local)
+        let hidden = fs.exists(p("exists_locked/x"), resolve_symlink = true)
+        _ = try os.run(["chmod", "700", "exists_locked"][..], @local)
+        try test.err(hidden, io.IOErr.permission_denied, "below a directory that may not be searched")
+    })
+    _ = stat_suite.run()
+
+    let symlink_suite = test.Suite.new("reading and writing resolve symlinks", @local)
+    symlink_suite.test("read_file and write_file", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("content"), b"old")
+        _ = try os.run(["ln", "-s", "content", "content_link"][..], @local)
+        try fs.write_file(p("content_link"), b"new")
+        let link = try fs.stat(p("content_link"), resolve_symlink = false)
+        try test.eq("symlink", link.type.debug_name)
+        let target = try fs.read_file(p("content"), @local)
+        try test.eq(b"new", target)
+        let through_link = try fs.read_file(p("content_link"), @local)
+        try test.eq(b"new", through_link)
+    })
+    symlink_suite.test("write_file creates a missing target", fun() !void {
+        let @local = Arena()
+        _ = try os.run(["ln", "-s", "created", "created_link"][..], @local)
+        try fs.write_file(p("created_link"), b"new")
+        let target = try fs.stat(p("created"), resolve_symlink = false)
+        try test.eq("regular", target.type.debug_name)
+    })
+    symlink_suite.test("read_dir", fun() !void {
+        let @local = Arena()
+        try fs.create_dir(p("entries"))
+        _ = try os.run(["ln", "-s", "..", "entries/up"][..], @local)
+        _ = try os.run(["ln", "-s", "entries", "entries_link"][..], @local)
+        mut it = try fs.read_dir(p("entries_link"), @local)
+        defer { it.close() }
+        mut count = 0
+        for item in it {
+            let entry = try item
+            try test.eq(p("up"), entry.name)
+            try test.eq("symlink", entry.type.debug_name)
+            count += 1
+        }
+        try test.eq(1, count)
+    })
+    _ = symlink_suite.run()
+
+    let rename_suite = test.Suite.new("rename", @local)
+    rename_suite.test("a file", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("rename_a"), b"a")
+        try fs.rename(p("rename_a"), p("rename_b"))
+        let content = try fs.read_file(p("rename_b"), @local)
+        try test.eq(b"a", content)
+        try test.eq(false, try fs.exists(p("rename_a"), resolve_symlink = true))
+    })
+    rename_suite.test("an existing file is replaced", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("rename_new"), b"new")
+        try fs.write_file(p("rename_old"), b"old")
+        try fs.rename(p("rename_new"), p("rename_old"))
+        let content = try fs.read_file(p("rename_old"), @local)
+        try test.eq(b"new", content)
+    })
+    rename_suite.test("a directory", fun() !void {
+        try fs.create_dirs(p("rename_dir/sub"))
+        try fs.create_dir(p("rename_empty"))
+        try fs.rename(p("rename_dir"), p("rename_empty"))
+        try test.eq(true, try fs.exists(p("rename_empty/sub"), resolve_symlink = true))
+        try test.eq(false, try fs.exists(p("rename_dir"), resolve_symlink = true))
+        -- A directory with something in it is not replaced. The file systems do not agree on
+        -- the errno for it, but the error is the same on all of them.
+        try fs.create_dir(p("rename_dir"))
+        try test.err(fs.rename(p("rename_dir"), p("rename_empty")), io.IOErr.directory_not_empty)
+        try test.eq(true, try fs.exists(p("rename_empty/sub"), resolve_symlink = true))
+    })
+    rename_suite.test("a symlink is renamed itself", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("rename_target"), b"")
+        _ = try os.run(["ln", "-s", "rename_target", "rename_link"][..], @local)
+        try fs.rename(p("rename_link"), p("rename_link2"))
+        let link = try fs.stat(p("rename_link2"), resolve_symlink = false)
+        try test.eq("symlink", link.type.debug_name)
+        try test.eq(true, try fs.exists(p("rename_target"), resolve_symlink = true))
+    })
+    rename_suite.test("a symlink is replaced itself", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("rename_kept"), b"kept")
+        try fs.write_file(p("rename_source"), b"new")
+        _ = try os.run(["ln", "-s", "rename_kept", "rename_replaced"][..], @local)
+        try fs.rename(p("rename_source"), p("rename_replaced"))
+        let replaced = try fs.stat(p("rename_replaced"), resolve_symlink = false)
+        try test.eq("regular", replaced.type.debug_name)
+        let kept = try fs.read_file(p("rename_kept"), @local)
+        try test.eq(b"kept", kept)
+    })
+    rename_suite.test("errors", fun() !void {
+        try fs.write_file(p("rename_file"), b"")
+        try fs.create_dir(p("rename_err"))
+        try test.err(fs.rename(p("missing"), p("rename_x")), io.IOErr.not_found)
+        try test.err(fs.rename(p("rename_file"), p("missing/x")), io.IOErr.not_found)
+        try test.err(fs.rename(p("rename_file"), p("rename_err")), io.IOErr.is_a_directory)
+        try test.err(fs.rename(p("rename_err"), p("rename_file")), io.IOErr.not_a_directory)
+        try test.err(fs.rename(p("rename_err"), p("rename_err/x")), io.IOErr.invalid_argument)
+        try test.err(fs.rename(p("rename_file"), p("/dev/metall_fs_test")), io.IOErr.cross_device)
+        try test.err(fs.rename(p("a\x00b"), p("rename_x")), io.IOErr.invalid_path)
+        try test.err(fs.rename(p("rename_file"), p("a\x00b")), io.IOErr.invalid_path)
+    })
+    _ = rename_suite.run()
+
+    let delete_suite = test.Suite.new("delete", @local)
+    delete_suite.test("delete_file", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("delete_file"), b"")
+        try fs.create_dir(p("delete_file_dir"))
+        _ = try os.run(["ln", "-s", "delete_file_dir", "delete_file_link"][..], @local)
+        try fs.delete_file(p("delete_file"))
+        try test.eq(false, try fs.exists(p("delete_file"), resolve_symlink = true))
+        try fs.delete_file(p("delete_file_link"))
+        try test.err(fs.stat(p("delete_file_link"), resolve_symlink = false), io.IOErr.not_found)
+        try test.eq(true, try fs.exists(p("delete_file_dir"), resolve_symlink = true), "the target of the symlink")
+        try test.err(fs.delete_file(p("delete_file_dir")), io.IOErr.is_a_directory)
+        try test.err(fs.delete_file(p("missing")), io.IOErr.not_found)
+        try test.err(fs.delete_file(p("a\x00b")), io.IOErr.invalid_path)
+    })
+    delete_suite.test("delete_dir", fun() !void {
+        let @local = Arena()
+        try fs.create_dirs(p("delete_dir/sub"))
+        try fs.write_file(p("delete_dir_file"), b"")
+        _ = try os.run(["ln", "-s", "delete_dir", "delete_dir_link"][..], @local)
+        try test.err(fs.delete_dir(p("delete_dir")), io.IOErr.directory_not_empty)
+        try test.err(fs.delete_dir(p("delete_dir_file")), io.IOErr.not_a_directory)
+        try test.err(fs.delete_dir(p("delete_dir_link")), io.IOErr.not_a_directory)
+        try test.err(fs.delete_dir(p(".")), io.IOErr.invalid_argument)
+        try test.err(fs.delete_dir(p("missing")), io.IOErr.not_found)
+        try test.err(fs.delete_dir(p("a\x00b")), io.IOErr.invalid_path)
+        try fs.delete_dir(p("delete_dir/sub"))
+        try fs.delete_dir(p("delete_dir/"))
+        try test.eq(false, try fs.exists(p("delete_dir"), resolve_symlink = true))
+
+        -- A trailing separator names the target of a symlink. macOS deletes the target then, and
+        -- Linux refuses to.
+        try fs.create_dir(p("delete_dir_target"))
+        _ = try os.run(["ln", "-s", "delete_dir_target", "delete_dir_slash"][..], @local)
+        #if os.darwin
+        try fs.delete_dir(p("delete_dir_slash/"))
+        try test.eq(false, try fs.exists(p("delete_dir_target"), resolve_symlink = true))
+        #end
+        #if os.linux
+        try test.err(fs.delete_dir(p("delete_dir_slash/")), io.IOErr.not_a_directory)
+        try test.eq(true, try fs.exists(p("delete_dir_target"), resolve_symlink = true))
+        #end
+        let link = try fs.stat(p("delete_dir_slash"), resolve_symlink = false)
+        try test.eq("symlink", link.type.debug_name)
+    })
+    delete_suite.test("delete_tree", fun() !void {
+        try fs.create_dirs(p("tree/a/b/c"))
+        try fs.create_dir(p("tree/empty"))
+        try fs.write_file(p("tree/file"), b"")
+        try fs.write_file(p("tree/a/b/file"), b"")
+        try fs.delete_tree(p("tree"))
+        try test.eq(false, try fs.exists(p("tree"), resolve_symlink = true))
+
+        try fs.create_dirs(p("tree/a"))
+        try fs.delete_tree(p("tree/"))
+        try test.eq(false, try fs.exists(p("tree"), resolve_symlink = true), "with a trailing separator")
+
+        try fs.write_file(p("tree_file"), b"")
+        try test.err(fs.delete_tree(p("tree_file/x")), io.IOErr.not_a_directory, "below a file")
+        try test.err(fs.delete_tree(p("tree_file/")), io.IOErr.not_a_directory, "a file is no directory")
+        try fs.delete_tree(p("tree_file"))
+        try test.eq(false, try fs.exists(p("tree_file"), resolve_symlink = true), "a file")
+
+        try fs.delete_tree(p("missing"))
+        try fs.delete_tree(p("missing/x"))
+        try fs.delete_tree(p(""))
+        try test.err(fs.delete_tree(p("a\x00b")), io.IOErr.invalid_path)
+    })
+    delete_suite.test("delete_tree does not follow symlinks", fun() !void {
+        let @local = Arena()
+        try fs.create_dir(p("tree_target"))
+        try fs.write_file(p("tree_target/keep"), b"")
+        try fs.create_dir(p("tree_links"))
+        _ = try os.run(["ln", "-s", "../tree_target", "tree_links/dir"][..], @local)
+        _ = try os.run(["ln", "-s", "../tree_target/keep", "tree_links/file"][..], @local)
+        _ = try os.run(["ln", "-s", "nowhere", "tree_links/dangling"][..], @local)
+        try fs.delete_tree(p("tree_links"))
+        try test.eq(false, try fs.exists(p("tree_links"), resolve_symlink = true))
+        try test.eq(true, try fs.exists(p("tree_target/keep"), resolve_symlink = true))
+
+        _ = try os.run(["ln", "-s", "tree_target", "tree_link"][..], @local)
+        try fs.delete_tree(p("tree_link"))
+        try test.err(fs.stat(p("tree_link"), resolve_symlink = false), io.IOErr.not_found)
+        try test.eq(true, try fs.exists(p("tree_target/keep"), resolve_symlink = true))
+    })
+    -- "a/" always names the target of a symlink, but Linux does not delete a directory that way.
+    delete_suite.test("delete_tree of a symlink with a trailing separator", fun() !void {
+        let @local = Arena()
+        try fs.create_dirs(p("tree_slash/sub"))
+        _ = try os.run(["ln", "-s", "tree_slash", "tree_slash_link"][..], @local)
+        #if os.darwin
+        try fs.delete_tree(p("tree_slash_link/"))
+        try test.eq(false, try fs.exists(p("tree_slash"), resolve_symlink = true))
+        #end
+        #if os.linux
+        try test.err(fs.delete_tree(p("tree_slash_link/")), io.IOErr.not_a_directory)
+        try test.eq(true, try fs.exists(p("tree_slash/sub"), resolve_symlink = true))
+        #end
+        let link = try fs.stat(p("tree_slash_link"), resolve_symlink = false)
+        try test.eq("symlink", link.type.debug_name)
+    })
+    delete_suite.test("delete_tree refuses . and .. and deletes nothing", fun() !void {
+        try fs.create_dirs(p("tree_dots/sub"))
+        try test.err(fs.delete_tree(p("tree_dots/.")), io.IOErr.invalid_path)
+        try test.err(fs.delete_tree(p("tree_dots/./")), io.IOErr.invalid_path)
+        try test.err(fs.delete_tree(p("tree_dots/sub/..")), io.IOErr.invalid_path)
+        try test.err(fs.delete_tree(p(".")), io.IOErr.invalid_path)
+        try test.err(fs.delete_tree(p("./")), io.IOErr.invalid_path)
+        try test.err(fs.delete_tree(p("..")), io.IOErr.invalid_path)
+        try test.err(fs.delete_tree(p("../")), io.IOErr.invalid_path)
+        try test.eq(true, try fs.exists(p("tree_dots/sub"), resolve_symlink = true))
+        -- These names only start or end with dots.
+        try fs.create_dirs(p("tree_dots/..a/b.."))
+        try fs.delete_tree(p("tree_dots/..a/b.."))
+        try fs.delete_tree(p("tree_dots/..a"))
+        try test.eq(false, try fs.exists(p("tree_dots/..a"), resolve_symlink = true))
+    })
+    -- The names of so many files do not fit into one buffer of `readdir`. An entry that it skips
+    -- would leave the directory behind.
+    delete_suite.test("delete_tree with many files", fun() !void {
+        let @local = Arena()
+        try fs.create_dir(p("tree_many"))
+        _ = try os.run(["sh", "-c", "cd tree_many && seq 1 5000 | xargs touch"][..], @local)
+        try fs.delete_tree(p("tree_many"))
+        try test.eq(false, try fs.exists(p("tree_many"), resolve_symlink = true))
+    })
+    delete_suite.test("delete_tree stops at an error", fun() !void {
+        let @local = Arena()
+        try fs.create_dirs(p("tree_locked/sub"))
+        try fs.write_file(p("tree_locked/sub/keep"), b"")
+        let s = try fs.stat(p("tree_locked"), resolve_symlink = true)
+        if s.uid == 0 {
+            -- root may delete everything.
+            return void
+        }
+        _ = try os.run(["chmod", "500", "tree_locked/sub"][..], @local)
+        let result = fs.delete_tree(p("tree_locked"))
+        _ = try os.run(["chmod", "700", "tree_locked/sub"][..], @local)
+        try test.err(result, io.IOErr.permission_denied)
+        try test.eq(true, try fs.exists(p("tree_locked/sub/keep"), resolve_symlink = true))
+
+        try fs.create_dirs(p("tree_hidden/sub/keep"))
+        _ = try os.run(["chmod", "000", "tree_hidden/sub"][..], @local)
+        let hidden = fs.delete_tree(p("tree_hidden"))
+        _ = try os.run(["chmod", "700", "tree_hidden/sub"][..], @local)
+        try test.err(hidden, io.IOErr.permission_denied, "a directory that may not be read")
+        try test.eq(true, try fs.exists(p("tree_hidden/sub/keep"), resolve_symlink = true))
+    })
+    -- Nothing has to be read from an empty directory, so its permission bits do not matter.
+    delete_suite.test("delete_tree of empty directories that may not be read or searched", fun() !void {
+        let @local = Arena()
+        try fs.create_dirs(p("tree_modes/unreadable"))
+        try fs.create_dir(p("tree_modes/unsearchable"))
+        let s = try fs.stat(p("tree_modes"), resolve_symlink = true)
+        if s.uid == 0 {
+            -- root may read everything.
+            return void
+        }
+        _ = try os.run(["chmod", "000", "tree_modes/unreadable"][..], @local)
+        _ = try os.run(["chmod", "600", "tree_modes/unsearchable"][..], @local)
+        try fs.delete_tree(p("tree_modes"))
+        try test.eq(false, try fs.exists(p("tree_modes"), resolve_symlink = true))
+    })
+    _ = delete_suite.run()
+
+    let create_suite = test.Suite.new("create", @local)
+    create_suite.test("create_dir", fun() !void {
+        let @local = Arena()
+        try fs.create_dir(p("create"))
+        let dir = try fs.stat(p("create"), resolve_symlink = true)
+        try test.eq("dir", dir.type.debug_name)
+        try fs.create_dir(p("create/private"), 0o700)
+        let private = try fs.stat(p("create/private"), resolve_symlink = true)
+        try test.eq(U32(0o700), private.mode)
+        try test.err(fs.create_dir(p("create")), io.IOErr.already_exists)
+        _ = try os.run(["ln", "-s", "nowhere", "create_dangling"][..], @local)
+        try test.err(fs.create_dir(p("create_dangling")), io.IOErr.already_exists)
+        try test.err(fs.create_dir(p("missing/x")), io.IOErr.not_found)
+        try test.err(fs.create_dir(p("a\x00b")), io.IOErr.invalid_path)
+    })
+    create_suite.test("create_dirs", fun() !void {
+        let @local = Arena()
+        try fs.create_dirs(p("dirs/a/b"), 0o700)
+        let parent = try fs.stat(p("dirs"), resolve_symlink = true)
+        try test.eq(U32(0o700), parent.mode)
+        let dir = try fs.stat(p("dirs/a/b"), resolve_symlink = true)
+        try test.eq(U32(0o700), dir.mode)
+
+        -- A directory that exists is not an error, however it is spelled.
+        try fs.create_dirs(p("dirs/a/b"))
+        try fs.create_dirs(p("."))
+        try fs.create_dirs(p("/"))
+        _ = try os.run(["ln", "-s", "dirs", "dirs_link"][..], @local)
+        try fs.create_dirs(p("dirs_link"))
+        try fs.create_dirs(p("dirs_link/c"))
+        try test.eq(true, try fs.exists(p("dirs/c"), resolve_symlink = true))
+        try fs.create_dirs(p("dirs/d/e/"))
+        try test.eq(true, try fs.exists(p("dirs/d/e"), resolve_symlink = true))
+        try fs.create_dirs(p("dirs//f/./g/."))
+        try test.eq(true, try fs.exists(p("dirs/f/g"), resolve_symlink = true))
+        try fs.create_dirs(p("dirs/h/../i"))
+        try test.eq(true, try fs.exists(p("dirs/i"), resolve_symlink = true))
+    })
+    create_suite.test("create_dirs with something else in the way", fun() !void {
+        let @local = Arena()
+        try fs.write_file(p("dirs_file"), b"")
+        _ = try os.run(["ln", "-s", "nowhere", "dirs_dangling"][..], @local)
+        try test.err(fs.create_dirs(p("dirs_file")), io.IOErr.already_exists)
+        try test.err(fs.create_dirs(p("dirs_file/x")), io.IOErr.not_a_directory)
+        try test.err(fs.create_dirs(p("dirs_dangling")), io.IOErr.already_exists)
+        try test.err(fs.create_dirs(p("dirs_dangling/x")), io.IOErr.already_exists)
+        try test.err(fs.create_dirs(p("")), io.IOErr.not_found)
+        try test.err(fs.create_dirs(p("a\x00b")), io.IOErr.invalid_path)
+    })
+    _ = create_suite.run()
     #end
+}
+
+fun p(path Str) fs.Path {
+    fs.Path.from_str(path)
 }
