@@ -1,0 +1,53 @@
+use std.mqcoder
+use std.test
+
+--- Decode bytes with a single context, with the upper bit of a byte first. ---
+fun decode(data []U8, len Int, @a Arena) []mut U8 {
+    mut d = mqcoder.Decoder.new(data)
+    mut contexts = [U8(0)]
+    let out = @a.slice.<U8>(len, 0)
+    for i in 0..len * 8 {
+        out[i / 8] = (out[i / 8] << 1) | d.bit(contexts[..], 0).to_u8_wrapping()
+    }
+    out
+}
+
+pub fun main() void {
+    let @a = Arena()
+
+    let suite = test.Suite.new("mqcoder", @a)
+    suite.test("the example of the standard", fun() {
+        let @local = Arena()
+        -- This is the test sequence of T.88, annex H.2.
+        let data = b"\x84\xC7\x3B\xFC\xE1\xA1\x43\x04\x02\x20\x00\x00\x41\x0D\xBB\x86\xF4\x31\x7F\xFF\x88\xFF\x37\x47\x1A\xDB\x6A\xDF\xFF\xAC"
+        let want = b"\x00\x02\x00\x51\x00\x00\x00\xC0\x03\x52\x87\x2A\xAA\xAA\xAA\xAA\x82\xC0\x20\x00\xFC\xD7\x9E\xF6\xBF\x7F\xED\x90\x4F\x46\xA3\xBF"
+        try test.eq(want, decode(data, 32, @local))
+        -- The marker at the end is not needed.
+        try test.eq(want, decode(data[0..28], 32, @local))
+    })
+    suite.test("missing bytes are counted", fun() {
+        mut contexts = [U8(0)]
+        mut d = mqcoder.Decoder.new(b"\x84\xC7\x3B")
+        for _ in 0..8 {
+            _ = d.bit(contexts[..], 0)
+        }
+        try test.eq(0, d.missing)
+        for _ in 0..1000 {
+            _ = d.bit(contexts[..], 0)
+        }
+        try test.gt_int(d.missing, 0)
+    })
+    suite.test("bytes behind a marker are not missing", fun() {
+        mut contexts = [U8(0)]
+        mut d = mqcoder.Decoder.new(b"\x84\xC7\x3B\xFF\xAC")
+        for _ in 0..1000 {
+            _ = d.bit(contexts[..], 0)
+        }
+        try test.eq(0, d.missing)
+    })
+    suite.test("no data", fun() {
+        let @local = Arena()
+        try test.eq(2, decode(b"", 2, @local).len)
+    })
+    _ = suite.run()
+}

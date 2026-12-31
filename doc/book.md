@@ -2021,7 +2021,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### PDFium
 
-The tables in `std.ccitt` and `std.jbig2` are from PDFium
+The tables in `std.ccitt`, `std.jbig2` and `std.mqcoder` are from PDFium
 (https://pdfium.googlesource.com/pdfium).
 
 ```

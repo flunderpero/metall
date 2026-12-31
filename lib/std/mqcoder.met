@@ -1,0 +1,117 @@
+--- # MQ Coder
+
+    Decode the arithmetic code that JBIG2 (ITU-T T.88, annex E) and JPEG 2000 (ITU-T T.800, annex C)
+    share. It is called MQ coder there. ---
+
+--- These are the states of the decoder from table E.1 of T.88, which is table C.2 of T.800.
+
+    A state is the part of the interval that the less likely bit takes, out of 0x8000. ---
+let state_size = [
+    0x5601, 0x3401, 0x1801, 0x0AC1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801, 0x3001, 0x2401,
+    0x1C01, 0x1601, 0x5601, 0x5401, 0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201,
+    0x1C01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101, 0x0AC1, 0x09C1, 0x08A1, 0x0521, 0x0441, 0x02A1,
+    0x0221, 0x0141, 0x0111, 0x0085, 0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601,
+]
+
+--- This is the next state after the more likely bit. ---
+let state_likely = [
+    1, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 45, 46,
+]
+
+--- This is the next state after the less likely bit. ---
+let state_unlikely = [
+    1, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20, 21,
+    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 46,
+]
+
+--- This decodes one bit after the other.
+
+    It decodes every bit with a context, which is a byte that keeps what is known about the bit. The
+    lowest bit of the context is the more likely value, and the state is above it. A new context is
+    0. ---
+pub struct Decoder {
+    data []U8
+    pos Int
+    --- This is the position of the code in the interval, called C in the standards. ---
+    c Int
+    --- This is the size of the interval, called A in the standards. ---
+    a Int
+    --- This many bits in `c` are not used yet, called CT in the standards. ---
+    ct Int
+    --- This many bytes were read behind the end of data that has no marker.
+
+        A few are normal, because the decoder reads ahead. ---
+    pub missing Int
+}
+
+--- Start to decode `data`. ---
+pub fun Decoder.new(data []U8) Decoder {
+    let first = if data.len > 0 { data[0].to_int() } else { 0xFF }
+    mut d = Decoder(data, 0, first << 16, 0x8000, 0, 0)
+    d.fill()
+    d.c = d.c << 7
+    d.ct -= 7
+    d
+}
+
+--- Read the next byte. ---
+fun Decoder.fill(d &mut Decoder) void {
+    let last = if d.pos < d.data.len { d.data[d.pos].to_int() } else { 0xFF }
+    let next = if d.pos + 1 < d.data.len { d.data[d.pos + 1].to_int() } else { 0xFF }
+    when {
+    case last != 0xFF:
+        d.pos += 1
+        d.c = d.c +% (next << 8)
+        d.ct = 8
+    case next <= 0x8F:
+        d.pos += 1
+        d.c = d.c +% (next << 9)
+        d.ct = 7
+    else:
+        d.c = d.c +% 0xFF00
+        d.ct = 8
+        if d.pos + 1 >= d.data.len {
+            d.missing += 1
+        }
+    }
+}
+
+--- Decode a bit with the context at `at`. ---
+pub fun Decoder.bit(d &mut Decoder, contexts []mut U8, at Int) Int {
+    let context = contexts[at].to_int()
+    let state = context >> 1
+    let likely = context & 1
+    let size = state_size[state]
+    d.a = d.a -% size
+    let in_likely = d.c >> 16 >= size
+    if in_likely {
+        d.c = d.c -% (size << 16)
+        if d.a & 0x8000 != 0 {
+            return likely
+        }
+    }
+    let is_likely = in_likely == (d.a >= size)
+    if not in_likely {
+        d.a = size
+    }
+    mut bit = likely
+    if is_likely {
+        contexts[at] = ((state_likely[state] << 1) | likely).to_u8_wrapping()
+    } else {
+        bit = 1 - likely
+        -- The more likely value only changes in these states, so the tables have no column for it.
+        let turns = state == 0 or state == 6 or state == 14
+        let next = if turns { bit } else { likely }
+        contexts[at] = ((state_unlikely[state] << 1) | next).to_u8_wrapping()
+    }
+    for d.a & 0x8000 == 0 {
+        if d.ct == 0 {
+            d.fill()
+        }
+        d.a = d.a << 1
+        d.c = d.c << 1
+        d.ct -= 1
+    }
+    bit
+}

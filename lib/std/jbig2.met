@@ -8,6 +8,7 @@ use std.ccitt
 use std.cmp
 use std.list.List
 use std.map.Map
+use std.mqcoder
 
 pub enum DecodeErr Err =
     --- The data is not a JBIG2 image, or it is damaged so much that no region can be read. ---
@@ -220,130 +221,16 @@ fun BitReader.rest(r &mut BitReader) []U8 {
     r.data[at..]
 }
 
---- These are the states of the arithmetic decoder from table E.1 of the standard.
-
-    A state is the part of the interval that the less likely bit takes, out of 0x8000. ---
-let state_size = [
-    0x5601, 0x3401, 0x1801, 0x0AC1, 0x0521, 0x0221, 0x5601, 0x5401, 0x4801, 0x3801, 0x3001, 0x2401,
-    0x1C01, 0x1601, 0x5601, 0x5401, 0x5101, 0x4801, 0x3801, 0x3401, 0x3001, 0x2801, 0x2401, 0x2201,
-    0x1C01, 0x1801, 0x1601, 0x1401, 0x1201, 0x1101, 0x0AC1, 0x09C1, 0x08A1, 0x0521, 0x0441, 0x02A1,
-    0x0221, 0x0141, 0x0111, 0x0085, 0x0049, 0x0025, 0x0015, 0x0009, 0x0005, 0x0001, 0x5601,
-]
-
---- This is the next state after the more likely bit. ---
-let state_likely = [
-    1, 2, 3, 4, 5, 38, 7, 8, 9, 10, 11, 12, 13, 29, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-    25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 45, 46,
-]
-
---- This is the next state after the less likely bit. ---
-let state_unlikely = [
-    1, 6, 9, 12, 29, 33, 6, 14, 14, 14, 17, 18, 20, 21, 14, 14, 15, 16, 17, 18, 19, 19, 20, 21,
-    22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 46,
-]
-
 --- The data is cut off if more bytes than this are missing without a marker.
 
     The end of the data is a marker, and any number of bits can follow behind it that are all 1.
     Some encoders leave out the marker, and the decoder reads a few bytes ahead. ---
 let max_missing = 64
 
---- This is the arithmetic decoder from annex E of the standard.
-
-    It decodes every bit with a context, which is a byte that keeps what is known about the bit. The
-    lowest bit of the context is the more likely value, and the state is above it. A new context is
-    0. ---
-struct BitDecoder {
-    data []U8
-    pos Int
-    --- This is the position of the code in the interval, called C in the standard. ---
-    c Int
-    --- This is the size of the interval, called A in the standard. ---
-    a Int
-    --- This many bits in `c` are not used yet, called CT in the standard. ---
-    ct Int
-    --- This many bytes were read behind the end of data that has no marker. ---
-    missing Int
-}
-
-fun BitDecoder.new(data []U8) BitDecoder {
-    let first = if data.len > 0 { data[0].to_int() } else { 0xFF }
-    mut d = BitDecoder(data, 0, first << 16, 0x8000, 0, 0)
-    d.fill()
-    d.c = d.c << 7
-    d.ct -= 7
-    d
-}
-
---- Read the next byte. ---
-fun BitDecoder.fill(d &mut BitDecoder) void {
-    let last = if d.pos < d.data.len { d.data[d.pos].to_int() } else { 0xFF }
-    let next = if d.pos + 1 < d.data.len { d.data[d.pos + 1].to_int() } else { 0xFF }
-    when {
-    case last != 0xFF:
-        d.pos += 1
-        d.c = d.c +% (next << 8)
-        d.ct = 8
-    case next <= 0x8F:
-        d.pos += 1
-        d.c = d.c +% (next << 9)
-        d.ct = 7
-    else:
-        d.c = d.c +% 0xFF00
-        d.ct = 8
-        if d.pos + 1 >= d.data.len {
-            d.missing += 1
-        }
-    }
-}
-
-fun BitDecoder.is_cut_off(d &BitDecoder) Bool {
-    d.missing > max_missing
-}
-
---- Decode a bit with the context at `at`. ---
-fun BitDecoder.bit(d &mut BitDecoder, contexts []mut U8, at Int) Int {
-    let context = contexts[at].to_int()
-    let state = context >> 1
-    let likely = context & 1
-    let size = state_size[state]
-    d.a = d.a -% size
-    let in_likely = d.c >> 16 >= size
-    if in_likely {
-        d.c = d.c -% (size << 16)
-        if d.a & 0x8000 != 0 {
-            return likely
-        }
-    }
-    let is_likely = in_likely == (d.a >= size)
-    if not in_likely {
-        d.a = size
-    }
-    mut bit = likely
-    if is_likely {
-        contexts[at] = ((state_likely[state] << 1) | likely).to_u8_wrapping()
-    } else {
-        bit = 1 - likely
-        -- The more likely value only changes in these states, so the tables have no column for it.
-        let turns = state == 0 or state == 6 or state == 14
-        let next = if turns { bit } else { likely }
-        contexts[at] = ((state_unlikely[state] << 1) | next).to_u8_wrapping()
-    }
-    for d.a & 0x8000 == 0 {
-        if d.ct == 0 {
-            d.fill()
-        }
-        d.a = d.a << 1
-        d.c = d.c << 1
-        d.ct -= 1
-    }
-    bit
-}
-
 --- Decode a number as in annex A.2, or return `None` for the special value OOB.
 
     There are 512 contexts. ---
-fun BitDecoder.number(d &mut BitDecoder, contexts []mut U8) ?Int {
+fun decode_number(d &mut mqcoder.Decoder, contexts []mut U8) ?Int {
     mut at = 1
     let next = fun[d, contexts, &mut at](n Int) Int {
         mut value = 0
@@ -372,7 +259,7 @@ fun BitDecoder.number(d &mut BitDecoder, contexts []mut U8) ?Int {
 --- Decode a number of `len` bits as in annex A.3.
 
     There are `1 << len` contexts. ---
-fun BitDecoder.symbol_id(d &mut BitDecoder, contexts []mut U8, len Int) Int {
+fun decode_symbol_id(d &mut mqcoder.Decoder, contexts []mut U8, len Int) Int {
     mut at = 1
     for _ in 0..len {
         at = (at << 1) | d.bit(contexts, at)
@@ -579,10 +466,10 @@ fun HuffmanTable.parse(data []U8, budget &mut Budget, @a Arena) !&HuffmanTable {
     HuffmanTable.new(lines.to_slice(@local), @a)
 }
 
---- These are the contexts of numbers that are read with `BitDecoder.number()`. ---
+--- These are the contexts of numbers that are read with `decode_number()`. ---
 struct NumberContexts { contexts []mut U8 }
 
---- These are the contexts of numbers that are read with `BitDecoder.symbol_id()`. ---
+--- These are the contexts of numbers that are read with `decode_symbol_id()`. ---
 struct IDContexts {
     contexts []mut U8
     len Int
@@ -605,21 +492,21 @@ fun NumberCode.contexts(@a Arena) NumberCode {
 struct Source {
     huffman Bool
     bits BitReader
-    decoder BitDecoder
+    decoder mqcoder.Decoder
 }
 
 fun Source.new(huffman Bool, data []U8) Source {
-    Source(huffman, BitReader(data, 0), BitDecoder.new(data))
+    Source(huffman, BitReader(data, 0), mqcoder.Decoder.new(data))
 }
 
 --- Read a number, or `None` for the special value. ---
 fun Source.optional(s &mut Source, code NumberCode) !?Int {
-    if s.decoder.is_cut_off() {
+    if s.decoder.missing > max_missing {
         return DecodeErr.malformed
     }
     let value ?Int = match code {
-        case NumberContexts c: s.decoder.number(c.contexts)
-        case IDContexts c: s.decoder.symbol_id(c.contexts, c.len)
+        case NumberContexts c: decode_number(&mut s.decoder, c.contexts)
+        case IDContexts c: decode_symbol_id(&mut s.decoder, c.contexts, c.len)
         case &HuffmanTable table: try table.read(&mut s.bits)
         case FixedBits f: try s.bits.take(f.len)
     }
@@ -692,7 +579,7 @@ fun GenericRegion.new(template Int, typical Bool, @a Arena) GenericRegion {
     A pixel that is black in `skip` is not in the data and stays white. `contexts` has 65536
     entries. If the data is cut off, the rows behind the end stay white. ---
 fun GenericRegion.decode(
-    g &GenericRegion, d &mut BitDecoder, contexts []mut U8, out &mut Bitmap, skip ?&Bitmap = None()) void {
+    g &GenericRegion, d &mut mqcoder.Decoder, contexts []mut U8, out &mut Bitmap, skip ?&Bitmap = None()) void {
     let @local = Arena()
     -- Most images leave the adaptive pixels at their usual places. Then they are a part of `window`
     -- like all others, which is much faster.
@@ -708,7 +595,7 @@ fun GenericRegion.decode(
     let is_slow = moved.len > 0 or skip.is_some()
     mut same = 0
     for y in 0..out.height {
-        if d.is_cut_off() {
+        if d.missing > max_missing {
             break
         }
         let row = out.row_mut(y)
@@ -784,14 +671,14 @@ fun RefinementRegion.new(template Int, typical Bool, @a Arena) RefinementRegion 
     The pixel at 0 and 0 of the reference belongs to the pixel at `dx` and `dy` of `out`. `contexts`
     has 8192 entries. If the data is cut off, the rows behind the end stay white. ---
 fun RefinementRegion.decode(
-    g &RefinementRegion, d &mut BitDecoder, contexts []mut U8, out &mut Bitmap,
+    g &RefinementRegion, d &mut mqcoder.Decoder, contexts []mut U8, out &mut Bitmap,
     reference &Bitmap, dx Int, dy Int) void {
     let mask = if g.template == 0 { 0x1FFF } else { 0x0FAF }
     let is_usual = g.template == 1 or
         (g.pixels[0].x == -1 and g.pixels[0].y == -1 and g.pixels[1].x == -1 and g.pixels[1].y == -1)
     mut typical = 0
     for y in 0..out.height {
-        if d.is_cut_off() {
+        if d.missing > max_missing {
             break
         }
         if g.typical {
@@ -893,7 +780,7 @@ fun TextRegion.refine(
     }
     let size = try s.number(t.codes.rsize)
     let data = try s.bits.bytes(size)
-    mut decoder = BitDecoder.new(data)
+    mut decoder = mqcoder.Decoder.new(data)
     t.refinement.decode(&mut decoder, t.refinement_contexts, out, reference, dx, dy)
 }
 
@@ -1249,7 +1136,7 @@ fun Decoder.decode_generic(d &mut Decoder, r &mut BitReader, out &mut Bitmap) !v
     let region = GenericRegion.new((flags >> 1) & 3, flags & 8 != 0, @local)
     try read_places(r, region.pixels)
     let contexts = @local.slice.<U8>(65536, 0)
-    mut decoder = BitDecoder.new(r.rest())
+    mut decoder = mqcoder.Decoder.new(r.rest())
     region.decode(&mut decoder, contexts, out)
 }
 
@@ -1277,7 +1164,7 @@ fun Decoder.decode_refinement(
         else b: b
     }
     let contexts = @local.slice.<U8>(8192, 0)
-    mut decoder = BitDecoder.new(r.rest())
+    mut decoder = mqcoder.Decoder.new(r.rest())
     refinement.decode(&mut decoder, contexts, out, &source, 0, 0)
 }
 
@@ -1619,7 +1506,7 @@ fun Decoder.read_pattern_dict(d &mut Decoder, s &Segment, @a Arena) !PatternDict
         generic.pixels[0].x = -width
         generic.pixels[0].y = 0
         let contexts = @local.slice.<U8>(65536, 0)
-        mut decoder = BitDecoder.new(r.rest())
+        mut decoder = mqcoder.Decoder.new(r.rest())
         generic.decode(&mut decoder, contexts, &mut all)
     }
     let patterns = @a.slice.<Bitmap>(count, Bitmap(0, 0, 0, []))
@@ -1682,7 +1569,7 @@ fun Decoder.decode_halftone(d &mut Decoder, s &Segment, r &mut BitReader, out &m
     let generic = GenericRegion.new(template, false, @local)
     let contexts = @local.slice.<U8>(65536, 0)
     let data = r.rest()
-    mut decoder = BitDecoder.new(data)
+    mut decoder = mqcoder.Decoder.new(data)
     mut at = 0
     -- Read one bit even if there is only one pattern. pdfium agrees.
     let planes = @local.slice.<Bitmap>(cmp.max(bits_for(patterns.len), 1), skip)
