@@ -1,0 +1,1665 @@
+use std.ccitt
+use std.jbig2
+use std.markdown
+use std.pdf
+use std.test
+#if not os.wasm
+use std.fs
+#end
+
+--- Return the Markdown of a page of 600 by 800 with this content.
+
+    The file has no table of its objects, so every test also needs the search for them. ---
+fun text_of(content Str, @a Arena, annotations Str = "", max_size Int = pdf.default_max_size) !Str {
+    let data = fbm"
+        %PDF-1.7
+        1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+        2 0 obj <</Type /Pages /Kids [3 0 R] /Count 1>> endobj
+        3 0 obj <</Type /Page /MediaBox [0 0 600 800] /Contents 4 0 R /Resources <</Font 5 0 R>>
+            /Annots [{annotations}]>> endobj
+        4 0 obj <<>> stream
+        {content}
+        endstream endobj
+        5 0 obj <</R 6 0 R /B 7 0 R /I 8 0 R /M 9 0 R>> endobj
+        6 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> endobj
+        7 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold>> endobj
+        8 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique>> endobj
+        9 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Courier>> endobj
+        ".build(@a)
+    let pages = try pdf.extract(data, @a, max_size = max_size)
+    try test.eq(1, pages.len)
+    pages[0].markdown
+}
+
+--- Return the pages of a file with one page that only shows images.
+
+    `picture` is the object of the image `P`. ---
+fun pages_of_picture(
+    content Str, picture []U8, @a Arena, max_size Int = pdf.default_max_size) ![]pdf.Page {
+    let data = fbm"
+        %PDF-1.7
+        1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+        2 0 obj <</Type /Pages /Kids [3 0 R] /Count 1>> endobj
+        3 0 obj <</Type /Page /MediaBox [0 0 100 100] /Contents 4 0 R /Resources <</XObject <</P 5 0 R>>>>>> endobj
+        4 0 obj <<>> stream
+        {content}
+        endstream endobj
+        5 0 obj
+        ".build(@a)
+    let file = data.concat([picture, b"\nendobj\n"][..], @a)
+    try pdf.extract(file, @a, max_size = max_size)
+}
+
+fun main() void {
+    let @local = Arena()
+    let layout_suite = test.Suite.new("pdf: layout", @local)
+    layout_suite.test("a larger line is a heading, and the lines of a paragraph are joined", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 20 Tf 50 700 Td (A Title) Tj
+            /R 10 Tf 0 -30 Td (The text goes on) Tj 0 -12 Td (in the next line.) Tj
+            0 -40 Td (A new paragraph.) Tj ET
+            ", @local)
+        try test.eq(m"
+            # A Title
+
+            The text goes on in the next line.
+
+            A new paragraph.
+
+            ", text)
+    })
+    layout_suite.test("bold and italic text keeps the spaces around it", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (Some ) Tj /B 10 Tf (bold ) Tj (words) Tj /I 10 Tf ( and more.) Tj ET", @local)
+        try test.eq("Some **bold words** *and more.*\n", text)
+    })
+    layout_suite.test("bullets and numbers are a list", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (\\267 one) Tj 0 -12 Td (- two) Tj
+            0 -12 Td (1. first) Tj 0 -12 Td (2. second) Tj ET
+            ", @local)
+        try test.eq("- one\n- two\n1. first\n2. second\n", text)
+    })
+    layout_suite.test("lines in a font with a fixed width are code and keep their indentation", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /M 10 Tf 50 700 Td (if x {) Tj 24 -12 Td (y *) Tj -24 -12 Td (}) Tj ET", @local)
+        try test.eq("```\nif x {\n    y *\n}\n```\n", text)
+    })
+    layout_suite.test("three lines with the same columns are a table", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (Name) Tj 100 0 Td (Radius) Tj
+            -100 -12 Td (Moon) Tj 100 0 Td (1737) Tj
+            -100 -12 Td (Earth) Tj 100 0 Td (6371) Tj ET
+            ", @local)
+        try test.eq("| Name | Radius |\n| --- | --- |\n| Moon | 1737 |\n| Earth | 6371 |\n", text)
+    })
+    -- Without an empty line, Markdown reads the rows as more text of the last item.
+    layout_suite.test("a table whose rows start with a number has an empty line behind a list", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (1. first) Tj 0 -12 Td (2. second) Tj
+            0 -12 Td (1. Moon) Tj 100 0 Td (1737) Tj 100 0 Td (km) Tj
+            -200 -12 Td (2. Earth) Tj 100 0 Td (6371) Tj 100 0 Td (km) Tj
+            -200 -12 Td (3. Mars) Tj 100 0 Td (3390) Tj 100 0 Td (km) Tj ET
+            ", @local)
+        try test.eq(m"
+            1. first
+            2. second
+
+            | 1. Moon | 1737 | km |
+            | --- | --- | --- |
+            | 2. Earth | 6371 | km |
+            | 3. Mars | 3390 | km |
+
+            ", text)
+    })
+    layout_suite.test("the left column is read before the right one", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (The left column starts here) Tj 150 0 Td (and the right one is read) Tj
+            -150 -12 Td (and it has some more lines) Tj 150 0 Td (after all of the lines that) Tj
+            -150 -12 Td (that belong to each other,) Tj 150 0 Td (are on the left side of it.) Tj ET
+            ", @local)
+        try test.eq(m"
+            The left column starts here and it has some more lines that belong to each other, and the right one is read after all of the lines that are on the left side of it.
+
+            ", text)
+    })
+    layout_suite.test("a word that was split at the end of a line is joined", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (A long word is hyphen-) Tj 0 -12 Td (ated at the end of the line.) Tj ET", @local)
+        try test.eq("A long word is hyphenated at the end of the line.\n", text)
+    })
+    layout_suite.test("characters with a meaning in Markdown are escaped", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (2 * 3 [a] <b> # 1) Tj 0 -40 Td (# no heading) Tj ET", @local)
+        try test.eq("2 \\* 3 \\[a\\] \\<b> # 1\n\n\\# no heading\n", text)
+    })
+    -- Only something like `&amp;` stands for another character. Other uses of `&` stay readable.
+    layout_suite.test("an ampersand is escaped if it starts a character reference", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (AT&T, a & b; &amp; &#38; &#x26; &; &#; ) Tj /M 10 Tf (&lt;) Tj ET", @local)
+        try test.eq("AT&T, a & b; \\&amp; \\&#38; \\&#x26; &; &#; `&lt;`\n", text)
+    })
+    layout_suite.test("a Markdown parser shows the text of the file", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (# 5 is the number) Tj 0 -40 Td (> 5 is the limit) Tj 0 -40 Td (+ 5 degrees) Tj
+            0 -40 Td (---) Tj 0 -40 Td (4 * 5 <b> [a] `x`) Tj 0 -40 Td (__init__ and ~no~) Tj
+            0 -40 Td (Tom &amp; Jerry &#38; Co) Tj ET
+            ", @local)
+        try test.eq(m"
+            <p># 5 is the number</p>
+            <p>&gt; 5 is the limit</p>
+            <p>+ 5 degrees</p>
+            <p>---</p>
+            <p>4 * 5 &lt;b&gt; [a] \u{2018}x\u{2018}</p>
+            <p>__init__ and ~no~</p>
+            <p>Tom &amp;amp; Jerry &amp;#38; Co</p>
+
+            ", f"{markdown.parse(text, @local)}".build(@local))
+    })
+    layout_suite.test("an underscore or a tilde that could start an emphasis is escaped", fun() !void {
+        let @local = Arena()
+        let text = try text_of("BT /R 10 Tf 50 700 Td (a_b __init__ _x_ ~no~ 5_) Tj ET", @local)
+        try test.eq("a_b \\_\\_init_\\_ \\_x_ \\~no\\~ 5_\n", text)
+    })
+    -- The code 301 is the backtick in the encoding of this font.
+    layout_suite.test("code with backticks gets a longer fence, and in a line it is no code", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /M 10 Tf 50 700 Td (a fence is \\301\\301\\301) Tj 0 -12 Td (and \\301this\\301 is code) Tj
+            /R 10 Tf 0 -40 Td (Write ) Tj /M 10 Tf (x\\301y) Tj /R 10 Tf ( or ) Tj /M 10 Tf (z*) Tj ET
+            ", @local)
+        try test.eq("````\na fence is ```\nand `this` is code\n````\n\nWrite x\\`y or `z*`\n", text)
+    })
+    layout_suite.test("a wide gap in a line is a space, and kerning is none", fun() !void {
+        let @local = Arena()
+        let text = try text_of("BT /R 10 Tf 50 700 Td [(W) 80 (ord) -300 (gap)] TJ ET", @local)
+        try test.eq("Word gap\n", text)
+    })
+    layout_suite.test("a space below a ligature is none", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (scientific) Tj 35.7 0 Td ( ) Tj 2.8 0 Td (ally) Tj ET", @local)
+        try test.eq("scientifically\n", text)
+    })
+    layout_suite.test("a raised footnote number stays in its line", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (The project) Tj /R 6 Tf 50.1 4.2 Td (1) Tj
+            /R 10 Tf 5 -4.2 Td (goes on) Tj -55.1 -12 Td (in the next line.) Tj ET
+            ", @local)
+        try test.eq("The project1 goes on in the next line.\n", text)
+    })
+    layout_suite.test("a raised footnote number goes to its word and not to the next column", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (The project) Tj /R 6 Tf 50.1 4.2 Td (1) Tj ET
+            BT /R 10 Tf 300 704.2 Td (Another column) Tj ET
+            ", @local)
+        try test.contains_str(text, "The project1")
+    })
+    layout_suite.test("two small lines next to a large heading are not mixed", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /B 16 Tf 50 700 Td (Results) Tj /R 10 Tf 100 6 Td (The first line goes on) Tj
+            0 -12 Td (in the second line.) Tj ET
+            ", @local)
+        try test.contains_str(text, "The first line goes on\n")
+        try test.contains_str(text, "in the second line.\n")
+    })
+    layout_suite.test("turned text comes after upright text", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 0 1 -1 0 300 100 Tm (Turned text) Tj ET
+            BT /R 10 Tf 50 700 Td (Upright text) Tj ET
+            ", @local)
+        try test.eq("Upright text\n\nTurned text\n", text)
+    })
+    layout_suite.test("characters that would end the target of a link are encoded", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (here) Tj ET", @local,
+            "<</Subtype /Link /Rect [45 695 80 712] /A <</S /URI /URI (http://a.example/b c\\(1\\)<x>\\\\d\\012e)>>>>")
+        try test.eq("[here](http://a.example/b%20c%281%29%3Cx%3E%5Cde)\n", text)
+    })
+    layout_suite.test("a character reference in the target of a link is escaped", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (here) Tj ET", @local,
+            "<</Subtype /Link /Rect [45 695 80 712] /A <</S /URI /URI (http://a.example/?b=1&c=2&lt;=3)>>>>")
+        try test.eq("[here](http://a.example/?b=1&c=2\\&lt;=3)\n", text)
+        try test.eq(
+            "<p><a href=\"http://a.example/?b=1&amp;c=2&amp;lt;=3\">here</a></p>\n",
+            f"{markdown.parse(text, @local)}".build(@local))
+    })
+    layout_suite.test("a link has its target", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (See ) Tj (this page) Tj (.) Tj ET", @local,
+            "<</Subtype /Link /Rect [70 690 112 712] /A <</S /URI /URI (https://metall.dev/a \\(b\\))>> >>")
+        try test.eq("See [this page](https://metall.dev/a%20%28b%29).\n", text)
+    })
+    -- A watermark goes across the lines of the page. Its letters must not end up between them.
+    layout_suite.test("diagonal text is a line of its own behind the other text", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (The first line.) Tj ET
+            BT /R 10 Tf 0.7071 0.7071 -0.7071 0.7071 40 640 Tm (PAID TWICE) Tj ET
+            BT /R 10 Tf 50 660 Td (The second line.) Tj ET
+            ", @local)
+        try test.eq("The first line.\n\nThe second line.\n\nPAID TWICE\n", text)
+    })
+    layout_suite.test("a paragraph of four lines in a large font is no heading", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 14 Tf 50 700 Td (A Title) Tj
+            0 -40 Td (These are four lines that are) Tj 0 -17 Td (as large as the title, but they) Tj
+            0 -17 Td (are a paragraph of the text and) Tj 0 -17 Td (must not become a heading at all.) Tj
+            /R 10 Tf 0 -40 Td (Most of the text is smaller than that, and so it is the measure for) Tj
+            0 -12 Td (all the other text, which needs many more characters in this size.) Tj ET
+            ", @local)
+        try test.eq(m"
+            # A Title
+
+            These are four lines that are as large as the title, but they are a paragraph of the text and must not become a heading at all.
+
+            Most of the text is smaller than that, and so it is the measure for all the other text, which needs many more characters in this size.
+
+            ", text)
+    })
+    -- A scanner puts the text that it found behind the image, in a font that nobody sees.
+    layout_suite.test("invisible text in a font with a fixed width is no code", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT 3 Tr /M 10 Tf 50 700 Td (This text was found) Tj 0 -12 Td (in a scanned image.) Tj ET", @local)
+        try test.eq("This text was found in a scanned image.\n", text)
+    })
+    -- Both halves of such a table look like a column of text, because their rows are equally long.
+    layout_suite.test("a table with long rows is not read as two columns of text", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (01 Nov) Tj 50 0 Td (Card payment at the store in town) Tj
+            230 0 Td (1,154.12) Tj 90 0 Td (2,364.21) Tj
+            -370 -12 Td (03 Nov) Tj 50 0 Td (Direct debit for the gas and water) Tj
+            230 0 Td (2,286.00) Tj 90 0 Td (1,278.21) Tj
+            -370 -12 Td (05 Nov) Tj 50 0 Td (Standing order for the rent of May) Tj
+            230 0 Td (1,950.00) Tj 90 0 Td (1,328.21) Tj
+            -370 -12 Td (09 Nov) Tj 50 0 Td (Cash withdrawal at the main station) Tj
+            230 0 Td (1,160.00) Tj 90 0 Td (1,168.21) Tj ET
+            ", @local)
+        try test.eq(m"
+            | 01 Nov | Card payment at the store in town | 1,154.12 | 2,364.21 |
+            | --- | --- | --- | --- |
+            | 03 Nov | Direct debit for the gas and water | 2,286.00 | 1,278.21 |
+            | 05 Nov | Standing order for the rent of May | 1,950.00 | 1,328.21 |
+            | 09 Nov | Cash withdrawal at the main station | 1,160.00 | 1,168.21 |
+
+            ", text)
+    })
+    -- The bullets are no column of a table, so the lists stay two columns of text.
+    layout_suite.test("two lists next to each other are read one after the other", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (\\267) Tj 20 0 Td (the first item on the left) Tj
+            230 0 Td (\\267) Tj 20 0 Td (the first item on the right) Tj
+            -270 -12 Td (\\267) Tj 20 0 Td (the second item on the left) Tj
+            230 0 Td (\\267) Tj 20 0 Td (the second item on the right) Tj
+            -270 -12 Td (\\267) Tj 20 0 Td (the third item on the left) Tj
+            230 0 Td (\\267) Tj 20 0 Td (the third item on the right) Tj ET
+            ", @local)
+        try test.eq(m"
+            - the first item on the left
+            - the second item on the left
+            - the third item on the left
+            - the first item on the right
+            - the second item on the right
+            - the third item on the right
+
+            ", text)
+    })
+    layout_suite.test("numbers far in front of their texts are a list and no table", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (1.) Tj 30 0 Td (Fill some containers with water.) Tj
+            -30 -12 Td (2.) Tj 30 0 Td (Turn off the heater.) Tj
+            -30 -12 Td (3.) Tj 30 0 Td (Keep the taps closed.) Tj ET
+            ", @local)
+        try test.eq("1. Fill some containers with water.\n2. Turn off the heater.\n3. Keep the taps closed.\n", text)
+    })
+    _ = layout_suite.run()
+
+    let content_suite = test.Suite.new("pdf: page content", @local)
+    content_suite.test("text that is drawn twice to look bold is there once", fun() !void {
+        let @local = Arena()
+        let text = try text_of("BT /R 10 Tf 50 700 Td (Shadow) Tj 0.5 -0.5 Td (Shadow) Tj ET", @local)
+        try test.eq("Shadow\n", text)
+    })
+    -- The size, the scale and the page are all mirrored here, so the text is not.
+    content_suite.test("text with a negative size and a negative scale is upright", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "1 0 0 -1 0 800 cm BT -100 Tz /R -10 Tf 50 100 Td (One line) Tj 0 12 Td (and another) Tj ET", @local)
+        try test.eq("One line and another\n", text)
+    })
+    content_suite.test("an accent in front of its letter or behind it is joined with it", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td [(J) -28 (\\302) 528 (erome) 528 (\\303) -28 (, \\302 alone)] TJ ET", @local)
+        try test.eq("Jéromê, ´ alone\n", text)
+    })
+    -- Unicode has no single character for these letters, but they are in names.
+    content_suite.test("a combining accent that is drawn next to its letter is joined with it", fun() !void {
+        let @local = Arena()
+        let text = try text_of(m"
+            BT /R 10 Tf 50 700 Td (C) Tj /Span <</ActualText <FEFF0304>>> BDC -1 2 Td (x) Tj EMC
+            9 -2 Td (H) Tj /Span <</ActualText <FEFF0326>>> BDC 3 -2 Td (x) Tj EMC ET
+            ", @local)
+        try test.eq("C\u{304}H\u{326}\n", text)
+    })
+    -- Up is positive in vertical text, so these numbers bring the characters closer to each other.
+    content_suite.test("gaps in vertical text have the other direction", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 300 700 Td [<3042> -400 <3044>] TJ ET
+            BT /F 10 Tf 4 Tc 200 700 Td <30463048> Tj ET
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /Type0 /BaseFont /A /Encoding /UniJIS-UTF16-V /DescendantFonts [6 0 R]>> endobj
+            6 0 obj <</Type /Font /Subtype /CIDFontType0 /BaseFont /A
+                /CIDSystemInfo <</Registry (Adobe) /Ordering (Japan1) /Supplement 4>> >> endobj
+            ", @local)
+        try test.eq("あい\n\nうえ\n", pages[0].markdown)
+    })
+    content_suite.test("the text that replaces a drawing is used", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "/Span <</ActualText (real)>> BDC BT /R 10 Tf 50 700 Td (drawn) Tj ET EMC", @local)
+        try test.eq("real\n", text)
+    })
+    content_suite.test("text outside of the page is left out", fun() !void {
+        let @local = Arena()
+        let text = try text_of("BT /R 10 Tf 50 900 Td (outside) Tj 0 -200 Td (inside) Tj ET", @local)
+        try test.eq("inside\n", text)
+    })
+    content_suite.test("each page has its own text", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R 5 0 R] /MediaBox [0 0 600 800]
+                /Resources <</Font <</F 7 0 R>> >> >> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R>> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td (One) Tj ET
+            endstream endobj
+            5 0 obj <</Type /Page /Contents 6 0 R>> endobj
+            6 0 obj <<>> stream
+            BT /F 10 Tf 50 600 Td (Two) Tj ET
+            endstream endobj
+            7 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> endobj
+            ", @local)
+        try test.eq(2, pages.len)
+        try test.eq("One\n", pages[0].markdown)
+        try test.eq("Two\n", pages[1].markdown)
+    })
+    content_suite.test("a page without text has none", fun() !void {
+        let @local = Arena()
+        let text = try text_of("0 0 100 100 re f", @local)
+        try test.eq("", text)
+    })
+    content_suite.test("the size of a page that is turned by 90 degrees is swapped", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800] /Rotate 90>> endobj
+            3 0 obj <</Type /Page>> endobj
+            ", @local)
+        try test.eq(1, pages.len)
+        try test.eq(800.0, pages[0].width)
+        try test.eq(600.0, pages[0].height)
+    })
+    _ = content_suite.run()
+
+    let image_suite = test.Suite.new("pdf: images", @local)
+    image_suite.test("a JPEG that covers the page is returned as it is", fun() !void {
+        let @local = Arena()
+        let picture = bm"
+            <</Subtype /Image /Width 8 /Height 6 /Filter /DCTDecode>> stream
+            the JPEG file
+            endstream
+            "
+        let pages = try pages_of_picture("100 0 0 100 0 0 cm /P Do", picture, @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        match image.format {
+            case pdf.JPEG:
+            else: panic("the image is no JPEG")
+        }
+        try test.eq(8, image.width)
+        try test.eq(6, image.height)
+        try test.eq(0, image.rotation)
+        try test.ok(not image.is_negative)
+        try test.eq(b"the JPEG file", image.data)
+    })
+    image_suite.test("the filters around a JPEG are undone", fun() !void {
+        let @local = Arena()
+        let picture = bm"
+            <</Subtype /Image /Width 8 /Height 6 /Filter [/AHx /DCTDecode]>> stream
+            4A504547>
+            endstream
+            "
+        let pages = try pages_of_picture("100 0 0 100 0 0 cm /P Do", picture, @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        try test.eq(b"JPEG", image.data)
+    })
+    image_suite.test("pixels keep their bits and their palette", fun() !void {
+        let @local = Arena()
+        let picture = bm"
+            <</Subtype /Image /Width 3 /Height 2 /BitsPerComponent 4 /Filter /AHx
+            /ColorSpace [/Indexed /DeviceRGB 1 <FF000000FF00>]>> stream
+            01001010>
+            endstream
+            "
+        let pages = try pages_of_picture("100 0 0 100 0 0 cm /P Do", picture, @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        match image.format {
+            case pdf.Pixels p:
+                try test.eq(4, p.bits)
+                try test.eq(3, p.channels)
+                try test.eq(b"\xFF\x00\x00\x00\xFF\x00", p.palette)
+            else: panic("the image has no pixels")
+        }
+        try test.eq(b"\x01\x00\x10\x10", image.data)
+    })
+    image_suite.test("an image can be stored as a negative", fun() !void {
+        let @local = Arena()
+        let swapped = bm"
+            <</Subtype /Image /Width 8 /Height 1 /BitsPerComponent 1 /ColorSpace /DeviceGray /Decode [1 0]
+            /Filter /AHx>> stream
+            0F>
+            endstream
+            "
+        let swapped_pages = try pages_of_picture("100 0 0 100 0 0 cm /P Do", swapped, @local)
+        let first = try swapped_pages[0].image else { panic("the page has no image") }
+        try test.ok(first.is_negative)
+        -- The numbers of a separation are amounts of ink, so 0 is the paper.
+        let ink = bm"
+            <</Subtype /Image /Width 1 /Height 1 /BitsPerComponent 8 /Filter /AHx
+            /ColorSpace [/Separation /Black /DeviceGray 6 0 R]>> stream
+            0F>
+            endstream
+            "
+        let ink_pages = try pages_of_picture("100 0 0 100 0 0 cm /P Do", ink, @local)
+        let second = try ink_pages[0].image else { panic("the page has no image") }
+        try test.ok(second.is_negative)
+    })
+    image_suite.test("an image can lie on its side", fun() !void {
+        let @local = Arena()
+        let picture = bm"
+            <</Subtype /Image /Width 8 /Height 6 /Filter /DCTDecode>> stream
+            the JPEG file
+            endstream
+            "
+        let right = try pages_of_picture("0 -100 100 0 0 100 cm /P Do", picture, @local)
+        let right_image = try right[0].image else { panic("the page has no image") }
+        try test.eq(90, right_image.rotation)
+        let around = try pages_of_picture("-100 0 0 -100 100 100 cm /P Do", picture, @local)
+        let around_image = try around[0].image else { panic("the page has no image") }
+        try test.eq(180, around_image.rotation)
+        let left = try pages_of_picture("0 100 -100 0 100 0 cm /P Do", picture, @local)
+        let left_image = try left[0].image else { panic("the page has no image") }
+        try test.eq(270, left_image.rotation)
+    })
+    image_suite.test("a small image and strips are no page", fun() !void {
+        let @local = Arena()
+        let picture = bm"
+            <</Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceGray /Filter /AHx>> stream
+            00C8>
+            endstream
+            "
+        let small = try pages_of_picture("50 0 0 50 0 0 cm /P Do", picture, @local)
+        try test.ok(small[0].image.is_none())
+        let strips = try pages_of_picture("q 100 0 0 50 0 50 cm /P Do Q q 100 0 0 50 0 0 cm /P Do Q", picture, @local)
+        try test.ok(strips[0].image.is_none())
+    })
+    _ = image_suite.run()
+
+    let open_suite = test.Suite.new("pdf: open a file", @local)
+    open_suite.test("data that is no PDF", fun() !void {
+        let @local = Arena()
+        try test.err(pdf.extract(b"", @local), pdf.OpenErr.not_a_pdf)
+        try test.err(pdf.extract(b"Hello", @local), pdf.OpenErr.not_a_pdf)
+        try test.err(pdf.extract(b"%PDF-1.7\n", @local), pdf.OpenErr.not_a_pdf)
+    })
+    -- A damaged file can have any number at any place, and none of them may overflow.
+    open_suite.test("a font with impossible numbers", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td (Hi) Tj ET
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /TrueType /FirstChar -9223372036854775808 /Widths [500]
+                /Encoding <</Differences [9223372036854775807 /A /B]>> >> endobj
+            ", @local)
+        try test.eq("Hi\n", pages[0].markdown)
+    })
+    -- Some programs set the flag for a fixed width in every font, and then a whole invoice would be
+    -- code.
+    open_suite.test("fonts with a flag or a name for a fixed width, but with different widths, are no code", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R 10 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td (Illi) Tj 0 -12 Td (Will) Tj ET
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /TrueType /BaseFont /Avenir /FirstChar 73 /LastChar 108
+                /Widths [280 0 0 0 0 0 0 0 0 0 0 0 0 0 940 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 240 0 0 240]
+                /FontDescriptor 6 0 R>> endobj
+            6 0 obj <</Type /FontDescriptor /FontName /Avenir /Flags 33>> endobj
+            10 0 obj <</Type /Page /Contents 11 0 R /Resources <</Font <</F 12 0 R>> >> >> endobj
+            11 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td <0049006C006C0069> Tj 0 -12 Td <00570069006C006C> Tj ET
+            endstream endobj
+            12 0 obj <</Type /Font /Subtype /Type0 /BaseFont /MonoLook /Encoding /Identity-H
+                /DescendantFonts [13 0 R] /ToUnicode 15 0 R>> endobj
+            13 0 obj <</Type /Font /Subtype /CIDFontType2 /BaseFont /MonoLook /FontDescriptor 14 0 R
+                /CIDSystemInfo <</Registry (Adobe) /Ordering (Identity) /Supplement 0>>
+                /DW 500 /W [73 [280] 87 [940] 105 [240] 108 [240]]>> endobj
+            14 0 obj <</Type /FontDescriptor /FontName /MonoLook /Flags 33>> endobj
+            15 0 obj <<>> stream
+            1 begincodespacerange <0000> <FFFF> endcodespacerange
+            1 beginbfrange <0000> <007F> <0000> endbfrange
+            endstream endobj
+            ", @local)
+        try test.eq("Illi Will\n", pages[0].markdown)
+        try test.eq("Illi Will\n", pages[1].markdown)
+    })
+    -- The widths belong to the CIDs of Adobe-GB1, where `A` is 34. With the usual width of 1 there
+    -- would be a space between all letters, or they would leave the page.
+    open_suite.test("a Chinese font with Unicode codes has the widths of its Latin letters", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td <00410042> Tj 10 0 Td <00410042> Tj 13 0 Td <4E2D> Tj ET
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /Type0 /BaseFont /STSongStd-Light /Encoding /UniGB-UCS2-H
+                /DescendantFonts [6 0 R]>> endobj
+            6 0 obj <</Type /Font /Subtype /CIDFontType0 /BaseFont /STSongStd-Light
+                /CIDSystemInfo <</Registry (Adobe) /Ordering (GB1) /Supplement 2>>
+                /DW 1000 /W [34 [500] 35 35 500]>> endobj
+            ", @local)
+        try test.eq("ABAB 中\n", pages[0].markdown)
+    })
+    -- In the first font a space has the CID 32, and there are none below it. The second one says it
+    -- itself. The CIDs of the third one are numbers of glyphs, which say nothing without the font.
+    open_suite.test("CIDs without a table are Unicode if the font looks like it", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 6 0 R /Resources <</Font <</F 7 0 R>> >> >> endobj
+            4 0 obj <</Type /Page /Contents 6 0 R /Resources <</Font <</F 8 0 R>> >> >> endobj
+            5 0 obj <</Type /Page /Contents 6 0 R /Resources <</Font <</F 9 0 R>> >> >> endobj
+            6 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td <0041004200E4> Tj ET
+            endstream endobj
+            7 0 obj <</Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H
+                /DescendantFonts [<</Subtype /CIDFontType0 /DW 500 /W [32 [250] 65 [500 500]]>>]>> endobj
+            8 0 obj <</Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode /Identity-H
+                /DescendantFonts [<</Subtype /CIDFontType0 /DW 500>>]>> endobj
+            9 0 obj <</Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H
+                /DescendantFonts [<</Subtype /CIDFontType0 /DW 500 /W [3 [250] 32 [500] 65 [500 500]]>>]>> endobj
+            ", @local)
+        try test.eq("ABä\n", pages[0].markdown)
+        try test.eq("ABä\n", pages[1].markdown)
+        try test.eq("", pages[2].markdown)
+    })
+    open_suite.test("a character that is larger than every page", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (Hi) Tj /R 1000000000000000000000000000000 Tf (Ho) Tj ET", @local)
+        try test.eq("Hi\n", text)
+    })
+    open_suite.test("a table that starts with the largest number", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page>> endobj
+            xref
+            9223372036854775807 2
+            0000000009 00000 n
+            0000000009 00000 n
+            trailer <</Root 1 0 R>>
+            startxref
+            157
+            %%EOF
+            ", @local)
+        try test.eq(1, pages.len)
+    })
+    -- The password of the owner is hashed in another way than the one of the user if the key is
+    -- shorter than 128 bits.
+    open_suite.test("a key of 40 bits in revision 3 opens with both passwords", fun() !void {
+        let @local = Arena()
+        let data = bm"
+            %PDF-1.4
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page>> endobj
+            4 0 obj <</Filter /Standard /V 2 /R 3 /Length 40 /P -4
+                /O <3C482162008FAFCB228B7DB3C43A1090BC5B56E9B1556E89FC0656FD291F4908>
+                /U <B53E4C5BCE7C8D71CFE7E7E35E8253EE00000000000000000000000000000000>>> endobj
+            trailer <</Root 1 0 R /Encrypt 4 0 R /ID [<00112233445566778899AABBCCDDEEFF> <00112233445566778899AABBCCDDEEFF>]>>
+            "
+        let as_user = try pdf.extract(data, @local, "user")
+        try test.eq(1, as_user.len)
+        let as_owner = try pdf.extract(data, @local, "owner")
+        try test.eq(1, as_owner.len)
+        try test.err(pdf.extract(data, @local, "other"), pdf.OpenErr.wrong_password)
+        try test.err(pdf.extract(data, @local), pdf.OpenErr.wrong_password)
+    })
+    -- A file can ask for any depth, and the stack is short, most of all on wasm32.
+    open_suite.test("a stream whose length is in a stream, and so on for 20000 streams", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(1024, @local)
+        sw.write(m"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            5 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> endobj
+            4 0 obj <</Length 6 0 R>> stream
+            BT /F 10 Tf 50 700 Td (Hi) Tj ET
+            endstream endobj
+            ")
+        for i in 6..20006 {
+            sw.write(f"{i} 0 obj <</Length {i + 1} 0 R>> stream\n1\nendstream endobj\n")
+        }
+        let pages = try pdf.extract(sw.as_str().as_bytes(), @local)
+        try test.eq("Hi\n", pages[0].markdown)
+    })
+    open_suite.test("a tree of pages that is 20000 nodes deep", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(1024, @local)
+        sw.write(m"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 6 0 R>> endobj
+            3 0 obj <</Type /Page /MediaBox [0 0 600 800] /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            5 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td (Hi) Tj ET
+            endstream endobj
+            ")
+        for i in 6..20006 {
+            sw.write(f"{i} 0 obj <</Type /Pages /Kids [{i + 1} 0 R]>> endobj\n")
+        }
+        sw.write("20006 0 obj <</Type /Pages /Kids [3 0 R]>> endobj\n")
+        let pages = try pdf.extract(sw.as_str().as_bytes(), @local)
+        try test.eq(1, pages.len)
+        try test.eq("Hi\n", pages[0].markdown)
+    })
+    -- poppler and PDFium also show such a page twice.
+    open_suite.test("a tree of pages that contains itself and one page twice", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [2 0 R 5 0 R 4 0 R 3 0 R]>> endobj
+            3 0 obj <</Type /Page /MediaBox [0 0 300 300]>> endobj
+            4 0 obj <</Type /Page /MediaBox [0 0 400 400]>> endobj
+            5 0 obj <</Type /Pages /Kids [3 0 R 6 0 R]>> endobj
+            6 0 obj <</Type /Page /MediaBox [0 0 600 600]>> endobj
+            ", @local)
+        try test.eq(4, pages.len)
+        try test.eq(300.0, pages[0].width)
+        try test.eq(600.0, pages[1].width)
+        try test.eq(400.0, pages[2].width)
+        try test.eq(300.0, pages[3].width)
+    })
+    open_suite.test("a CMap that is built on itself", fun() !void {
+        let @local = Arena()
+        let pages = try pdf.extract(bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            BT /F 10 Tf 50 700 Td <00480069> Tj ET
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /Type0 /BaseFont /Any /Encoding 6 0 R /DescendantFonts [7 0 R]>> endobj
+            6 0 obj <</Type /CMap /UseCMap 6 0 R>> stream
+            1 begincodespacerange <0000> <FFFF> endcodespacerange
+            1 begincidrange <0000> <FFFF> 0 endcidrange
+            endstream endobj
+            7 0 obj <</Type /Font /Subtype /CIDFontType2 /BaseFont /Any
+                /CIDSystemInfo <</Registry (Adobe) /Ordering (Identity) /Supplement 0>> >> endobj
+            ", @local)
+        try test.eq(1, pages.len)
+    })
+    -- The parenthesis in the data would swallow the rest of the page as a string.
+    open_suite.test("the letters EI in the data of an image are not its end if no text follows", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (Before) Tj ET BI /W 4 /H 1 /BPC 8 /CS /G ID \x01 EI \x02( EI BT /R 10 Tf 50 650 Td (After) Tj ET",
+            @local)
+        try test.eq("Before\n\nAfter\n", text)
+    })
+    open_suite.test("the letters EI in the data of an image are not its end without a space in front", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (Before) Tj ET BI /W 4 /H 1 /BPC 8 /CS /G ID aEI (((((((( EI BT /R 10 Tf 50 650 Td (After) Tj ET",
+            @local)
+        try test.eq("Before\n\nAfter\n", text)
+    })
+    open_suite.test("the letters EI in ASCII85 are not the end of an image", fun() !void {
+        let @local = Arena()
+        let text = try text_of(
+            "BT /R 10 Tf 50 700 Td (Before) Tj ET BI /W 4 /H 1 /BPC 8 /CS /G /F [/A85 /Fl] ID ab EI abcdefgh( ~>EI BT /R 10 Tf 50 650 Td (After) Tj ET",
+            @local)
+        try test.eq("Before\n\nAfter\n", text)
+    })
+    -- A search for the end that reads the rest of the page for each image takes minutes here.
+    open_suite.test("a page with 100000 images inside of its content", fun() !void {
+        let @local = Arena()
+        let sw = StrWriter.new(1024, @local)
+        for i in 0..100000 {
+            sw.write("BI /W 1 /H 1 /BPC 8 /CS /G ID x EI ")
+        }
+        sw.write("BT /R 10 Tf 50 700 Td (Hi) Tj ET")
+        let text = try text_of(sw.as_str(), @local)
+        try test.eq("Hi\n", text)
+    })
+    _ = open_suite.run()
+
+    -- A small file can take a lot of memory in many ways. Each test has one of them, and the limit
+    -- is far below what it takes.
+    let limit_suite = test.Suite.new("pdf: size limit", @local)
+    limit_suite.test("every limit gives the whole text or an error", fun() !void {
+        let @local = Arena()
+        mut good = 0
+        for i in 0..200 {
+            let result = text_of("BT /R 10 Tf 50 700 Td (Hello) Tj ET", @local, max_size = 200 * i)
+            match result {
+                case Err e:
+                    try test.ok(e == pdf.OpenErr.too_large)
+                    try test.eq(0, good, "a larger limit fails")
+                case Str text:
+                    try test.eq("Hello\n", text)
+                    good += 1
+            }
+        }
+        try test.gt_int(good, 0)
+        try test.lt_int(good, 200)
+    })
+    limit_suite.test("a stream that unpacks to 256000 bytes", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R>> endobj
+            4 0 obj <</Filter [/ASCIIHexDecode /RunLengthDecode]>> stream
+            {"8120".repeat(2000, @local)}>
+            endstream endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("a page that has the same stream 100 times", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents [{"4 0 R ".repeat(100, @local)}]>> endobj
+            4 0 obj <<>> stream
+            {"0 0 m ".repeat(1000, @local)}
+            endstream endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("1000 characters", fun() !void {
+        let @local = Arena()
+        let content = f"BT /R 0.1 Tf 50 700 Td ({"a".repeat(1000, @local)}) Tj ET".build(@local)
+        try test.eq(1001, (try text_of(content, @local)).bytes_len())
+        try test.err(text_of(content, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("three pages that only fit one after the other", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /MediaBox [0 0 600 800]
+                /Resources <</Font <</F 7 0 R>> >> >> endobj
+            3 0 obj <</Type /Page /Contents 6 0 R>> endobj
+            4 0 obj <</Type /Page /Contents 6 0 R>> endobj
+            5 0 obj <</Type /Page /Contents 6 0 R>> endobj
+            6 0 obj <<>> stream
+            BT /F 0.1 Tf 50 700 Td ({"a".repeat(1000, @local)}) Tj ET
+            endstream endobj
+            7 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> endobj
+            ".build(@local)
+        let pages = try pdf.extract(data, @local, max_size = 400000)
+        try test.eq(1001, pages[2].markdown.bytes_len())
+    })
+    limit_suite.test("a character that stands for 1000 letters", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            BT /F 0.1 Tf 50 700 Td ({"A".repeat(200, @local)}) Tj ET
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /Type1 /BaseFont /Helvetica /ToUnicode 6 0 R>> endobj
+            6 0 obj <<>> stream
+            1 beginbfchar <41> <{"0061".repeat(1000, @local)}> endbfchar
+            endstream endobj
+            ".build(@local)
+        try test.eq(200001, (try pdf.extract(data, @local))[0].markdown.bytes_len())
+        try test.err(pdf.extract(data, @local, max_size = 150000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("settings that are saved 1000 times", fun() !void {
+        let @local = Arena()
+        let content = "q ".repeat(1000, @local)
+        try test.eq("", try text_of(content, @local))
+        try test.err(text_of(content, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("2000 marks", fun() !void {
+        let @local = Arena()
+        let simple = "/A BMC ".repeat(2000, @local)
+        try test.eq("", try text_of(simple, @local))
+        try test.err(text_of(simple, @local, max_size = 100000), pdf.OpenErr.too_large)
+        let with_settings = "/A /B BDC ".repeat(2000, @local)
+        try test.eq("", try text_of(with_settings, @local))
+        try test.err(text_of(with_settings, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("an array with 2000 numbers and a dictionary with 2000 members", fun() !void {
+        let @local = Arena()
+        let array = f"[{"1 ".repeat(2000, @local)}] 0 d".build(@local)
+        try test.eq("", try text_of(array, @local))
+        try test.err(text_of(array, @local, max_size = 100000), pdf.OpenErr.too_large)
+        let dict = f"/A <<{"/B 1 ".repeat(2000, @local)}>> DP".build(@local)
+        try test.eq("", try text_of(dict, @local))
+        try test.err(text_of(dict, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("a text of 1000 letters that replaces 200 drawings", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Properties <</P 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            {"/S /P BDC EMC ".repeat(200, @local)}
+            endstream endobj
+            5 0 obj <</ActualText ({"a".repeat(1000, @local)})>> endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("the same link and the same field 200 times", fun() !void {
+        let @local = Arena()
+        let link = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Annots [{"4 0 R ".repeat(200, @local)}]>> endobj
+            4 0 obj <</Subtype /Link /Rect [0 0 9 9] /A <</URI ({"a".repeat(1000, @local)})>> >> endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(link, @local)).len)
+        try test.err(pdf.extract(link, @local, max_size = 100000), pdf.OpenErr.too_large)
+        let field = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Annots [{"4 0 R ".repeat(200, @local)}]>> endobj
+            4 0 obj <</Subtype /Widget /FT /Tx /Rect [0 0 9 9] /V ({"a".repeat(1000, @local)})>> endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(field, @local)).len)
+        try test.err(pdf.extract(field, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("3000 annotations that show nothing", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Annots 5 0 R>> endobj
+            4 0 obj <</Subtype /Text /Rect [0 0 9 9]>> endobj
+            5 0 obj [{"4 0 R ".repeat(3000, @local)}] endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 450000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("an image that is shown 1000 times", fun() !void {
+        let @local = Arena()
+        let picture = b"<</Subtype /Image /Width 1 /Height 1>> stream\nx\nendstream"
+        let content = "/P Do ".repeat(1000, @local)
+        try test.eq(1, (try pages_of_picture(content, picture, @local)).len)
+        try test.err(pages_of_picture(content, picture, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("20 pages with the same image and the same palette", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [{"<</Type /Page /Contents 3 0 R>> ".repeat(20, @local)}]
+                /MediaBox [0 0 100 100] /Resources <</XObject <</P 4 0 R>> >> >> endobj
+            3 0 obj <<>> stream
+            100 0 0 100 0 0 cm /P Do
+            endstream endobj
+            4 0 obj <</Subtype /Image /Width 1 /Height 1
+                /ColorSpace [/Indexed /DeviceRGB 1 ({"a".repeat(10000, @local)})]>> stream
+            x
+            endstream endobj
+            ".build(@local)
+        try test.eq(20, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("a font that is stored in the resources and used 10 times", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R
+                /Resources <</Font <</F <</Type /Font /Subtype /Type1 /BaseFont /Helvetica>> >> >> >> endobj
+            4 0 obj <<>> stream
+            {"/F 1 Tf ".repeat(10, @local)}
+            endstream endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("the same widths 100 times in a font", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            /F 1 Tf
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /ToUnicode 8 0 R
+                /DescendantFonts [<</Subtype /CIDFontType0 /W [{"1 7 0 R ".repeat(100, @local)}]>>]>> endobj
+            7 0 obj [{"500 ".repeat(1000, @local)}] endobj
+            8 0 obj <<>> stream
+            1 beginbfchar <0041> <0041> endbfchar
+            endstream endobj
+            ".build(@local)
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 400000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("a font with a large CMap for Japanese", fun() !void {
+        let @local = Arena()
+        let data = bm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [3 0 R] /MediaBox [0 0 600 800]>> endobj
+            3 0 obj <</Type /Page /Contents 4 0 R /Resources <</Font <</F 5 0 R>> >> >> endobj
+            4 0 obj <<>> stream
+            /F 1 Tf
+            endstream endobj
+            5 0 obj <</Type /Font /Subtype /Type0 /BaseFont /X /Encoding /90ms-RKSJ-H
+                /DescendantFonts [<</Subtype /CIDFontType0 >>]>> endobj
+            "
+        try test.eq(1, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    limit_suite.test("100 pages without anything", fun() !void {
+        let @local = Arena()
+        let data = fbm"
+            %PDF-1.7
+            1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+            2 0 obj <</Type /Pages /Kids [{"<</Type /Page>> ".repeat(100, @local)}]>> endobj
+            ".build(@local)
+        try test.eq(100, (try pdf.extract(data, @local)).len)
+        try test.err(pdf.extract(data, @local, max_size = 100000), pdf.OpenErr.too_large)
+    })
+    _ = limit_suite.run()
+
+    #if not os.wasm
+    test_samples()
+    #end
+}
+
+#if not os.wasm
+--- Return the pages of a file in `test/pdf`. ---
+fun load(path Str, @a Arena, password Str = "") ![]pdf.Page {
+    let data = try fs.read_file(fs.Path.from_str(f"test/pdf/{path}".build(@a)), @a)
+    try pdf.extract(data, @a, password)
+}
+
+--- Return the text of all pages of a file in `test/pdf`. ---
+fun text_of_file(path Str, @a Arena, password Str = "") !Str {
+    let sw = StrWriter.new(4096, @a)
+    for page, i in try load(path, @a, password) {
+        if i > 0 {
+            sw.write("\n<!-- next page -->\n\n")
+        }
+        sw.write(page.markdown)
+    }
+    sw.as_str()
+}
+
+--- Return the text that belongs to a PDF file, from the Markdown file next to it. ---
+fun expected(path Str, @a Arena) !Str {
+    let data = try fs.read_file(fs.Path.from_str(f"test/pdf/{path}".build(@a)), @a)
+    Str.from_utf8_lossy(data, @a)
+}
+
+let works_now = "this works now, so move it out of the todo suite"
+
+fun sum(data []U8) Int {
+    mut total = 0
+    for b in data {
+        total += b.to_int()
+    }
+    total
+}
+
+fun test_samples() void {
+    let @local = Arena()
+    let text_suite = test.Suite.new("pdf: text of the samples", @local)
+    text_suite.test("LaTeX", fun() !void {
+        let @local = Arena()
+        try test.eq(
+            try expected("pypdf/minimal-document.md", @local), try text_of_file("pypdf/minimal-document.pdf", @local))
+        try test.eq(
+            try expected("pypdf/pdflatex-4-pages.md", @local), try text_of_file("pypdf/pdflatex-4-pages.pdf", @local))
+    })
+    text_suite.test("LaTeX with a table of contents and headings", fun() !void {
+        let @local = Arena()
+        try test.eq(
+            try expected("pypdf/pdflatex-outline.md", @local), try text_of_file("pypdf/pdflatex-outline.pdf", @local))
+    })
+    text_suite.test("LaTeX with two columns and a table", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("pypdf/multicolumn.md", @local), try text_of_file("pypdf/multicolumn.pdf", @local))
+    })
+    text_suite.test("LibreOffice, with a link", fun() !void {
+        let @local = Arena()
+        let pages = try load("pypdf/libre-office-link.pdf", @local)
+        try test.eq("This is [a link to an awesome blog](https://martin-thoma.com/).\n", pages[0].markdown)
+    })
+    text_suite.test("LibreOffice with a long paragraph", fun() !void {
+        let @local = Arena()
+        try test.eq(
+            try expected("pypdf/libre-office-writer.md", @local),
+            try text_of_file("pypdf/libre-office-writer.pdf", @local))
+    })
+    text_suite.test("a German invoice with a table from Chrome", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("own/chrome-invoice.md", @local), try text_of_file("own/chrome-invoice.pdf", @local))
+    })
+    text_suite.test("an article with two columns, a footnote and code from Chrome", fun() !void {
+        let @local = Arena()
+        let text = try text_of_file("own/chrome-article.pdf", @local)
+        try test.contains_str(text, "that the water can no longer hold.1 The bend grows a little every year")
+        try test.contains_str(text, "can take a whole field.\n\n## The Shortcut\n\nTwo bends can come")
+        try test.contains_str(text, "*out of date* after one night.\n\nA program can show all of this")
+        try test.contains_str(
+            text, "```\nfor point in river {\n    let push = point.bend * speed\n    point.move(push)\n}\n```\n")
+        try test.contains_str(text, "1 The soil is mostly sand and gravel.\n")
+    })
+    text_suite.test("a French letter from macOS", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("own/macos-letter.md", @local), try text_of_file("own/macos-letter.pdf", @local))
+    })
+    -- todo: "New York" is torn into two paragraphs at the end of a column, because a sentence only
+    -- goes on in the next column if its next word starts with a small letter.
+    text_suite.test("the Federal Register with three columns", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("govdocs/000013.md", @local), try text_of_file("govdocs/000013.pdf", @local))
+    })
+    -- todo: The empty lines between the paragraphs are missing in the code block.
+    text_suite.test("a decision that looks like it was typed", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("govdocs/000020.md", @local), try text_of_file("govdocs/000020.pdf", @local))
+    })
+    text_suite.test("a letter with footnotes and mixed bold and italic text", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("govdocs/806141.md", @local), try text_of_file("govdocs/806141.pdf", @local))
+    })
+    text_suite.test("ReportLab, Qt, FPDF and Apache FOP", fun() !void {
+        let @local = Arena()
+        try test.eq(
+            "Signed: 12-34-2007T12:34:56 Fingerprint: asdfSa2123 Name: Foo Bar\n",
+            try text_of_file("pypdf/reportlab-overlay.pdf", @local))
+        try test.eq("# Header\n\n**Foo:** bar **ABC:** DEF\n", try text_of_file("pypdf/pdfkit.pdf", @local))
+        try test.eq(
+            "Some text.\n\nLine 1 Line 2\n\nNot highlighted\n", try text_of_file("pypdf/annotated_pdf.pdf", @local))
+        try test.eq(
+            "What follows is an image embedded as a Form XObject:\n",
+            try text_of_file("ocrmypdf/formxobject.pdf", @local))
+    })
+    text_suite.test("headings of three sizes on several pages", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("pdfbox/with_outline.md", @local), try text_of_file("pdfbox/with_outline.pdf", @local))
+    })
+    text_suite.test("PDF/A with headings and paragraphs with a hanging indent", fun() !void {
+        let @local = Arena()
+        let pages = try load("pypdf/crazyones-pdfa.pdf", @local)
+        -- The file has no apostrophes.
+        try test.eq(m"
+            # The Crazy Ones
+
+            ## October 14, 1998
+
+            Heres to the crazy ones. The misfits. The rebels. The troublemakers.
+
+            The round pegs in the square holes.
+
+            The ones who see things differently. Theyre not fond of rules. And they have no respect for the status quo. You can quote them, disagree with them, glorify or vilify them.
+
+            About the only thing you cant do is ignore them. Because they change things. They invent. They imagine. They heal. They explore. They create. They inspire. They push the human race forward.
+
+            Maybe they have to be crazy.
+
+            How else can you stare at an empty canvas and see a work of art? Or sit in silence and hear a song thats never been written? Or gaze at a red planet and see a laboratory on wheels?
+
+            We make tools for these kinds of people.
+
+            While some see them as the crazy ones, we see genius. Because the people who are crazy enough to think they can change the world, are the ones who do.
+
+            ", pages[0].markdown)
+    })
+    text_suite.test("tagged PDF with three pages", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("pypdf/tagged.md", @local), try text_of_file("pypdf/tagged.pdf", @local))
+    })
+    text_suite.test("Shift JIS and EUC without an embedded font", fun() !void {
+        let @local = Arena()
+        let shift_jis = try load("pdfjs/90ms_rksj_h_sample.pdf", @local)
+        try test.eq("Hello ASCII 日本語テスト\n", shift_jis[0].markdown)
+        let euc = try load("pdfjs/noembed-eucjp.pdf", @local)
+        try test.eq("`あいうえお`\n", euc[0].markdown)
+        let identity = try load("pdfjs/noembed-identity-2.pdf", @local)
+        try test.eq("あAbstract012\n", identity[0].markdown)
+    })
+    text_suite.test("Cyrillic", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/issue20453.pdf", @local)
+        try test.eq("Угловая шлифовальная машина\n", pages[0].markdown)
+    })
+    -- These are all letters that names in Europe have. The file draws many accents on their own.
+    text_suite.test("the letters of DIN 91379", fun() !void {
+        let @local = Arena()
+        try test.eq(
+            try expected("pdfbox/GlyphLayoutDIN91379.md", @local),
+            try text_of_file("pdfbox/GlyphLayoutDIN91379.pdf", @local))
+    })
+    text_suite.test("Latin Extended", fun() !void {
+        let @local = Arena()
+        try test.eq(m"
+            ĀāĂăĄąĆćĈĉĊċČčĎď ĐđĒēĔĕĖėĘęĚěĜĝĞğ ĠġĢģĤĥĦħĨĩĪīĬĭĮį İıĲĳĴĵĶķĸĹĺĻļĽľĿ ŀŁłŃńŅņŇňŉŊŋŌōŎŏ ŐőŒœŔŕŖŗŘřŚśŜŝŞş ŠšŢţŤťŦŧŨũŪūŬŭŮů ŰűŲųŴŵŶŷŸŹźŻżŽžſ
+
+            ƀƁƂƃƄƅƆƇƈƉƊƋƌƍƎƏ ƐƑƒƓƔƕƖƗƘƙƚƛƜƝƞƟ ƠơƢƣƤƥƦƧƨƩƪƫƬƭƮƯ ưƱƲƳƴƵƶƷƸƹƺƻƼƽƾƿ ǀǁǂǃǄǅǆǇǈǉǊǋǌǍǎǏ ǐǑǒǓǔǕǖǗǘǙǚǛǜǝǞǟ ǠǡǢǣǤǥǦǧǨǩǪǫǬǭǮǯ ǰǱǲǳǴǵǶǷǸǹǺǻǼǽǾǿ
+
+            ", try text_of_file("pdfium/latin_extended.pdf", @local))
+    })
+    text_suite.test("Arabic is in the order in which it is read", fun() !void {
+        let @local = Arena()
+        try test.eq("البحر الأزرق\n", try text_of_file("pdfium/arabic.pdf", @local))
+    })
+    text_suite.test("Chinese without an embedded font", fun() !void {
+        let @local = Arena()
+        try test.eq(
+            "Hello Tika 123 中文\n", try text_of_file("pdfbox/PDFBOX-6249-cns1-nonembedded-latin.pdf", @local))
+    })
+    text_suite.test("fonts of all kinds", fun() !void {
+        let @local = Arena()
+        try test.eq("Hello World\n", try text_of_file("verapdf/truetype.pdf", @local))
+        try test.eq("# Hello World\n", try text_of_file("verapdf/cid-type0c.pdf", @local))
+        try test.eq("`MMType1 font`\n", try text_of_file("verapdf/mm-type1.pdf", @local))
+        try test.eq(
+            "{fay,jeff,sanjay,wilsonh,kerr,m3b,tushar, kes,gruber}@google.com\n",
+            try text_of_file("pdfium/bigtable_mini.pdf", @local))
+        try test.eq("Veritaserum\n\nUser\u{2010} generated\n", try text_of_file("pdfium/bug_781804.pdf", @local))
+        -- The characters of a Type 3 font are drawings.
+        try test.eq("ABCD\n", try text_of_file("pdfium/bug_642.pdf", @local))
+    })
+    text_suite.test("the text that replaces the glyphs", fun() !void {
+        let @local = Arena()
+        try test.eq("# Hello world\n", try text_of_file("verapdf/actual-text.pdf", @local))
+    })
+    text_suite.test("text and pages that are turned", fun() !void {
+        let @local = Arena()
+        try test.eq(try expected("pdfbox/rotations.md", @local), try text_of_file("pdfbox/PDFBOX-2984-rotations.pdf", @local))
+        try test.eq(m"
+            This is my first page with normal layout. This is the second line on the page.
+
+            <!-- next page -->
+
+            This is my second page. It will have a landscape layout. Second line here.
+
+            ", try text_of_file("pdfbox/rotation.pdf", @local))
+    })
+    text_suite.test("text that the crop box cuts off is left out", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfium/cropped_text.pdf", @local)
+        try test.eq(4, pages.len)
+        try test.eq("odbye, world!\n\no, world!\n", pages[0].markdown)
+        try test.eq("odbye, world!\n\no, world!\n", pages[1].markdown)
+        try test.eq("dbye, world!\n\nworld!\n", pages[2].markdown)
+        try test.eq("dbye, world!\n\nworld!\n", pages[3].markdown)
+    })
+    text_suite.test("Hebrew is in the order in which it is read", fun() !void {
+        let @local = Arena()
+        try test.eq(m"
+            שלום עולם מה שלום כולם?
+
+            אני יורד מן החוטים, אני כבר ילד אמיתי .
+
+            כמו כל הילדים.
+
+            לחיוב פעולות אלה לפי סעיף 15(ב)(4) לחוק מבקר המדינה
+
+            ", try text_of_file("pdfjs/issue11656.pdf", @local))
+    })
+    text_suite.test("Japanese in vertical lines", fun() !void {
+        let @local = Arena()
+        try test.eq(m"
+            ## Vertical text selection
+
+            ### Straight column Slanted column
+
+            # あいうえおかきく
+
+            # あいうえおかきく
+
+            ", try text_of_file("pdfjs/vertical-text-selection.pdf", @local))
+        -- The last letter has a gap in front of it that is as wide as a space.
+        try test.eq("Hell o\n\nHello World!\n", try text_of_file("pdfium/vertical_text.pdf", @local))
+    })
+    text_suite.test("text that is made bold in different ways", fun() !void {
+        let @local = Arena()
+        let text = try text_of_file("pdfjs/poor_man_bold.pdf", @local)
+        try test.contains_str(text, "String drawn again with a shift\n\nShadow drawn first, then the text\n")
+        try test.contains_str(text, "Each glyph drawn three times\n")
+        try test.contains_str(text, "מחרוזת כפולה\n")
+        try test.contains_str(text, "各文字を別々に描く")
+        try test.contains_str(text, "各文字を二回描く")
+        try test.contains_str(text, "縦の文字列を下にずらす")
+    })
+    text_suite.test("a file with a wrong table of objects", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/helloworld-bad.pdf", @local)
+        try test.eq(1, pages.len)
+        try test.eq("Hello, world!\n", pages[0].markdown)
+    })
+    text_suite.test("a table of objects that is damaged, updated or has a loop", fun() !void {
+        let @local = Arena()
+        try test.eq("Sandwiches\n", try text_of_file("qpdf/bad6.pdf", @local))
+        try test.eq("Salad\n", try text_of_file("qpdf/bad8.pdf", @local))
+        try test.eq("Salad\n", try text_of_file("qpdf/incremental-1.pdf", @local))
+        let pages = try load("qpdf/append-xref-loop.pdf", @local)
+        try test.eq(30, pages.len)
+        try test.eq("Potato 0 new\n", pages[0].markdown)
+        try test.eq("Potato 29\n", pages[29].markdown)
+    })
+    text_suite.test("objects in streams", fun() !void {
+        let @local = Arena()
+        try test.eq("Goodbye, world!\n\nHello, world!\n", try text_of_file("pdfium/bug_757705.pdf", @local))
+    })
+    text_suite.test("many pages, pages inside of the tree and a page without content", fun() !void {
+        let @local = Arena()
+        let pages = try load("qpdf/11-pages.pdf", @local)
+        try test.eq(11, pages.len)
+        try test.eq("Original page 1\n", pages[0].markdown)
+        try test.eq("Original page 11\n", pages[10].markdown)
+        -- The pages are written into the tree, and not as objects of their own.
+        try test.eq("Potato\n\n<!-- next page -->\n\nPotato\n", try text_of_file("qpdf/direct-pages.pdf", @local))
+        let empty = try load("qpdf/page-no-content.pdf", @local)
+        try test.eq(3, empty.len)
+        try test.eq("Potato\n", empty[0].markdown)
+        try test.eq("", empty[1].markdown)
+        try test.eq("Potato\n", empty[2].markdown)
+    })
+    _ = text_suite.run()
+
+    -- todo: `std.pdf` returns a wrong text for these files. The Markdown files hold the right one.
+    -- A case fails as soon as its text is right. Use `test.eq` then, and move it to the other samples.
+    let todo_suite = test.Suite.new("pdf: todo", @local)
+    todo_suite.test("a table with a few drawn lines is a table", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("govdocs/806277.md", @local), try text_of_file("govdocs/806277.pdf", @local), works_now)
+    })
+    todo_suite.test("a table with empty and merged cells keeps its cells", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("pypdf/google-doc-document.md", @local), try text_of_file("pypdf/google-doc-document.pdf", @local), works_now)
+    })
+    todo_suite.test("a table whose cells have several lines is a table", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("own/chrome-offer.md", @local), try text_of_file("own/chrome-offer.pdf", @local), works_now)
+    })
+    todo_suite.test("a heading below two columns is read after both of them", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("own/chrome-report.md", @local), try text_of_file("own/chrome-report.pdf", @local), works_now)
+    })
+    todo_suite.test("bullets that are drawn as circles are a list", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("own/chrome-article.md", @local), try text_of_file("own/chrome-article.pdf", @local), works_now)
+    })
+    todo_suite.test("the lines of a table of contents are not joined", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("ocrmypdf/tagged.md", @local), try text_of_file("ocrmypdf/tagged.pdf", @local), works_now)
+    })
+    todo_suite.test("short lines that end at the same place are not joined", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("pdfjs/poor_man_bold.md", @local), try text_of_file("pdfjs/poor_man_bold.pdf", @local), works_now)
+    })
+    todo_suite.test("an Arabic date is in the order in which it is read", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("pdfbox/BidiSample.md", @local), try text_of_file("pdfbox/BidiSample.pdf", @local), works_now)
+    })
+    todo_suite.test("a line with Arabic and Latin words keeps both words whole", fun() !void {
+        let @local = Arena()
+        try test.neq(try expected("pypdf/habibi.md", @local), try text_of_file("pypdf/habibi.pdf", @local), works_now)
+    })
+    todo_suite.test("a form that asks the reader to draw its fields has their values", fun() !void {
+        let @local = Arena()
+        try test.neq(
+            try expected("pypdf/libreoffice-form.md", @local), try text_of_file("pypdf/libreoffice-form.pdf", @local), works_now)
+    })
+    _ = todo_suite.run()
+
+    let password_suite = test.Suite.new("pdf: encrypted samples", @local)
+    -- The letters of the passwords `hôtel` and `âge` are one byte each in the old revisions.
+    password_suite.test("RC4 with 40 bits", fun() !void {
+        let @local = Arena()
+        try test.eq("`Hello`\n", try text_of_file("pdfbox/PasswordSample-40bit.pdf", @local, "user"))
+        try test.eq("`Hello`\n", try text_of_file("pdfbox/PasswordSample-40bit.pdf", @local, "owner"))
+        let expected_text = "Goodbye, world!\n\nHello, world!\n"
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r2.pdf", @local, "hôtel"))
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r2.pdf", @local, "âge"))
+    })
+    password_suite.test("RC4 with 128 bits", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/issue15893_reduced.pdf", @local, "test")
+        try test.eq("Issue 15893 - password\n", pages[0].markdown)
+        -- This is the document of `libre-office-writer.pdf` with a password.
+        try test.eq(
+            try expected("pypdf/libre-office-writer.md", @local),
+            try text_of_file("pypdf/libreoffice-writer-password.pdf", @local, "openpassword"))
+        try test.eq("`Hello`\n", try text_of_file("pdfbox/PasswordSample-128bit.pdf", @local, "user"))
+        try test.eq("`Hello`\n", try text_of_file("pdfbox/PasswordSample-128bit.pdf", @local, "owner"))
+        let expected_text = "Goodbye, world!\n\nHello, world!\n"
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r3.pdf", @local, "hôtel"))
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r3.pdf", @local, "âge"))
+    })
+    password_suite.test("AES with 128 bits", fun() !void {
+        let @local = Arena()
+        let pages = try load("qpdf/V4-aes.pdf", @local)
+        try test.eq(30, pages.len)
+        try test.eq("Potato 0\n", pages[0].markdown)
+        try test.eq("Potato 29\n", pages[29].markdown)
+        let document = "# test\n\nfile:///C\\|/Users/User/Desktop/1.txt\\[5/21/2016 6:24:00 AM\\]\n"
+        try test.eq(document, try text_of_file("pdfium/encrypted.pdf", @local, "1234"))
+        try test.eq(document, try text_of_file("pdfium/encrypted.pdf", @local, "5678"))
+    })
+    password_suite.test("AES with 256 bits, revision 5", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/issue21579.pdf", @local, "pässwört")
+        try test.eq(
+            "repro1a: AES-256 R5, password ’passwoert’ with umlauts If you can read this, decryption succeeded.\n",
+            pages[0].markdown)
+        let expected_text = "Goodbye, world!\n\nHello, world!\n"
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r5.pdf", @local, "hôtel"))
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r5.pdf", @local, "âge"))
+    })
+    password_suite.test("AES with 256 bits, revision 6", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/issue6010_2.pdf", @local, "æøå")
+        try test.eq("Issue 6010\n", pages[0].markdown)
+        try test.eq("`Hello`\n", try text_of_file("pdfbox/PasswordSample-256bit.pdf", @local, "user"))
+        try test.eq("`Hello`\n", try text_of_file("pdfbox/PasswordSample-256bit.pdf", @local, "owner"))
+        let expected_text = "Goodbye, world!\n\nHello, world!\n"
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r6.pdf", @local, "hôtel"))
+        try test.eq(expected_text, try text_of_file("pdfium/encrypted_hello_world_r6.pdf", @local, "âge"))
+        let potatoes = try load("qpdf/enc-r6-view-master.pdf", @local, "view")
+        try test.eq(30, potatoes.len)
+        try test.eq("Potato 29\n", potatoes[29].markdown)
+        try test.eq(30, (try load("qpdf/enc-r6-view-master.pdf", @local, "master")).len)
+    })
+    password_suite.test("a file that opens without its owner password", fun() !void {
+        let @local = Arena()
+        let expected = "Bluebeam should be encrypting this.\n"
+        let open = try load("pdfjs/pr6531_2.pdf", @local)
+        try test.eq(expected, open[0].markdown)
+        let owner = try load("pdfjs/pr6531_2.pdf", @local, "asdfasdf")
+        try test.eq(expected, owner[0].markdown)
+    })
+    password_suite.test("a wrong password or none", fun() !void {
+        let @local = Arena()
+        try test.err(load("pdfjs/issue15893_reduced.pdf", @local, "wrong"), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfjs/issue21579.pdf", @local), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfjs/issue6010_2.pdf", @local), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfium/encrypted.pdf", @local, "tiger"), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfium/encrypted_hello_world_r2.pdf", @local), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfium/encrypted_hello_world_r3.pdf", @local, "hotel"), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfium/encrypted_hello_world_r5.pdf", @local, "hotel"), pdf.OpenErr.wrong_password)
+        try test.err(load("pdfium/encrypted_hello_world_r6.pdf", @local, "hotel"), pdf.OpenErr.wrong_password)
+    })
+    _ = password_suite.run()
+
+    let image_suite = test.Suite.new("pdf: images of the samples", @local)
+    image_suite.test("the same image as LZW, ASCII85 and fax data", fun() !void {
+        let @local = Arena()
+        let expected = m"
+            ................
+            ................
+            ................
+            ...#........#...
+            ................
+            .......#........
+            .......#........
+            .......#........
+            .......#........
+            ................
+            ...#.......#....
+            ...#......##....
+            ....#######.....
+            ................
+            ................
+            ................
+
+            "
+        let lzw = try load("pypdf/imagemagick-lzw.pdf", @local)
+        let lzw_image = try lzw[0].image else { panic("the page has no image") }
+        try test.eq(expected, draw_bytes(lzw_image.data, @local))
+        let ascii = try load("pypdf/imagemagick-ASCII85Decode.pdf", @local)
+        let ascii_image = try ascii[0].image else { panic("the page has no image") }
+        try test.eq(expected, draw_bytes(ascii_image.data, @local))
+        let fax = try load("pypdf/imagemagick-CCITTFaxDecode.pdf", @local)
+        let fax_image = try fax[0].image else { panic("the page has no image") }
+        match fax_image.format {
+            case ccitt.Params params:
+                let rows = ccitt.decode(fax_image.data, params, @local)
+                try test.eq(expected, draw_bits(rows, @local))
+            else: panic("the image is no fax")
+        }
+    })
+    image_suite.test("the same image on six pages, one of them as JPEG", fun() !void {
+        let @local = Arena()
+        let pages = try load("pypdf/imagemagick-images.pdf", @local)
+        try test.eq(6, pages.len)
+        let first = try pages[0].image else { panic("the page has no image") }
+        try test.eq(4590, sum(first.data))
+        let second = try pages[1].image else { panic("the page has no image") }
+        try test.eq(first.data, second.data)
+        let third = try pages[2].image else { panic("the page has no image") }
+        try test.eq(first.data, third.data)
+        let fifth = try pages[4].image else { panic("the page has no image") }
+        try test.eq(first.data, fifth.data)
+        let sixth = try pages[5].image else { panic("the page has no image") }
+        try test.eq(first.data, sixth.data)
+        let photo = try pages[3].image else { panic("the page has no image") }
+        match photo.format {
+            case pdf.JPEG:
+            else: panic("the image is no JPEG")
+        }
+        try test.eq(16, photo.width)
+        try test.eq(1145, photo.data.len)
+        try test.eq(b"\xFF\xD8\xFF", photo.data[..3])
+    })
+    -- The sums are those of the pixels that `pdfimages` of poppler writes.
+    image_suite.test("the filters of PNG with 16, 8 and 4 bits", fun() !void {
+        let @local = Arena()
+        let pages = try load("qpdf/png-filters.pdf", @local)
+        try test.eq(12, pages.len)
+        let gray = try pages[1].image else { panic("the page has no image") }
+        try test.eq(32 * 32, gray.data.len)
+        try test.eq(117320, sum(gray.data))
+        let color = try pages[2].image else { panic("the page has no image") }
+        try test.eq(3 * 32 * 32, color.data.len)
+        try test.eq(326685, sum(color.data))
+        let last_color = try pages[10].image else { panic("the page has no image") }
+        try test.eq(342867, sum(last_color.data))
+        let deep = try pages[0].image else { panic("the page has no image") }
+        match deep.format {
+            case pdf.Pixels p:
+                try test.eq(16, p.bits)
+                try test.eq(3, p.channels)
+            else: panic("the image has no pixels")
+        }
+        try test.eq(2 * 3 * 32 * 32, deep.data.len)
+        let small = try pages[11].image else { panic("the page has no image") }
+        match small.format {
+            case pdf.Pixels p: try test.eq(4, p.bits)
+            else: panic("the image has no pixels")
+        }
+        try test.eq(64090, sum(small.data))
+    })
+    image_suite.test("a page from a fax machine", fun() !void {
+        let @local = Arena()
+        let pages = try load("ocrmypdf/kcs.pdf", @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        try test.eq(1914, image.width)
+        try test.eq(930, image.height)
+        let rows = match image.format {
+            case ccitt.Params params: ccitt.decode(image.data, params, @local)
+            else: panic("the image is no fax")
+        }
+        mut black = 0
+        for b in rows {
+            for i in 0..8 {
+                black += 1 - ((b.to_int() >> i) & 1)
+            }
+        }
+        -- poppler has the same number of black pixels.
+        try test.eq(92449, black)
+    })
+    -- The pixels of this page would take 153 MB, so nothing may unpack them.
+    image_suite.test("a very large fax", fun() !void {
+        let @local = Arena()
+        let pages = try load("ocrmypdf/hugemono.pdf", @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        try test.eq(35000, image.width)
+        try test.eq(35000, image.height)
+        try test.eq(10554, image.data.len)
+    })
+    image_suite.test("JBIG2", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/jbig2_file_header.pdf", @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        try test.eq(128, image.width)
+        try test.eq(96, image.height)
+        match image.format {
+            case pdf.JBIG2 f:
+                let rows = try jbig2.decode(image.data, f.globals, image.width, image.height, @local)
+                try test.eq(16 * 96, rows.len)
+                -- The margin is white, and the shape on the left is black.
+                try test.eq(b"\xFF", rows[..1])
+                try test.eq(b"\x00", rows[16 * 16 + 3..16 * 16 + 4])
+            else: panic("the image is no JBIG2")
+        }
+    })
+    image_suite.test("JPEG 2000", fun() !void {
+        let @local = Arena()
+        let pages = try load("pdfjs/jp2k-resetprob.pdf", @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        match image.format {
+            case pdf.JPEG2000:
+            else: panic("the image is no JPEG 2000")
+        }
+        try test.eq(40, image.width)
+        try test.eq(27, image.height)
+        try test.eq(2273, image.data.len)
+    })
+    image_suite.test("gray with a palette", fun() !void {
+        let @local = Arena()
+        let pages = try load("pypdf/grayscale-image.pdf", @local)
+        let image = try pages[0].image else { panic("the page has no image") }
+        match image.format {
+            case pdf.Pixels p:
+                try test.eq(8, p.bits)
+                try test.eq(1, p.channels)
+                try test.eq(256, p.palette.len)
+            else: panic("the image has no pixels")
+        }
+        try test.eq(324 * 450, image.data.len)
+    })
+    _ = image_suite.run()
+}
+
+--- Return a line for each row of 16 pixels that have a byte each, with a `#` for a white one. ---
+fun draw_bytes(pixels []U8, @a Arena) Str {
+    let sw = StrWriter.new(1024, @a)
+    for value, i in pixels {
+        sw.write(if value < 128 { "." } else { "#" })
+        sw.write(if i % 16 == 15 { "\n" } else { "" })
+    }
+    sw.as_str()
+}
+
+--- Return a line for each row of 16 pixels that have a bit each, with a `#` for a white one. ---
+fun draw_bits(rows []U8, @a Arena) Str {
+    let sw = StrWriter.new(1024, @a)
+    for i in 0..8 * rows.len {
+        let bit = (rows[i / 8].to_int() >> (7 - i % 8)) & 1
+        sw.write(if bit == 0 { "." } else { "#" })
+        sw.write(if i % 16 == 15 { "\n" } else { "" })
+    }
+    sw.as_str()
+}
+#end

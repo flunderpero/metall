@@ -1,0 +1,29 @@
+Tagged PDF sample
+
+# Structure destinations
+
+This paragraph links to the figure on page 2.
+
+Page 1 of 3
+
+<!-- next page -->
+
+Tagged PDF sample
+
+# A figure
+
+This paragraph starts on page 2 and
+
+Page 2 of 3
+
+<!-- next page -->
+
+Tagged PDF sample
+
+continues on page 3.
+
+This text is drawn by a form XObject.
+
+Back to the first page
+
+Page 3 of 3

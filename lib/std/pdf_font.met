@@ -1,0 +1,1318 @@
+--- # Fonts of a PDF file
+
+    This is a part of `std.pdf`. It turns the bytes that a page shows into characters with their
+    text and their width, see ISO 32000-2, chapter 9.
+
+    A PDF file does not have to say which text a glyph stands for. These are the places to look at,
+    and the first one that has an answer wins:
+
+    1. The `ToUnicode` table of the font.
+    2. The predefined encoding or the glyph names of the font.
+    3. The character collection, for Asian fonts.
+    4. The tables of the embedded font.
+    5. The code itself, if it is a printable ASCII character.
+
+    A `CMap` splits the bytes of a string into character codes and gives a CID or a text to each of
+    them. A `FontFile` is what an embedded font says about its characters. The shapes of the glyphs
+    are not read. An embedded font is often cut down and can be damaged. Then its tables have less
+    in them, which is not an error. ---
+use std.cmp
+use std.list.List
+use std.pattern
+use std.scanner.Scanner
+use obj = std.pdf_file
+use tables = std.pdf_tables
+
+--- This is a character that a page shows. ---
+pub struct Char {
+    --- This is the text, or nothing if it is not known. ---
+    pub text Str
+    --- The next character is this far away, for a font size of 1. ---
+    pub width Float
+    --- This is the byte 32, which the word spacing applies to. ---
+    pub is_space Bool
+}
+
+--- These are the widths of the CIDs from `low` to `high`. ---
+struct WidthRange {
+    low Int
+    high Int
+    --- There is one width for each CID, or one for all of them. ---
+    widths []Float
+}
+
+pub nocopy struct Font {
+    pub is_bold Bool
+    pub is_italic Bool
+    --- All characters have the same width, as in program code. ---
+    pub is_mono Bool
+    pub is_vertical Bool
+    --- The characters are this high for a font size of 1.
+
+        Only a Type 3 font has its own height. ---
+    pub height Float
+    is_composite Bool
+    --- These are the characters of a font with one byte per code. ---
+    chars [256]Char
+    --- This and the rest is for composite fonts, which have more characters. ---
+    cmap CMap
+    to_unicode CMap
+    cid_texts []Str
+    glyph_texts []Str
+    --- There are two bytes for each CID, or nothing if the glyph has the same number. ---
+    cid_to_glyph []U8
+    --- This is the name of a font that is not a part of the file, or nothing. ---
+    missing_name []U8
+    widths []WidthRange
+    default_width Float
+    --- The CIDs are probably Unicode. This is only used if nothing else says what a CID means. ---
+    has_unicode_cids Bool
+}
+
+--- A text of a table takes about this many bytes. ---
+let text_size = 24
+
+--- Return a font without any table, which is used if a page names no font. ---
+pub fun Font.new(@a Arena) &mut Font {
+    let no_cmap = CMap.parse(b"", @a)
+    mut chars = [256 of Char("", 0.5, false)]
+    for code in 32..127 {
+        chars[code].text = f"{Rune.from_u32_lossy(code.to_u32_wrapping())}".build(@a)
+    }
+    chars[32].is_space = true
+
+    @a.new(Font(false, false, false, false, 1.0, false, chars, no_cmap, no_cmap, [], [], [], b"", [], 1.0, false))
+}
+
+pub fun Font.load(f &mut obj.File, dict obj.Dict, @a Arena) &mut Font {
+    let @local = Arena()
+    let font = Font.new(@a)
+    match f.get(dict, b"ToUnicode") {
+        case obj.Stream s:
+            let data = f.decode(s, @local).data
+            font.to_unicode = CMap.parse(data, @a)
+        else:
+    }
+    let subtype = f.get(dict, b"Subtype").as_name().or_default(b"")
+    let descendants = f.get(dict, b"DescendantFonts").items()
+    font.is_composite = subtype == b"Type0" and descendants.len > 0
+    let inner = if font.is_composite { f.resolve(descendants[0]).as_dict() } else { dict }
+    let descriptor = f.get(inner, b"FontDescriptor").as_dict()
+    font.load_style(f, dict, descriptor)
+    mut embedded = FontFile([], [], [])
+    mut is_embedded = false
+    for key in [b"FontFile", b"FontFile2", b"FontFile3"][..] {
+        match f.get(descriptor, key) {
+            case obj.Stream s:
+                let data = f.decode(s, @a).data
+                embedded = FontFile.parse(data, @a)
+                is_embedded = true
+            else:
+        }
+    }
+    if font.is_composite {
+        font.load_composite(f, dict, inner, &embedded, is_embedded, @a)
+    } else {
+        font.load_simple(f, dict, descriptor, subtype, &embedded, @a)
+    }
+    -- A small file can have many fonts that use the same large tables.
+    let range_count = font.cmap.ranges.len + font.to_unicode.ranges.len + font.widths.len
+    let text_count = font.cid_texts.len + embedded.texts.len
+    _ = f.count(range_count * obj.item_size + text_count * text_size)
+    font
+}
+
+--- A font has no fixed width if its widest character is this much wider than its narrowest one.
+
+    The widths decide and not the flag and the name, because some programs set the flag for every
+    font. pdf.js agrees. A font with a fixed width can have a few characters that are 2 % off. ---
+let max_mono_spread = 1.1
+
+--- Find out how the font looks from its flags and its name. ---
+fun Font.load_style(font &mut Font, f &mut obj.File, dict obj.Dict, descriptor obj.Dict) void {
+    let @local = Arena()
+    let flags = f.int(descriptor, b"Flags", 0)
+    let raw_name = f.get(dict, b"BaseFont").as_name().or_default(b"")
+    let any_case = Str.from_utf8_lossy(raw_name, @local)
+    let name = any_case.fold_case(@local)
+    let has_one_of = fun[name](parts []Str) Bool {
+        for part in parts {
+            if name.contains(part) {
+                return true
+            }
+        }
+        false
+    }
+    let is_heavy = f.int(descriptor, b"FontWeight", 400) >= 600
+    -- The names with `cm` and `sf` are the fonts of TeX. The bold fonts of URW end with `Medi`.
+    font.is_bold = flags & 0x40000 != 0 or is_heavy or name.ends_with("medi") or
+        has_one_of(["bold", "black", "heavy", "demi", "cmbx", "sfbx", "cmssbx"][..])
+    font.is_italic = flags & 0x40 != 0 or has_one_of(["italic", "oblique", "cmti", "sfti"][..])
+    font.is_mono = flags & 1 != 0 or
+        has_one_of(["courier", "mono", "consol", "menlo", "typewriter", "cmtt", "sftt"][..])
+}
+
+fun Font.load_simple(
+    font &mut Font, f &mut obj.File, dict obj.Dict, descriptor obj.Dict, subtype []U8,
+    embedded &FontFile, @a Arena) void {
+    let base_font = f.get(dict, b"BaseFont").as_name().or_default(b"")
+    let encoding = f.get(dict, b"Encoding")
+    let encoding_name = match encoding {
+        case obj.Name n: n.bytes
+        else: f.get(encoding.as_dict(), b"BaseEncoding").as_name().or_default(b"")
+    }
+    let is_true_type = subtype == b"TrueType"
+    let is_dingbats = base_font.contains(b"Dingbats")
+    let table = when {
+        case encoding_name == b"WinAnsiEncoding": tables.win_ansi_encoding[..]
+        case encoding_name == b"MacRomanEncoding": tables.mac_roman_encoding[..]
+        case encoding_name == b"MacExpertEncoding": tables.mac_expert_encoding[..]
+        case encoding_name == b"StandardEncoding": tables.standard_encoding[..]
+        case base_font.contains(b"Symbol") and embedded.names.len == 0: tables.symbol_encoding[..]
+        case is_dingbats and embedded.names.len == 0: tables.zapf_dingbats_encoding[..]
+        -- Use `WinAnsiEncoding`, although the standard asks for `StandardEncoding` here too. The
+        -- files that name no encoding were written on Windows, and the two only differ in
+        -- characters that the standard one mostly does not have.
+        case is_true_type: tables.win_ansi_encoding[..]
+        else: tables.standard_encoding[..]
+    }
+    mut names = [256 of b""]
+    for name, code in table {
+        names[code] = name.as_bytes()
+    }
+    -- An embedded font without an encoding has its own codes.
+    let has_own_codes = encoding_name.len == 0 and (embedded.names.len > 0 or embedded.code_glyphs.len > 0)
+    if has_own_codes and embedded.names.len == 256 {
+        for name, code in embedded.names {
+            names[code] = name
+        }
+    }
+    let is_symbolic = f.int(descriptor, b"Flags", 0) & 4 != 0
+    mut is_named = [256 of false]
+    mut code = 0
+    for raw in f.get(encoding.as_dict(), b"Differences").items() {
+        match f.resolve(raw) {
+            case Int n: code = n.to_u16_clamped().to_int()
+            case obj.Name n:
+                if code >= 0 and code < 256 {
+                    names[code] = n.bytes
+                    is_named[code] = true
+                }
+                code += 1
+            else:
+        }
+    }
+    let first = f.int(dict, b"FirstChar", 0)
+    let widths = f.get(dict, b"Widths").items()
+    let missing = f.get(descriptor, b"MissingWidth").as_float().or_default(0.0) / 1000.0
+    -- A Type 3 font has a unit of its own for its widths.
+    let is_type3 = subtype == b"Type3"
+    let matrix = f.floats.<6>(dict, b"FontMatrix").or_default([0.001, 0.0, 0.0, 0.001, 0.0, 0.0])
+    let unit = if is_type3 { matrix[0].abs() } else { 0.001 }
+    mut same_width = 0.0
+    mut width_count = 0
+    mut has_one_width = true
+    mut narrowest = 0.0
+    mut widest = 0.0
+    for code in 0..256 {
+        let c = &mut font.chars[code]
+        c.width = when {
+            case first >= 0 and code >= first and code - first < widths.len:
+                f.resolve(widths[code - first]).as_float().or_default(0.0) * unit
+            case widths.len > 0: missing
+            else: standard_width(base_font, code)
+        }
+        if widths.len > 0 and c.width > 0.0 {
+            has_one_width = has_one_width and (width_count == 0 or c.width == same_width)
+            same_width = c.width
+            width_count += 1
+            narrowest = if narrowest == 0.0 or c.width < narrowest { c.width } else { narrowest }
+            widest = if c.width > widest { c.width } else { widest }
+        }
+        let own_glyph = if embedded.code_glyphs.len == 256 { embedded.code_glyphs[code] } else { 0 }
+        let glyph_text = if own_glyph < embedded.texts.len { embedded.texts[own_glyph] } else { "" }
+        let is_own = has_own_codes and is_symbolic and not is_named[code]
+        -- The names of the symbols in ZapfDingbats are `a1` to `a206`. In any other font such a
+        -- name is only a number.
+        let name = if is_dingbats or not is_numbered(names[code]) { names[code] } else { b"" }
+        c.text = match font.to_unicode.text(code, @a) {
+            case Str text: text
+            case None:
+                match tables.text_of_glyph(name, @a) {
+                    case Str text if not (is_own and not glyph_text.is_empty()): text
+                    else:
+                        when {
+                            case not glyph_text.is_empty(): glyph_text
+                            else: text_of_numbered(names[code], code, @a)
+                        }
+                }
+        }
+    }
+    font.is_mono = when {
+        case widest > max_mono_spread * narrowest: false
+        else: font.is_mono or (has_one_width and width_count >= 10)
+    }
+    if is_type3 {
+        -- The usual units of a font are 1/1000 and 1/2048 of its height. Chrome uses them, and its
+        -- box is only as high as the characters that a page has. Other fonts have a unit for each
+        -- pixel, so only the box says how high they are.
+        let has_font_units = matrix[3].abs() < 0.0011 and matrix[3].abs() > 0.0002
+        let box = f.floats.<4>(dict, b"FontBBox").or_default([0.0, 0.0, 0.0, 0.0])
+        let box_height = (box[3] - box[1]).abs() * matrix[3].abs()
+        -- Many of these fonts leave the box empty. A digit is about half as wide as a font is high.
+        font.height = when {
+            case has_font_units: 1.0
+            case box_height > 0.0: box_height
+            else: 2.0 * same_width
+        }
+    }
+}
+
+fun is_numbered(name []U8) Bool {
+    if name.len < 2 or name[0] != 'a' {
+        return false
+    }
+    for c in name[1..] {
+        if not c.is_digit() {
+            return false
+        }
+    }
+    true
+}
+
+--- Return the text for a glyph whose name is only a number, like `a65` or `g41`.
+
+    Such a name is mostly the code, so an ASCII code is the character. ---
+fun text_of_numbered(name []U8, code Int, @a Arena) Str {
+    let digits = if name.len > 1 and name[0].is_alpha() { name[1..] } else { b"" }
+    let number = Int.from_ascii_str(digits).or_default(code)
+    let has_number = (number >= 32 and number < 127) or (number >= 160 and number < 256)
+    let value = if has_number { number } else { code }
+    if not has_number and (code < 32 or code >= 127) {
+        return ""
+    }
+    f"{Rune.from_u32_lossy(value.to_u32_wrapping())}".build(@a)
+}
+
+--- These are the widths of the ASCII characters from the space on.
+
+    A file can leave out the widths of the standard fonts, because every reader knows them. ---
+let helvetica_widths = [
+    278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+    1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+    667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+    333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+    556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+]
+--- These are the widths of the same characters as in `helvetica_widths`. ---
+let times_widths = [
+    250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444,
+    921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722,
+    556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500,
+    333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500,
+    500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+]
+
+--- Return the width of a character in a standard font.
+
+    The bold fonts have nearly the same widths. ---
+fun standard_width(base_font []U8, code Int) Float {
+    let is_ascii = code >= 32 and code < 127
+    when {
+        case base_font.contains(b"Courier"): 0.6
+        case not is_ascii: 0.5
+        case base_font.contains(b"Times"): times_widths[code - 32].to_float() / 1000.0
+        else: helvetica_widths[code - 32].to_float() / 1000.0
+    }
+}
+
+fun Font.load_composite(
+    font &mut Font, f &mut obj.File, dict obj.Dict, inner obj.Dict, embedded &FontFile, is_embedded Bool, @a Arena) void {
+    let @local = Arena()
+    font.cmap = CMap.load(f, f.get(dict, b"Encoding"), @a)
+    font.is_vertical = font.cmap.is_vertical
+    let info = f.get(inner, b"CIDSystemInfo").as_dict()
+    let own_ordering = f.get(info, b"Ordering").as_bytes().or_default(b"")
+    let ordering = if font.cmap.ordering.len > 0 { font.cmap.ordering } else { own_ordering }
+    -- The tables are large, and most fonts do not need them.
+    if not font.to_unicode.has_texts() {
+        font.cid_texts = tables.unicode_table(ordering, @a).or_default([])
+    }
+    font.glyph_texts = embedded.texts
+    -- Only the characters of a TrueType font have the number of a glyph.
+    let is_true_type = f.get(inner, b"Subtype").as_name().or_default(b"") == b"CIDFontType2"
+    if is_true_type and not is_embedded {
+        font.missing_name = f.get(inner, b"BaseFont").as_name().or_default(b"?").copy(@a)
+    }
+    match f.get(inner, b"CIDToGIDMap") {
+        case obj.Stream s: font.cid_to_glyph = f.decode(s, @a).data
+        else:
+    }
+    font.default_width = f.get(inner, b"DW").as_float().or_default(1000.0) / 1000.0
+    let ranges = List<WidthRange>.new(64, @local)
+    let items = f.get(inner, b"W").items()
+    mut i = 0
+    for i + 1 < items.len {
+        let low = f.resolve(items[i]).as_int().or_default(0)
+        match f.resolve(items[i + 1]) {
+            case obj.Array array:
+                if not f.count(array.items.len * 8) {
+                    break
+                }
+                let widths = @a.slice.<Float>(array.items.len, 0.0)
+                for item, k in array.items {
+                    widths[k] = f.resolve(item).as_float().or_default(0.0) / 1000.0
+                }
+                ranges.push(WidthRange(low, low +% (widths.len - 1), widths))
+                i += 2
+            else high:
+                let width = if i + 2 < items.len { f.resolve(items[i + 2]).as_float().or_default(0.0) } else { 0.0 }
+                ranges.push(WidthRange(low, high.as_int().or_default(low), [width / 1000.0][..].copy(@a)))
+                i += 3
+        }
+    }
+    font.widths = ranges.to_slice(@a)
+    -- Some programs name `Identity-H` as the table for the text. Others only number the characters
+    -- like Unicode. The numbers of glyphs are different: a space is mostly glyph 3, and the glyphs
+    -- below 32 are common letters. poppler and pdf.js always read the numbers as Unicode, but that
+    -- turns many texts into garbage.
+    let names_unicode = f.get(dict, b"ToUnicode").as_name().is_some()
+    mut has_space = false
+    mut has_low = false
+    for range in font.widths {
+        has_space = has_space or (range.low == 32 or range.low < 32 and range.high >= 32)
+        has_low = has_low or (range.low < 32 and range.high > 0)
+    }
+    font.has_unicode_cids = names_unicode or (has_space and not has_low)
+    if font.cmap.is_unicode() {
+        font.widths = widths_by_code(f, font.widths, own_ordering, @a)
+    }
+    -- Widths that differ decide against a fixed width, as in a simple font.
+    mut narrowest = 0.0
+    mut widest = 0.0
+    for range in font.widths {
+        for width in range.widths {
+            if width > 0.0 {
+                narrowest = if narrowest == 0.0 or width < narrowest { width } else { narrowest }
+                widest = if width > widest { width } else { widest }
+            }
+        }
+    }
+    if widest > max_mono_spread * narrowest {
+        font.is_mono = false
+    }
+}
+
+--- Return the widths of codes that are Unicode instead of the widths of CIDs.
+
+    The first CID wins if a character has several, for example a narrow and a wide one. ---
+fun widths_by_code(f &mut obj.File, widths []WidthRange, ordering []U8, @a Arena) []WidthRange {
+    let @local = Arena()
+    let texts = try tables.unicode_table(ordering, @local) else { return widths }
+    let out = List<WidthRange>.new(128, @local)
+    for range in widths {
+        let low = cmp.max(range.low, 0)
+        let end = cmp.min(range.high +% 1, texts.len)
+        if end > low and not f.count((end - low) * 8) {
+            break
+        }
+        for cid in low..cmp.max(end, low) {
+            mut code = -1
+            for r, i in texts[cid].iter() {
+                code = if i == 0 { r.to_u32().to_int() } else { -1 }
+            }
+            if code >= 0 {
+                let at = if range.widths.len == 1 { 0 } else { cid - range.low }
+                out.push(WidthRange(code, code, range.widths[at..at + 1]))
+            }
+        }
+    }
+    out.to_slice(@a)
+}
+
+--- Take the next character of a string, or return `None` at its end. ---
+pub fun Font.next(font &Font, s &mut Scanner, @a Arena) ?Char {
+    if not font.is_composite {
+        let bytes = try s.take(1) else { return None() }
+        return font.chars[bytes[0].to_int()]
+    }
+    let code = try font.cmap.next_code(s) else { return None() }
+
+    let cid = font.cmap.cid(code.value)
+    -- Vertical characters are all as high as the font. A font can have a table with other heights,
+    -- but nearly none has one, so it is ignored.
+    mut width = font.default_width
+    if font.is_vertical {
+        width = 1.0
+    } else {
+        for range in font.widths {
+            if cid >= range.low and cid <= range.high {
+                width = if range.widths.len == 1 { range.widths[0] } else { range.widths[cid - range.low] }
+                break
+            }
+        }
+    }
+    let text = match font.to_unicode.text(code.value, @a) {
+        case Str text: text
+        case None:
+            match font.cmap.text(code.value, @a) {
+                case Str text: text
+                case None: font.text_of_cid(cid, @a)
+            }
+    }
+    Char(text, width, code.size == 1 and code.value == 32)
+}
+
+fun Font.text_of_cid(font &Font, cid Int, @a Arena) Str {
+    if cid < font.cid_texts.len {
+        return font.cid_texts[cid]
+    }
+    let glyph = when {
+        case font.cid_to_glyph.len == 0: cid
+        case 2 * cid + 1 < font.cid_to_glyph.len:
+            (font.cid_to_glyph[2 * cid].to_int() << 8) | font.cid_to_glyph[2 * cid + 1].to_int()
+        else: 0
+    }
+    if font.missing_name.len > 0 {
+        return tables.text_of_microsoft_glyph(glyph, font.missing_name, @a)
+    }
+    let text = if glyph < font.glyph_texts.len { font.glyph_texts[glyph] } else { "" }
+    if text.is_empty() and font.has_unicode_cids and cid >= 32 {
+        return f"{Rune.from_u32_lossy(cid.to_u32_clamped())}".build(@a)
+    }
+    text
+}
+
+--- The codes of a CMap are found in one of these ways. ---
+enum Kind U8 =
+    --- The CMap lists its codes. ---
+    | ranges = 1
+    --- A code is two bytes and the CID is the same number. ---
+    | identity = 2
+    --- The codes are Unicode, and the font needs no other table for its text. ---
+    | utf_8 = 3
+    | utf_16 = 4
+    | utf_32 = 5
+
+--- These are all codes with `size` bytes from `low` to `high`, where each byte has its own
+    range. ---
+struct CodeSpace {
+    size Int
+    low Int
+    high Int
+}
+
+struct CodeRange {
+    low Int
+    high Int
+    --- This is the CID of `low`, and the CIDs of the other codes follow. ---
+    cid Int
+    --- This is the text of `low` in a CMap for text.
+
+        The last character counts up for the other codes. ---
+    text Str
+    --- The higher rank wins if two ranges have the same code. ---
+    rank Int
+}
+
+pub struct CMap {
+    kind Kind
+    spaces []CodeSpace
+    ranges []CodeRange
+    pub is_vertical Bool
+    --- The CIDs belong to this character collection, like `Japan1`, or nothing if it is not
+        known. ---
+    pub ordering []U8
+}
+
+--- This is a character code in a string. ---
+pub struct Code {
+    pub value Int
+    pub size Int
+}
+
+--- CMaps can be built on each other up to this depth.
+
+    The CMaps of Adobe have at most two others below them, and a damaged one can be built on itself.
+    poppler and MuPDF are less strict. They only stop at a CMap that is built on itself, so they
+    read a long row of them to its end. ---
+let max_cmap_depth = 8
+
+--- Return the CMap that the `Encoding` of a font names or holds. ---
+pub fun CMap.load(f &mut obj.File, encoding obj.Object, @a Arena, depth Int = 0) CMap {
+    match encoding {
+        case obj.Name n: CMap.find(n.bytes, @a)
+        case obj.Stream s:
+            let data = f.decode(s, @a).data
+            mut cmap = CMap.parse(data, @a)
+            if f.int(s.dict, b"WMode", 0) == 1 {
+                cmap.is_vertical = true
+            }
+            let base = if depth < max_cmap_depth { f.get(s.dict, b"UseCMap") } else { obj.Object(obj.Null()) }
+            match base {
+                case obj.Null: cmap
+                else: cmap.add_base(CMap.load(f, base, @a, depth + 1), @a)
+            }
+        else: CMap(Kind.identity, [], [], false, b"")
+    }
+}
+
+--- Return a predefined CMap, or `Identity-H` for an unknown name. ---
+fun CMap.find(name []U8, @a Arena) CMap {
+    let is_vertical = name.ends_with(b"-V") or name == b"V"
+    let base = when {
+        case name == b"H" or name == b"V": b""
+        case name.ends_with(b"-H") or name.ends_with(b"-V"): name[..name.len - 2]
+        else: name
+    }
+    let kind = when {
+        case not base.starts_with(b"Uni"): Kind.identity
+        case base.contains(b"UTF8"): Kind.utf_8
+        case base.contains(b"UTF32"): Kind.utf_32
+        else: Kind.utf_16
+    }
+    if kind != Kind.identity or base == b"Identity" {
+        return CMap(kind, [], [], is_vertical, b"")
+    }
+    let table = try tables.CodeTable.find(base, @a) else { return CMap(kind, [], [], is_vertical, b"") }
+    mut s = Scanner.new(table.data)
+    let spaces = @a.slice.<CodeSpace>(tables.next_number(&mut s), CodeSpace(0, 0, 0))
+    let ranges = @a.slice.<CodeRange>(tables.next_number(&mut s), CodeRange(0, 0, 0, "", 0))
+    for &mut space in spaces {
+        space.size = tables.next_number(&mut s)
+        space.low = tables.next_number(&mut s)
+        space.high = tables.next_number(&mut s)
+    }
+    mut size = 0
+    mut last = 0
+    mut cid = 0
+    for &mut range in ranges {
+        let range_size = tables.next_number(&mut s)
+        if range_size != size {
+            size = range_size
+            last = 0
+        }
+        range.low = last + tables.next_number(&mut s)
+        range.high = range.low + tables.next_number(&mut s)
+        let step = tables.next_number(&mut s)
+        cid += if step % 2 == 0 { step / 2 } else { -(step + 1) / 2 }
+        range.cid = cid
+        last = range.high
+        cid += range.high - range.low
+    }
+    ranges.sort_in_place(CodeRange.cmp)
+    CMap(Kind.ranges, spaces, ranges, is_vertical, table.ordering)
+}
+
+fun CodeRange.cmp(r CodeRange, other CodeRange) Ordering {
+    if r.low == other.low { r.rank.cmp(other.rank) } else { r.low.cmp(other.low) }
+}
+
+--- Return this CMap with everything that `base` has and this one does not have. ---
+fun CMap.add_base(c CMap, base CMap, @a Arena) CMap {
+    if c.ranges.len == 0 {
+        return CMap(base.kind, base.spaces, base.ranges, c.is_vertical or base.is_vertical, base.ordering)
+    }
+    if base.kind != Kind.ranges {
+        return c
+    }
+    let ranges = c.ranges.concat([base.ranges][..], @a)
+    for &mut range in ranges[c.ranges.len..] {
+        range.rank -= base.ranges.len + 1
+    }
+    ranges.sort_in_place(CodeRange.cmp)
+    let spaces = c.spaces.concat([base.spaces][..], @a)
+    CMap(Kind.ranges, spaces, ranges, c.is_vertical, base.ordering)
+}
+
+--- Read a CMap that is stored in the file. ---
+pub fun CMap.parse(data []U8, @a Arena) CMap {
+    let @local = Arena()
+    let spaces = List<CodeSpace>.new(4, @local)
+    let ranges = List<CodeRange>.new(256, @local)
+    mut l = obj.Lexer.new(data, max_mappings)
+    mut is_vertical = false
+    mut base ?CMap = None()
+    mut previous = obj.Object(obj.Null())
+    for ranges.len < max_mappings {
+        let token = try l.next(@local) else { break }
+        let word = match token {
+            case obj.Word w: w.bytes
+            else: b""
+        }
+        when word {
+            case b"usecmap": base = CMap.find(previous.as_name().or_default(b""), @a)
+            case b"def":
+            case b"begincodespacerange":
+                for spaces.len < max_mappings {
+                    let low = try next_bytes(&mut l, @local) else { break }
+                    let high = try next_bytes(&mut l, @local) else { break }
+                    -- Leave out a code space whose codes do not have 1 to 4 bytes. pdf.js and MuPDF
+                    -- never find a code in such a code space either.
+                    if low.len >= 1 and low.len <= 4 {
+                        spaces.push(CodeSpace(low.len, to_code(low), to_code(high)))
+                    }
+                }
+            case b"begincidchar" or b"beginbfchar":
+                for ranges.len < max_mappings {
+                    let code = try next_bytes(&mut l, @local) else { break }
+                    let target = l.next(@local).or_default(obj.Null())
+                    ranges.push(CodeRange(
+                        to_code(code), to_code(code), to_cid(target), target_text(target, @a),
+                        ranges.len))
+                }
+            case b"begincidrange" or b"beginbfrange":
+                for ranges.len < max_mappings {
+                    let low = try next_bytes(&mut l, @local) else { break }
+                    let high = try next_bytes(&mut l, @local) else { break }
+                    let target = l.next(@local).or_default(obj.Null())
+                    match target {
+                        case obj.Array array:
+                            for item, i in array.items {
+                                let code = to_code(low) + i
+                                ranges.push(CodeRange(code, code, 0, target_text(item, @a), ranges.len))
+                            }
+                        else:
+                            ranges.push(CodeRange(
+                                to_code(low), to_code(high), to_cid(target), target_text(target, @a),
+                                ranges.len))
+                    }
+                }
+            else:
+        }
+        if previous.as_name().or_default(b"") == b"WMode" and token.as_int().or_default(0) == 1 {
+            is_vertical = true
+        }
+        previous = token
+    }
+    ranges.sort_in_place(CodeRange.cmp)
+    let cmap = CMap(Kind.ranges, spaces.to_slice(@a), ranges.to_slice(@a), is_vertical, b"")
+    match base {
+        case None: cmap
+        else b: cmap.add_base(b, @a)
+    }
+}
+
+--- Return the next string of a list, or `None` at its end. ---
+fun next_bytes(l &mut obj.Lexer, @a Arena) ?[]U8 {
+    l.next(@a).or_default(obj.Null()).as_bytes()
+}
+
+fun to_code(bytes []U8) Int {
+    mut code = 0
+    for b in bytes[..if bytes.len < 4 { bytes.len } else { 4 }] {
+        code = (code << 8) | b.to_int()
+    }
+    code
+}
+
+--- Return the CID that a CMap has for a code, which has 16 bits. ---
+fun to_cid(target obj.Object) Int { target.as_int().or_default(0).to_u16_clamped().to_int() }
+
+--- Return the text that a CMap has for a code.
+
+    It is UTF-16, but a single byte is taken as Latin-1. ---
+fun target_text(target obj.Object, @a Arena) Str {
+    match target {
+        case obj.Bytes b if b.bytes.len == 1: f"{Rune.from_u32_lossy(b.bytes[0].to_u32())}".build(@a)
+        case obj.Bytes b: decode_utf16(b.bytes, @a)
+        else: ""
+    }
+}
+
+--- Convert big-endian UTF-16 and leave out the byte order mark and U+FFFF. ---
+pub fun decode_utf16(bytes []U8, @a Arena) Str {
+    let sw = StrWriter.new(bytes.len, @a)
+    mut i = 0
+    for i + 1 < bytes.len {
+        mut code = (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+        i += 2
+        if code >= 0xD800 and code < 0xDC00 and i + 1 < bytes.len {
+            let low = (bytes[i].to_u32() << 8) | bytes[i + 1].to_u32()
+            if low >= 0xDC00 and low < 0xE000 {
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                i += 2
+            }
+        }
+        if code != 0xFEFF and code != 0xFFFF {
+            sw.write(Rune.from_u32_lossy(code))
+        }
+    }
+    sw.as_str()
+}
+
+--- Take the next character code of a string, or return `None` at its end. ---
+pub fun CMap.next_code(c &CMap, s &mut Scanner) ?Code {
+    let start = s.pos()
+    let rest = s.rest()
+    s.seek(start)
+    if rest.len == 0 {
+        return None()
+    }
+    let size = match c.kind {
+        case Kind.identity: 2
+        case Kind.utf_32: 4
+        case Kind.utf_16: if rest[0] >= 0xD8 and rest[0] < 0xDC { 4 } else { 2 }
+        case Kind.utf_8:
+            when {
+                case rest[0] < 0x80: 1
+                case rest[0] < 0xE0: 2
+                case rest[0] < 0xF0: 3
+                else: 4
+            }
+        case Kind.ranges: c.code_size(rest)
+    }
+    let bytes = s.take(if size < rest.len { size } else { rest.len }).or_default(b"")
+    Code(to_code(bytes), size)
+}
+
+--- Return the number of bytes of the first code in `rest`. ---
+fun CMap.code_size(c &CMap, rest []U8) Int {
+    mut shortest = 4
+    for space in c.spaces {
+        if space.size < shortest {
+            shortest = space.size
+        }
+        if space.size > rest.len {
+            continue
+        }
+        mut is_inside = true
+        for i in 0..space.size {
+            let shift = 8 * (space.size - 1 - i)
+            let b = rest[i].to_int()
+            is_inside = is_inside and b >= (space.low >> shift) & 255 and b <= (space.high >> shift) & 255
+        }
+        if is_inside {
+            return space.size
+        }
+    }
+    -- A CMap without code spaces is damaged, and nearly all of these have two bytes per code.
+    if c.spaces.len == 0 { 2 } else { shortest }
+}
+
+fun CMap.find_range(c &CMap, code Int) ?CodeRange {
+    mut lo = 0
+    mut hi = c.ranges.len
+    for lo < hi {
+        let mid = (lo + hi) / 2
+        if c.ranges[mid].low <= code { lo = mid + 1 } else { hi = mid }
+    }
+    -- A small range can lie inside of a large one that starts before it.
+    for _ in 0..16 {
+        if lo == 0 {
+            break
+        }
+        lo -= 1
+        if c.ranges[lo].high >= code {
+            return c.ranges[lo]
+        }
+    }
+    None()
+}
+
+--- Return whether the codes are Unicode, so that the font needs no other table for its text. ---
+fun CMap.is_unicode(c &CMap) Bool { c.kind != Kind.identity and c.kind != Kind.ranges }
+
+--- Return the CID of a code, or 0 if the code has none. ---
+pub fun CMap.cid(c &CMap, code Int) Int {
+    if c.kind != Kind.ranges {
+        return code
+    }
+    let range = try c.find_range(code) else { return 0 }
+    range.cid + code - range.low
+}
+
+--- Return the text of a code, or `None` if the CMap has none for it. ---
+pub fun CMap.text(c &CMap, code Int, @a Arena) ?Str {
+    let rune = match c.kind {
+        case Kind.identity: return None()
+        case Kind.ranges:
+            let range = try c.find_range(code) else { return None() }
+            if range.text.is_empty() {
+                return None()
+            }
+            -- Some tables give U+0000 to the codes that have no text.
+            if code == range.low {
+                return if range.text == "\0" { None() } else { range.text }
+            }
+            let sw = StrWriter.new(8, @a)
+            mut last = Rune.from_u32_lossy(0)
+            for r, i in range.text.iter() {
+                if i > 0 {
+                    sw.write(last)
+                }
+                last = r
+            }
+            sw.write(Rune.from_u32_lossy(last.to_u32() +% (code - range.low).to_u32_wrapping()))
+            return sw.as_str()
+        case Kind.utf_32: code
+        case Kind.utf_16:
+            if code > 0xFFFF { 0x10000 + (((code >> 16) - 0xD800) << 10) + ((code & 0xFFFF) - 0xDC00) } else { code }
+        case Kind.utf_8:
+            when {
+                case code < 0x80: code
+                case code < 0x10000: ((code >> 8) & 0x1F) << 6 | (code & 0x3F)
+                case code < 0x1000000: ((code >> 16) & 0xF) << 12 | ((code >> 8) & 0x3F) << 6 | (code & 0x3F)
+                else:
+                    ((code >> 24) & 7) << 18 | ((code >> 16) & 0x3F) << 12 | ((code >> 8) & 0x3F) << 6 | (code & 0x3F)
+            }
+    }
+    f"{Rune.from_u32_lossy(rune.to_u32_clamped())}".build(@a)
+}
+
+--- Return whether a CMap has texts at all, because some files have an empty one. ---
+pub fun CMap.has_texts(c &CMap) Bool {
+    for range in c.ranges {
+        if not range.text.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
+--- These are the characters of PDFDocEncoding from 0x80 to 0xA0, which are not the ones of
+    Latin-1. ---
+let doc_encoding = [
+    U16(0x2022), 0x2020, 0x2021, 0x2026, 0x2014, 0x2013, 0x0192, 0x2044, 0x2039, 0x203A, 0x2212,
+    0x2030, 0x201E, 0x201C, 0x201D, 0x2018, 0x2019, 0x201A, 0x2122, 0xFB01, 0xFB02, 0x0141, 0x0152,
+    0x0160, 0x0178, 0x017D, 0x0131, 0x0142, 0x0153, 0x0161, 0x017E, 0xFFFD, 0x20AC,
+]
+
+--- Convert a string that a person can read, like a title or the value of a field. ---
+pub fun decode_text(bytes []U8, @a Arena) Str {
+    let @local = Arena()
+    when {
+        case bytes.starts_with(b"\xFE\xFF"): decode_utf16(bytes[2..], @a)
+        case bytes.starts_with(b"\xEF\xBB\xBF"): Str.from_utf8_lossy(bytes[3..], @a)
+        -- Accept little-endian UTF-16. The standard does not allow it, but some programs write it.
+        case bytes.starts_with(b"\xFF\xFE"):
+            let swapped = @local.slice.<U8>((bytes.len - 2) / 2 * 2, 0)
+            for i in 0..swapped.len {
+                swapped[i] = bytes[2 + (i ^ 1)]
+            }
+            decode_utf16(swapped, @a)
+        else:
+            let sw = StrWriter.new(bytes.len, @a)
+            for b in bytes {
+                let code = if b >= 0x80 and b <= 0xA0 { doc_encoding[b.to_int() - 0x80].to_u32() } else { b.to_u32() }
+                sw.write(Rune.from_u32_lossy(code))
+            }
+            sw.as_str()
+    }
+}
+
+--- This is what an embedded font says about its characters. ---
+pub struct FontFile {
+    --- These are the glyph names of the codes from 0 to 255 in the encoding of the font.
+
+        A name can be empty. ---
+    pub names [][]U8
+    --- These are the texts of the glyphs, which can be empty. ---
+    pub texts []Str
+    --- These are the glyphs of the codes from 0 to 255 in the encoding of the font, or 0. ---
+    pub code_glyphs []Int
+}
+
+--- Read a font of any kind.
+
+    The data decides about the kind, because the file can say something else. ---
+pub fun FontFile.parse(data []U8, @a Arena) FontFile {
+    when {
+        case data.starts_with(b"%!") or data.starts_with(b"\x80\x01"):
+            FontFile(read_type1_encoding(data, @a), [], [])
+        case data.starts_with(b"\0\x01\0\0") or data.starts_with(b"true") or data.starts_with(b"OTTO"):
+            read_sfnt(data, @a)
+        case data.len > 4 and data[0] == 1 and data[1] < 16: read_cff(data, @a)
+        else: FontFile([], [], [])
+    }
+}
+
+--- Read the glyph names between `/Encoding` and `def` of a Type 1 font.
+
+    The font is a program in PostScript, but all fonts write this part like `dup 65 /A put`. ---
+fun read_type1_encoding(data []U8, @a Arena) [][]U8 {
+    let names = @a.slice.<[]U8>(256, b"")
+    mut s = Scanner.new(data)
+    if s.find(b"/Encoding").is_none() {
+        return []
+    }
+    let space = pattern.pred(U8.is_space)
+    let word = pattern.pred(U8.is_graph)
+    _ = s.take_while(space)
+    if s.accept(b"StandardEncoding") {
+        for name, i in tables.standard_encoding {
+            names[i] = name.as_bytes()
+        }
+        return names
+    }
+    for not s.is_at_end() {
+        _ = s.take_while(space)
+        let token = s.take_while(word)
+        when token {
+            case b"def" or b"readonly" or b"eexec": break
+            case b"dup":
+                _ = s.take_while(space)
+                let radix_start = s.pos()
+                mut code = s.expect_int(signed = false).or_default(-1)
+                -- A code can be octal, like `8#101`.
+                if code == 8 and s.accept(b"#") {
+                    code = s.expect_int(8, false).or_default(-1)
+                }
+                if s.pos() == radix_start {
+                    continue
+                }
+                _ = s.take_while(space)
+                if not s.accept(b"/") {
+                    continue
+                }
+                let name = s.take_while(word)
+                if code >= 0 and code < 256 {
+                    names[code] = name
+                }
+            case b"": _ = s.take(1)
+            else:
+        }
+    }
+    names
+}
+
+--- This reads big-endian numbers, and every number behind the end of the data is 0. ---
+struct Table { data []U8 }
+
+fun Table.u8(t Table, at Int) Int {
+    if at >= 0 and at < t.data.len { t.data[at].to_int() } else { 0 }
+}
+
+fun Table.u16(t Table, at Int) Int { (t.u8(at) << 8) | t.u8(at + 1) }
+
+fun Table.u32(t Table, at Int) Int { (t.u16(at) << 16) | t.u16(at + 2) }
+
+--- Return the data from `at` on, which is empty if that is behind the end. ---
+fun Table.from(t Table, at Int) Table {
+    if at >= 0 and at < t.data.len { Table(t.data[at..]) } else { Table([]) }
+}
+
+--- Read a TrueType or OpenType font. ---
+fun read_sfnt(data []U8, @a Arena) FontFile {
+    let file = Table(data)
+    mut cmap = Table([])
+    mut post = Table([])
+    mut glyph_count = 0
+    for i in 0..file.u16(4) {
+        let entry = 12 + 16 * i
+        if entry + 16 > data.len {
+            break
+        }
+        let table = file.from(file.u32(entry + 8))
+        when data[entry..entry + 4] {
+            case b"cmap": cmap = table
+            case b"post": post = table
+            case b"maxp": glyph_count = table.u16(4)
+            case b"CFF ": return read_cff(table.data, @a)
+            else:
+        }
+    }
+    let texts = @a.slice.<Str>(glyph_count, "")
+    read_post_names(post, texts, @a)
+    let code_glyphs = @a.slice.<Int>(256, 0)
+    let @local = Arena()
+    let mappings = List<Mapping>.new(256, @local)
+    mut total = 0
+    for i in 0..cmap.u16(2) {
+        -- A damaged font can have thousands of tables that are all the same large one.
+        if total > max_mappings {
+            break
+        }
+        let platform = cmap.u16(4 + 8 * i)
+        let encoding = cmap.u16(6 + 8 * i)
+        let sub = cmap.from(cmap.u32(8 + 8 * i))
+        let is_unicode = platform == 0 or (platform == 3 and (encoding == 1 or encoding == 10))
+        mappings.reset()
+        read_cmap(sub, mappings)
+        total += mappings.len
+        for m in mappings.iter() {
+            if is_unicode {
+                -- Several characters can share a glyph. The first one is the most common.
+                if m.glyph < texts.len and texts[m.glyph].is_empty() {
+                    texts[m.glyph] = f"{Rune.from_u32_lossy(m.code.to_u32_clamped())}".build(@a)
+                }
+                continue
+            }
+            -- The codes of a symbol font start at 0xF000, and in some fonts elsewhere.
+            let code = if platform == 3 and m.code >= 0xF000 { m.code & 0xFF } else { m.code }
+            if code < 256 and code_glyphs[code] == 0 {
+                code_glyphs[code] = m.glyph
+            }
+        }
+    }
+    FontFile([], texts, code_glyphs)
+}
+
+--- Get the text of the glyphs from their names. ---
+fun read_post_names(post Table, texts []mut Str, @a Arena) void {
+    let @local = Arena()
+    if post.u32(0) != 0x20000 {
+        return void
+    }
+    let count = post.u16(32)
+    let names = List<[]U8>.new(256, @local)
+    mut at = 34 + 2 * count
+    for at < post.data.len {
+        let end = at + 1 + post.u8(at)
+        if end > post.data.len {
+            break
+        }
+        names.push(post.data[at + 1..end])
+        at = end
+    }
+    for glyph in 0..texts.len {
+        if glyph >= count {
+            break
+        }
+        let index = post.u16(34 + 2 * glyph)
+        let name = when {
+            case index < 258: tables.mac_glyphs[index].as_bytes()
+            case index - 258 < names.len: names.get(index - 258)
+            else: continue
+        }
+        texts[glyph] = tables.text_of_glyph(name, @a).or_default("")
+    }
+}
+
+struct Mapping {
+    code Int
+    glyph Int
+}
+
+--- Read a part of the `cmap` table, which says which glyph each code has. ---
+fun read_cmap(sub Table, out &mut List<Mapping>) void {
+    when sub.u16(0) {
+        case 0:
+            for code in 0..256 {
+                out.push(Mapping(code, sub.u8(6 + code)))
+            }
+        case 4:
+            let segments = sub.u16(6) / 2
+            for i in 0..segments {
+                let end = sub.u16(14 + 2 * i)
+                let start = sub.u16(16 + 2 * (segments + i))
+                let delta = sub.u16(16 + 2 * (2 * segments + i))
+                let offset_at = 16 + 2 * (3 * segments + i)
+                let offset = sub.u16(offset_at)
+                if offset_at >= sub.data.len or out.len > max_mappings {
+                    break
+                }
+                for code in start..end + 1 {
+                    let glyph = if offset == 0 {
+                        (code + delta) & 0xFFFF
+                    } else {
+                        let raw = sub.u16(offset_at + offset + 2 * (code - start))
+                        if raw == 0 { 0 } else { (raw + delta) & 0xFFFF }
+                    }
+                    if glyph != 0 and code != 0xFFFF {
+                        out.push(Mapping(code, glyph))
+                    }
+                }
+            }
+        case 6:
+            let first = sub.u16(6)
+            for i in 0..sub.u16(8) {
+                out.push(Mapping(first + i, sub.u16(10 + 2 * i)))
+            }
+        case 12:
+            for i in 0..sub.u32(12) {
+                let at = 16 + 12 * i
+                if at >= sub.data.len {
+                    break
+                }
+                let start = sub.u32(at)
+                let end = sub.u32(at + 4)
+                -- There are 65536 glyphs at most, so a longer range is damaged.
+                if end < start or end - start > 0xFFFF or out.len > max_mappings {
+                    break
+                }
+                for code in start..end + 1 {
+                    out.push(Mapping(code, sub.u32(at + 8) + code - start))
+                }
+            }
+        else:
+    }
+}
+
+--- Unicode has this many code points.
+
+    A damaged table can say that it has billions of them. ---
+let max_mappings = 0x110000
+
+--- These are several pieces of data behind each other, as CFF stores them. ---
+struct Index {
+    table Table
+    count Int
+    offset_size Int
+    --- This is the position in front of the first piece, which has the offset 1. ---
+    base Int
+    --- This is the position behind the last piece. ---
+    end Int
+}
+
+fun Index.parse(cff Table, at Int) Index {
+    let count = cff.u16(at)
+    if count == 0 {
+        return Index(cff, 0, 0, at, at + 2)
+    }
+    let size = cff.u8(at + 2)
+    if size < 1 or size > 4 {
+        return Index(cff, 0, 0, at, at + 2)
+    }
+    mut index = Index(cff, count, size, at + 2 + (count + 1) * size, 0)
+    index.end = index.base + index.offset(count)
+    index
+}
+
+fun Index.offset(x &Index, i Int) Int {
+    mut offset = 0
+    for k in 0..x.offset_size {
+        offset = (offset << 8) | x.table.u8(x.base - (x.count + 1) * x.offset_size + 1 + i * x.offset_size + k)
+    }
+    offset
+}
+
+fun Index.get(x &Index, i Int) []U8 {
+    if i < 0 or i >= x.count {
+        return b""
+    }
+    let start = x.base + x.offset(i)
+    let end = x.base + x.offset(i + 1)
+    if start < 0 or start > end or end > x.table.data.len { b"" } else { x.table.data[start..end] }
+}
+
+--- Read a font in the Compact Font Format, see Adobe Technical Note 5176. ---
+fun read_cff(data []U8, @a Arena) FontFile {
+    let cff = Table(data)
+    let name_index = Index.parse(cff, cff.u8(2))
+    let top_index = Index.parse(cff, name_index.end)
+    let strings = Index.parse(cff, top_index.end)
+    mut charset = 0
+    mut encoding = 0
+    mut char_strings = 0
+    mut is_cid = false
+    let top = Table(top_index.get(0))
+    mut at = 0
+    mut operand = 0
+    for at < top.data.len {
+        let b = top.u8(at)
+        at += 1
+        when {
+            case b == 12:
+                is_cid = is_cid or top.u8(at) == 30
+                at += 1
+            case b == 15: charset = operand
+            case b == 16: encoding = operand
+            case b == 17: char_strings = operand
+            case b == 28:
+                operand = top.u16(at)
+                at += 2
+            case b == 29:
+                operand = top.u32(at)
+                at += 4
+            case b == 30:
+                for at < top.data.len and top.u8(at) & 15 != 15 {
+                    at += 1
+                }
+                at += 1
+            case b >= 32 and b < 247: operand = b - 139
+            case b >= 247 and b < 251:
+                operand = (b - 247) * 256 + top.u8(at) + 108
+                at += 1
+            case b >= 251:
+                operand = -(b - 251) * 256 - top.u8(at) - 108
+                at += 1
+            else:
+        }
+    }
+    let glyph_count = Index.parse(cff, char_strings).count
+    -- The glyphs of a CID font have numbers and no names.
+    if is_cid or char_strings == 0 {
+        return FontFile([], [], [])
+    }
+    let sids = read_charset(cff, charset, glyph_count, @a)
+    let glyph_names = @a.slice.<[]U8>(glyph_count, b"")
+    let texts = @a.slice.<Str>(glyph_count, "")
+    for sid, glyph in sids {
+        glyph_names[glyph] =
+            if sid < 391 { tables.cff_strings[sid].as_bytes() } else { strings.get(sid - 391) }
+        texts[glyph] = tables.text_of_glyph(glyph_names[glyph], @a).or_default("")
+    }
+    let names = @a.slice.<[]U8>(256, b"")
+    if encoding < 2 {
+        let table = if encoding == 0 { tables.standard_encoding[..] } else { tables.expert_encoding[..] }
+        for name, code in table {
+            names[code] = name.as_bytes()
+        }
+        return FontFile(names, texts, [])
+    }
+    let format = cff.u8(encoding)
+    let count = cff.u8(encoding + 1)
+    mut glyph = 1
+    mut end = encoding + 2
+    for i in 0..count {
+        let is_range = format & 127 == 1
+        let first = cff.u8(end)
+        let left = if is_range { cff.u8(end + 1) } else { 0 }
+        end += if is_range { 2 } else { 1 }
+        for code in first..first + left + 1 {
+            if code < 256 and glyph < glyph_count {
+                names[code] = glyph_names[glyph]
+            }
+            glyph += 1
+        }
+    }
+    -- Some codes are extra names for glyphs that already have one.
+    if format & 128 != 0 {
+        for i in 0..cff.u8(end) {
+            let code = cff.u8(end + 1 + 3 * i)
+            let sid = cff.u16(end + 2 + 3 * i)
+            names[code] = if sid < 391 { tables.cff_strings[sid].as_bytes() } else { strings.get(sid - 391) }
+        }
+    }
+    FontFile(names, texts, [])
+}
+
+--- Return the string number of the name of each glyph. ---
+fun read_charset(cff Table, charset Int, glyph_count Int, @a Arena) []Int {
+    let sids = @a.slice.<Int>(glyph_count, 0)
+    -- The first charset has the strings from 1 to 228 in their order. The other two are for expert
+    -- fonts, which always have an encoding in practice.
+    if charset <= 2 {
+        for i in 0..glyph_count {
+            sids[i] = if i < 229 { i } else { 0 }
+        }
+        return sids
+    }
+    let format = cff.u8(charset)
+    mut at = charset + 1
+    mut glyph = 1
+    for glyph < glyph_count and at < cff.data.len {
+        let first = cff.u16(at)
+        at += 2
+        mut left = 0
+        when format {
+            case 1:
+                left = cff.u8(at)
+                at += 1
+            case 2:
+                left = cff.u16(at)
+                at += 2
+            else:
+        }
+        for i in 0..left + 1 {
+            if glyph < glyph_count {
+                sids[glyph] = first + i
+            }
+            glyph += 1
+        }
+    }
+    sids
+}

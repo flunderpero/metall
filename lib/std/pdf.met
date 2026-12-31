@@ -1,0 +1,2251 @@
+--- # PDF
+
+    Get the text and the images of whole pages from a PDF file with `extract()`. The text is
+    Markdown.
+
+        let pages = try pdf.extract(data, @a)
+        for page in pages {
+            io.println(page.markdown)
+        } ---
+use std.ccitt
+use std.cmp
+use std.list.List
+use std.map.Map
+use std.pattern
+use std.scanner.Scanner
+use fonts = std.pdf_font
+use obj = std.pdf_file
+use tables = std.pdf_tables
+pub use std.pdf_file.OpenErr
+
+pub struct Page {
+    --- The width and the height are in units of 1/72 inch. ---
+    pub width Float
+    pub height Float
+    --- This is empty if the page has no text. ---
+    pub markdown Str
+    --- This is the image that covers at least 80 % of the page, if there is one. ---
+    pub image ?Image
+}
+
+--- This is the limit of `extract()` if the caller sets none.
+
+    MuPDF, PDFium and pypdf have limits from 75 MB to 1 GB. ---
+pub let default_max_size = 512 * 1024 * 1024
+
+--- Return all pages of a PDF file, with their text as Markdown and the images of whole pages.
+
+    The Markdown has headings, paragraphs, lists, tables, code, links, and bold and italic text.
+    Columns are read one after the other. Characters that mean something in Markdown are escaped,
+    for example `\*`.
+
+    A PDF file only says which glyph is at which place of a page. It does not have words, lines or
+    paragraphs. So the structure is found from the place, the size and the font of the characters,
+    and it can be wrong. Tables are the most likely to be wrong. A file can even leave out which
+    character a glyph is. Then the text is missing.
+
+    A page has an `image` if one image covers most of it, for example in a scanned document. The
+    image is returned as the file stores it. There is no text recognition, so a scanned page only
+    has the text that the scanner put behind the image.
+
+    A damaged file is read as far as possible. The error is `OpenErr.not_a_pdf` if there is no
+    object in `data`.
+
+    `password` is only needed for a file that cannot be opened without one. The owner password works
+    too.
+
+    A small file can unpack to one that fills the whole memory. So its contents can only take about
+    `max_size` bytes more than `data`. Otherwise the error is `OpenErr.too_large`. ---
+pub fun extract(data []U8, @a Arena, password Str = "", max_size Int = default_max_size) ![]Page {
+    let @local = Arena()
+    let f = try obj.File.open(data, password, max_size, @local)
+    let shared = Shared.new(f, @local)
+    let sources = PageSource.find_all(f, @local)
+    let pages = @a.slice.<Page>(sources.len, Page(0.0, 0.0, "", None()))
+    let lines = List<[]Line>.new(sources.len, @local)
+    if f.is_too_large {
+        return OpenErr.too_large
+    }
+    for source, i in sources {
+        _ = f.count(page_size)
+        let c = Content.run(shared, source.dict, source.resources, source.box, source.rotation, @local)
+        pages[i] = Page(c.width, c.height, "", Image.find(f, c, @a))
+        if f.is_too_large {
+            return OpenErr.too_large
+        }
+        lines.push(find_lines(c, @local))
+    }
+    -- The size of a heading depends on the usual size in the whole document.
+    let all = lines.to_slice(@local)
+    let style = Style.measure(all, @local)
+    for page_lines, i in all {
+        let sw = StrWriter.new(1024, @a)
+        write_markdown(page_lines, &style, sw)
+        pages[i].markdown = sw.as_str()
+    }
+    pages
+}
+
+--- This is the image of a whole page, as the file stores it.
+
+    Nothing is decoded. A JPEG is a file that every program can open. For the others, `format` has
+    what a decoder has to know:
+
+        match image.format {
+            case ccitt.Params params: ccitt.decode(image.data, params, @a)
+            case pdf.JBIG2 f: try jbig2.decode(image.data, f.globals, image.width, image.height, @a)
+            else: ...
+        } ---
+pub struct Image {
+    pub format ImageFormat
+    pub width Int
+    pub height Int
+    pub data []U8
+    --- The image has to be turned clockwise by this angle, which is 0, 90, 180 or 270. ---
+    pub rotation Int
+    --- The image is stored as a negative, so black and white have to be swapped. ---
+    pub is_negative Bool
+}
+
+pub union ImageFormat = Pixels | JPEG | JPEG2000 | ccitt.Params | JBIG2
+
+--- These are pixels without compression, in rows from top to bottom.
+
+    Each row is filled up to a full byte. ---
+pub struct Pixels {
+    --- This is the size of a number, which is 1, 2, 4, 8 or 16 bits.
+
+        The first number is in the highest bits of a byte. ---
+    pub bits Int
+    --- A color has this many numbers, which is 1 for gray, 3 for RGB and 4 for CMYK. ---
+    pub channels Int
+    --- These are the colors of a palette with `channels` bytes each, or nothing.
+
+        If there is a palette, a pixel is one number, and it is the index of its color. ---
+    pub palette []U8
+}
+
+--- The data is a whole JPEG file. ---
+pub struct JPEG {}
+
+--- The data is a whole JPEG 2000 file, or only its codestream. ---
+pub struct JPEG2000 {}
+
+--- The data is the segments of a JBIG2 image without a file header. ---
+pub struct JBIG2 {
+    --- These segments come first, and several images of the file can share them. ---
+    pub globals []U8
+}
+
+--- An image has to cover this part of the page. ---
+let min_cover = 0.8
+
+--- Return the image that covers the page, or `None`.
+
+    A scanner can put a sharp image with the letters on top of a coarse one with the paper. The one
+    with the most pixels counts. ---
+fun Image.find(f &mut obj.File, c &Content, @a Arena) ?Image {
+    mut best ?Picture = None()
+    mut most = 0.0
+    for picture in c.pictures.iter() {
+        let box = Box.around(picture.matrix, 0.0, 0.0, 1.0, 1.0)
+        let width = cmp.min(box.x1, c.width) - cmp.max(box.x0, 0.0)
+        let height = cmp.min(box.y1, c.height) - cmp.max(box.y0, 0.0)
+        if width <= 0.0 or height <= 0.0 or width * height < min_cover * c.width * c.height {
+            continue
+        }
+        let columns = f.either(picture.stream.dict, b"Width", b"W").as_float().or_default(0.0)
+        let rows = f.either(picture.stream.dict, b"Height", b"H").as_float().or_default(0.0)
+        if columns * rows > most {
+            most = columns * rows
+            best = picture
+        }
+    }
+    let picture = try best else { return None() }
+    Image.load(f, picture, @a)
+}
+
+--- Load an image and undo the filters that say nothing about pixels.
+
+    Return `None` if that is not possible. ---
+fun Image.load(f &mut obj.File, picture Picture, @a Arena) ?Image {
+    let dict = picture.stream.dict
+    let width = f.either(dict, b"Width", b"W").as_int().or_default(0)
+    let height = f.either(dict, b"Height", b"H").as_int().or_default(0)
+    let @local = Arena()
+    let decoded = f.decode(picture.stream, @local)
+    if width < 1 or height < 1 or decoded.data.len == 0 {
+        return None()
+    }
+    let space = Space.load(f, f.either(dict, b"ColorSpace", b"CS"), picture.resources, 0, @a)
+    let format ImageFormat = match decoded.image {
+        case obj.ImageFilter.none:
+            let is_stencil = f.either(dict, b"ImageMask", b"IM").as_bool()
+            let bits = if is_stencil {
+                1
+            } else {
+                f.either(dict, b"BitsPerComponent", b"BPC").as_int().or_default(8)
+            }
+            Pixels(bits, space.channels, space.palette)
+        case obj.ImageFilter.jpeg: JPEG()
+        case obj.ImageFilter.jpeg_2000: JPEG2000()
+        case obj.ImageFilter.fax:
+            let p = decoded.params
+            let is_aligned = f.get(p, b"EncodedByteAlign").as_bool()
+            let black_is_1 = f.get(p, b"BlackIs1").as_bool()
+            ccitt.Params(
+                f.int(p, b"K", 0), f.int(p, b"Columns", 1728), height, false,
+                is_aligned, true, black_is_1)
+        case obj.ImageFilter.jbig2:
+            let globals = match f.get(decoded.params, b"JBIG2Globals") {
+                case obj.Stream s: f.decode(s, @local).data
+                else: b""
+            }
+            JBIG2(globals.copy(@a))
+        case obj.ImageFilter.unknown: return None()
+    }
+    let ranges = f.either(dict, b"Decode", b"D").items()
+    let is_swapped = ranges.len > 1 and
+        f.resolve(ranges[0]).as_float().or_default(0.0) > f.resolve(ranges[1]).as_float().or_default(1.0)
+    -- The unit square of an image has its first row at the top, where `y` is 1.
+    let m = picture.matrix
+    let rotation = when {
+        case m.a.abs() >= m.b.abs(): if m.a >= 0.0 { 0 } else { 180 }
+        else: if m.b > 0.0 { 90 } else { 270 }
+    }
+    Image(format, width, height, decoded.data.copy(@a), rotation, is_swapped != space.is_ink)
+}
+
+--- This says what the numbers of a pixel mean. ---
+struct Space {
+    channels Int
+    palette []U8
+    --- The only number is an amount of ink, so 0 is the color of the paper. ---
+    is_ink Bool
+}
+
+fun Space.load(f &mut obj.File, object obj.Object, resources obj.Dict, depth Int, @a Arena) Space {
+    let gray = Space(1, [], false)
+    -- A color space can be built on another one, and by mistake on itself.
+    if depth > 8 {
+        return gray
+    }
+    let items = object.items()
+    let name = (if items.len > 0 { f.resolve(items[0]).as_name() } else { object.as_name() }).or_default(b"")
+    when name {
+        case b"DeviceGray" or b"G" or b"CalGray" or b"": gray
+        case b"DeviceRGB" or b"RGB" or b"CalRGB" or b"Lab": Space(3, [], false)
+        case b"DeviceCMYK" or b"CMYK": Space(4, [], false)
+        case b"ICCBased" if items.len > 1:
+            match f.resolve(items[1]) {
+                case obj.Stream s: Space(f.int(s.dict, b"N", 3), [], false)
+                else: gray
+            }
+        case b"Indexed" or b"I" if items.len > 3:
+            let base = Space.load(f, f.resolve(items[1]), resources, depth + 1, @a)
+            let @local = Arena()
+            let colors = match f.resolve(items[3]) {
+                case obj.Stream s: f.decode(s, @local).data
+                case obj.Bytes b: b.bytes
+                else: b""
+            }
+            Space(base.channels, if f.count(colors.len) { colors.copy(@a) } else { [] }, base.is_ink)
+        case b"Separation": Space(1, [], true)
+        case b"DeviceN" if items.len > 1:
+            let inks = f.resolve(items[1]).items().len
+            Space(inks, [], inks == 1)
+        else:
+            let known = f.get(resources, b"ColorSpace").as_dict()
+            let named = f.get(known, name)
+            if named.is_null() { gray } else { Space.load(f, named, resources, depth + 1, @a) }
+    }
+}
+
+-- All positions are those of the page as a reader shows it. They count from the top left corner to
+-- the right and down, in units of 1/72 inch.
+
+--- Forms can be shown inside of each other up to this depth.
+
+    A form can show other forms, and by mistake also itself. pdf.js and poppler have such a limit
+    too. ---
+let max_form_depth = 16
+--- A page can show this many forms.
+
+    A few forms that each show the next one ten times would take forever. ---
+let max_forms = 20000
+--- An operator has at most this many operands, as in poppler and pdf.js. ---
+let max_operands = 33
+
+--- A state that `q` saves takes about this many bytes. ---
+let state_size = 128
+--- A glyph takes about this many bytes, together with its copy in a line. ---
+let glyph_size = 256
+--- An image on a page takes about this many bytes, without its data. ---
+let picture_size = 128
+--- A font takes about this many bytes, without its tables. ---
+let font_size = 16384
+--- A page takes about this many bytes, without its contents. ---
+let page_size = 2048
+
+--- This is the matrix `[a, b, c, d, e, f]` of PDF.
+
+    It moves a point to `(a * x + c * y + e, b * x + d * y + f)`. ---
+struct Matrix {
+    a Float
+    b Float
+    c Float
+    d Float
+    e Float
+    f Float
+}
+
+struct Point {
+    x Float
+    y Float
+}
+
+fun Matrix.identity() Matrix { Matrix(1.0, 0.0, 0.0, 1.0, 0.0, 0.0) }
+
+fun Matrix.from_array(m [6]Float) Matrix { Matrix(m[0], m[1], m[2], m[3], m[4], m[5]) }
+
+--- Return the matrix that does the same as `m` and then `next`. ---
+fun Matrix.then(m Matrix, next Matrix) Matrix {
+    Matrix(
+        m.a * next.a + m.b * next.c, m.a * next.b + m.b * next.d,
+        m.c * next.a + m.d * next.c, m.c * next.b + m.d * next.d,
+        m.e * next.a + m.f * next.c + next.e, m.e * next.b + m.f * next.d + next.f)
+}
+
+fun Matrix.apply(m Matrix, x Float, y Float) Point {
+    Point(m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
+}
+
+--- This is a rectangle whose first corner is the top left one. ---
+struct Box {
+    x0 Float
+    y0 Float
+    x1 Float
+    y1 Float
+}
+
+--- Return the smallest rectangle around two corners that `m` has moved. ---
+fun Box.around(m Matrix, x0 Float, y0 Float, x1 Float, y1 Float) Box {
+    let corners = [m.apply(x0, y0), m.apply(x1, y0), m.apply(x0, y1), m.apply(x1, y1)]
+    mut box = Box(corners[0].x, corners[0].y, corners[0].x, corners[0].y)
+    for p in corners[..] {
+        box.x0 = if p.x < box.x0 { p.x } else { box.x0 }
+        box.y0 = if p.y < box.y0 { p.y } else { box.y0 }
+        box.x1 = if p.x > box.x1 { p.x } else { box.x1 }
+        box.y1 = if p.y > box.y1 { p.y } else { box.y1 }
+    }
+    box
+}
+
+--- This is the direction that a line of text goes to on the page.
+
+    Text that goes along none of the sides of the page is diagonal. ---
+enum Direction U8 = | right = 1 | down = 2 | left = 3 | up = 4 | diagonal = 5
+
+struct Glyph {
+    text Str
+    --- The glyph starts and ends at these places of its baseline. ---
+    start Point
+    end Point
+    --- This is the height of the font on the page. ---
+    size Float
+    direction Direction
+    is_bold Bool
+    is_italic Bool
+    is_mono Bool
+    --- This is the target of the link that the glyph is in, or nothing. ---
+    link Str
+}
+
+--- This is an image on a page. ---
+struct Picture {
+    stream obj.Stream
+    --- This matrix moves the unit square to the place of the image.
+
+        The first row of the image is at the top of the square, where `y` is 1. ---
+    matrix Matrix
+    --- The names in an inline image refer to these resources. ---
+    resources obj.Dict
+}
+
+struct Link {
+    box Box
+    url Str
+}
+
+--- This holds everything that is on a page. ---
+struct Content {
+    width Float
+    height Float
+    --- The glyphs are only there until the next page is read. ---
+    glyphs &mut List<Glyph>
+    pictures &mut List<Picture>
+    links &mut List<Link>
+}
+
+--- All pages of a file share this. ---
+nocopy struct Shared {
+    file &mut obj.File
+    fonts &mut Map<Int, &mut fonts.Font>
+    --- These are the numbers of the layers that are not visible. ---
+    hidden_layers &mut Map<Int, Bool>
+    --- These are the glyphs of the page that is being read.
+
+        All pages use the same list, because the glyphs of a long document need much more memory
+        than its file. ---
+    glyphs &mut List<Glyph>
+    --- Text in front of the first `Tf` has this font. ---
+    no_font &mut fonts.Font
+}
+
+fun Shared.new(f &mut obj.File, @a Arena) &mut Shared {
+    let hidden = Map<Int, Bool>.new(8, @a)
+    let root = f.get(f.trailer, b"Root").as_dict()
+    let layers = f.get(root, b"OCProperties").as_dict()
+    let config = f.get(layers, b"D").as_dict()
+    if f.get(config, b"BaseState").as_name().or_default(b"") == b"OFF" {
+        for layer in f.get(layers, b"OCGs").items() {
+            match layer {
+                case obj.Ref r: hidden.set(r.number, true)
+                else:
+            }
+        }
+        for layer in f.get(config, b"ON").items() {
+            match layer {
+                case obj.Ref r: _ = hidden.del(r.number)
+                else:
+            }
+        }
+    }
+    for layer in f.get(config, b"OFF").items() {
+        match layer {
+            case obj.Ref r: hidden.set(r.number, true)
+            else:
+        }
+    }
+    @a.new(Shared(f, Map<Int, &mut fonts.Font>.new(16, @a), hidden, List<Glyph>.new(1024, @a), fonts.Font.new(@a)))
+}
+
+--- These are the settings that `q` saves and `Q` restores. ---
+struct State {
+    ctm Matrix
+    font &mut fonts.Font
+    size Float
+    char_spacing Float
+    word_spacing Float
+    scale Float
+    leading Float
+    rise Float
+    --- The text is not drawn, which is mostly the text that a scanner found in an image. ---
+    is_invisible Bool
+}
+
+--- This is marked content that is still open. ---
+struct Mark {
+    --- This text replaces the glyphs of the content, if there is one. ---
+    actual ?Str
+    --- The page had this many glyphs when the content started. ---
+    glyph_count Int
+    is_hidden Bool
+}
+
+nocopy struct Runner {
+    shared &mut Shared
+    content &mut Content
+    state State
+    --- These are the start of the current line and the place of the next glyph. ---
+    line Matrix
+    text Matrix
+
+    --- This many open marks hide their content. ---
+    hidden Int
+    forms Int
+    --- This many bytes count against the limit of the file until the end of the page. ---
+    held Int
+}
+
+--- Count `n` bytes against the limit of the file until the end of the page.
+
+    Return whether they still fit. ---
+fun Runner.hold(r &mut Runner, n Int) Bool {
+    r.held += n
+    r.shared.file.count(n)
+}
+
+--- Run the operators of a page and of its annotations. ---
+fun Content.run(shared &mut Shared, page obj.Dict, resources obj.Dict, box Box, rotation Int, @a Arena) &mut Content {
+    let f = shared.file
+    let is_sideways = rotation == 90 or rotation == 270
+    let width = box.x1 - box.x0
+    let height = box.y1 - box.y0
+    shared.glyphs.reset()
+    let content = @a.new(Content(
+        if is_sideways { height } else { width }, if is_sideways { width } else { height },
+        shared.glyphs, List<Picture>.new(8, @a), List<Link>.new(8, @a)))
+    let ctm = when rotation {
+        case 90: Matrix(0.0, 1.0, 1.0, 0.0, -box.y0, -box.x0)
+        case 180: Matrix(-1.0, 0.0, 0.0, 1.0, box.x1, -box.y0)
+        case 270: Matrix(0.0, -1.0, -1.0, 0.0, box.y1, box.x1)
+        else: Matrix(1.0, 0.0, 0.0, -1.0, -box.x0, box.y1)
+    }
+    let state = State(ctm, shared.no_font, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, false)
+    let r = @a.new(Runner(
+        shared, content, state, Matrix.identity(), Matrix.identity(), 0, 0, 0))
+    -- The parts of a page are one piece of data, but a token cannot go on in the next part. So they
+    -- need a space between them.
+    let parts = List<[]U8>.new(4, @a)
+    match f.get(page, b"Contents") {
+        case obj.Stream s: parts.push(f.decode(s, @a).data)
+        case obj.Array array:
+            for item in array.items {
+                match f.resolve(item) {
+                    case obj.Stream s:
+                        parts.push(f.decode(s, @a).data)
+                        parts.push(b"\n")
+                    else:
+                }
+            }
+        else:
+    }
+    let all = parts.to_slice(@a)
+    let empty = b""
+    r.run(if all.len == 1 { all[0] } else { empty.concat(all, @a) }, resources, 0, @a)
+    r.state = state
+    r.hidden = 0
+    for item in f.get(page, b"Annots").items() {
+        r.show_annotation(f.resolve(item).as_dict(), resources, @a)
+        r.state = state
+    }
+    for link in content.links.iter() {
+        for i in 0..content.glyphs.len {
+            let g = content.glyphs.get_ref_mut(i)
+            let x = (g.start.x + g.end.x) / 2.0
+            -- This is about the middle of a small letter.
+            let y = (g.start.y + g.end.y) / 2.0 - 0.25 * g.size
+            if x >= link.box.x0 and x < link.box.x1 and y >= link.box.y0 and y < link.box.y1 {
+                g.link = link.url
+            }
+        }
+    }
+    f.left += r.held
+    content
+}
+
+fun Runner.run(r &mut Runner, data []U8, resources obj.Dict, depth Int, @a Arena) void {
+    let f = r.shared.file
+    let @local = Arena()
+    let stack = List<State>.new(8, @local)
+    let marks = List<Mark>.new(8, @local)
+    let hidden_before = r.hidden
+    let operands = List<obj.Object>.new(8, @local)
+    mut l = obj.Lexer.new(data, 0)
+    for {
+        let left = f.left
+        let token = try f.read(&mut l, @local) else { break }
+        r.held += left - f.left
+        let word = match token {
+            case obj.Word w: w.bytes
+            else:
+                if operands.len < max_operands {
+                    operands.push(token)
+                }
+                continue
+        }
+        -- Some files have too many operands, and the last ones count.
+        mut n = [6 of 0.0]
+        let numbers = if operands.len < 6 { operands.len } else { 6 }
+        for i in 0..numbers {
+            n[i] = operands.get(operands.len - numbers + i).as_float().or_default(0.0)
+        }
+        let last = if operands.len > 0 { operands.get(operands.len - 1) } else { obj.Object(obj.Null()) }
+        when word {
+            case b"q":
+                if r.hold(state_size) {
+                    stack.push(r.state)
+                }
+            case b"Q":
+                match stack.pop() {
+                    case State s: r.state = s
+                    case None:
+                }
+            case b"cm": r.state.ctm = Matrix.from_array(n).then(r.state.ctm)
+            case b"BT":
+                r.text = Matrix.identity()
+                r.line = r.text
+            case b"Tc": r.state.char_spacing = n[0]
+            case b"Tw": r.state.word_spacing = n[0]
+            case b"Tz": r.state.scale = n[0] / 100.0
+            case b"TL": r.state.leading = n[0]
+            case b"Ts": r.state.rise = n[0]
+            case b"Tr": r.state.is_invisible = n[0] == 3.0
+            case b"Tf":
+                if operands.len >= 2 {
+                    let name = operands.get(operands.len - 2).as_name().or_default(b"")
+                    let known = f.get(resources, b"Font").as_dict()
+                    r.set_font(known.raw(name), last.as_float().or_default(1.0), @a)
+                }
+            case b"gs":
+                let known = f.get(resources, b"ExtGState").as_dict()
+                let settings = f.get(known, last.as_name().or_default(b"")).as_dict()
+                let font = f.get(settings, b"Font").items()
+                if font.len == 2 {
+                    r.set_font(font[0], f.resolve(font[1]).as_float().or_default(1.0), @a)
+                }
+            case b"Td": r.move_line(n[0], n[1])
+            case b"TD":
+                r.state.leading = -n[1]
+                r.move_line(n[0], n[1])
+            case b"Tm":
+                r.text = Matrix.from_array(n)
+                r.line = r.text
+            case b"T*": r.move_line(0.0, -r.state.leading)
+            case b"Tj": r.show(last.as_bytes().or_default(b""), @a)
+            case b"'":
+                r.move_line(0.0, -r.state.leading)
+                r.show(last.as_bytes().or_default(b""), @a)
+            case b#"""#:
+                r.state.word_spacing = n[0]
+                r.state.char_spacing = n[1]
+                r.move_line(0.0, -r.state.leading)
+                r.show(last.as_bytes().or_default(b""), @a)
+            case b"TJ":
+                for item in last.items() {
+                    match item {
+                        case obj.Bytes b: r.show(b.bytes, @a)
+                        else:
+                            let gap = -item.as_float().or_default(0.0) / 1000.0 * r.state.size
+                            r.advance(gap * if r.state.font.is_vertical { -1.0 } else { r.state.scale })
+                    }
+                }
+            case b"Do":
+                let known = f.get(resources, b"XObject").as_dict()
+                match f.get(known, last.as_name().or_default(b"")) {
+                    case obj.Stream s: r.show_object(s, resources, depth, @a)
+                    else:
+                }
+            case b"BI":
+                match r.read_inline_image(&mut l, @a) {
+                    case obj.Stream s if r.hidden == 0:
+                        r.content.pictures.push(Picture(s, r.state.ctm, resources))
+                    else:
+                }
+            case b"BMC":
+                if r.hold(obj.item_size) {
+                    marks.push(Mark(None(), r.content.glyphs.len, false))
+                }
+            case b"BDC":
+                let tag = if operands.len >= 2 { operands.get(operands.len - 2).as_name().or_default(b"") } else { b"" }
+                let properties = f.get(resources, b"Properties").as_dict()
+                let raw = match last {
+                    case obj.Name name: properties.raw(name.bytes)
+                    else: last
+                }
+                let is_hidden = tag == b"OC" and r.is_hidden_layer(raw)
+                if is_hidden {
+                    r.hidden += 1
+                }
+                let actual ?Str = match f.get(f.resolve(raw).as_dict(), b"ActualText") {
+                    case obj.Bytes b if f.count(b.bytes.len): fonts.decode_text(b.bytes, @a)
+                    else: None()
+                }
+                if r.hold(obj.item_size) {
+                    marks.push(Mark(actual, r.content.glyphs.len, is_hidden))
+                }
+            case b"EMC":
+                match marks.pop() {
+                    case Mark mark:
+                        if mark.is_hidden {
+                            r.hidden -= 1
+                        }
+                        match mark.actual {
+                            case Str text: r.replace_glyphs(mark.glyph_count, text)
+                            case None:
+                        }
+                    case None:
+                }
+            else:
+        }
+        operands.reset()
+    }
+    r.hidden = hidden_before
+}
+
+fun Runner.move_line(r &mut Runner, x Float, y Float) void {
+    r.line = Matrix(1.0, 0.0, 0.0, 1.0, x, y).then(r.line)
+    r.text = r.line
+}
+
+--- Go on along the line, which goes down in vertical text.
+
+    The gaps of a file count upwards then, so they come here with the other sign. ---
+fun Runner.advance(r &mut Runner, distance Float) void {
+    let step = if r.state.font.is_vertical {
+        Matrix(1.0, 0.0, 0.0, 1.0, 0.0, -distance)
+    } else {
+        Matrix(1.0, 0.0, 0.0, 1.0, distance, 0.0)
+    }
+    r.text = step.then(r.text)
+}
+
+fun Runner.set_font(r &mut Runner, object obj.Object, size Float, @a Arena) void {
+    let shared = r.shared
+    r.state.size = size
+    -- A font without a number is a part of the resources, and it is not kept.
+    let number = match object {
+        case obj.Ref ref: ref.number
+        else: 0
+    }
+    match shared.fonts.get(number) {
+        case None:
+        else font:
+            r.state.font = font
+            return void
+    }
+    let dict = shared.file.resolve(object).as_dict()
+    if not shared.file.count(font_size) {
+        return void
+    }
+    let font = fonts.Font.load(shared.file, dict, @a)
+    if number > 0 {
+        shared.fonts.set(number, font)
+    }
+    r.state.font = font
+}
+
+fun Runner.show(r &mut Runner, bytes []U8, @a Arena) void {
+    let font = r.state.font
+    mut s = Scanner.new(bytes)
+    for {
+        let char = try font.next(&mut s, @a) else { break }
+        let trm = r.text.then(r.state.ctm)
+        let width = char.width * r.state.size * if font.is_vertical { 1.0 } else { r.state.scale }
+        let start = trm.apply(0.0, r.state.rise)
+        let end = if font.is_vertical { trm.apply(0.0, r.state.rise - width) } else { trm.apply(width, r.state.rise) }
+        let size = (trm.c * trm.c + trm.d * trm.d).sqrt() * r.state.size.abs() * font.height
+        let is_on_page = start.x > -size and start.y > -size and start.x < r.content.width + size and
+            start.y < r.content.height + size
+        if not char.text.is_empty() and size > 0.0 and is_on_page and r.hidden == 0 {
+            -- A negative size or scale mirrors the text, so the matrix alone does not say where the
+            -- text goes. Some programs use both, and the text is not mirrored then.
+            let has_negative_scale = r.state.scale < 0.0 and not font.is_vertical
+            let sign = if (r.state.size < 0.0) != has_negative_scale { -1.0 } else { 1.0 }
+            let dx = sign * if font.is_vertical { -trm.c } else { trm.a }
+            let dy = sign * if font.is_vertical { -trm.d } else { trm.b }
+            let along = if dx.abs() >= dy.abs() { dx.abs() } else { dy.abs() }
+            let across = if dx.abs() >= dy.abs() { dy.abs() } else { dx.abs() }
+            let direction = when {
+                -- This is mostly a watermark. poppler has the same limit for diagonal text.
+                case across > 0.1 * along: Direction.diagonal
+                case dx.abs() >= dy.abs() and dx >= 0.0: Direction.right
+                case dx.abs() >= dy.abs(): Direction.left
+                case dy > 0.0: Direction.down
+                else: Direction.up
+            }
+            if not r.hold(glyph_size) or not r.shared.file.count(char.text.bytes_len()) {
+                return void
+            }
+            -- Nobody sees the font of invisible text, so it says nothing about the text.
+            let has_look = not r.state.is_invisible
+            r.content.glyphs.push(Glyph(
+                char.text, start, end, size, direction, font.is_bold and has_look, font.is_italic and has_look,
+                font.is_mono and has_look, ""))
+        }
+        let spacing = r.state.char_spacing + if char.is_space { r.state.word_spacing } else { 0.0 }
+        r.advance(width + spacing * if font.is_vertical { -1.0 } else { r.state.scale })
+    }
+}
+
+--- Replace the glyphs from number `first` on with one that has their whole text.
+
+    A file uses this where the glyphs do not say what they mean, for example for a drawn letter or a
+    word with a hyphen that is not part of it. ---
+fun Runner.replace_glyphs(r &mut Runner, first Int, text Str) void {
+    let all = r.content.glyphs
+    if all.len <= first {
+        return void
+    }
+    mut glyph = all.get(first)
+    let last = all.get(all.len - 1)
+    -- The text can be a whole paragraph. The layout would lose its lines, so the glyphs stay.
+    let is_one_line = (last.start.x - glyph.start.x).abs() < 0.5 * glyph.size or
+        (last.start.y - glyph.start.y).abs() < 0.5 * glyph.size
+    if not is_one_line {
+        return void
+    }
+    for all.len > first {
+        _ = all.pop()
+    }
+    glyph.text = text
+    let is_backwards = (last.start.x - glyph.start.x) * (glyph.end.x - glyph.start.x) +
+        (last.start.y - glyph.start.y) * (glyph.end.y - glyph.start.y) < 0.0
+    if is_backwards {
+        glyph.start = last.start
+    } else {
+        glyph.end = last.end
+    }
+    if not text.is_empty() {
+        all.push(glyph)
+    }
+}
+
+--- Return whether the layer or the group of layers in `object` is not visible. ---
+fun Runner.is_hidden_layer(r &mut Runner, object obj.Object) Bool {
+    let f = r.shared.file
+    let hidden = r.shared.hidden_layers
+    match object {
+        case obj.Ref ref if hidden.has(ref.number): return true
+        else:
+    }
+    let group = f.resolve(object).as_dict()
+    let members = f.get(group, b"OCGs").items()
+    if members.len == 0 {
+        return match group.raw(b"OCGs") {
+            case obj.Ref ref: hidden.has(ref.number)
+            else: false
+        }
+    }
+    -- A group is visible if one of its layers is. The group can ask for another rule, but that is
+    -- very rare, and the rule is ignored.
+    for member in members {
+        match member {
+            case obj.Ref ref if hidden.has(ref.number):
+            else: return false
+        }
+    }
+    true
+}
+
+fun Runner.show_object(r &mut Runner, stream obj.Stream, resources obj.Dict, depth Int, @a Arena) void {
+    let f = r.shared.file
+    if r.hidden > 0 or r.is_hidden_layer(stream.dict.raw(b"OC")) {
+        return void
+    }
+    if f.get(stream.dict, b"Subtype").as_name().or_default(b"") == b"Image" {
+        if r.hold(picture_size) {
+            r.content.pictures.push(Picture(stream, r.state.ctm, resources))
+        }
+        return void
+    }
+    if depth >= max_form_depth or r.forms >= max_forms {
+        return void
+    }
+    r.forms += 1
+    let before = r.state
+    let line = r.line
+    let text = r.text
+    let matrix = f.floats.<6>(stream.dict, b"Matrix").or_default([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+    r.state.ctm = Matrix.from_array(matrix).then(r.state.ctm)
+    let own = f.get(stream.dict, b"Resources").as_dict()
+    let data = f.decode(stream, @a).data
+    r.run(data, if own.members.len > 0 { own } else { resources }, depth + 1, @a)
+    r.state = before
+    r.line = line
+    r.text = text
+}
+
+--- Read an image behind the operator `BI`, or return `None` if it does not end. ---
+fun Runner.read_inline_image(r &mut Runner, l &mut obj.Lexer, @a Arena) ?obj.Stream {
+    let members = List<obj.Member>.new(8, @a)
+    for {
+        let key = try l.next(@a) else { return None() }
+        match key {
+            case obj.Name name:
+                let value = l.next(@a).or_default(obj.Null())
+                members.push(obj.Member(name.bytes, value))
+            case obj.Word w if w.bytes == b"ID": break
+            else:
+        }
+    }
+    _ = l.s.take(1)
+    let start = l.s.pos()
+    let dict = obj.Dict(members.to_slice(@a))
+    let filters = r.shared.file.filter_list(dict, b"Filter", b"F", @a)
+    let filter = if filters.len > 0 { filters[0].as_name().or_default(b"") } else { b"" }
+    -- The data of these filters is text, so the two letters can be anywhere in it. It has its own
+    -- end.
+    let end_of_text = when filter {
+        case b"ASCII85Decode" or b"A85": b"~>"
+        case b"ASCIIHexDecode" or b"AHx": b">"
+        else: b""
+    }
+    let is_text_data = end_of_text.len > 0
+    if is_text_data and l.s.find(end_of_text).is_none() {
+        return None()
+    }
+    for {
+        if l.s.find(b"EI").is_none() {
+            return None()
+        }
+        let end = l.s.pos() - 2
+        let raw = l.s.since(start)
+        -- The two letters can also be a part of the data. Behind the real end there is a space and
+        -- then text. A look at the next 9 bytes is enough to tell. pdf.js looks at 15 of them.
+        let ahead = l.s.rest()
+        mut near = Scanner.new(ahead[..cmp.min(ahead.len, 9)])
+        _ = near.take_while(pattern.pred(is_text))
+        let is_end = near.is_at_end()
+        l.s.seek(end + 2)
+        let has_space = is_text_data or raw.len == 2 or obj.is_whitespace(raw[raw.len - 3]) or l.s.is_at_end()
+        if is_end and has_space {
+            return obj.Stream(dict, raw[..raw.len - 2], 0, 0)
+        }
+    }
+}
+
+fun is_text(c U8) Bool { obj.is_whitespace(c) or c.is_print() }
+
+--- Show an annotation like a form field or a stamp, or keep the target of a link. ---
+fun Runner.show_annotation(r &mut Runner, annotation obj.Dict, resources obj.Dict, @a Arena) void {
+    let f = r.shared.file
+    if not f.count(obj.item_size) {
+        return void
+    }
+    let flags = f.int(annotation, b"F", 0)
+    let subtype = f.get(annotation, b"Subtype").as_name().or_default(b"")
+    let rect = try f.floats.<4>(annotation, b"Rect") else { return void }
+    -- These are the bits for "hidden" and "no view".
+    if flags & 0x22 != 0 or subtype == b"Popup" or r.is_hidden_layer(annotation.raw(b"OC")) {
+        return void
+    }
+    let box = Box.around(r.state.ctm, rect[0], rect[1], rect[2], rect[3])
+    if subtype == b"Link" {
+        let action = f.get(annotation, b"A").as_dict()
+        match f.get(action, b"URI") {
+            case obj.Bytes b if f.count(b.bytes.len): r.content.links.push(Link(box, fonts.decode_text(b.bytes, @a)))
+            else:
+        }
+        return void
+    }
+    let looks = f.get(annotation, b"AP").as_dict()
+    let normal = f.get(looks, b"N")
+    let look = match normal {
+        case obj.Dict d: f.get(d, f.get(annotation, b"AS").as_name().or_default(b""))
+        else: normal
+    }
+    match look {
+        case obj.Stream s:
+            -- Move the box of the form into the rectangle of the annotation.
+            let form = f.floats.<4>(s.dict, b"BBox").or_default([0.0, 0.0, 1.0, 1.0])
+            let own = f.floats.<6>(s.dict, b"Matrix").or_default([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])
+            let from = Box.around(Matrix.from_array(own), form[0], form[1], form[2], form[3])
+            let to = Box.around(Matrix.identity(), rect[0], rect[1], rect[2], rect[3])
+            let w = from.x1 - from.x0
+            let h = from.y1 - from.y0
+            let sx = if w > 0.0 { (to.x1 - to.x0) / w } else { 1.0 }
+            let sy = if h > 0.0 { (to.y1 - to.y0) / h } else { 1.0 }
+            let move = Matrix(sx, 0.0, 0.0, sy, to.x0 - from.x0 * sx, to.y0 - from.y0 * sy)
+            r.state.ctm = move.then(r.state.ctm)
+            r.show_object(s, resources, 0, @a)
+        else:
+            -- A field without a look leaves it to the reader to show its value.
+            if subtype == b"Widget" {
+                -- This is the bit for a button that is pushed. Such a button has a caption and no
+                -- value.
+                let is_button = field_value(f, annotation, b"FT").as_name().or_default(b"") == b"Btn" and
+                    field_value(f, annotation, b"Ff").as_int().or_default(0) & 0x10000 != 0
+                let captions = f.get(annotation, b"MK").as_dict()
+                let value = if is_button { f.get(captions, b"CA") } else { field_value(f, annotation, b"V") }
+                let bytes = value.as_bytes().or_default(b"")
+                let text = if f.count(bytes.len) { fonts.decode_text(bytes, @a) } else { "" }
+                let height = box.y1 - box.y0
+                let size = if height > 14.0 { 12.0 } else { 0.8 * height }
+                let y = (box.y0 + box.y1) / 2.0 + 0.35 * size
+                if not text.is_empty() and size > 0.0 {
+                    r.content.glyphs.push(Glyph(
+                        text, Point(box.x0, y), Point(box.x1, y), size, Direction.right, false, false, false, ""))
+                }
+            }
+    }
+}
+
+--- Return an entry of a form field, which can be at one of the fields above it. ---
+fun field_value(f &mut obj.File, field obj.Dict, key []U8) obj.Object {
+    mut dict = field
+    -- A damaged field can be above itself. Real files have a few levels.
+    for _ in 0..32 {
+        match f.get(dict, key) {
+            case obj.Null: dict = f.get(dict, b"Parent").as_dict()
+            else value: return value
+        }
+    }
+    obj.Null()
+}
+
+--- This is a page with everything that it gets from the nodes above it. ---
+struct PageSource {
+    dict obj.Dict
+    resources obj.Dict
+    --- This is the visible part of the page, in its own coordinates. ---
+    box Box
+    --- The page is turned clockwise by this angle, which is 0, 90, 180 or 270. ---
+    rotation Int
+}
+
+--- This is a node of the page tree, which is a page or has more nodes below it. ---
+struct PageNode {
+    object obj.Object
+    --- The node gets this from the nodes above it. ---
+    above PageSource
+}
+
+--- Return all pages in their order. ---
+fun PageSource.find_all(f &mut obj.File, @a Arena) []PageSource {
+    let @local = Arena()
+    let pages = List<PageSource>.new(64, @local)
+    let seen = Map<Int, Bool>.new(64, @local)
+    let root = f.get(f.trailer, b"Root").as_dict()
+    -- This is the size of US Letter, which most readers use if there is none.
+    let top = PageSource(obj.Dict([]), obj.Dict([]), Box(0.0, 0.0, 612.0, 792.0), 0)
+    -- This list holds the nodes of the tree that are still to be read, and the last one comes next.
+    -- It takes the place of recursion, because a damaged tree can be as deep as it has nodes.
+    -- pdf.js and poppler agree.
+    let todo = List<PageNode>.new(64, @local)
+    todo.push(PageNode(root.raw(b"Pages"), top))
+    for {
+        let node = try todo.pop() else { break }
+        let dict = f.resolve(node.object).as_dict()
+        if dict.members.len == 0 {
+            continue
+        }
+        let page = node.above.inherit(f, dict)
+        match f.get(dict, b"Kids") {
+            case obj.Array kids:
+                -- A damaged tree can contain itself. A page can be there several times, and it is
+                -- shown each time. poppler and PDFium agree.
+                match node.object {
+                    case obj.Ref ref:
+                        if not seen.add(ref.number, true) {
+                            continue
+                        }
+                    else:
+                }
+                for i in 0..kids.items.len {
+                    todo.push(PageNode(kids.items[kids.items.len - 1 - i], page))
+                }
+            else: pages.push(page)
+        }
+    }
+    if pages.len == 0 {
+        for number in f.numbers(@local) {
+            let dict = f.load(number).as_dict()
+            if f.get(dict, b"Type").as_name().or_default(b"") == b"Page" {
+                let page = top.inherit(f, dict)
+                pages.push(page)
+            }
+        }
+    }
+    pages.to_slice(@a)
+}
+
+--- Return this page with everything replaced that `dict` has itself. ---
+fun PageSource.inherit(p PageSource, f &mut obj.File, dict obj.Dict) PageSource {
+    let own = f.get(dict, b"Resources").as_dict()
+    let media = f.floats.<4>(dict, b"MediaBox").or_default([p.box.x0, p.box.y0, p.box.x1, p.box.y1])
+    let outer = Box.around(Matrix.identity(), media[0], media[1], media[2], media[3])
+    let crop = f.floats.<4>(dict, b"CropBox").or_default([outer.x0, outer.y0, outer.x1, outer.y1])
+    let inner = Box.around(Matrix.identity(), crop[0], crop[1], crop[2], crop[3])
+    let x0 = if inner.x0 > outer.x0 { inner.x0 } else { outer.x0 }
+    let y0 = if inner.y0 > outer.y0 { inner.y0 } else { outer.y0 }
+    let x1 = if inner.x1 < outer.x1 { inner.x1 } else { outer.x1 }
+    let y1 = if inner.y1 < outer.y1 { inner.y1 } else { outer.y1 }
+    -- A box without a size would hide the whole page.
+    let box = when {
+        case x1 - x0 > 1.0 and y1 - y0 > 1.0: Box(x0, y0, x1, y1)
+        case outer.x1 - outer.x0 > 1.0 and outer.y1 - outer.y0 > 1.0: outer
+        else: p.box
+    }
+    let turn = f.int(dict, b"Rotate", p.rotation) % 360
+    PageSource(
+        dict, if own.members.len > 0 { own } else { p.resources }, box, if turn < 0 { turn + 360 } else { turn })
+}
+
+
+--- A wider gap between two characters is a space.
+
+    This and the other limits of the layout are parts of the font size. They were measured on
+    documents from many programs. A gap between two words starts at 0.19, and spread letters have
+    gaps of about 0.03. ---
+let word_gap = 0.13
+--- A wider gap can be the space between two columns or two cells of a table. ---
+let cell_gap = 1.0
+--- A wider gap between two columns is a gutter.
+
+    It can be narrower than `cell_gap`, because all lines next to it have to leave it free. ---
+let gutter_gap = 0.5
+
+--- These are characters next to each other without a wide gap. ---
+struct Run {
+    text Str
+    x0 Float
+    x1 Float
+    --- This is the place of the baseline. ---
+    y Float
+    size Float
+    is_bold Bool
+    is_italic Bool
+    is_mono Bool
+    --- This is the target of a link, or nothing. ---
+    link Str
+}
+
+--- These are runs with the same baseline, from left to right. ---
+struct Line {
+    runs []Run
+    x0 Float
+    x1 Float
+    y Float
+    size Float
+    --- The text went to this direction on the page.
+
+        The places are those after the turn that made the text go to the right. ---
+    direction Direction
+}
+
+--- Return the lines of a page in reading order.
+
+    Text that is turned is read after the other text. ---
+fun find_lines(c &Content, @a Arena) []Line {
+    let @local = Arena()
+    let out = List<Line>.new(64, @local)
+    for direction in [
+        Direction.right, Direction.down, Direction.left, Direction.up, Direction.diagonal][..] {
+        let glyphs = List<Glyph>.new(1024, @local)
+        for g in c.glyphs.iter() {
+            -- A damaged file can put a character far away from the page, or make it huge.
+            let is_possible = g.start.x.abs() < outside and g.start.y.abs() < outside and g.end.x.abs() < outside and
+                g.end.y.abs() < outside and g.size < outside
+            if g.direction == direction and is_possible {
+                glyphs.push(turn_upright(g, c))
+            }
+        }
+        if glyphs.len == 0 {
+            continue
+        }
+        drop_copies(glyphs)
+        join_accents(glyphs, @a)
+        let runs = join_glyphs(order_directions(glyphs, @a), @a)
+        let lines = join_runs(runs, @a)
+        let first = out.len
+        order_lines(lines, 0, out, @a)
+        for i in first..out.len {
+            out.get_ref_mut(i).direction = direction
+        }
+    }
+    out.to_slice(@a)
+}
+
+--- Return the glyph as it is on the page after a turn that makes its line go to the right. ---
+fun turn_upright(g Glyph, c &Content) Glyph {
+    -- Diagonal text is turned around the corner of the page by its own angle. The glyphs of a line
+    -- have the same angle, so they stay a line.
+    let dx = g.end.x - g.start.x
+    let dy = g.end.y - g.start.y
+    let length = (dx * dx + dy * dy).sqrt()
+    let turn = fun[g, c, dx, dy, length](p Point) Point {
+        match g.direction {
+            case Direction.right: p
+            case Direction.down: Point(p.y, c.width - p.x)
+            case Direction.left: Point(c.width - p.x, c.height - p.y)
+            case Direction.up: Point(c.height - p.y, p.x)
+            case Direction.diagonal:
+                if length > 0.0 { Point((p.x * dx + p.y * dy) / length, (p.y * dx - p.x * dy) / length) } else { p }
+        }
+    }
+    mut out = g
+    out.start = turn(g.start)
+    out.end = turn(g.end)
+    out
+}
+
+--- Remove characters that are drawn again at almost the same place.
+
+    Some programs do this to make a text bold or to give it a shadow. The distances are those of
+    poppler. ---
+fun drop_copies(glyphs &mut List<Glyph>) void {
+    let @local = Arena()
+    let cell = 4.0
+    -- `cells` has the last glyph in each cell of the page. `previous` has the one before it in the
+    -- same cell for each glyph.
+    let cells = Map<Int, Int>.new(glyphs.len, @local)
+    let previous = @local.slice.<Int>(glyphs.len, -1)
+    mut kept = 0
+    for i in 0..glyphs.len {
+        let g = glyphs.get(i)
+        let size = if g.size < 200.0 { g.size } else { 200.0 }
+        -- The letters of a very narrow font are closer to each other than a tenth of their size.
+        let half = 0.5 * (g.end.x - g.start.x).abs()
+        let dx = if half > 0.0 and half < 0.1 * size { half } else { 0.1 * size }
+        let dy = 0.2 * size
+        let row = ((g.start.y - dy) / cell).floor().to_int_clamped()
+        let column = ((g.start.x - dx) / cell).floor().to_int_clamped()
+        let last_row = ((g.start.y + dy) / cell).floor().to_int_clamped()
+        let last_column = ((g.start.x + dx) / cell).floor().to_int_clamped()
+        mut is_copy = false
+        for y in row..last_row + 1 {
+            for x in column..last_column + 1 {
+                mut k = cells.get(cell_key(x, y)).or_default(-1)
+                -- Only a broken page has more characters than this at one place.
+                for _ in 0..32 {
+                    if k < 0 {
+                        break
+                    }
+                    let other = glyphs.get(k)
+                    if g.text == other.text and (g.start.x - other.start.x).abs() < dx and
+                        (g.start.y - other.start.y).abs() < dy {
+                        is_copy = true
+                    }
+                    k = previous[k]
+                }
+            }
+        }
+        if is_copy {
+            continue
+        }
+        glyphs.set(kept, g)
+        let key = cell_key((g.start.x / cell).floor().to_int_clamped(), (g.start.y / cell).floor().to_int_clamped())
+        previous[kept] = cells.get(key).or_default(-1)
+        cells.set(key, kept)
+        kept += 1
+    }
+    for glyphs.len > kept {
+        _ = glyphs.pop()
+    }
+}
+
+fun cell_key(x Int, y Int) Int { y *% 1000003 +% x }
+
+--- Join an accent that is drawn as a character of its own with its letter.
+
+    LaTeX does this with fonts that have no letters with accents. It draws the accent in front of
+    the letter, and other programs draw it behind the letter. ---
+fun join_accents(glyphs &mut List<Glyph>, @a Arena) void {
+    mut kept = 0
+    for i in 0..glyphs.len {
+        let g = glyphs.get(i)
+        if kept > 0 {
+            let before = glyphs.get(kept - 1)
+            let is_accent_first = tables.is_accent(before.text)
+            let accent = if is_accent_first { before } else { g }
+            mut letter = if is_accent_first { g } else { before }
+            let middle = (accent.start.x + accent.end.x) / 2.0
+            -- A combining character always belongs to the letter in front of it, wherever it is
+            -- drawn.
+            let is_near = middle > before.start.x - 0.5 * g.size and middle < before.end.x + 0.5 * g.size and
+                (g.start.y - before.start.y).abs() < g.size
+            if is_near and is_combining(g.text) and not before.text.trim().is_empty() {
+                mut joined = before
+                joined.text = f"{before.text}{g.text}".build(@a)
+                glyphs.set(kept - 1, joined)
+                continue
+            }
+            let is_same_place = middle > letter.start.x and middle < letter.end.x and
+                (accent.start.y - letter.start.y).abs() < 0.5 * letter.size
+            if is_same_place {
+                match tables.add_accent(letter.text, accent.text, @a) {
+                    case Str text:
+                        letter.text = text
+                        glyphs.set(kept - 1, letter)
+                        continue
+                    case None:
+                }
+            }
+        }
+        glyphs.set(kept, g)
+        kept += 1
+    }
+    for glyphs.len > kept {
+        _ = glyphs.pop()
+    }
+}
+
+--- Return whether the text is only accents that Unicode puts behind their letter. ---
+fun is_combining(text Str) Bool {
+    for r in text.iter() {
+        let code = r.to_u32()
+        if code < 0x0300 or code > 0x036F {
+            return false
+        }
+    }
+    not text.is_empty()
+}
+
+--- Put text that is written from right to left into the order in which it is read.
+
+    A page that mostly has such text is mirrored, so its lines go from left to right like all
+    others. Text in the other direction, for example a number, becomes one glyph. ---
+fun order_directions(glyphs &mut List<Glyph>, @a Arena) &mut List<Glyph> {
+    mut count = 0
+    mut rtl_count = 0
+    for g in glyphs.iter() {
+        match Glyph.is_rtl(g) {
+            case None:
+            else is_rtl:
+                count += 1
+                rtl_count += if is_rtl { 1 } else { 0 }
+        }
+    }
+    if rtl_count == 0 {
+        return glyphs
+    }
+    let is_rtl_page = 2 * rtl_count > count
+    let out = List<Glyph>.new(glyphs.len, @a)
+    mut i = 0
+    for i < glyphs.len {
+        -- Take the glyphs next to each other that have the same direction.
+        let part = List<Glyph>.new(16, @a)
+        mut direction ?Bool = None()
+        mut last = glyphs.get(i)
+        for i < glyphs.len {
+            let g = glyphs.get(i)
+            let before = g.start.x - last.end.x
+            let behind = last.start.x - g.end.x
+            let gap = if before > behind { before } else { behind }
+            let is_same_look = g.is_bold == last.is_bold and g.is_italic == last.is_italic and
+                (g.size - last.size).abs() < 0.1 * last.size and g.link == last.link
+            if not is_same_look or (g.start.y - last.start.y).abs() > 0.1 * last.size or gap > cell_gap * last.size {
+                break
+            }
+            match Glyph.is_rtl(g) {
+                case None:
+                else is_rtl:
+                    if direction.or_default(is_rtl) != is_rtl {
+                        break
+                    }
+                    direction = is_rtl
+            }
+            part.push(g)
+            last = g
+            i += 1
+        }
+        let is_rtl = direction.or_default(is_rtl_page)
+        -- Some programs write the last letter of a word first.
+        if is_rtl {
+            part.sort_in_place(Glyph.cmp_from_right)
+        }
+        if is_rtl == is_rtl_page {
+            out.push_all(part.to_slice(@a))
+            continue
+        }
+        -- A space or a comma around the text has the direction of the page.
+        mut start = 0
+        for Glyph.is_rtl(part.get(start)).is_none() {
+            start += 1
+        }
+        mut end = part.len
+        for Glyph.is_rtl(part.get(end - 1)).is_none() {
+            end -= 1
+        }
+        let sw = StrWriter.new(32, @a)
+        mut whole = part.get(start)
+        for k in 0..part.len {
+            let g = part.get(k)
+            if k < start or k >= end {
+                out.push(g)
+                continue
+            }
+
+            let gap = if is_rtl { whole.start.x - g.end.x } else { g.start.x - whole.end.x }
+            if k > start and gap > word_gap * g.size and not g.text.trim().is_empty() and not sw.as_str().ends_with(" ") {
+                sw.write(" ")
+            }
+            sw.write(g.text)
+            whole.start.x = if g.start.x < whole.start.x { g.start.x } else { whole.start.x }
+            whole.end.x = if g.end.x > whole.end.x { g.end.x } else { whole.end.x }
+        }
+        whole.text = sw.as_str()
+        out.push(whole)
+    }
+    if is_rtl_page {
+        for k in 0..out.len {
+            let g = out.get_ref_mut(k)
+            let start = g.start.x
+            g.start.x = -g.end.x
+            g.end.x = -start
+        }
+    }
+    out
+}
+
+--- Return whether the first letter or digit is written from right to left.
+
+    Return `None` if there are only other characters. ---
+fun Glyph.is_rtl(g Glyph) ?Bool {
+    for r in g.text.iter() {
+        let code = r.to_u32()
+        when {
+            case (code >= 0x590 and code < 0x900) or (code >= 0xFB1D and code < 0xFE00) or
+                (code >= 0xFE70 and code < 0xFF00):
+                -- The digits of Arabic go from left to right, too.
+                return not ((code >= 0x660 and code < 0x66A) or (code >= 0x6F0 and code < 0x6FA))
+            case r.is_alpha() or (code >= '0' and code <= '9') or code >= 0x3000: return false
+            else:
+        }
+    }
+    None()
+}
+
+
+fun Glyph.cmp_from_right(g Glyph, other Glyph) Ordering { other.end.x.cmp(g.end.x) }
+
+--- Join the glyphs to runs in the order in which the page shows them.
+
+    A program writes a line mostly from left to right, so this keeps the columns of a page apart
+    even where they are close to each other. ---
+fun join_glyphs(glyphs &List<Glyph>, @a Arena) &mut List<Run> {
+    let runs = List<Run>.new(256, @a)
+    mut i = 0
+    for i < glyphs.len {
+        let first = glyphs.get(i)
+        let sw = StrWriter.new(32, @a)
+        mut run = Run(
+            "", first.start.x, first.start.x, first.start.y, first.size, first.is_bold, first.is_italic,
+            first.is_mono, first.link)
+        mut ends_with_space = true
+        mut is_empty = true
+        for i < glyphs.len {
+            let g = glyphs.get(i)
+            let gap = g.start.x - run.x1
+            let is_same_look = g.is_bold == run.is_bold and g.is_italic == run.is_italic and g.is_mono == run.is_mono and
+                (g.size - run.size).abs() < 0.1 * run.size and g.link == run.link
+            if not is_same_look or (g.start.y - run.y).abs() > 0.1 * run.size or gap > cell_gap * run.size or
+                gap < -0.5 * run.size {
+                break
+            }
+            i += 1
+
+            let is_space = g.text.trim().is_empty()
+            -- Some files have a space below a ligature, and then go on right behind the ligature.
+            let is_covered = is_space and gap < -0.1 * run.size and g.end.x < run.x1 + 0.03 * run.size
+            if is_covered {
+                continue
+            }
+            if (is_space or gap > word_gap * run.size) and not ends_with_space {
+                sw.write(" ")
+                ends_with_space = true
+            }
+            if not is_space {
+                -- A space in front is a gap between this run and the last one.
+                run.x0 = if is_empty { g.start.x } else { run.x0 }
+                is_empty = false
+                sw.write(g.text)
+                ends_with_space = false
+                run.x1 = if g.end.x > run.x1 { g.end.x } else { run.x1 }
+            }
+        }
+        run.text = sw.as_str().trim()
+        if run.text.is_empty() {
+            continue
+        }
+        -- A footnote number goes to the baseline of the text that it touches. Otherwise a line of
+        -- the next column could be closer to it.
+        if runs.len > 0 {
+            let before = runs.get_ref_mut(runs.len - 1)
+            let gap = (run.x0 - before.x1).abs()
+            when {
+                case run.is_raised_mark(before.*) and gap < 0.3 * before.size: run.y = before.y
+                case before.*.is_raised_mark(run) and gap < 0.3 * run.size: before.y = run.y
+                else: {}
+            }
+        }
+        runs.push(run)
+    }
+    runs
+}
+
+--- Return whether this is a footnote number or an exponent next to `text`. ---
+fun Run.is_raised_mark(r Run, text Run) Bool {
+    r.text.bytes_len() <= 4 and r.size < 0.8 * text.size and (r.y - text.y).abs() < 0.8 * r.size
+}
+
+fun Run.cmp_position(r Run, other Run) Ordering {
+    if r.y == other.y { r.x0.cmp(other.x0) } else { r.y.cmp(other.y) }
+}
+
+fun Run.cmp_x(r Run, other Run) Ordering { r.x0.cmp(other.x0) }
+
+--- Join the runs that are on the same baseline, and sort the lines from top to bottom.
+
+    A small run that is a bit higher or lower belongs to the line next to it. It is a footnote
+    number or an exponent. ---
+fun join_runs(runs &mut List<Run>, @a Arena) []Line {
+    let @local = Arena()
+    runs.sort_in_place(Run.cmp_position)
+    let lines = List<Line>.new(64, @local)
+    mut i = 0
+    for i < runs.len {
+        let first = runs.get(i)
+        let members = List<Run>.new(8, @local)
+        mut largest = first
+        for i < runs.len {
+            let run = runs.get(i)
+            let small = if run.size < largest.size { run } else { largest }
+            let is_small = run.size < 0.8 * largest.size or largest.size < 0.8 * run.size
+            -- Most footnote numbers are raised by 0.5 to 0.7 of their size. A longer text at that
+            -- place can be a line of its own next to a large heading.
+            let limit = when {
+                case is_small and small.text.bytes_len() <= 4: 0.8
+                case is_small: 0.5
+                else: 0.25
+            }
+            if run.y - largest.y > limit * small.size {
+                break
+            }
+            members.push(run)
+            if run.size > largest.size {
+                largest = run
+            }
+            i += 1
+        }
+        members.sort_in_place(Run.cmp_x)
+        lines.push(Line.new(members.to_slice(@a)))
+    }
+    lines.to_slice(@a)
+}
+
+--- Return the line of runs that are sorted from left to right.
+
+    The line has the size and the baseline of its largest run. ---
+fun Line.new(runs []Run) Line {
+    mut line = Line(runs, runs[0].x0, runs[0].x1, runs[0].y, runs[0].size, Direction.right)
+    for run in runs {
+        line.x1 = if run.x1 > line.x1 { run.x1 } else { line.x1 }
+        if run.size > line.size {
+            line.size = run.size
+            line.y = run.y
+        }
+    }
+    line
+}
+
+--- This is an empty space between two columns. ---
+struct Gutter {
+    x0 Float
+    x1 Float
+}
+
+--- Add the lines to `out` in reading order.
+
+    Look for a group of lines with a common gutter. Its left side is read before its right side, and
+    each side can have columns again. ---
+fun order_lines(lines []Line, depth Int, out &mut List<Line>, @a Arena) void {
+    mut i = 0
+    for i < lines.len {
+        -- A deeper level would mean more than eight columns next to each other, and nobody can read
+        -- such a page.
+        let end = if i + max_group < lines.len { i + max_group } else { lines.len }
+        let found ?Columns = if depth < 8 { find_columns(lines[i..end]) } else { None() }
+        match found {
+            case None:
+                out.push(lines[i])
+                i += 1
+            case Columns columns:
+                let middle = (columns.gutter.x0 + columns.gutter.x1) / 2.0
+                let group = lines[i..i + columns.count]
+                for is_left in [true, false][..] {
+                    let side = List<Line>.new(group.len, @a)
+                    for line in group {
+                        let runs = List<Run>.new(line.runs.len, @a)
+                        for run in line.runs {
+                            if (run.x0 < middle) == is_left {
+                                runs.push(run)
+                            }
+                        }
+                        if runs.len > 0 {
+                            side.push(Line.new(runs.to_slice(@a)))
+                        }
+                    }
+                    order_lines(side.to_slice(@a), depth + 1, out, @a)
+                }
+                i += columns.count
+        }
+    }
+}
+
+struct Columns {
+    count Int
+    gutter Gutter
+}
+
+--- This many lines are searched for columns at once.
+
+    A longer column is read in parts. Without a limit, a page with a hundred thousand lines takes
+    minutes. ---
+let max_group = 400
+--- This is far outside of every page, because a page has at most 14400 units. ---
+let outside = 1000000.0
+
+--- Return how many of the lines are in columns, if the first one is.
+
+    Follow the spaces that all lines leave free. A space with text on both sides is a gutter, and
+    the columns end at the line that crosses it. ---
+fun find_columns(lines []Line) ?Columns {
+    let @local = Arena()
+    mut free []Gutter = [Gutter(-outside, outside)][..].copy(@local)
+    mut best ?Gutter = None()
+    mut count = 0
+    for line in lines {
+        let next = cut_spaces(free, &line, @local)
+        mut widest ?Gutter = None()
+        for space in next {
+            let width = match widest {
+                case None: 0.0
+                else w: w.x1 - w.x0
+            }
+            if space.x0 > -outside and space.x1 < outside and space.x1 - space.x0 > width {
+                widest = space
+            }
+        }
+        if widest.is_none() and not best.is_none() {
+            break
+        }
+        best = widest
+        free = next
+        count += 1
+    }
+    let gutter = try best else { return None() }
+    let group = lines[..count]
+    if is_text_column(group, -outside, gutter.x0, 0) and is_text_column(group, gutter.x1, outside, 0) {
+        Columns(count, gutter)
+    } else {
+        None()
+    }
+}
+
+--- Return the parts of the spaces that the line leaves free. ---
+fun cut_spaces(spaces []Gutter, line &Line, @a Arena) []Gutter {
+    let out = List<Gutter>.new(8, @a)
+    for space in spaces {
+        mut x0 = space.x0
+        for run in line.runs {
+            if run.x1 <= x0 or run.x0 >= space.x1 {
+                continue
+            }
+            if run.x0 - x0 >= gutter_gap * line.size {
+                out.push(Gutter(x0, run.x0))
+            }
+            x0 = run.x1
+        }
+        if space.x1 - x0 >= gutter_gap * line.size {
+            out.push(Gutter(x0, space.x1))
+        }
+    }
+    out.to_slice(@a)
+}
+
+--- Return whether the runs from `x0` to `x1` are a column of text, and not cells of a table.
+
+    The lines of a text are mostly as long as the column is wide. If all lines leave a space free,
+    there are several columns, and each of them has to be text. Else the columns of a table count as
+    one column of text, because their rows are as wide as the table. ---
+fun is_text_column(lines []Line, x0 Float, x1 Float, depth Int) Bool {
+    let @local = Arena()
+    mut count = 0
+    mut total = 0.0
+    mut left = outside
+    mut right = -outside
+    mut size = 0.0
+    mut free []Gutter = [Gutter(x0, x1)][..].copy(@local)
+    for line in lines {
+        mut start = outside
+        mut end = -outside
+        for run in line.runs {
+            if run.x0 >= x0 and run.x1 <= x1 {
+                start = if run.x0 < start { run.x0 } else { start }
+                end = if run.x1 > end { run.x1 } else { end }
+            }
+        }
+        if end > start {
+            count += 1
+            total += end - start
+            size += line.size
+            left = if start < left { start } else { left }
+            right = if end > right { end } else { right }
+            free = cut_spaces(free, &line, @local)
+        }
+    }
+    if count < 3 {
+        return false
+    }
+    mut inner = Gutter(0.0, 0.0)
+    for space in free {
+        if space.x0 > left and space.x1 < right and space.x1 - space.x0 > inner.x1 - inner.x0 {
+            inner = space
+        }
+    }
+    -- A space is between two columns if half of the lines have text on both of its sides. Fewer
+    -- lines are the labels of a drawing. The bullets and the numbers of a list are no column
+    -- either.
+    mut before = 0
+    mut behind = 0
+    for line in lines {
+        let runs = List<Run>.new(line.runs.len, @local)
+        for run in line.runs {
+            if run.x0 >= x0 and run.x1 <= x1 {
+                runs.push(run)
+            }
+        }
+        if runs.len == 0 {
+            continue
+        }
+        let is_item = find_marker(&Line.new(runs.to_slice(@local))).len > 0 and runs.len > 1 and
+            runs.get(1).x0 >= inner.x1
+        before += if runs.get(0).x0 < inner.x0 and not is_item { 1 } else { 0 }
+        behind += if runs.get(runs.len - 1).x1 > inner.x1 { 1 } else { 0 }
+    }
+    if inner.x1 > inner.x0 and 2 * before >= count and 2 * behind >= count {
+        return depth < 8 and is_text_column(lines, x0, inner.x0, depth + 1) and
+            is_text_column(lines, inner.x1, x1, depth + 1)
+    }
+    let n = count.to_float()
+    right - left >= 8.0 * size / n and total / n >= 0.55 * (right - left)
+}
+
+--- This says what is usual in a document.
+
+    The size of a heading only says something next to it. ---
+struct Style {
+    --- Most of the text has this size. ---
+    body Float
+    --- This is the distance of two lines of a paragraph, as a part of the font size. ---
+    pitch Float
+    --- These are the sizes of the headings, the largest one first. ---
+    headings []Float
+}
+
+fun Style.measure(pages [][]Line, @a Arena) Style {
+    -- The index is twice the font size. Everything from 200 on is counted at the last index.
+    mut chars = [400 of 0]
+    -- The index is ten times the distance of two lines, as a part of the font size.
+    mut pitches = [30 of 0]
+    for lines in pages {
+        for line, i in lines {
+            for run in line.runs {
+                chars[size_index(run.size)] += run.text.bytes_len()
+            }
+            if i > 0 and (line.size - lines[i - 1].size).abs() < 0.1 * line.size {
+                let pitch = ((line.y - lines[i - 1].y) / line.size * 10.0).round().to_int_clamped()
+                if pitch >= 8 and pitch < 30 {
+                    pitches[pitch] += 1
+                }
+            }
+        }
+    }
+    mut body = 0
+    for count, i in chars {
+        body = if count > chars[body] { i } else { body }
+    }
+    mut pitch = 12
+    for count, i in pitches {
+        pitch = if count > pitches[pitch] { i } else { pitch }
+    }
+    let headings = List<Float>.new(8, @a)
+    mut i = chars.len - 1
+    -- Markdown has six levels, and the last one is for bold lines.
+    for i > 0 and headings.len < 5 {
+        let size = i.to_float() / 2.0
+        if size < 1.15 * body.to_float() / 2.0 {
+            break
+        }
+        let is_new = headings.len == 0 or size < 0.93 * headings.get(headings.len - 1)
+        if chars[i] > 0 and is_new {
+            headings.push(size)
+        }
+        i -= 1
+    }
+    Style(body.to_float() / 2.0, pitch.to_float() / 10.0, headings.to_slice(@a))
+}
+
+fun size_index(size Float) Int {
+    let i = (size * 2.0).round().to_int_clamped()
+    if i > 399 { 399 } else { i }
+}
+
+--- Return the level of a heading, or 0 for a line that is none. ---
+fun Style.level(s &Style, line &Line) Int {
+    mut letters = 0
+    mut is_bold = true
+    for run in line.runs {
+        is_bold = is_bold and run.is_bold
+        for r in run.text.iter() {
+            letters += if r.is_alpha() { 1 } else { 0 }
+        }
+    }
+    if letters < 2 {
+        return 0
+    }
+    for size, i in s.headings {
+        if line.size >= 0.93 * size {
+            return i + 1
+        }
+    }
+    if is_bold and line.size >= 0.95 * s.body { s.headings.len + 1 } else { 0 }
+}
+
+--- Write the lines of a page as Markdown. ---
+fun write_markdown(lines []Line, style &Style, sw &mut StrWriter) void {
+    let @local = Arena()
+    mut i = 0
+    mut was_item = false
+    for i < lines.len {
+        let line = &lines[i]
+        let marker = find_marker(line)
+        let level = style.level(line)
+        let table = find_table(lines[i..], @local)
+        -- A table needs an empty line in front, or it is a part of the item above it.
+        let is_item = table.count == 0 and marker.len > 0 and (level == 0 or marker.text == "- ")
+        if i > 0 and not (is_item and was_item) {
+            sw.write("\n")
+        }
+        was_item = is_item
+        if table.count > 0 {
+            table.write(sw)
+            i += table.count
+            continue
+        }
+        if is_code(line) and i + 1 < lines.len and is_code(&lines[i + 1]) {
+            i += write_code(lines[i..], sw)
+            continue
+        }
+        mut end = i + 1
+        for end < lines.len and style.continues(lines[i..], end - i, level) {
+            end += 1
+        }
+        -- A whole paragraph is no heading, however large or bold it is. The number of a heading is
+        -- a part of it.
+        let is_heading = level > 0 and marker.text != "- " and end - i <= 3
+        when {
+            case is_heading:
+                for _ in 0..level {
+                    sw.write("#")
+                }
+                sw.write(" ")
+            case marker.len > 0:
+                sw.write(marker.text)
+                if not marker.text.ends_with(" ") {
+                    sw.write(" ")
+                }
+            else:
+        }
+        write_paragraph(lines[i..end], if is_heading { 0 } else { marker.len }, is_heading, sw)
+        sw.write("\n")
+        i = end
+    }
+}
+
+--- Return whether `lines[n]` belongs to the paragraph that starts at the first line. ---
+fun Style.continues(s &Style, lines []Line, n Int, level Int) Bool {
+    let last = &lines[n - 1]
+    let line = &lines[n]
+    if (line.size - last.size).abs() > 0.1 * last.size or s.level(line) != level or find_marker(line).len > 0 {
+        return false
+    }
+    -- The places of text in two directions say nothing about each other.
+    if line.direction != last.direction {
+        return false
+    }
+    let pitch = (line.y - last.y) / line.size
+    let first_rune = line.runs[0].text.iter().next().or_default(Rune.from_u32_lossy(' '.to_u32()))
+    let last_text = last.runs[last.runs.len - 1].text
+    let is_open = not (last_text.ends_with(".") or last_text.ends_with(":") or last_text.ends_with("!") or
+        last_text.ends_with("?"))
+    -- The next line is further up, so the paragraph can go on in the next column.
+    if pitch < 0.0 {
+        return level == 0 and is_open and first_rune.is_lower()
+    }
+    if pitch > 1.25 * s.pitch or pitch < 0.1 {
+        return false
+    }
+    if level > 0 {
+        return true
+    }
+    -- The first line of a paragraph can start further to the right. It can also start further to
+    -- the left, and then its sentence goes on here.
+    let is_indented = line.x0 > last.x0 + 0.8 * line.size and find_marker(&lines[0]).len == 0
+    let is_next_indented = lines.len > 2 and (lines[2].x0 - line.x0).abs() < 0.2 * line.size
+    let is_hanging = n == 1 and is_open and (first_rune.is_lower() or is_next_indented)
+    if is_indented and not is_hanging {
+        return false
+    }
+    mut right = line.x1
+    for other in lines[..if n + 4 < lines.len { n + 4 } else { lines.len }] {
+        if other.x0 < line.x1 and other.x1 > line.x0 and other.x1 > right {
+            right = other.x1
+        }
+    }
+    -- If the first word would have fit on the last line, the line ended on purpose.
+    let word = line.runs[0].text.lsplit(" ").next().or_default("")
+    let share = word.bytes_len().to_float() / line.runs[0].text.bytes_len().to_float()
+    let word_width = (line.runs[0].x1 - line.runs[0].x0) * share
+    is_open and first_rune.is_lower() or last.x1 + word_width + 0.5 * line.size > right
+}
+
+--- This is the start of a list item. ---
+struct Marker {
+    --- Markdown writes the start like this. ---
+    text Str
+    --- The start has this many bytes of the line, or 0 if the line is no list item. ---
+    len Int
+}
+
+fun find_marker(line &Line) Marker {
+    let text = line.runs[0].text
+    for bullet in ["•", "◦", "▪", "■", "●", "○", "‣", "·", "–", "-", "*", "➢", "✓", "\u{F0B7}", "\u{F0A7}"][..] {
+        if text.starts_with(bullet) {
+            let rest = text.as_bytes()[bullet.bytes_len()..]
+            if rest.starts_with(b" ") or (rest.len == 0 and line.runs.len > 1) {
+                return Marker("- ", bullet.bytes_len())
+            }
+        }
+    }
+    let bytes = text.as_bytes()
+    mut digits = 0
+    for digits < bytes.len and digits < 3 and bytes[digits].is_digit() {
+        digits += 1
+    }
+    let has_dot = digits > 0 and digits < bytes.len and (bytes[digits] == '.' or bytes[digits] == ')')
+    let is_end = bytes.len == digits + 1 and line.runs.len > 1
+    if has_dot and (is_end or (bytes.len > digits + 1 and bytes[digits + 1] == ' ')) {
+        -- The space behind the number is a part of the text, or a gap between two runs.
+        let end = if is_end { digits + 1 } else { digits + 2 }
+        let number = unsafe bytes[..end].as_str()
+        return Marker(number, end)
+    }
+    Marker("", 0)
+}
+
+--- Write lines as one line of Markdown, without the first `skip` bytes. ---
+fun write_paragraph(lines []Line, skip Int, is_heading Bool, sw &mut StrWriter) void {
+    mut ends_with_hyphen = false
+    mut ends_without_spaces = false
+    mut has_text = false
+    mut link = ""
+    -- This is the mark of the emphasis that is not closed yet.
+    mut open = ""
+    for line, n in lines {
+        for run, k in line.runs {
+            let is_start = n == 0 and k == 0
+            let raw = if is_start { run.text.as_bytes()[skip..] } else { run.text.as_bytes() }
+            let text = (unsafe raw.as_str()).trim()
+            if text.is_empty() {
+                continue
+            }
+            let has_gap = k > 0 and run.x0 - line.runs[k - 1].x1 > word_gap * line.size
+            let first = text.iter().next().or_default(Rune.from_u32_lossy(0))
+            let is_joined = k == 0 and (ends_with_hyphen and first.is_lower() or
+                ends_without_spaces and is_written_without_spaces(first))
+            for r in text.iter() {
+                ends_without_spaces = is_written_without_spaces(r)
+            }
+            let is_new_link = run.link != link
+            -- A backtick would end the code, so such a text is written like all others.
+            let is_code = run.is_mono and not run.text.contains("`")
+            let mark = when {
+                case is_code: "`"
+                case is_heading: ""
+                case run.is_bold and run.is_italic: "***"
+                case run.is_bold: "**"
+                case run.is_italic: "*"
+                else: ""
+            }
+            let is_new_mark = mark != open or is_new_link
+            if is_new_mark {
+                sw.write(open)
+            }
+            if is_new_link {
+                end_link(link, sw)
+            }
+            -- A bullet in a run of its own is skipped, and its text needs no space in front.
+            if has_text and not is_joined and (k == 0 or has_gap) {
+                sw.write(if ends_with_hyphen and k == 0 { "-" } else { " " })
+            }
+            has_text = true
+            if is_new_link and not run.link.is_empty() {
+                sw.write("[")
+            }
+            link = run.link
+            let is_last = k == line.runs.len - 1
+            let bytes = text.as_bytes()
+            ends_with_hyphen = is_last and n < lines.len - 1 and bytes.len > 2 and
+                (text.ends_with("-") or text.ends_with("\u{AD}")) and bytes[bytes.len - 2] != ' '
+            let end = when {
+                case not ends_with_hyphen: bytes.len
+                case text.ends_with("-"): bytes.len - 1
+                else: bytes.len - 2
+            }
+            if is_new_mark {
+                sw.write(mark)
+            }
+            open = mark
+            -- At the start of a line these are a heading, a quote or a list.
+            let is_block = is_start and skip == 0 and not is_heading and mark.is_empty() and
+                (text.starts_with("#") or text.starts_with(">") or text.starts_with("+") or text.starts_with("-"))
+            if is_block and (bytes.len == 1 or not bytes[1].is_alnum()) {
+                sw.write("\\")
+            }
+            write_escaped(unsafe bytes[..end].as_str(), is_code, sw)
+        }
+    }
+    sw.write(open)
+    end_link(link, sw)
+}
+
+--- Return whether this is a character of Chinese or Japanese. ---
+fun is_written_without_spaces(r Rune) Bool {
+    let code = r.to_u32()
+    (code >= 0x2E80 and code < 0xA4D0) or (code >= 0xF900 and code < 0xFB00) or (code >= 0xFF00 and code < 0xFFA0) or
+        (code >= 0x20000 and code < 0x40000)
+}
+
+fun end_link(link Str, sw &mut StrWriter) void {
+    if link.is_empty() {
+        return void
+    }
+    sw.write("](")
+    let bytes = link.as_bytes()
+    -- These characters would end the target or change it.
+    for c in link.iter_index() {
+        let r = c.rune
+        when r.to_u32() {
+            case '&': sw.write(if is_character_reference(bytes[c.index..]) { "\\&" } else { "&" })
+            case ' ': sw.write("%20")
+            case '(': sw.write("%28")
+            case ')': sw.write("%29")
+            case '<': sw.write("%3C")
+            case '>': sw.write("%3E")
+            case '\\': sw.write("%5C")
+            else:
+                if r.to_u32() > 32 and r.to_u32() != 127 {
+                    sw.write(r)
+                }
+        }
+    }
+    sw.write(")")
+}
+
+--- Write a text so that Markdown shows it as it is. ---
+fun write_escaped(text Str, is_code Bool, sw &mut StrWriter) void {
+    let bytes = text.as_bytes()
+    mut is_in_word = false
+    for c in text.iter_index() {
+        let r = c.rune
+        when r.to_u32() {
+            case '&':
+                if not is_code and is_character_reference(bytes[c.index..]) {
+                    sw.write("\\")
+                }
+            case '*' or '`' or '\\' or '<' or '[' or ']' or '|' or '~':
+                if not is_code {
+                    sw.write("\\")
+                }
+            -- An underscore behind a letter or a digit cannot start an emphasis, so `a_b` stays as
+            -- it is.
+            case '_':
+                if not is_code and not is_in_word {
+                    sw.write("\\")
+                }
+            else:
+        }
+        is_in_word = r.is_alphanumeric()
+        match tables.letters_of_form(r) {
+            case Str letters: sw.write(letters)
+            case None:
+                if r.to_u32() >= 32 {
+                    sw.write(r)
+                }
+        }
+    }
+}
+
+--- Return whether the text starts with something like `&amp;` or `&#38;`.
+
+    Markdown shows the character that it stands for. ---
+fun is_character_reference(bytes []U8) Bool {
+    mut s = Scanner.new(bytes)
+    if not s.accept(b"&") {
+        return false
+    }
+    _ = s.accept(b"#")
+    let name = s.take_while(pattern.pred(U8.is_alnum))
+    name.len > 0 and s.accept(b";")
+}
+
+fun is_code(line &Line) Bool {
+    for run in line.runs {
+        if not run.is_mono {
+            return false
+        }
+    }
+    true
+}
+
+--- Write the lines of a program and return how many there are. ---
+fun write_code(lines []Line, sw &mut StrWriter) Int {
+    mut count = 0
+    mut left = outside
+    for count < lines.len and is_code(&lines[count]) {
+        left = if lines[count].x0 < left { lines[count].x0 } else { left }
+        count += 1
+    }
+    -- The fence has to be longer than every row of backticks in the code.
+    mut ticks = 3
+    for line in lines[..count] {
+        for run in line.runs {
+            mut row = 0
+            for b in run.text.as_bytes() {
+                row = if b == '`' { row + 1 } else { 0 }
+                ticks = if row >= ticks { row + 1 } else { ticks }
+            }
+        }
+    }
+    for _ in 0..ticks {
+        sw.write("`")
+    }
+    sw.write("\n")
+    for line in lines[..count] {
+        -- The characters of these fonts are 0.6 wide.
+        mut x = left
+        for run in line.runs {
+            let spaces = ((run.x0 - x) / (0.6 * run.size)).round().to_int_clamped()
+            -- A page has no more columns than this.
+            for _ in 0..if spaces < 400 { spaces } else { 400 } {
+                sw.write(" ")
+            }
+            write_escaped(run.text, true, sw)
+            x = run.x1
+        }
+        sw.write("\n")
+    }
+    for _ in 0..ticks {
+        sw.write("`")
+    }
+    sw.write("\n")
+    count
+}
+
+struct Cell {
+    x0 Float
+    x1 Float
+    row Int
+    text Str
+}
+
+struct Table {
+    --- The table has this many lines, or 0 if there is none. ---
+    count Int
+    columns []Gutter
+    cells []Cell
+}
+
+--- Return the table that starts with the first line.
+
+    A table has at least three lines with several cells, and no cell reaches into two columns. ---
+fun find_table(lines []Line, @a Arena) Table {
+    let none = Table(0, [], [])
+    let columns = List<Gutter>.new(8, @a)
+    let cells = List<Cell>.new(32, @a)
+    mut count = 0
+    mut wide_rows = 0
+    for line, row in lines {
+        if row > 0 and (line.y - lines[row - 1].y > 3.0 * line.size or line.y < lines[row - 1].y) {
+            break
+        }
+        let found = split_cells(&line, row, @a)
+        if found.len < 2 {
+            break
+        }
+        -- A bullet or a number with one text behind it is an item of a list.
+        if found.len == 2 and find_marker(&line).len == line.runs[0].text.bytes_len() {
+            break
+        }
+        mut fits = true
+        for cell in found {
+            mut hits = 0
+            for column in columns.iter() {
+                hits += if cell.x0 < column.x1 and cell.x1 > column.x0 { 1 } else { 0 }
+            }
+            fits = fits and hits < 2
+        }
+        if not fits {
+            break
+        }
+        for cell in found {
+            mut is_known = false
+            for i in 0..columns.len {
+                let column = columns.get(i)
+                if cell.x0 < column.x1 and cell.x1 > column.x0 {
+                    let x0 = if cell.x0 < column.x0 { cell.x0 } else { column.x0 }
+                    let x1 = if cell.x1 > column.x1 { cell.x1 } else { column.x1 }
+                    columns.set(i, Gutter(x0, x1))
+                    is_known = true
+                }
+            }
+            if not is_known {
+                columns.push(Gutter(cell.x0, cell.x1))
+            }
+            cells.push(cell)
+        }
+        wide_rows += 1
+        count += 1
+    }
+    if wide_rows < 3 {
+        return none
+    }
+    columns.sort_in_place(fun(a Gutter, b Gutter) Ordering { a.x0.cmp(b.x0) })
+    Table(count, columns.to_slice(@a), cells.to_slice(@a))
+}
+
+--- Return the parts of a line that have a wide gap between them. ---
+fun split_cells(line &Line, row Int, @a Arena) []Cell {
+    let cells = List<Cell>.new(8, @a)
+    mut i = 0
+    for i < line.runs.len {
+        let first = line.runs[i]
+        let sw = StrWriter.new(32, @a)
+        mut x1 = first.x0
+        for i < line.runs.len and line.runs[i].x0 - x1 <= cell_gap * line.size {
+            let run = line.runs[i]
+            if run.x0 - x1 > word_gap * line.size {
+                sw.write(" ")
+            }
+            write_escaped(run.text, false, sw)
+            x1 = run.x1
+            i += 1
+        }
+        cells.push(Cell(first.x0, x1, row, sw.as_str()))
+    }
+    cells.to_slice(@a)
+}
+
+fun Table.write(t &Table, sw &mut StrWriter) void {
+    mut start = 0
+    for row in 0..t.count {
+        -- The cells are in the order of their rows.
+        mut end = start
+        for end < t.cells.len and t.cells[end].row == row {
+            end += 1
+        }
+        sw.write("|")
+        for column in t.columns {
+            for cell in t.cells[start..end] {
+                if cell.x0 < column.x1 and cell.x1 > column.x0 {
+                    sw.write(" ")
+                    sw.write(cell.text)
+                }
+            }
+            sw.write(" |")
+        }
+        sw.write("\n")
+        if row == 0 {
+            sw.write("|")
+            for _ in t.columns {
+                sw.write(" --- |")
+            }
+            sw.write("\n")
+        }
+        start = end
+    }
+}

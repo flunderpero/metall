@@ -1,0 +1,1886 @@
+--- # Objects of a PDF file
+
+    This is a part of `std.pdf`. It reads the objects that a PDF file consists of, as ISO 32000-2
+    describes them in chapter 7. `File.open()` finds the objects with the cross-reference table of
+    the file. If the table is damaged, it looks for the objects themselves.
+
+    `File.decode()` undoes the filters of a stream. The filters for images are in modules of their
+    own. A `Cipher` decrypts a file that is protected with a password. Most of these files can be
+    read without a password, because their encryption only asks a program not to print or copy.
+
+    Damage inside of an object or a stream is never an error. The result just has less in it.
+
+    The running time of the AES in here can give away parts of the key. Nothing else should use
+    it. ---
+use std.aes
+use std.crypto
+use std.crypto.Key
+use std.deflate
+use std.io
+use std.list.List
+use std.map.Map
+use std.md5
+use std.pattern
+use std.rc4
+use std.scanner.Scanner
+use std.sha
+use std.zlib
+
+--- A file cannot be read at all for one of these reasons. ---
+pub enum OpenErr Err =
+    --- There is no object in the data, so it is no PDF file. ---
+    | not_a_pdf
+    --- The file is encrypted, and `password` does not open it. ---
+    | wrong_password
+    --- The file is encrypted in a way that is not supported, for example with a certificate. ---
+    | unsupported_encryption
+    --- The contents of the file take more memory than the limit allows. ---
+    | too_large
+
+--- Arrays and dictionaries can be nested up to this depth, because they are read by recursion.
+
+    `json.default_max_depth` is the same number. ---
+let max_depth = 512
+--- Objects can be loaded inside of each other up to this depth.
+
+    A stream needs its length, which can be in another stream, and so on. Real files need three or
+    four of these levels. poppler is less strict and stops at 500, but the stack of wasm32 is full
+    before that. pdf.js has no such number. It only stops at an object that needs itself. ---
+let max_nesting = 32
+
+pub struct Null {}
+
+--- This is a name like `/Type`, without the slash. ---
+pub struct Name { pub bytes []U8 }
+
+--- This is a string of bytes.
+
+    The bytes are text only in some places, and then in several encodings. ---
+pub struct Bytes { pub bytes []U8 }
+
+pub struct Array { pub items []mut Object }
+
+pub struct Member {
+    pub key []U8
+    pub value Object
+}
+
+--- This is a dictionary with its members in the order of the file. ---
+pub struct Dict { pub members []mut Member }
+
+--- This is a dictionary with data. ---
+pub struct Stream {
+    pub dict Dict
+    --- This is the data as it is in the file, still encrypted and compressed. ---
+    pub raw []U8
+    --- The stream is the object with this number, or 0 if the stream is not encrypted. ---
+    pub number Int
+    pub generation Int
+}
+
+--- This is a reference to another object. ---
+pub struct Ref {
+    pub number Int
+    pub generation Int
+}
+
+--- This is an operator of a page, or anything that is none of the other objects, like a lonely
+    `]`. ---
+pub struct Word { pub bytes []U8 }
+
+pub union Object = Null | Bool | Int | Float | Name | Bytes | Array | Dict | Stream | Ref | Word
+
+--- Return the number, whether it was written as an integer or not. ---
+pub fun Object.as_float(o Object) ?Float {
+    match o {
+        case Int i: i.to_float()
+        case Float f: f
+        else: None()
+    }
+}
+
+--- Return the number as an integer.
+
+    Some files write `12.0` where an integer belongs. ---
+pub fun Object.as_int(o Object) ?Int {
+    match o {
+        case Int i: i
+        case Float f: f.to_int_clamped()
+        else: None()
+    }
+}
+
+pub fun Object.as_name(o Object) ?[]U8 {
+    match o {
+        case Name n: n.bytes
+        else: None()
+    }
+}
+
+pub fun Object.as_bytes(o Object) ?[]U8 {
+    match o {
+        case Bytes b: b.bytes
+        else: None()
+    }
+}
+
+--- Return the items of an array, or nothing if this is none. ---
+pub fun Object.items(o Object) []Object {
+    match o {
+        case Array a: a.items
+        else: []
+    }
+}
+
+--- Return the dictionary, which can also be the one of a stream.
+
+    It is empty if this is neither. ---
+pub fun Object.as_dict(o Object) Dict {
+    match o {
+        case Dict d: d
+        case Stream s: s.dict
+        else: Dict([])
+    }
+}
+
+pub fun Object.as_bool(o Object) Bool {
+    match o {
+        case Bool b: b
+        else: false
+    }
+}
+
+pub fun Object.is_null(o Object) Bool {
+    match o {
+        case Null: true
+        else: false
+    }
+}
+
+--- Return the member as it is in the file, which can be a `Ref`.
+
+    `File.get()` also follows the reference. ---
+pub fun Dict.raw(d Dict, key []U8) Object {
+    for member in d.members {
+        if member.key == key {
+            return member.value
+        }
+    }
+    Null()
+}
+
+pub fun is_whitespace(c U8) Bool {
+    when c {
+        case 0 or '\t' or '\n' or 0x0C or '\r' or ' ': true
+        else: false
+    }
+}
+
+--- Return whether `c` can be a part of a word or a name. ---
+fun is_regular(c U8) Bool {
+    when c {
+        case '(' or ')' or '<' or '>' or '[' or ']' or '{' or '}' or '/' or '%': false
+        else: not is_whitespace(c)
+    }
+}
+
+fun is_in_line(c U8) Bool { c != '\r' and c != '\n' }
+
+fun is_number_char(c U8) Bool { c.is_digit() or c == '.' or c == '-' or c == '+' }
+
+--- Return whether `c` stands for itself in a string. ---
+fun is_plain(c U8) Bool { c != '\\' and c != '\r' and c != '(' and c != ')' }
+
+--- This reads one object after the other. ---
+pub struct Lexer {
+    pub s Scanner
+    --- `1 0 R` is a reference, and not two numbers and a word.
+
+        A page has no references, and reading ahead takes time. ---
+    has_refs Bool
+    --- This many items of arrays and dictionaries can still be read. ---
+    room Int
+}
+
+--- Return a lexer for the operators and operands of a page.
+
+    It reads up to `room` items of arrays and dictionaries, and leaves out the others. ---
+pub fun Lexer.new(data []U8, room Int) Lexer {
+    Lexer(Scanner.new(data), false, room)
+}
+
+--- Return a lexer for the objects of `data` that starts at the position `at`.
+
+    Read the objects with `File.read()`, which sets the number of items. ---
+fun Lexer.at(data []U8, at Int) Lexer {
+    mut s = Scanner.new(data)
+    s.seek(at)
+    Lexer(s, true, 0)
+}
+
+--- Skip whitespace and comments. ---
+pub fun Lexer.skip_whitespace(l &mut Lexer) void {
+    let space = pattern.pred(is_whitespace)
+    let in_line = pattern.pred(is_in_line)
+    _ = l.s.take_while(space)
+    for l.s.accept(b"%") {
+        _ = l.s.take_while(in_line)
+        _ = l.s.take_while(space)
+    }
+}
+
+--- Read the next object, or return `None` at the end of the data. ---
+pub fun Lexer.next(l &mut Lexer, @a Arena) ?Object {
+    l.read(0, @a)
+}
+
+fun Lexer.read(l &mut Lexer, depth Int, @a Arena) ?Object {
+    l.skip_whitespace()
+    let c = try l.s.peek() else { return None() }
+    when {
+        case is_number_char(c): l.read_number()
+        case l.s.accept(b"/"): Object(Name(l.read_name(@a)))
+        case l.s.accept(b"("): Object(Bytes(l.read_string(@a)))
+        case l.s.accept(b"["): l.read_array(depth, @a)
+        case l.s.accept(b"<<"): l.read_dict(depth, @a)
+        case l.s.accept(b"<"):
+            let digits = match l.s.take_until(b">") {
+                case None: l.s.rest()
+                else found: found
+            }
+            Object(Bytes(decode_hex(digits, @a)))
+        case l.s.accept(b">>"): Object(Word(b">>"))
+        case not is_regular(c): Object(Word(l.s.take(1).or_default(b"")))
+        else:
+            let word = l.s.take_while(pattern.pred(is_regular))
+            when word {
+                case b"true": Object(true)
+                case b"false": Object(false)
+                case b"null": Object(Null())
+                else: Object(Word(word))
+            }
+    }
+}
+
+--- Read a name behind its slash, where `#20` stands for the byte 0x20. ---
+fun Lexer.read_name(l &mut Lexer, @a Arena) []U8 {
+    let raw = l.s.take_while(pattern.pred(is_regular))
+    if not raw.contains(b"#") {
+        return raw
+    }
+    mut name = @a.slice.<U8>(raw.len, 0)
+    mut len = 0
+    mut s = Scanner.new(raw)
+    for {
+        let part = s.take_while(pattern.none_of(b"#"))
+        len += name[len..].set(part)
+        if not s.accept(b"#") {
+            break
+        }
+        let before = s.pos()
+        let digits = s.take(2).or_default(b"")
+        name[len] = match U8.from_ascii_str(digits, 16) {
+            case U8 c: c
+            case Err:
+                s.seek(before)
+                '#'
+        }
+        len += 1
+    }
+    name[..len]
+}
+
+--- Read a string behind its opening parenthesis. ---
+fun Lexer.read_string(l &mut Lexer, @a Arena) []U8 {
+    let plain = pattern.pred(is_plain)
+    let start = l.s.take_while(plain)
+    if l.s.accept(b")") {
+        return start
+    }
+    let @local = Arena()
+    let text = List<U8>.new(start.len + 64, @local)
+    text.push_all(start)
+    -- Parentheses in a string need no escape if they come in pairs.
+    mut open = 1
+    for {
+        when {
+            case l.s.accept(b"("):
+                open += 1
+                text.push('(')
+            case l.s.accept(b")"):
+                open -= 1
+                if open == 0 {
+                    break
+                }
+                text.push(')')
+            -- Every kind of line end counts as `\n`.
+            case l.s.accept(b"\r\n") or l.s.accept(b"\r"): text.push('\n')
+            case l.s.accept(b"\\"):
+                match l.read_escape() {
+                    case U8 c: text.push(c)
+                    case None:
+                }
+            else: break
+        }
+        text.push_all(l.s.take_while(plain))
+    }
+    text.to_slice(@a)
+}
+
+--- Read an escape behind its backslash, or return `None` if it stands for nothing. ---
+fun Lexer.read_escape(l &mut Lexer) ?U8 {
+    if l.s.accept(b"\r\n") {
+        return None()
+    }
+    let c = try l.s.peek() else { return None() }
+    if c >= '0' and c <= '7' {
+        mut code = 0
+        for _ in 0..3 {
+            let digit = try l.s.peek() else { break }
+            if digit < '0' or digit > '7' {
+                break
+            }
+            code = code * 8 + (digit - '0').to_int()
+            _ = l.s.take(1)
+        }
+        return code.to_u8_wrapping()
+    }
+    _ = l.s.take(1)
+    when c {
+        case '\r' or '\n': None()
+        case 'n': '\n'
+        case 'r': '\r'
+        case 't': '\t'
+        case 'b': 0x08
+        case 'f': 0x0C
+        else: c
+    }
+}
+
+--- Read a number, or a reference that starts with one. ---
+fun Lexer.read_number(l &mut Lexer) Object {
+    let text = l.s.take_while(pattern.pred(is_number_char))
+    mut value = 0.0
+    mut scale = 1.0
+    mut has_dot = false
+    mut has_digit = false
+    for c in text {
+        when {
+            case c.is_digit():
+                has_digit = true
+                value = value * 10.0 + (c - '0').to_int().to_float()
+                if has_dot {
+                    scale *= 10.0
+                }
+            case c == '.': has_dot = true
+            -- Some programs write `12.-34` or `--5`. Ignore the second number and the second sign,
+            -- as other readers do.
+            case has_digit: break
+            else:
+        }
+    }
+    if text[0] == '-' {
+        value = -value
+    }
+    if has_dot {
+        return value / scale
+    }
+    let whole = value.to_int_clamped()
+    if not l.has_refs or not text[0].is_digit() {
+        return whole
+    }
+    let end = l.s.pos()
+    l.skip_whitespace()
+    let generation = l.s.expect_int(signed = false).or_default(-1)
+    l.skip_whitespace()
+    if generation >= 0 and l.s.accept(b"R") and l.s.look_ahead(pattern.pred(is_regular)).is_none() {
+        return Ref(whole, generation)
+    }
+    l.s.seek(end)
+    whole
+}
+
+--- Read an array behind its opening bracket. ---
+fun Lexer.read_array(l &mut Lexer, depth Int, @a Arena) Object {
+    let @local = Arena()
+    let items = List<Object>.new(8, @local)
+    for depth < max_depth and l.room > 0 {
+        let before = l.s.pos()
+        let item = try l.read(depth + 1, @a) else { break }
+        match item {
+            case Word w if w.bytes == b"]": break
+            case Word w if w.bytes == b"endobj" or w.bytes == b">>":
+                l.s.seek(before)
+                break
+            case Word:
+            else:
+                items.push(item)
+                l.room -= 1
+        }
+    }
+    Array(items.to_slice(@a))
+}
+
+--- Read a dictionary behind its opening `<<`. ---
+fun Lexer.read_dict(l &mut Lexer, depth Int, @a Arena) Object {
+    let @local = Arena()
+    let members = List<Member>.new(8, @local)
+    for depth < max_depth and l.room > 0 {
+        let before = l.s.pos()
+        let key = try l.read(depth + 1, @a) else { break }
+        match key {
+            case Name name:
+                let before_value = l.s.pos()
+                let value = try l.read(depth + 1, @a) else { break }
+                match value {
+                    -- The value is missing, and this can be the end of the dictionary.
+                    case Word w if w.bytes == b">>" or w.bytes == b"endobj": l.s.seek(before_value)
+                    case Word:
+                    else:
+                        members.push(Member(name.bytes, value))
+                        l.room -= 1
+                }
+            case Word w if w.bytes == b">>": break
+            case Word w if w.bytes == b"endobj" or w.bytes == b"stream":
+                l.s.seek(before)
+                break
+            else:
+        }
+    }
+    Dict(members.to_slice(@a))
+}
+
+--- Skip whitespace and read an integer without a sign. ---
+fun Lexer.read_int(l &mut Lexer) ?Int {
+    l.skip_whitespace()
+    let n = try l.s.expect_int(signed = false) else { return None() }
+    n
+}
+
+--- Read the start of an object like `12 0 obj`, and return the two numbers. ---
+fun Lexer.read_header(l &mut Lexer) ?Ref {
+    let number = try l.read_int() else { return None() }
+    let generation = try l.read_int() else { return None() }
+    l.skip_whitespace()
+    if l.s.accept(b"obj") { Ref(number, generation) } else { None() }
+}
+
+--- An object is at this place. ---
+struct Place {
+    --- This is the position in the file, or the index of the object in its container. ---
+    at Int
+    --- This is the number of the stream that holds the object, or 0. ---
+    container Int
+}
+
+--- This is a stream that holds other objects. ---
+struct Container {
+    data []U8
+    --- These are the number and the position of each object. ---
+    numbers []Int
+    offsets []Int
+}
+
+--- This is a PDF file whose objects are read when they are needed. ---
+pub nocopy struct File {
+    data []U8
+    places &mut Map<Int, Place>
+    objects &mut Map<Int, Object>
+    containers &mut Map<Int, Container>
+    pub trailer Dict
+    cipher ?&Cipher
+    is_rebuilt Bool
+    --- This many objects are being loaded inside of each other. ---
+    nesting Int
+    --- The contents can still take this many bytes of memory. ---
+    pub left Int
+    --- Something was left out because the limit was reached. ---
+    pub is_too_large Bool
+    @a Arena
+}
+
+--- Open a file whose contents can take `max_size` bytes more memory than the file itself. ---
+pub fun File.open(data []U8, password Str, max_size Int, @a Arena) !&mut File {
+    -- Positions count from the header, and some files have other data in front of it.
+    let head = data[..if data.len < 1024 { data.len } else { 1024 }]
+    let start = match head.lfind(b"%PDF-") {
+        case Range r: r.start
+        case None: 0
+    }
+    let places = Map<Int, Place>.new(1024, @a)
+    let objects = Map<Int, Object>.new(1024, @a)
+    let containers = Map<Int, Container>.new(16, @a)
+    -- Copy the file, so that nothing in it refers to memory of the caller. Without the copy, the
+    -- lifetime analysis takes minutes.
+    let own = data[start..].copy(@a)
+    let f = @a.new(File(own, places, objects, containers, Dict([]), None(), false, 0, data.len + max_size, false, @a))
+    f.read_xref()
+    if f.trailer.raw(b"Root").is_null() {
+        f.find_objects()
+    }
+    if f.is_too_large {
+        return OpenErr.too_large
+    }
+    if f.places.len == 0 {
+        return OpenErr.not_a_pdf
+    }
+    try f.open_cipher(password)
+    let root = f.get(f.trailer, b"Root").as_dict()
+    let pages = f.get(root, b"Pages").as_dict()
+    if pages.members.len == 0 and not f.is_rebuilt {
+        f.find_objects()
+        try f.open_cipher(password)
+    }
+    if f.is_rebuilt {
+        f.find_contained_objects()
+    }
+    f
+}
+
+--- Get what is needed to decrypt the file, if it is encrypted. ---
+fun File.open_cipher(f &mut File, password Str) !void {
+    f.cipher = None()
+    let encrypt = f.get(f.trailer, b"Encrypt").as_dict()
+    if encrypt.members.len == 0 {
+        return void
+    }
+    -- The objects that were read until now were not decrypted. The strings in `encrypt` itself
+    -- never are, so it stays.
+    f.objects = Map<Int, Object>.new(1024, f.@a)
+    match f.trailer.raw(b"Encrypt") {
+        case Ref r: f.objects.set(r.number, encrypt)
+        else:
+    }
+    if f.get(encrypt, b"Filter").as_name().or_default(b"Standard") != b"Standard" {
+        return OpenErr.unsupported_encryption
+    }
+    let version = f.int(encrypt, b"V", 0)
+    let ids = f.get(f.trailer, b"ID").items()
+    let id = if ids.len > 0 { f.resolve(ids[0]).as_bytes().or_default(b"") } else { b"" }
+    -- The length is in bits, but some files have the number of bytes here.
+    mut key_len = f.int(encrypt, b"Length", if version == 4 { 128 } else { 40 })
+    if key_len > 0 and key_len < 40 {
+        key_len *= 8
+    }
+    if version == 1 {
+        key_len = 40
+    }
+    let encrypts_metadata = match f.get(encrypt, b"EncryptMetadata") {
+        case Bool b: b
+        else: true
+    }
+    let settings = Settings(
+        version, f.int(encrypt, b"R", 0), key_len / 8,
+        f.cipher_method(encrypt, version, b"StrF"), f.cipher_method(encrypt, version, b"StmF"),
+        f.get(encrypt, b"O").as_bytes().or_default(b""), f.get(encrypt, b"U").as_bytes().or_default(b""),
+        f.get(encrypt, b"OE").as_bytes().or_default(b""), f.get(encrypt, b"UE").as_bytes().or_default(b""),
+        f.int(encrypt, b"P", 0), encrypts_metadata, id)
+    -- Some files only encrypt their attachments, and the pages need no password.
+    if settings.strings == Method.none and settings.streams == Method.none {
+        return void
+    }
+    if not settings.is_supported() {
+        return OpenErr.unsupported_encryption
+    }
+    f.cipher = try Cipher.open(&settings, password, f.@a) else { return OpenErr.wrong_password }
+}
+
+--- Return how the strings (`StrF`) or the streams (`StmF`) are encrypted. ---
+fun File.cipher_method(f &mut File, encrypt Dict, version Int, key []U8) Method {
+    if version < 4 {
+        return Method.rc4
+    }
+    let name = f.get(encrypt, key).as_name().or_default(b"Identity")
+    let filters = f.get(encrypt, b"CF").as_dict()
+    let chosen = f.get(filters, name).as_dict()
+    when f.get(chosen, b"CFM").as_name().or_default(b"None") {
+        case b"V2": Method.rc4
+        case b"AESV2": Method.aes_128
+        case b"AESV3": Method.aes_256
+        else: Method.none
+    }
+}
+
+--- Read all cross-reference tables, from the newest one to the oldest. ---
+fun File.read_xref(f &mut File) void {
+    let @local = Arena()
+    let range = try f.data.rfind(b"startxref") else { return void }
+    mut l = Lexer.at(f.data, range.end)
+    let first = try l.read_int() else { return void }
+    let todo = List<Int>.new(4, @local)
+    let seen = Map<Int, Bool>.new(4, @local)
+    todo.push(first)
+    for {
+        let at = try todo.pop() else { break }
+        if at < 0 or at >= f.data.len or not seen.add(at, true) {
+            continue
+        }
+        l.s.seek(at)
+        l.skip_whitespace()
+        let section = if l.s.accept(b"xref") { f.read_xref_table(&mut l) } else { f.read_xref_stream(&mut l) }
+        -- The first trailer is the newest one. The others can still have members that it lacks.
+        let merged = List<Member>.new(16, @local)
+        merged.push_all(f.trailer.members)
+        for member in section.members {
+            if f.trailer.raw(member.key).is_null() {
+                merged.push(member)
+            }
+        }
+        f.trailer = Dict(merged.to_slice(f.@a))
+        match section.raw(b"Prev") {
+            case Int previous: todo.push(previous)
+            case Ref previous: todo.push(previous.number)
+            else:
+        }
+        match section.raw(b"XRefStm") {
+            case Int hybrid: todo.push(hybrid)
+            else:
+        }
+    }
+}
+
+--- Read a table behind the word `xref` and return its trailer.
+
+    An object that already has a place keeps it, because that place is from a newer table. ---
+fun File.read_xref_table(f &mut File, l &mut Lexer) Dict {
+    for {
+        l.skip_whitespace()
+        if l.s.accept(b"trailer") {
+            return f.read(l, f.@a).or_default(Null()).as_dict()
+        }
+        let start = try l.read_int() else { return Dict([]) }
+        let count = try l.read_int() else { return Dict([]) }
+        for i in 0..count {
+            -- The table can have fewer entries than it says.
+            let at = try l.read_int() else { break }
+            _ = l.read_int()
+            l.skip_whitespace()
+            when {
+                case l.s.accept(b"n"): _ = f.places.add(start +% i, Place(at, 0))
+                case l.s.accept(b"f"):
+                else: return Dict([])
+            }
+        }
+    }
+}
+
+--- Read a table that is stored as a stream and return its dictionary. ---
+fun File.read_xref_stream(f &mut File, l &mut Lexer) Dict {
+    _ = try l.read_header() else { return Dict([]) }
+    match f.read_object(l, 0, 0) {
+        case Stream s:
+            f.read_xref_entries(s)
+            s.dict
+        else: Dict([])
+    }
+}
+
+fun File.read_xref_entries(f &mut File, stream Stream) void {
+    let @local = Arena()
+    let widths = stream.dict.raw(b"W").items()
+    if widths.len < 3 {
+        return void
+    }
+    mut w = [3 of 0]
+    mut size = 0
+    for i in 0..3 {
+        w[i] = widths[i].as_int().or_default(0)
+        if w[i] < 0 or w[i] > 8 {
+            return void
+        }
+        size += w[i]
+    }
+    if size == 0 {
+        return void
+    }
+    let whole = [Object(0), stream.dict.raw(b"Size")]
+    let index = stream.dict.raw(b"Index").items()
+    let sections = if index.len >= 2 { index } else { whole[..] }
+    mut entries = Scanner.new(f.decode(stream, @local).data)
+    for s in 0..sections.len / 2 {
+        let start = sections[2 * s].as_int().or_default(0)
+        let count = sections[2 * s + 1].as_int().or_default(0)
+        for i in 0..count {
+            let entry = try entries.take(size) else { return void }
+            -- The type of an entry can be missing, and then it is 1.
+            mut fields = [1, 0, 0]
+            mut at = 0
+            for k in 0..3 {
+                if w[k] > 0 {
+                    mut value = U64(0)
+                    for b in entry[at..at + w[k]] {
+                        value = (value << 8) | b.to_u64()
+                    }
+                    fields[k] = value.to_int_wrapping()
+                    at += w[k]
+                }
+            }
+            when fields[0] {
+                case 1: _ = f.places.add(start +% i, Place(fields[1], 0))
+                case 2: _ = f.places.add(start +% i, Place(fields[2], fields[1]))
+                else:
+            }
+        }
+    }
+}
+
+--- Forget the table and find every object by looking at the whole file.
+
+    A later object replaces an earlier one with the same number, because a program can save a change
+    by adding the new object at the end. ---
+fun File.find_objects(f &mut File) void {
+    let @local = Arena()
+    f.is_rebuilt = true
+    f.places = Map<Int, Place>.new(1024, f.@a)
+    f.objects = Map<Int, Object>.new(1024, f.@a)
+    f.containers = Map<Int, Container>.new(16, f.@a)
+    let data = f.data
+    mut s = Scanner.new(data)
+    for s.find(b"obj").is_some() {
+        -- Walk back over the two numbers of `12 0 obj`.
+        mut at = s.pos() - 3
+        mut fields = [0, 0]
+        mut is_header = true
+        for k in 0..2 {
+            mut end = at
+            for end > 0 and is_whitespace(data[end - 1]) {
+                end -= 1
+            }
+            mut start = end
+            for start > 0 and data[start - 1].is_digit() and end - start < 10 {
+                start -= 1
+            }
+            -- The word `obj` can stand right behind the generation, but the two numbers need
+            -- whitespace between them.
+            is_header = is_header and start < end and (k == 0 or end < at)
+            if is_header {
+                fields[k] = Int.from_ascii_str(data[start..end]).or_default(0)
+            }
+            at = start
+        }
+        if is_header {
+            f.places.set(fields[1], Place(at, 0))
+        }
+    }
+    mut trailer = f.trailer
+    s.seek(0)
+    for s.find(b"trailer").is_some() {
+        mut l = Lexer.at(data, s.pos())
+        let found = f.read(&mut l, f.@a).or_default(Null()).as_dict()
+        if not found.raw(b"Root").is_null() {
+            trailer = found
+        }
+    }
+    -- A file with a stream as its table has no word `trailer`, and a damaged one can have neither.
+    if trailer.raw(b"Root").is_null() {
+        for number in f.numbers(@local) {
+            let place = try f.places.get(number) else { continue }
+            mut l = Lexer.at(data, place.at)
+            _ = l.read_header()
+            let dict = f.read(&mut l, f.@a).or_default(Null()).as_dict()
+            when dict.raw(b"Type").as_name().or_default(b"") {
+                case b"XRef": trailer = dict
+                case b"Catalog" if trailer.raw(b"Root").is_null():
+                    trailer = Dict([Member(b"Root", Ref(number, 0))][..].copy(f.@a))
+                else:
+            }
+        }
+    }
+    f.trailer = trailer
+}
+
+--- Add the objects that are in containers after `find_objects()`. ---
+fun File.find_contained_objects(f &mut File) void {
+    let @local = Arena()
+    let direct = f.numbers(@local)
+    for number in direct {
+        let dict = f.load(number).as_dict()
+        if dict.raw(b"Type").as_name().or_default(b"") != b"ObjStm" {
+            continue
+        }
+        let container = try f.container(number) else { continue }
+        for contained, i in container.numbers {
+            let is_direct = match f.places.get(contained) {
+                case Place p: p.container == 0
+                case None: false
+            }
+            -- A later container has the newer objects.
+            if not is_direct {
+                f.places.set(contained, Place(i, number))
+                _ = f.objects.del(contained)
+            }
+        }
+    }
+    if f.get(f.trailer, b"Root").as_dict().members.len > 0 {
+        return void
+    }
+    for number in f.numbers(@local) {
+        let dict = f.load(number).as_dict()
+        if dict.raw(b"Type").as_name().or_default(b"") == b"Catalog" {
+            f.trailer = Dict([Member(b"Root", Ref(number, 0))][..].copy(f.@a))
+        }
+    }
+}
+
+--- Return the numbers of all objects in ascending order. ---
+pub fun File.numbers(f &File, @a Arena) []Int {
+    mut numbers = @a.slice.<Int>(f.places.len, 0)
+    mut n = 0
+    for entry in f.places.iter() {
+        numbers[n] = entry.key
+        n += 1
+    }
+    numbers.sort_in_place(Int.cmp)
+    numbers
+}
+
+--- Return the object with this number, or `Null` if there is none. ---
+pub fun File.load(f &mut File, number Int) Object {
+    match f.objects.get(number) {
+        case None:
+        else object: return object
+    }
+    let place = try f.places.get(number) else { return Null() }
+    if f.nesting >= max_nesting {
+        return Null()
+    }
+    -- Set this first for an object that needs itself, for example for its length.
+    f.objects.set(number, Null())
+    f.nesting += 1
+    let object = if place.container > 0 { f.load_contained(number, place) } else { f.load_direct(number, place) }
+    f.nesting -= 1
+    f.objects.set(number, object)
+    object
+}
+
+fun File.load_direct(f &mut File, number Int, place Place) Object {
+    if place.at >= 0 and place.at < f.data.len {
+        mut l = Lexer.at(f.data, place.at)
+        match l.read_header() {
+            case Ref r if r.number == number: return f.read_object(&mut l, number, r.generation)
+            else:
+        }
+    }
+    if f.is_rebuilt {
+        return Null()
+    }
+    -- The table is wrong, so none of its places can be trusted.
+    f.find_objects()
+    f.find_contained_objects()
+    f.load(number)
+}
+
+fun File.load_contained(f &mut File, number Int, place Place) Object {
+    let container = try f.container(place.container) else { return Null() }
+    -- The place in the table can be wrong, so the number decides.
+    mut index = place.at
+    if index < 0 or index >= container.numbers.len or container.numbers[index] != number {
+        index = -1
+        for contained, i in container.numbers {
+            if contained == number {
+                index = i
+            }
+        }
+        if index < 0 {
+            return Null()
+        }
+    }
+    mut l = Lexer.at(container.data, container.offsets[index])
+    f.read(&mut l, f.@a).or_default(Null())
+}
+
+--- Return the stream `number` as a container, or `None` if it is no container. ---
+fun File.container(f &mut File, number Int) ?Container {
+    match f.containers.get(number) {
+        case None:
+        else container: return container
+    }
+    let stream = match f.load(number) {
+        case Stream s: s
+        else: return None()
+    }
+    let @local = Arena()
+    let data = f.decode(stream, f.@a).data
+    let count = f.int(stream.dict, b"N", 0)
+    let first = f.int(stream.dict, b"First", 0)
+    let numbers = List<Int>.new(64, @local)
+    let offsets = List<Int>.new(64, @local)
+    mut l = Lexer.new(data, 0)
+    for _ in 0..count {
+        let contained = try l.read_int() else { break }
+        let offset = try l.read_int() else { break }
+        if first >= 0 and first <= data.len and offset <= data.len - first {
+            numbers.push(contained)
+            offsets.push(first + offset)
+        }
+    }
+    let container = Container(data, numbers.to_slice(f.@a), offsets.to_slice(f.@a))
+    f.containers.set(number, container)
+    container
+}
+
+--- Read the object behind the word `obj`.
+
+    A `number` of 0 means that the object is not encrypted. ---
+fun File.read_object(f &mut File, l &mut Lexer, number Int, generation Int) Object {
+    let stored = f.read(l, f.@a).or_default(Null())
+    let object = if number > 0 { f.decrypt_strings(stored, number, generation) } else { stored }
+    let dict = match object {
+        case Dict d: d
+        case Word: return Null()
+        else: return object
+    }
+    l.skip_whitespace()
+    if not l.s.accept(b"stream") {
+        return dict
+    }
+    -- The data starts behind the line end. Some files have spaces in front of it.
+    let before = l.s.pos()
+    _ = l.s.take_while(b" ")
+    if not l.s.accept(b"\r\n") and not l.s.accept(b"\n") and not l.s.accept(b"\r") {
+        l.s.seek(before)
+    }
+    let start = l.s.pos()
+    let len = f.int(dict, b"Length", -1)
+    let raw = if len >= 0 { l.s.take(len).or_default(b"") } else { b"" }
+    l.skip_whitespace()
+    if raw.len == len and (l.s.accept(b"endstream") or l.s.accept(b"endobj")) {
+        return Stream(dict, raw, number, generation)
+    }
+    -- The length is wrong, so look for the end.
+    l.s.seek(start)
+    let found = match l.s.take_until(b"endstream") {
+        case None:
+            match l.s.take_to(b"endobj") {
+                case None: l.s.rest()
+                else data: data
+            }
+        else data: data
+    }
+    let trimmed = when {
+        case found.ends_with(b"\r\n"): found[..found.len - 2]
+        case found.ends_with(b"\n") or found.ends_with(b"\r"): found[..found.len - 1]
+        else: found
+    }
+    Stream(dict, trimmed, number, generation)
+}
+
+--- Return the object with all of its strings decrypted. ---
+fun File.decrypt_strings(f &File, object Object, number Int, generation Int) Object {
+    let cipher = try f.cipher else { return object }
+    match object {
+        case Bytes b: Bytes(cipher.decrypt_string(b.bytes, number, generation, f.@a))
+        case Dict d:
+            let members = d.members.copy(f.@a)
+            for &mut member in members {
+                member.value = f.decrypt_strings(member.value, number, generation)
+            }
+            Dict(members)
+        case Array a:
+            let items = a.items.copy(f.@a)
+            for &mut item in items {
+                item.* = f.decrypt_strings(item.*, number, generation)
+            }
+            Array(items)
+        else: object
+    }
+}
+
+--- Follow a reference to the object that it stands for.
+
+    Other objects are returned as they are. ---
+pub fun File.resolve(f &mut File, object Object) Object {
+    mut result = object
+    -- A reference to a reference is not allowed, but some files have one.
+    for _ in 0..8 {
+        match result {
+            case Ref r: result = f.load(r.number)
+            else: return result
+        }
+    }
+    Null()
+}
+
+--- Return the member of a dictionary, or `Null` if it is missing. ---
+pub fun File.get(f &mut File, dict Dict, key []U8) Object {
+    f.resolve(dict.raw(key))
+}
+
+--- Return the member `key`, or `short_key` if there is none.
+
+    An image inside of a page has the short names. ---
+pub fun File.either(f &mut File, dict Dict, key []U8, short_key []U8) Object {
+    let object = f.get(dict, key)
+    if object.is_null() { f.get(dict, short_key) } else { object }
+}
+
+pub fun File.int(f &mut File, dict Dict, key []U8, default Int) Int {
+    f.get(dict, key).as_int().or_default(default)
+}
+
+--- Return the first `n` numbers of an array, or `None` if it has fewer. ---
+pub fun File.floats<n Int>(f &mut File, dict Dict, key []U8) ?[n]Float {
+    let items = f.get(dict, key).items()
+    if items.len < n {
+        return None()
+    }
+    mut result = [n of 0.0]
+    for i in 0..n {
+        result[i] = try f.resolve(items[i]).as_float() else { return None() }
+    }
+    result
+}
+
+--- This is data without the filters that say nothing about pixels. ---
+pub struct Decoded {
+    pub data []U8
+    --- This is the compression of an image that is left, or `none`. ---
+    pub image ImageFilter
+    --- These are the parameters of that compression. ---
+    pub params Dict
+}
+
+--- An object or a small struct takes about this many bytes. ---
+pub let item_size = 64
+
+--- Read the next object with a lexer, and count its items against the limit of the file. ---
+pub fun File.read(f &mut File, l &mut Lexer, @a Arena) ?Object {
+    if f.is_too_large {
+        return None()
+    }
+    let room = f.left / item_size
+    l.room = room
+    let object = l.next(@a)
+    _ = f.count((room - l.room) * item_size)
+    if l.room == 0 {
+        f.is_too_large = true
+    }
+    object
+}
+
+--- Count `n` bytes against the limit of the file, and return whether they still fit. ---
+pub fun File.count(f &mut File, n Int) Bool {
+    if n > f.left {
+        f.left = 0
+        f.is_too_large = true
+        return false
+    }
+    f.left -= n
+    true
+}
+
+--- Undo the encryption and the filters of a stream.
+
+    Damaged data gives what could be read of it. There is no data if the limit of the file is
+    reached. ---
+pub fun File.decode(f &mut File, stream Stream, @a Arena) Decoded {
+    let names = f.filter_list(stream.dict, b"Filter", b"F", @a)
+    let params = f.filter_list(stream.dict, b"DecodeParms", b"DP", @a)
+    mut data = stream.raw
+    -- Count a stream each time it is read, because a small file can use the same stream for
+    -- thousands of pages. Even an empty stream takes some memory.
+    if not f.count(data.len + item_size) {
+        return Decoded([], ImageFilter.unknown, Dict([]))
+    }
+    match f.cipher {
+        case None:
+        else cipher:
+            let has_own = names.len > 0 and names[0].as_name().or_default(b"") == b"Crypt"
+            let is_xref = stream.dict.raw(b"Type").as_name().or_default(b"") == b"XRef"
+            if stream.number > 0 and not has_own and not is_xref {
+                data = cipher.decrypt_stream(data, stream.number, stream.generation, @a)
+            }
+    }
+    for object, i in names {
+        let settings = if i < params.len { params[i].as_dict() } else { Dict([]) }
+        let predictor = Predictor(
+            f.int(settings, b"Predictor", 1), f.int(settings, b"Colors", 1),
+            f.int(settings, b"BitsPerComponent", 8), f.int(settings, b"Columns", 1))
+        when object.as_name().or_default(b"") {
+            case b"FlateDecode" or b"Fl":
+                let inflated = decode_flate(data, f.left, @a)
+                data = predictor.undo(inflated, @a)
+            case b"LZWDecode" or b"LZW":
+                let early = f.int(settings, b"EarlyChange", 1)
+                let expanded = decode_lzw(data, early, f.left, @a)
+                data = predictor.undo(expanded, @a)
+            case b"ASCII85Decode" or b"A85": data = decode_ascii85(data, @a)
+            case b"ASCIIHexDecode" or b"AHx": data = decode_hex(data, @a)
+            case b"RunLengthDecode" or b"RL": data = decode_run_length(data, f.left, @a)
+            case b"DCTDecode" or b"DCT": return Decoded(data, ImageFilter.jpeg, settings)
+            case b"JPXDecode": return Decoded(data, ImageFilter.jpeg_2000, settings)
+            case b"CCITTFaxDecode" or b"CCF": return Decoded(data, ImageFilter.fax, settings)
+            case b"JBIG2Decode": return Decoded(data, ImageFilter.jbig2, settings)
+            case b"Crypt":
+            -- Nothing can be read from the data of an unknown filter.
+            else: return Decoded([], ImageFilter.unknown, settings)
+        }
+        if not f.count(data.len) {
+            return Decoded([], ImageFilter.unknown, settings)
+        }
+    }
+    Decoded(data, ImageFilter.none, Dict([]))
+}
+
+--- Return a member that is one object or an array of them as a list. ---
+pub fun File.filter_list(f &mut File, dict Dict, key []U8, short_key []U8, @a Arena) []Object {
+    match f.either(dict, key, short_key) {
+        case Null: []
+        case Array array:
+            mut list = array.items.copy(@a)
+            for &mut item in list {
+                item.* = f.resolve(item.*)
+            }
+            list
+        else object: [object][..].copy(@a)
+    }
+}
+
+--- This is the compression of an image. ---
+pub enum ImageFilter U8 =
+    --- The data is not compressed any more. ---
+    | none = 1
+    | jpeg = 2
+    | jpeg_2000 = 3
+    | fax = 4
+    | jbig2 = 5
+    --- The file names a filter that does not exist or that is not supported. ---
+    | unknown = 6
+
+--- This hands out one byte at a time.
+
+    A decompressor returns what it has before it reads more. So everything in front of the damage
+    gets through this way. ---
+struct SlowReader {
+    data []U8
+    pos Int
+}
+
+pub fun SlowReader.read(r &mut SlowReader, buf []mut U8) ![]mut U8 {
+    if r.pos == r.data.len {
+        return buf[0..0]
+    }
+    buf[0] = r.data[r.pos]
+    r.pos += 1
+    buf[0..1]
+}
+
+--- Decompress a zlib stream and stop soon after `max_size` bytes.
+
+    A wrong checksum at the end is ignored, because the data can still be useful. ---
+pub fun decode_flate(data []U8, max_size Int, @a Arena) []U8 {
+    let @local = Arena()
+    -- Some programs write a line end in front of the data.
+    mut start = 0
+    for start < data.len and (data[start] == '\r' or data[start] == '\n') {
+        start += 1
+    }
+    let data = data[start..]
+    -- Without a header this can still be a Deflate stream.
+    let has_header = data.len >= 2 and data[0] & 15 == 8 and (data[0].to_int() * 256 + data[1].to_int()) % 31 == 0
+    let body = if has_header { data[2..] } else { data }
+    mut fast = io.SliceReader<U8>.new(body)
+    mut inflater = deflate.Decompressor<io.SliceReader<U8>>.new(&mut fast, @local)
+    let out = List<U8>.new(4 * data.len + 64, @local)
+    let buf = @local.slice.<U8>(65536, 0)
+    for out.len <= max_size {
+        let part = try inflater.read(buf) else {
+            return decode_damaged_flate(body, has_header, data, max_size, @a)
+        }
+        if part.len == 0 {
+            break
+        }
+        out.push_all(part)
+    }
+    out.to_slice(@a)
+}
+
+fun decode_damaged_flate(body []U8, has_header Bool, data []U8, max_size Int, @a Arena) []U8 {
+    let @local = Arena()
+    mut slow = SlowReader(body, 0)
+    mut inflater = deflate.Decompressor<SlowReader>.new(&mut slow, @local)
+    let out = List<U8>.new(4 * data.len + 64, @local)
+    let buf = @local.slice.<U8>(65536, 0)
+    for out.len <= max_size {
+        let part = try inflater.read(buf) else { break }
+        if part.len == 0 {
+            break
+        }
+        out.push_all(part)
+    }
+    -- The first two bytes can be a damaged header, so skip them.
+    if out.len == 0 and not has_header and data.len > 2 {
+        return decode_damaged_flate(data[2..], true, data, max_size, @a)
+    }
+    out.to_slice(@a)
+}
+
+--- Decompress LZW data as TIFF has it, and stop soon after `max_size` bytes.
+
+    With an `early_change` of 1 a code gets longer one code sooner than it has to. ---
+pub fun decode_lzw(data []U8, early_change Int, max_size Int, @a Arena) []U8 {
+    let @local = Arena()
+    let out = List<U8>.new(4 * data.len + 64, @local)
+    -- A code stands for the text of the code `prefix` and one more byte.
+    mut prefix = [4096 of U16(0)]
+    mut suffix = [4096 of U8(0)]
+    mut length = [4096 of U16(0)]
+    for i in 0..256 {
+        suffix[i] = i.to_u8_wrapping()
+        length[i] = 1
+    }
+    let buf = @local.slice.<U8>(4096, 0)
+    mut next = 258
+    mut width = 9
+    mut previous = -1
+    mut bits = 0
+    mut count = 0
+    mut pos = 0
+    for out.len <= max_size {
+        for count < width and pos < data.len {
+            bits = ((bits << 8) | data[pos].to_int()) & 0xFFFFFF
+            count += 8
+            pos += 1
+        }
+        if count < width {
+            break
+        }
+        let code = (bits >> (count - width)) & ((1 << width) - 1)
+        count -= width
+        if code == 257 {
+            break
+        }
+        if code == 256 {
+            next = 258
+            width = 9
+            previous = -1
+            continue
+        }
+        -- A code that is not in the table yet is the previous text and its first byte.
+        let is_new = code >= next
+        if is_new and (previous < 0 or code > next) {
+            break
+        }
+        let known = if is_new { previous } else { code }
+        let len = length[known].to_int()
+        mut at = known
+        for k in 0..len {
+            buf[len - 1 - k] = suffix[at]
+            at = prefix[at].to_int()
+        }
+        let first = buf[0]
+        out.push_all(buf[..len])
+        if is_new {
+            out.push(first)
+        }
+        if previous >= 0 and next < 4096 {
+            prefix[next] = previous.to_u16_wrapping()
+            suffix[next] = first
+            length[next] = length[previous] + 1
+            next += 1
+        }
+        previous = code
+        when {
+            case next + early_change >= 2048: width = 12
+            case next + early_change >= 1024: width = 11
+            case next + early_change >= 512: width = 10
+            else: width = 9
+        }
+    }
+    out.to_slice(@a)
+}
+
+--- Decode ASCII base 85 up to its end marker `~>`. ---
+pub fun decode_ascii85(data []U8, @a Arena) []U8 {
+    mut out = @a.slice.<U8>(data.len * 4 + 4, 0)
+    mut len = 0
+    mut value = U64(0)
+    mut count = 0
+    mut start = 0
+    -- Some programs write the marker `<~` in front.
+    for start < data.len and data[start].is_space() {
+        start += 1
+    }
+    if data[start..].starts_with(b"<~") {
+        start += 2
+    }
+    for c in data[start..] {
+        when {
+            case c == '~': break
+            case c == 'z' and count == 0: len += 4
+            case c >= '!' and c <= 'u':
+                value = value * 85 + (c - '!').to_u64()
+                count += 1
+                if count == 5 {
+                    for k in 0..4 {
+                        out[len + k] = (value >> (24 - 8 * k).to_u64_wrapping()).to_u8_wrapping()
+                    }
+                    len += 4
+                    value = 0
+                    count = 0
+                }
+            else:
+        }
+    }
+    -- The last group can be shorter. Fill it up with the highest digit.
+    if count > 1 {
+        for _ in count..5 {
+            value = value * 85 + 84
+        }
+        for k in 0..count - 1 {
+            out[len + k] = (value >> (24 - 8 * k).to_u64_wrapping()).to_u8_wrapping()
+        }
+        len += count - 1
+    }
+    out[..len]
+}
+
+--- Decode hexadecimal digits up to a `>`, and skip all other characters. ---
+pub fun decode_hex(data []U8, @a Arena) []U8 {
+    mut out = @a.slice.<U8>((data.len + 1) / 2, 0)
+    mut digits = 0
+    for c in data {
+        if c == '>' {
+            break
+        }
+        let digit = try c.to_digit(16) else { continue }
+        let shift = if digits % 2 == 0 { 4 } else { 0 }
+        out[digits / 2] = out[digits / 2] | (digit << shift).to_u8_wrapping()
+        digits += 1
+    }
+    -- A missing last digit is a 0.
+    out[..(digits + 1) / 2]
+}
+
+--- Decode run lengths and stop soon after `max_size` bytes. ---
+pub fun decode_run_length(data []U8, max_size Int, @a Arena) []U8 {
+    let @local = Arena()
+    let out = List<U8>.new(2 * data.len + 64, @local)
+    mut pos = 0
+    for pos < data.len and out.len <= max_size {
+        let n = data[pos].to_int()
+        pos += 1
+        when {
+            case n == 128: break
+            case n < 128:
+                let end = if pos + n + 1 < data.len { pos + n + 1 } else { data.len }
+                out.push_all(data[pos..end])
+                pos = end
+            case pos < data.len:
+                for _ in 0..257 - n {
+                    out.push(data[pos])
+                }
+                pos += 1
+            else:
+        }
+    }
+    out.to_slice(@a)
+}
+
+--- A row has fewer columns than this, which keeps its length far away from the largest `Int`. ---
+let max_columns = 1 << 28
+
+--- This says how rows of samples were changed so that they compress better. ---
+pub struct Predictor {
+    pub kind Int
+    pub colors Int
+    pub bits Int
+    pub columns Int
+}
+
+--- Return the samples as they were before. ---
+pub fun Predictor.undo(p Predictor, data []U8, @a Arena) []U8 {
+    let is_valid = p.colors > 0 and p.colors <= 256 and p.bits > 0 and p.bits <= 32 and p.columns > 0 and
+        p.columns < max_columns
+    if p.kind < 2 or not is_valid {
+        return data
+    }
+    let row_len = (p.columns * p.colors * p.bits + 7) / 8
+    let step = (p.colors * p.bits + 7) / 8
+    if p.kind == 2 {
+        return p.undo_tiff(data, row_len, @a)
+    }
+    -- Every row starts with a byte that says how it was changed.
+    let rows = (data.len + row_len) / (row_len + 1)
+    -- The last row can be short, so the size of a row says nothing about the size of the result.
+    mut out = @a.slice.<U8>(data.len, 0)
+    mut len = 0
+    for y in 0..rows {
+        let start = y * (row_len + 1)
+        let kind = data[start]
+        let end = if start + 1 + row_len < data.len { start + 1 + row_len } else { data.len }
+        let source = data[start + 1..end]
+        let above = y > 0
+        let row = y * row_len
+        for i in 0..source.len {
+            let a = if i >= step { out[row + i - step].to_int() } else { 0 }
+            let b = if above { out[row - row_len + i].to_int() } else { 0 }
+            let c = if above and i >= step { out[row - row_len + i - step].to_int() } else { 0 }
+            let guess = when kind {
+                case 1: a
+                case 2: b
+                case 3: (a + b) / 2
+                case 4:
+                    let to_a = (b - c).abs()
+                    let to_b = (a - c).abs()
+                    let to_c = (a + b - 2 * c).abs()
+                    when {
+                        case to_a <= to_b and to_a <= to_c: a
+                        case to_b <= to_c: b
+                        else: c
+                    }
+                else: 0
+            }
+            out[row + i] = (source[i].to_int() + guess).to_u8_wrapping()
+        }
+        len = row + source.len
+    }
+    out[..len]
+}
+
+--- Undo the predictor of TIFF, which stores the difference to the sample on the left. ---
+fun Predictor.undo_tiff(p Predictor, data []U8, row_len Int, @a Arena) []U8 {
+    mut out = data.copy(@a)
+    mut start = 0
+    for start + row_len <= data.len {
+        let row = out[start..start + row_len]
+        start += row_len
+        when p.bits {
+            case 8:
+                for i in p.colors..row_len {
+                    row[i] = row[i] +% row[i - p.colors]
+                }
+            case 16:
+                mut i = 2 * p.colors
+                for i + 1 < row_len {
+                    let left = i - 2 * p.colors
+                    let before = (row[left].to_int() << 8) | row[left + 1].to_int()
+                    let sum = ((row[i].to_int() << 8) | row[i + 1].to_int()) + before
+                    row[i] = (sum >> 8).to_u8_wrapping()
+                    row[i + 1] = sum.to_u8_wrapping()
+                    i += 2
+                }
+            case 1 or 2 or 4:
+                let mask = (1 << p.bits) - 1
+                for i in p.colors..p.columns * p.colors {
+                    let left = (i - p.colors) * p.bits
+                    let before = (row[left / 8].to_int() >> (8 - p.bits - left % 8)) & mask
+                    let at = i * p.bits
+                    let shift = 8 - p.bits - at % 8
+                    let sample = (row[at / 8].to_int() >> shift) & mask
+                    let sum = (sample + before) & mask
+                    row[at / 8] = ((row[at / 8].to_int() & ~(mask << shift)) | (sum << shift)).to_u8_wrapping()
+                }
+            else:
+        }
+    }
+    out
+}
+
+pub enum Method U8 =
+    --- The data is not encrypted. ---
+    | none = 1
+    | rc4 = 2
+    | aes_128 = 3
+    | aes_256 = 4
+
+--- These are the settings that a file has for its encryption, in the names of the standard. ---
+pub struct Settings {
+    pub v Int
+    pub r Int
+    --- The key has this many bytes. ---
+    pub key_len Int
+    pub strings Method
+    pub streams Method
+    pub o []U8
+    pub u []U8
+    pub oe []U8
+    pub ue []U8
+    pub p Int
+    pub encrypts_metadata Bool
+    --- This is the first part of the file identifier. ---
+    pub id []U8
+}
+
+pub fun Settings.is_supported(s &Settings) Bool {
+    let has_old_hashes = s.o.len >= 32 and s.u.len >= 32 and s.key_len >= 5 and s.key_len <= 16
+    let has_new_hashes = s.o.len >= 48 and s.u.len >= 48 and s.oe.len >= 32 and s.ue.len >= 32
+    when s.v {
+        case 1 or 2 or 4: s.r >= 2 and s.r <= 4 and has_old_hashes
+        case 5: (s.r == 5 or s.r == 6) and has_new_hashes
+        else: false
+    }
+}
+
+--- These bytes fill up a password to 32 bytes. ---
+let padding = b"\x28\xBF\x4E\x5E\x4E\x75\x8A\x41\x64\x00\x4E\x56\xFF\xFA\x01\x08\x2E\x2E\x00\xB6\xD0\x68\x3E\x80\x2F\x0C\xA9\xFE\x64\x53\x69\x7A"
+
+--- This decrypts the strings and streams of one file. ---
+pub nocopy struct Cipher {
+    key []U8
+    strings Method
+    streams Method
+    tables &AESTables
+}
+
+--- Return the cipher that `password` opens, or `None` if the password is wrong.
+
+    It can be the password of the user or the one of the owner. ---
+pub fun Cipher.open(s &Settings, password Str, @a Arena) ?&Cipher {
+    let @local = Arena()
+    let tables = @a.new(AESTables.new())
+    let key = if s.v == 5 {
+        try open_new(s, password.as_bytes(), tables, @a) else { return None() }
+    } else {
+        -- These versions know no Unicode. Use Latin-1, which is the same as their encoding for
+        -- nearly all characters.
+        let bytes = @local.slice.<U8>(password.bytes_len(), '?')
+        mut len = 0
+        for r in password.iter() {
+            let code = r.to_u32()
+            if code < 256 {
+                bytes[len] = code.to_u8_wrapping()
+            }
+            len += 1
+        }
+        try open_old(s, bytes[..len], @a) else { return None() }
+    }
+    @a.new(Cipher(key, s.strings, s.streams, tables))
+}
+
+--- Return the key for a password if it opens a file of version 1 to 4. ---
+fun open_old(s &Settings, password []U8, @a Arena) ?[]U8 {
+    let as_user = pad(password)
+    if is_user_password(s, as_user) {
+        let key = old_key(s, as_user)
+        return key.as_bytes()[..s.key_len].copy(@a)
+    }
+    -- The password of the owner encrypts the one of the user.
+    let padded = pad(password)
+    mut hash = md5.md5(padded[..])
+    let rounds = if s.r >= 3 { 50 } else { 0 }
+    -- These rounds take the whole hash. Only the rounds for the key of the user take its first
+    -- `key_len` bytes.
+    for _ in 0..rounds {
+        hash = md5.md5(hash.as_bytes())
+    }
+    mut user = [32 of U8(0)]
+    _ = user[..].set(s.o[..32])
+    let steps = if s.r >= 3 { 20 } else { 1 }
+    for i in 0..steps {
+        let step = steps - 1 - i
+        mut key = [16 of U8(0)]
+        _ = key[..].set(hash.as_bytes())
+        for &mut b in key[..] {
+            b.* = b.* ^ step.to_u8_wrapping()
+        }
+        xor_rc4(key[..s.key_len], user[..])
+    }
+    if not is_user_password(s, user) {
+        return None()
+    }
+    let key = old_key(s, user)
+    key.as_bytes()[..s.key_len].copy(@a)
+}
+
+fun pad(password []U8) [32]U8 {
+    mut padded = [32 of U8(0)]
+    let len = if password.len < 32 { password.len } else { 32 }
+    _ = padded[..].set(password[..len])
+    _ = padded[len..].set(padding[..32 - len])
+    padded
+}
+
+--- Return the key for a password of the user, of which only the first `key_len` bytes count. ---
+fun old_key(s &Settings, padded [32]U8) crypto.Digest<16> {
+    let @local = Arena()
+    let p = s.p.to_u32_wrapping()
+    let flags = [p.to_u8_wrapping(), (p >> 8).to_u8_wrapping(), (p >> 16).to_u8_wrapping(), (p >> 24).to_u8_wrapping()]
+    let mark = if s.r >= 4 and not s.encrypts_metadata { b"\xFF\xFF\xFF\xFF" } else { b"" }
+    let input = padded[..].concat([s.o[..32], flags[..], s.id, mark][..], @local)
+    mut hash = md5.md5(input)
+    let rounds = if s.r >= 3 { 50 } else { 0 }
+    for _ in 0..rounds {
+        hash = md5.md5(hash.as_bytes()[..s.key_len])
+    }
+    hash
+}
+
+--- Encrypt or decrypt `data` in place with a key of at most 16 bytes. ---
+fun xor_rc4(key []U8, data []mut U8) void {
+    mut secret = crypto.Secret<16>.new()
+    try secret.write(key) else { panic("the key is longer than 16 bytes") }
+    mut stream = rc4.RC4.new(&secret)
+    stream.xor(data)
+}
+
+fun is_user_password(s &Settings, padded [32]U8) Bool {
+    let hash = old_key(s, padded)
+    let key = hash.as_bytes()[..s.key_len]
+    if s.r == 2 {
+        mut check = [32 of U8(0)]
+        _ = check[..].set(padding)
+        xor_rc4(key, check[..])
+        return check[..] == s.u[..32]
+    }
+    mut hasher = md5.MD5.new()
+    hasher.update(padding)
+    hasher.update(s.id)
+    let digest = hasher.digest()
+    mut check = [16 of U8(0)]
+    _ = check[..].set(digest.as_bytes())
+    for i in 0..20 {
+        mut round_key = [16 of U8(0)]
+        for b, k in key {
+            round_key[k] = b ^ i.to_u8_wrapping()
+        }
+        xor_rc4(round_key[..key.len], check[..])
+    }
+    check[..] == s.u[..16]
+}
+
+--- Return the key for a password if it opens a file of version 5. ---
+fun open_new(s &Settings, password []U8, tables &AESTables, @a Arena) ?[]U8 {
+    -- The standard cuts a password off here.
+    let password = if password.len > 127 { password[..127] } else { password }
+    let u = s.u[..48]
+    let zero = [16 of U8(0)]
+    let user_hash = new_hash(s.r, password, s.u[32..40], b"")
+    if user_hash[..] == s.u[..32] {
+        let key = new_hash(s.r, password, s.u[40..48], b"")
+        return tables.decrypt_cbc(key[..], zero, s.ue[..32], @a)
+    }
+    let owner_hash = new_hash(s.r, password, s.o[32..40], u)
+    if owner_hash[..] == s.o[..32] {
+        let key = new_hash(s.r, password, s.o[40..48], u)
+        return tables.decrypt_cbc(key[..], zero, s.oe[..32], @a)
+    }
+    None()
+}
+
+--- Hash a password as algorithm 2.B does. ---
+fun new_hash(revision Int, password []U8, salt []U8, user []U8) [32]U8 {
+    let @local = Arena()
+    let input = password.concat([salt, user][..], @local)
+    let first = sha.sha256(input)
+    mut k = [64 of U8(0)]
+    mut k_len = k[..].set(first.as_bytes())
+    mut round = 0
+    for revision == 6 {
+        let @round = Arena()
+        let part_len = password.len + k_len + user.len
+        mut data = @round.slice.<U8>(64 * part_len, 0)
+        for i in 0..64 {
+            let part = data[i * part_len..(i + 1) * part_len]
+            _ = part.set(password)
+            _ = part[password.len..].set(k[..k_len])
+            _ = part[password.len + k_len..].set(user)
+        }
+        let key = Key<16>.new(k[..16])
+        let cipher = aes.AES<16>.new(&key)
+        mut block = [16 of U8(0)]
+        _ = block[..].set(k[16..32])
+        mut sum = 0
+        for i in 0..data.len / 16 {
+            for j in 0..16 {
+                block[j] = block[j] ^ data[16 * i + j]
+            }
+            block = cipher.encrypt_block(block)
+            _ = data[16 * i..].set(block[..])
+            if i == 0 {
+                for b in block[..] {
+                    sum += b.to_int()
+                }
+            }
+        }
+        when sum % 3 {
+            case 0:
+                let digest = sha.sha256(data)
+                k_len = k[..].set(digest.as_bytes())
+            case 1:
+                let digest = sha.sha384(data)
+                k_len = k[..].set(digest.as_bytes())
+            else:
+                let digest = sha.sha512(data)
+                k_len = k[..].set(digest.as_bytes())
+        }
+        round += 1
+        if round >= 64 and data[data.len - 1].to_int() <= round - 32 {
+            break
+        }
+    }
+    mut result = [32 of U8(0)]
+    _ = result[..].set(k[..32])
+    result
+}
+
+pub fun Cipher.decrypt_string(c &Cipher, data []U8, number Int, generation Int, @a Arena) []U8 {
+    c.decrypt(c.strings, data, number, generation, @a)
+}
+
+pub fun Cipher.decrypt_stream(c &Cipher, data []U8, number Int, generation Int, @a Arena) []U8 {
+    c.decrypt(c.streams, data, number, generation, @a)
+}
+
+fun Cipher.decrypt(c &Cipher, method Method, data []U8, number Int, generation Int, @a Arena) []U8 {
+    let id = [
+        number.to_u8_wrapping(), (number >> 8).to_u8_wrapping(), (number >> 16).to_u8_wrapping(),
+        generation.to_u8_wrapping(), (generation >> 8).to_u8_wrapping(),
+    ]
+    let len = if c.key.len + 5 < 16 { c.key.len + 5 } else { 16 }
+    mut hasher = md5.MD5.new()
+    hasher.update(c.key)
+    hasher.update(id[..])
+    match method {
+        case Method.none: data
+        case Method.rc4:
+            let key = hasher.digest()
+            let out = data.copy(@a)
+            xor_rc4(key.as_bytes()[..len], out)
+            out
+        case Method.aes_128:
+            hasher.update(b"sAlT")
+            let key = hasher.digest()
+            c.decrypt_aes(key.as_bytes()[..len], data, @a)
+        case Method.aes_256: c.decrypt_aes(c.key, data, @a)
+    }
+}
+
+--- Decrypt data that starts with its initialization vector and ends with its padding. ---
+fun Cipher.decrypt_aes(c &Cipher, key []U8, data []U8, @a Arena) []U8 {
+    if data.len < 32 or (key.len != 16 and key.len != 32) {
+        return []
+    }
+    mut iv = [16 of U8(0)]
+    _ = iv[..].set(data[..16])
+    -- A stream that is cut off can end inside of a block.
+    let end = data.len - data.len % 16
+    let out = c.tables.decrypt_cbc(key, iv, data[16..end], @a)
+    let pad_len = out[out.len - 1].to_int()
+    if pad_len >= 1 and pad_len <= 16 { out[..out.len - pad_len] } else { out }
+}
+
+fun be32(b []U8, at Int) U32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+--- These are the tables for decrypting AES.
+
+    `std.aes` cannot decrypt, because no other module needs it. ---
+struct AESTables {
+    s [256]U8
+    inverse_s [256]U8
+    --- This undoes SubBytes and MixColumns for the first byte of a column.
+
+        The other bytes use the same table and rotate the result. ---
+    columns [256]U32
+}
+
+fun AESTables.new() AESTables {
+    mut t = AESTables([256 of U8(0)], [256 of U8(0)], [256 of U32(0)])
+    -- `p` goes over all powers of 3 and `q` over their inverses.
+    mut p = U8(1)
+    mut q = U8(1)
+    for {
+        p = p ^ (p << 1) ^ (if p >= 0x80 { U8(0x1B) } else { U8(0) })
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q >= 0x80 {
+            q = q ^ 0x09
+        }
+        t.s[p.to_int()] = q ^ q.rotl(1) ^ q.rotl(2) ^ q.rotl(3) ^ q.rotl(4) ^ 0x63
+        if p == 1 {
+            break
+        }
+    }
+    t.s[0] = 0x63
+    for i in 0..256 {
+        t.inverse_s[t.s[i].to_int()] = i.to_u8_wrapping()
+    }
+    for i in 0..256 {
+        let x = t.inverse_s[i].to_u32()
+        let x2 = double(x)
+        let x4 = double(x2)
+        let x8 = double(x4)
+        t.columns[i] = ((x8 ^ x4 ^ x2) << 24) | ((x8 ^ x) << 16) | ((x8 ^ x4 ^ x) << 8) | (x8 ^ x2 ^ x)
+    }
+    t
+}
+
+--- Multiply by 2 in the field of AES. ---
+fun double(x U32) U32 {
+    let shifted = x << 1
+    if shifted >= 256 { shifted ^ 0x11B } else { shifted }
+}
+
+--- Decrypt whole blocks in CBC mode with a key of 16 or 32 bytes. ---
+fun AESTables.decrypt_cbc(t &AESTables, key []U8, iv [16]U8, data []U8, @a Arena) []U8 {
+    let nk = key.len / 4
+    let rounds = nk + 6
+    let words = 4 * (rounds + 1)
+    let sub = fun[t](w U32) U32 {
+        (t.s[(w >> 24).to_int()].to_u32() << 24) | (t.s[((w >> 16) & 255).to_int()].to_u32() << 16) |
+            (t.s[((w >> 8) & 255).to_int()].to_u32() << 8) | t.s[(w & 255).to_int()].to_u32()
+    }
+    mut keys = [60 of U32(0)]
+    mut rcon = U32(1)
+    for i in 0..words {
+        if i < nk {
+            keys[i] = be32(key, 4 * i)
+            continue
+        }
+        mut w = keys[i - 1]
+        when {
+            case i % nk == 0:
+                let rotated = w.rotl(8)
+                w = sub(rotated) ^ (rcon << 24)
+                rcon = double(rcon)
+            case nk > 6 and i % nk == 4: w = sub(w)
+            else:
+        }
+        keys[i] = keys[i - nk] ^ w
+    }
+    -- The rounds undo MixColumns before they add a key, so the keys need it undone as well.
+    for i in 4..words - 4 {
+        let w = keys[i]
+        keys[i] = t.columns[t.s[(w >> 24).to_int()].to_int()] ^
+            t.columns[t.s[((w >> 16) & 255).to_int()].to_int()].rotr(8) ^
+            t.columns[t.s[((w >> 8) & 255).to_int()].to_int()].rotr(16) ^
+            t.columns[t.s[(w & 255).to_int()].to_int()].rotr(24)
+    }
+    let out = @a.slice.<U8>(data.len, 0)
+    mut previous = iv
+    for block in 0..data.len / 16 {
+        let source = data[16 * block..16 * block + 16]
+        mut s = [4 of U32(0)]
+        for k in 0..4 {
+            s[k] = be32(source, 4 * k) ^ keys[4 * rounds + k]
+        }
+        for r in 1..rounds {
+            let at = 4 * (rounds - r)
+            mut next = [4 of U32(0)]
+            for k in 0..4 {
+                next[k] = t.columns[(s[k] >> 24).to_int()] ^
+                    t.columns[((s[(k + 3) & 3] >> 16) & 255).to_int()].rotr(8) ^
+                    t.columns[((s[(k + 2) & 3] >> 8) & 255).to_int()].rotr(16) ^
+                    t.columns[(s[(k + 1) & 3] & 255).to_int()].rotr(24) ^ keys[at + k]
+            }
+            s = next
+        }
+        let target = out[16 * block..16 * block + 16]
+        for k in 0..4 {
+            let w = (t.inverse_s[(s[k] >> 24).to_int()].to_u32() << 24) |
+                (t.inverse_s[((s[(k + 3) & 3] >> 16) & 255).to_int()].to_u32() << 16) |
+                (t.inverse_s[((s[(k + 2) & 3] >> 8) & 255).to_int()].to_u32() << 8) |
+                t.inverse_s[(s[(k + 1) & 3] & 255).to_int()].to_u32()
+            let plain = w ^ keys[k]
+            target[4 * k] = (plain >> 24).to_u8_wrapping() ^ previous[4 * k]
+            target[4 * k + 1] = (plain >> 16).to_u8_wrapping() ^ previous[4 * k + 1]
+            target[4 * k + 2] = (plain >> 8).to_u8_wrapping() ^ previous[4 * k + 2]
+            target[4 * k + 3] = plain.to_u8_wrapping() ^ previous[4 * k + 3]
+        }
+        _ = previous[..].set(source)
+    }
+    out
+}

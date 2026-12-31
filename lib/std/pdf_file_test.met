@@ -1,0 +1,110 @@
+use std.test
+use obj = std.pdf_file
+
+-- These are the parts of a file that no sample in `test/pdf` has, or that are easier to understand
+-- on their own.
+
+fun main() void {
+    let @local = Arena()
+
+    let lexer_suite = test.Suite.new("pdf_file: objects", @local)
+    lexer_suite.test("numbers", fun() !void {
+        let @local = Arena()
+        mut l = obj.Lexer.new(b"12 -7 +3 4.5 -.5 6.", 100)
+        try test.eq(12, l.next(@local).or_default(obj.Null()).as_int().or_default(0))
+        try test.eq(-7, l.next(@local).or_default(obj.Null()).as_int().or_default(0))
+        try test.eq(3, l.next(@local).or_default(obj.Null()).as_int().or_default(0))
+        try test.eq(4.5, l.next(@local).or_default(obj.Null()).as_float().or_default(0.0))
+        try test.eq(-0.5, l.next(@local).or_default(obj.Null()).as_float().or_default(0.0))
+        try test.eq(6.0, l.next(@local).or_default(obj.Null()).as_float().or_default(0.0))
+        try test.ok(l.next(@local).is_none())
+    })
+    lexer_suite.test("a name with escaped characters", fun() !void {
+        let @local = Arena()
+        mut l = obj.Lexer.new(b"/A#20B#2F", 100)
+        try test.eq(b"A B/", l.next(@local).or_default(obj.Null()).as_name().or_default(b""))
+    })
+    lexer_suite.test("a string with parentheses, escapes and a joined line", fun() !void {
+        let @local = Arena()
+        mut l = obj.Lexer.new(b"(a (b) \\( \\101\\n\\\nc)", 100)
+        try test.eq(b"a (b) ( A\nc", l.next(@local).or_default(obj.Null()).as_bytes().or_default(b""))
+    })
+    lexer_suite.test("a string in hex can miss the last digit", fun() !void {
+        let @local = Arena()
+        mut l = obj.Lexer.new(b"<48 656C6C6F 2>", 100)
+        try test.eq(b"Hello ", l.next(@local).or_default(obj.Null()).as_bytes().or_default(b""))
+    })
+    lexer_suite.test("a dictionary with an array", fun() !void {
+        let @local = Arena()
+        mut l = obj.Lexer.new(b"<</A [1 2] % a comment\n/B/Name>>", 100)
+        let dict = l.next(@local).or_default(obj.Null()).as_dict()
+        try test.eq(2, dict.members.len)
+        try test.eq(2, dict.raw(b"A").items().len)
+        try test.eq(b"Name", dict.raw(b"B").as_name().or_default(b""))
+        try test.ok(dict.raw(b"C").is_null())
+    })
+    lexer_suite.test("page content has no references, so R can start an operator", fun() !void {
+        let @local = Arena()
+        mut l = obj.Lexer.new(b"1 0 RG", 100)
+        try test.eq(1, l.next(@local).or_default(obj.Null()).as_int().or_default(-1))
+        try test.eq(0, l.next(@local).or_default(obj.Null()).as_int().or_default(-1))
+        let word = match l.next(@local).or_default(obj.Null()) {
+            case obj.Word w: w.bytes
+            else: b""
+        }
+        try test.eq(b"RG", word)
+    })
+    _ = lexer_suite.run()
+
+    let filter_suite = test.Suite.new("pdf_file: filters", @local)
+    filter_suite.test("hex", fun() !void {
+        let @local = Arena()
+        try test.eq(b"Hello", obj.decode_hex(b"48 65\n6c6C6F>", @local))
+    })
+    filter_suite.test("ASCII85 with a short last group and the character z for four zeros", fun() !void {
+        let @local = Arena()
+        try test.eq(b"Hello World", obj.decode_ascii85(b"87cURD]i,\"Ebo7~>", @local))
+        try test.eq(b"\x00\x00\x00\x00", obj.decode_ascii85(b"z~>", @local))
+    })
+    filter_suite.test("run lengths", fun() !void {
+        let @local = Arena()
+        try test.eq(b"abcxxx", obj.decode_run_length(b"\x02abc\xFEx\x80rest", 1000, @local))
+    })
+    filter_suite.test("a decoder stops soon after its limit", fun() !void {
+        let @local = Arena()
+        let lengths = b"\x81a\x81a\x81a\x81a"
+        try test.eq(512, obj.decode_run_length(lengths, 1000, @local).len)
+        try test.eq(256, obj.decode_run_length(lengths, 200, @local).len)
+        let lzw = b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01"
+        try test.eq(b"---", obj.decode_lzw(lzw, 1, 2, @local))
+    })
+    filter_suite.test("LZW, the example of the standard", fun() !void {
+        let @local = Arena()
+        let data = b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01"
+        try test.eq(b"-----A---B", obj.decode_lzw(data, 1, 1000, @local))
+    })
+    filter_suite.test("deflate, also if the end is missing", fun() !void {
+        let @local = Arena()
+        let data = b"\x78\xDA\xF3\x48\xCD\xC9\xC9\x57\xF0\x40\x90\x00\x36\x0E\x06\x1D"
+        try test.eq(b"Hello Hello Hello", obj.decode_flate(data, 1000, @local))
+        try test.eq(b"Hello Hello Hello", obj.decode_flate(data[..data.len - 4], 1000, @local))
+    })
+    filter_suite.test("the predictors of PNG", fun() !void {
+        let @local = Arena()
+        let predictor = obj.Predictor(15, 1, 8, 3)
+        -- The first byte of each row is its filter: none, sub, up, average and Paeth.
+        let data = b"\x00\x01\x02\x03\x01\x01\x01\x01\x02\x01\x01\x01\x03\x01\x01\x01\x04\x01\x01\x01"
+        try test.eq(b"\x01\x02\x03\x01\x02\x03\x02\x03\x04\x02\x03\x04\x03\x04\x05", predictor.undo(data, @local))
+    })
+    filter_suite.test("a row that is much longer than the data", fun() !void {
+        let @local = Arena()
+        let predictor = obj.Predictor(15, 256, 32, 200000000)
+        try test.eq(b"\x01\x02", predictor.undo(b"\x00\x01\x02", @local))
+    })
+    filter_suite.test("the predictor of TIFF", fun() !void {
+        let @local = Arena()
+        let predictor = obj.Predictor(2, 1, 8, 3)
+        try test.eq(b"\x01\x02\x03\x05\x06\x07", predictor.undo(b"\x01\x01\x01\x05\x01\x01", @local))
+    })
+    _ = filter_suite.run()
+}

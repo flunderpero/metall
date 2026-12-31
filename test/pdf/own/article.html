@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>How Rivers Move</title>
+<style>
+@page { size: A4; margin: 20mm }
+body { font: 10pt/1.4 "Open Sans"; margin: 0 }
+h1 { font-size: 22pt }
+h2 { font-size: 14pt }
+.columns { columns: 2; column-gap: 10mm }
+sup { font-size: 7pt }
+pre { font: 9pt "JetBrains Mono" }
+</style>
+</head>
+<body>
+<h1>How Rivers Move</h1>
+<div class="columns">
+<h2>The Outer Bank</h2>
+<p>Water in a bend does not flow at the same speed everywhere. It is faster near the outer bank, and there it carries soil away. The inner bank gets the soil that the water can no longer hold.<sup>1</sup> The bend grows a little every year, and it also moves down the valley.</p>
+<p>A flood does most of this work. In a dry summer the bend may not move at all, while a single week of high water can take a whole field.</p>
+<h2>The Shortcut</h2>
+<p>Two bends can come so close to each other that only a narrow strip of land is left between them. The next flood breaks through it. The river takes the <b>shorter way</b>, and the old bend becomes a lake.</p>
+<ul>
+<li>The new way is steeper, so the water is faster.</li>
+<li>The old bend fills with mud within a few years.</li>
+<li>Maps of the area are <i>out of date</i> after one night.</li>
+</ul>
+</div>
+<p>A program can show all of this with very little code. It keeps the river as a list of points and moves each of them by a small step, and the step is longer where the bend is sharper:</p>
+<pre>for point in river {
+    let push = point.bend * speed
+    point.move(push)
+}</pre>
+<p><sup>1</sup> The soil is mostly sand and gravel.</p>
+</body>
+</html>

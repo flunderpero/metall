@@ -1,0 +1,101 @@
+use std.scanner.Scanner
+use std.test
+use fonts = std.pdf_font
+use tables = std.pdf_tables
+
+fun main() void {
+    let @local = Arena()
+
+    let text_suite = test.Suite.new("pdf_font: strings", @local)
+    text_suite.test("a string is UTF-16, UTF-8 or has the encoding of PDF", fun() !void {
+        let @local = Arena()
+        try test.eq("aé€", fonts.decode_text(b"\xFE\xFF\x00a\x00\xE9\x20\xAC", @local))
+        try test.eq("aé", fonts.decode_text(b"\xFF\xFEa\x00\xE9\x00", @local))
+        try test.eq("aé", fonts.decode_text(b"\xEF\xBB\xBFa\xC3\xA9", @local))
+        try test.eq("aé€•", fonts.decode_text(b"a\xE9\xA0\x80", @local))
+    })
+    text_suite.test("a character with two parts in UTF-16", fun() !void {
+        let @local = Arena()
+        try test.eq("😀", fonts.decode_utf16(b"\xD8\x3D\xDE\x00", @local))
+    })
+    _ = text_suite.run()
+
+    let cmap_suite = test.Suite.new("pdf_font: CMaps", @local)
+    cmap_suite.test("single codes, ranges and lists of texts", fun() !void {
+        let @local = Arena()
+        let cmap = fonts.CMap.parse(bm"
+            1 begincodespacerange <0000> <FFFF> endcodespacerange
+            1 beginbfchar <0001> <00660069> endbfchar
+            2 beginbfrange
+            <0010> <0012> <0041>
+            <0020> <0021> [<0078> <0079>]
+            endbfrange
+            ", @local)
+        try test.ok(cmap.has_texts())
+        try test.eq("fi", cmap.text(1, @local).or_default("nothing"))
+        try test.eq("A", cmap.text(0x10, @local).or_default("nothing"))
+        try test.eq("C", cmap.text(0x12, @local).or_default("nothing"))
+        try test.eq("y", cmap.text(0x21, @local).or_default("nothing"))
+        try test.eq("nothing", cmap.text(0x13, @local).or_default("nothing"))
+    })
+    cmap_suite.test("codes with one and two bytes", fun() !void {
+        let @local = Arena()
+        let cmap = fonts.CMap.parse(
+            b"2 begincodespacerange <00> <7F> <8140> <9FFC> endcodespacerange", @local)
+        mut s = Scanner.new(b"A\x81\x40B")
+        let first = try cmap.next_code(&mut s) else { panic("the code is missing") }
+        try test.eq(0x41, first.value)
+        let second = try cmap.next_code(&mut s) else { panic("the code is missing") }
+        try test.eq(0x8140, second.value)
+        let third = try cmap.next_code(&mut s) else { panic("the code is missing") }
+        try test.eq(0x42, third.value)
+        try test.ok(cmap.next_code(&mut s).is_none())
+    })
+    -- A code has 1 to 4 bytes. A code without bytes would never get past its place.
+    cmap_suite.test("a code space with no bytes or with five bytes is left out", fun() !void {
+        let @local = Arena()
+        let cmap = fonts.CMap.parse(
+            b"3 begincodespacerange <> <> <0000000000> <FFFFFFFFFF> <00> <FF> endcodespacerange", @local)
+        mut s = Scanner.new(b"ABCDEF")
+        let first = try cmap.next_code(&mut s) else { panic("the code is missing") }
+        try test.eq(0x41, first.value)
+        try test.eq(1, first.size)
+        let second = try cmap.next_code(&mut s) else { panic("the code is missing") }
+        try test.eq(0x42, second.value)
+    })
+    _ = cmap_suite.run()
+
+    let glyph_suite = test.Suite.new("pdf_tables: names of glyphs", @local)
+    glyph_suite.test("names of the Adobe Glyph List", fun() !void {
+        let @local = Arena()
+        try test.eq("A", tables.text_of_glyph(b"A", @local).or_default("nothing"))
+        try test.eq("ä", tables.text_of_glyph(b"adieresis", @local).or_default("nothing"))
+        try test.eq("€", tables.text_of_glyph(b"Euro", @local).or_default("nothing"))
+        try test.eq("nothing", tables.text_of_glyph(b"no_such_glyph_name", @local).or_default("nothing"))
+    })
+    glyph_suite.test("names that have the code, a suffix or several parts", fun() !void {
+        let @local = Arena()
+        try test.eq("Ω", tables.text_of_glyph(b"uni03A9", @local).or_default("nothing"))
+        try test.eq("😀", tables.text_of_glyph(b"u1F600", @local).or_default("nothing"))
+        try test.eq("a", tables.text_of_glyph(b"a.sc", @local).or_default("nothing"))
+        try test.eq("fi", tables.text_of_glyph(b"f_i", @local).or_default("nothing"))
+    })
+    glyph_suite.test("a ligature and the forms of a letter stand for their letters", fun() !void {
+        try test.eq("ffi", tables.letters_of_form(Rune.from_u32_lossy(0xFB03)).or_default("nothing"))
+        try test.eq("ب", tables.letters_of_form(Rune.from_u32_lossy(0xFE91)).or_default("nothing"))
+        try test.eq("nothing", tables.letters_of_form(Rune.from_u32_lossy(0x61)).or_default("nothing"))
+    })
+    glyph_suite.test("a letter with an accent", fun() !void {
+        let @local = Arena()
+        try test.eq("é", tables.add_accent("e", "´", @local).or_default("nothing"))
+        try test.eq("Ç", tables.add_accent("C", "¸", @local).or_default("nothing"))
+        try test.eq("ž", tables.add_accent("z", "ˇ", @local).or_default("nothing"))
+        try test.eq("ï", tables.add_accent("ı", "¨", @local).or_default("nothing"))
+        -- There is no such character, so the accent is a character of its own.
+        try test.eq("q\u{0302}", tables.add_accent("q", "ˆ", @local).or_default("nothing"))
+        try test.eq("nothing", tables.add_accent("1", "´", @local).or_default("nothing"))
+        try test.eq("nothing", tables.add_accent("ab", "´", @local).or_default("nothing"))
+        try test.eq("nothing", tables.add_accent("e", "x", @local).or_default("nothing"))
+    })
+    _ = glyph_suite.run()
+}
