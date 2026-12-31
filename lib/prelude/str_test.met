@@ -77,6 +77,69 @@ fun main() void {
         try test.eq("ss", "ẞ".fold_case(@local))
         try test.eq("漢字", "漢字".fold_case(@local))
     })
+    suite.test("to_lower", fun() !void {
+        let @local = Arena()
+        try test.eq("", "".to_lower(@local))
+        try test.eq("@az[`az{ 1", "@AZ[`az{ 1".to_lower(@local))
+        try test.eq("größe", "GRÖßE".to_lower(@local))
+        try test.eq("straße", "STRAẞE".to_lower(@local))
+        try test.eq("толпой", "ТОЛПОЙ".to_lower(@local))
+        try test.eq("āā", "Āā".to_lower(@local))
+        try test.eq("漢字", "漢字".to_lower(@local))
+        -- One rune can become more than one.
+        try test.eq("i\u{307}x", "İX".to_lower(@local))
+    })
+    suite.test("to_lower with a sigma at the end of a word", fun() !void {
+        let @local = Arena()
+        try test.eq("οδος", "ΟΔΟΣ".to_lower(@local))
+        try test.eq("σας, σας", "ΣΑΣ, ΣΑΣ".to_lower(@local))
+        try test.eq("σσς", "ΣΣΣ".to_lower(@local))
+        try test.eq("aς b", "AΣ B".to_lower(@local))
+        -- Accents and apostrophes belong to the word.
+        try test.eq("α\u{301}ς", "Α\u{301}Σ".to_lower(@local))
+        try test.eq("ας\u{301}", "ΑΣ\u{301}".to_lower(@local))
+        try test.eq("ασ'α", "ΑΣ'Α".to_lower(@local))
+        try test.eq("ας' α", "ΑΣ' Α".to_lower(@local))
+        -- These have a case, but they are no letters.
+        try test.eq("ⓐς", "ⒶΣ".to_lower(@local))
+        -- A sigma on its own is not the end of a word.
+        try test.eq("σ", "Σ".to_lower(@local))
+        try test.eq("1σ", "1Σ".to_lower(@local))
+        try test.eq("漢σ", "漢Σ".to_lower(@local))
+    })
+    suite.test("to_upper", fun() !void {
+        let @local = Arena()
+        try test.eq("", "".to_upper(@local))
+        try test.eq("@AZ[`AZ{ 1", "@AZ[`az{ 1".to_upper(@local))
+        try test.eq("ТОЛПОЙ", "Толпой".to_upper(@local))
+        try test.eq("ĀĀ", "Āā".to_upper(@local))
+        try test.eq("ΣΑΣ", "σας".to_upper(@local))
+        try test.eq("漢字", "漢字".to_upper(@local))
+        -- One rune can become more than one.
+        try test.eq("GRÖSSE", "Größe".to_upper(@local))
+        try test.eq("STRAẞE", "Straẞe".to_upper(@local))
+        try test.eq("FFI", "ﬃ".to_upper(@local))
+    })
+    suite.test("the case of a text that is longer than a block", fun() !void {
+        let @local = Arena()
+        let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let lower = "abcdefghijklmnopqrstuvwxyz 0123456789 abcdefghijklmnopqrstuvwxyz"
+        try test.eq(lower, upper.to_lower(@local))
+        try test.eq(lower, upper.fold_case(@local))
+        try test.eq(upper, lower.to_upper(@local))
+        -- Around the end of the first block of 32 bytes.
+        try test.eq("abcdefghijklmnopqrstuvwxyz1234ä6", "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234Ä6".to_lower(@local))
+        try test.eq("abcdefghijklmnopqrstuvwxyz12345ä", "ABCDEFGHIJKLMNOPQRSTUVWXYZ12345Ä".to_lower(@local))
+        try test.eq("abcdefghijklmnopqrstuvwxyz123456ä", "ABCDEFGHIJKLMNOPQRSTUVWXYZ123456Ä".to_lower(@local))
+    })
+    suite.test("the other case takes more bytes", fun() !void {
+        let @local = Arena()
+        try test.eq("ⱥa", "ȺA".to_lower(@local))
+        try test.eq("ⱥⱥⱥⱥabcdefghijklmnop", "ȺȺȺȺABCDEFGHIJKLMNOP".to_lower(@local))
+        try test.eq("\u{399}\u{308}\u{301}A", "ΐa".to_upper(@local))
+        try test.eq("\u{399}\u{308}\u{301}ABCDEFGHIJKLMNOP", "ΐabcdefghijklmnop".to_upper(@local))
+        try test.eq("ⱥ漢", "Ⱥ漢".to_lower(@local))
+    })
     suite.test("runes_len", fun() !void {
         try test.eq(0, "".runes_len())
         try test.eq(3, "abc".runes_len())
@@ -529,6 +592,60 @@ fun main() void {
             mut it = "aäb".rsplit(b"\xa4")
             _ = it.next()
         }, "invalid utf8 range", "the match starts inside of ä")
+    })
+    -- The two tests below are slow. On wasm, the program starts again at every call of
+    -- `test.panics()` and repeats all tests before that call. So the slow tests come last.
+    suite.test("all runes have the case of Unicode 15.0.0", fun() !void {
+        -- The sums find a wrong rune that does not change the count.
+        fun check(s Str, count Int, sum Int) !void {
+            mut got_count = 0
+            mut got_sum = 0
+            for r in s.iter() {
+                got_count += 1
+                got_sum += r.to_u32().to_int()
+            }
+            try test.eq(count, got_count)
+            try test.eq(sum, got_sum)
+        }
+        let @local = Arena()
+        let sw = StrWriter.new(5_000_000, @local)
+        for code in 0..0x110000 {
+            sw.write(try Rune.from_u32_checked(code.to_u32_wrapping()) else { continue })
+        }
+        let all = sw.as_str()
+        try check(all.fold_case(@local), 1112184, 620502419478)
+        try check(all.to_lower(@local), 1112065, 620509567515)
+        try check(all.to_upper(@local), 1112182, 620503216271)
+    })
+    suite.test("the same runes as in Unicode 15.0.0 make a sigma the end of a word", fun() !void {
+        mut cased_count = 0
+        mut cased_sum = 0
+        mut ignorable_count = 0
+        mut ignorable_sum = 0
+        for code in 0..0x110000 {
+            let r = try Rune.from_u32_checked(code.to_u32_wrapping()) else { continue }
+            let @local = Arena()
+            -- A rune that ends the word of the `A` leaves the sigma without a letter before it.
+            let after_letter = f"A{r}Σ".build(@local)
+            if not after_letter.to_lower(@local).ends_with("ς") {
+                continue
+            }
+            -- Some of the other runes have a case themselves. The rest, like accents and
+            -- apostrophes, need the letter before them.
+            let alone = f"{r}Σ".build(@local)
+            if alone.to_lower(@local).ends_with("ς") {
+                cased_count += 1
+                cased_sum += code
+            } else {
+                ignorable_count += 1
+                ignorable_sum += code
+            }
+        }
+        -- The sums find a wrong rune that does not change the count.
+        try test.eq(4259, cased_count)
+        try test.eq(199246493, cased_sum)
+        try test.eq(2707, ignorable_count)
+        try test.eq(409384014, ignorable_sum)
     })
     _ = suite.run()
 }
