@@ -1,4 +1,8 @@
 use std.image
+use std.jpeg
+use std.jpeg2000
+use std.list.List
+use std.png
 use std.test
 
 --- Check what one pixel is in another format. ---
@@ -10,6 +14,13 @@ fun check(pixel []U8, from image.PixelFormat, want []U8, to image.PixelFormat) !
     try test.eq(1, got.height)
     try test.ok(to == got.format)
     try test.eq(want, got.pixels)
+}
+
+fun check_detect(data []U8, want image.FileFormat) !void {
+    match image.detect(data) {
+        case None: try test.ok(false, "no format")
+        else format: try test.ok(format == want)
+    }
 }
 
 pub fun main() void {
@@ -90,4 +101,49 @@ pub fun main() void {
         }, "out of bounds")
     })
     _ = suite.run()
+
+    let detect_suite = test.Suite.new("detect", @local)
+    detect_suite.test("the files that the encoders write", fun() {
+        let @local = Arena()
+        let img = image.Image(1, 1, image.PixelFormat.gray, b"\x07".copy(@local))
+        let png_data = List<U8>.new(1024, @local)
+        try png.encode(png_data, &img)
+        try check_detect(png_data.to_slice(@local), image.FileFormat.png)
+        let jpeg_data = List<U8>.new(1024, @local)
+        try jpeg.encode(jpeg_data, &img)
+        try check_detect(jpeg_data.to_slice(@local), image.FileFormat.jpeg)
+    })
+    detect_suite.test("the first bytes are enough", fun() {
+        try check_detect(b"\x89PNG\r\n\x1A\n", image.FileFormat.png)
+        try check_detect(b"\xFF\xD8\xFF", image.FileFormat.jpeg)
+        try check_detect(b"\x00\x00\x00\x0CjP  \r\n\x87\n", image.FileFormat.jpeg2000)
+        -- This is a codestream without a file around it.
+        try check_detect(b"\xFF\x4F\xFF\x51", image.FileFormat.jpeg2000)
+    })
+    detect_suite.test("other data and too few bytes", fun() {
+        try test.ok(image.detect(b"").is_none())
+        try test.ok(image.detect(b"This is only a text.").is_none())
+        try test.ok(image.detect(b"GIF89a").is_none())
+        try test.ok(image.detect(b"\x89PNG\r\n\x1A").is_none())
+        try test.ok(image.detect(b"\xFF\xD8").is_none())
+        try test.ok(image.detect(b"\x00\x00\x00\x0CjP  \r\n\x87").is_none())
+        try test.ok(image.detect(b"\xFF\x4F\xFF").is_none())
+        -- An MP4 file starts with a box too.
+        try test.ok(image.detect(b"\x00\x00\x00\x0Cftypisom").is_none())
+    })
+    detect_suite.test("the example of the documentation", fun() {
+        let @a = Arena()
+        let source = image.Image(1, 1, image.PixelFormat.gray, b"\x07".copy(@a))
+        let encoded = List<U8>.new(1024, @a)
+        try png.encode(encoded, &source)
+        let data = encoded.to_slice(@a)
+        let img = match image.detect(data) {
+            case None: return test.ok(false, "no image")
+            case image.FileFormat.png: try png.decode(data, @a)
+            case image.FileFormat.jpeg: try jpeg.decode(data, @a)
+            case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
+        }
+        try test.eq(b"\x07", img.pixels)
+    })
+    _ = detect_suite.run()
 }

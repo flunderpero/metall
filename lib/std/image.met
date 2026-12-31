@@ -9,6 +9,37 @@
     A few bytes can ask for an image that fills the whole memory. ---
 pub let default_max_size = 512 * 1024 * 1024
 
+--- The kinds of image files that the standard library can decode. ---
+pub enum FileFormat U8 =
+    --- See `std.png`. ---
+    | png = 1
+    --- See `std.jpeg`. ---
+    | jpeg = 2
+    --- A JP2 or JPX file, or only the codestream inside of one, see `std.jpeg2000`. ---
+    | jpeg2000 = 3
+
+--- Tell from the first bytes which kind of image file the data is.
+
+    12 bytes are enough. The rest is not checked, so decoding can still fail:
+
+        let img = match image.detect(data) {
+            case None: return AppErr.no_image
+            case image.FileFormat.png: try png.decode(data, @a)
+            case image.FileFormat.jpeg: try jpeg.decode(data, @a)
+            case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
+        }
+    ---
+pub fun detect(data []U8) ?FileFormat {
+    when {
+    case data.starts_with(b"\x89PNG\r\n\x1A\n"): FileFormat.png
+    -- The start of the second marker has to follow, because 2 bytes match too easily by accident.
+    case data.starts_with(b"\xFF\xD8\xFF"): FileFormat.jpeg
+    case data.starts_with(b"\x00\x00\x00\x0CjP  \r\n\x87\n"): FileFormat.jpeg2000
+    case data.starts_with(b"\xFF\x4F\xFF\x51"): FileFormat.jpeg2000
+    else: None()
+    }
+}
+
 --- How the pixels of an `Image` are stored.
 
     `size` is the number of bytes of a pixel, `channels` the number of its values and `depth` the
