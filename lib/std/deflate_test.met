@@ -54,6 +54,15 @@ fun mixed_input(@a Arena) []U8 {
     data
 }
 
+--- Return the output of a `Compressor`. ---
+fun deflate_with(data []U8, filtered Bool, @a Arena) ![]U8 {
+    let sink = List<U8>.new(1024, @a)
+    mut c = deflate.Compressor<List<U8>>.new(sink, @a, filtered = filtered)
+    try c.write(data)
+    try c.close()
+    sink.to_slice(@a)
+}
+
 --- Return `n` bytes that do not compress, from a fixed linear congruential sequence. ---
 fun noise(n Int, @a Arena) []U8 {
     mut data = @a.slice.<U8>(n, 0)
@@ -328,6 +337,35 @@ pub fun main() void {
         try test.eq(b"hello", try d.read(out[..]))
         try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "in the header of the second block")
     })
+    decompressor_suite.test("a damaged stream gives the data before the damage and then an error", fun() {
+        let @local = Arena()
+        mut out = [100 of U8(0)]
+        let invalid_length = [U8(0xCB), 0x48, 0xCD, 0xC9, 0xC9, 0x1F, 0x03, 0x00, 0x00]
+        mut src = Trickle(invalid_length[..], 100)
+        mut d = deflate.Decompressor<Trickle>.new(&mut src, @local)
+        try test.eq(b"hello", try d.read(out[..]))
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "the length symbol 286")
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "the error stays")
+        let invalid_distance = [U8(0xCB), 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x3E, 0x00, 0x00]
+        src.data = invalid_distance[..]
+        d.reset(b"")
+        try test.eq(b"hello", try d.read(out[..]))
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "the distance symbol 30")
+        let too_far = [U8(0xCB), 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x52, 0x00, 0x00]
+        src.data = too_far[..]
+        d.reset(b"")
+        try test.eq(b"hello", try d.read(out[..]))
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "a match that starts before the data")
+        -- The second block has a code for its end and for nothing else. zlib refuses it too.
+        let invalid_literal = [
+            U8(0xCA), 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x14, 0x00, 0x07, 0x22, 0x00, 0x00, 0x00, 0x00,
+            0x80, 0xFC, 0xAD, 0x2F, 0x00, 0x00,
+        ]
+        src.data = invalid_literal[..]
+        d.reset(b"")
+        try test.eq(b"hello", try d.read(out[..]))
+        try test.err(d.read(out[..]), deflate.DecompressErr.malformed, "a literal without a code")
+    })
     decompressor_suite.test("unused_input() before the end of the stream panics", fun() {
         try test.panics(fun() !void {
             let @local = Arena()
@@ -359,6 +397,21 @@ pub fun main() void {
         try c.close()
         let stream = sink.to_slice(@local)
         mut back = @local.slice.<U8>(data.len, 0)
+        try test.eq(data, try deflate.decompress(stream, back))
+    })
+    -- 3 bytes that repeat are a match only without `filtered`, 4 bytes always are.
+    compressor_suite.test("filtered data has no matches of 3 bytes", fun() {
+        let @local = Arena()
+        let three = b"abc1abc2abc3abc4abc5abc6abc7abc8abc9"
+        let four = b"abcd1abcd2abcd3abcd4abcd5abcd6abcd7"
+        try test.lt_int((try deflate_with(three, false, @local)).len, (try deflate_with(three, true, @local)).len)
+        try test.eq(try deflate_with(four, false, @local), try deflate_with(four, true, @local))
+    })
+    compressor_suite.test("filtered data comes back unchanged", fun() {
+        let @local = Arena()
+        let data = mixed_input(@local)
+        let stream = try deflate_with(data, true, @local)
+        let back = @local.slice.<U8>(data.len, 0)
         try test.eq(data, try deflate.decompress(stream, back))
     })
     compressor_suite.test("nothing written", fun() {

@@ -155,7 +155,7 @@ pub fun NoInput.read(r &mut NoInput, buf []mut U8) ![]mut U8 {
     buf[0..0]
 }
 
-enum Step U8 = header | stored | codes | done
+enum Step U8 = header | stored | codes | done | broken
 
 --- The state of a Deflate decoder.
 
@@ -244,6 +244,12 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
         when {
         case f.step == Step.done:
             return o
+        case f.step == Step.broken:
+            -- The output in front of the damage is good, so it comes first.
+            if stop_early and o > start {
+                return o
+            }
+            return DecompressErr.malformed
         case f.step == Step.header:
             if f.last {
                 f.step = Step.done
@@ -441,7 +447,8 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                 if e == 0 {
                     e = f.litlen.decode_long(bits)
                     if e < 0 {
-                        return DecompressErr.malformed
+                        f.step = Step.broken
+                        break
                     }
                 }
                 bits = bits >> (e & 15).to_u64_wrapping()
@@ -461,7 +468,8 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                 }
                 let length_sym = sym - 257
                 if length_sym >= 29 {
-                    return DecompressErr.malformed
+                    f.step = Step.broken
+                    break
                 }
                 let len_extra = length_extra[length_sym].to_u64()
                 let len = length_base[length_sym].to_int() + (bits & ((U64(1) << len_extra) - 1)).to_int_wrapping()
@@ -472,7 +480,8 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                     de = f.dist.decode_long(bits)
                 }
                 if de < 0 or (de >> 4) >= 30 {
-                    return DecompressErr.malformed
+                    f.step = Step.broken
+                    break
                 }
                 bits = bits >> (de & 15).to_u64_wrapping()
                 count -= de & 15
@@ -482,7 +491,8 @@ fun Decoder.inflate(f &mut Decoder, out []mut U8, start Int, stop_early Bool) !I
                 bits = bits >> d_extra
                 count -= d_extra.to_int_wrapping()
                 if d > o {
-                    return DecompressErr.malformed
+                    f.step = Step.broken
+                    break
                 }
                 if o + len > out.len {
                     return DecompressErr.out_too_small
@@ -580,8 +590,9 @@ pub fun Decompressor.new(src &mut R, @a Arena) Decompressor<R> {
 --- Read up to `buf.len` decompressed bytes into `buf` and return the part of `buf` that holds them.
 
     An empty result means the stream has ended. Return the same errors as
-    `decompress()`, except for `out_too_small`. Bytes that follow the
-    stream in the input are not an error, see `unused_input()`. ---
+    `decompress()`, except for `out_too_small`. An error comes only after all
+    data in front of the damage was read. Bytes that follow the stream in the
+    input are not an error, see `unused_input()`. ---
 pub fun Decompressor.read(d &mut Decompressor, buf []mut U8) ![]mut U8 {
     if d.read_pos == d.end {
         if d.f.step == Step.done {
@@ -626,7 +637,6 @@ pub fun Decompressor.reset(d &mut Decompressor, input []U8) void {
 }
 
 -- The LZ77 match search, with the parameters of zlib's default level.
-let min_match = 3
 -- Search a quarter as long once the previous match is at least this long.
 let good_length = 8
 -- Do not search for a better match once the previous one is this long.
@@ -634,7 +644,7 @@ let max_lazy = 16
 -- Stop searching once a match is this long.
 let nice_length = 128
 let max_chain = 128
--- A minimal match farther away than this costs more bits than the 3
+-- A match of 3 bytes farther away than this costs more bits than the 3
 -- literals it replaces.
 let too_far = 4096
 
@@ -716,7 +726,7 @@ struct Encoder {
     fixed_lit_lens [288]U8
 }
 
---- The hash chains for finding earlier occurrences of the next 3 bytes. ---
+--- The hash chains for finding earlier occurrences of the next 3 or 4 bytes. ---
 struct Chains {
     -- For each hash, the last position that has it, or -1.
     head []mut I32
@@ -724,11 +734,16 @@ struct Chains {
     -- with the same hash, or -1.
     prev []mut I32
     hash_shift U32
+    -- The shortest match to look for, 3 or 4 bytes, and as many are hashed.
+    min_match Int
 }
 
 --- Add position `p` to the chains and return the previous position with the same hash, or -1. ---
 fun Chains.insert(c &mut Chains, data []U8, p Int) Int {
-    let key = data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16)
+    mut key = data[p].to_u32() | (data[p + 1].to_u32() << 8) | (data[p + 2].to_u32() << 16)
+    if c.min_match == 4 {
+        key = key | (data[p + 3].to_u32() << 24)
+    }
     let h = ((key *% 2654435761) >> c.hash_shift).to_int()
     let older = c.head[h]
     c.prev[p & (c.prev.len - 1)] = older
@@ -737,7 +752,7 @@ fun Chains.insert(c &mut Chains, data []U8, p Int) Int {
 }
 
 --- Return an encoder writing to `out`, with tables sized for `input_len` bytes. ---
-fun Encoder.new(out []mut U8, input_len Int, @a Arena) Encoder {
+fun Encoder.new(out []mut U8, input_len Int, min_match Int, @a Arena) Encoder {
     -- Tables about as big as the input, so a short input does not pay for
     -- clearing big ones.
     mut hash_bits = 8
@@ -789,7 +804,8 @@ fun Encoder.new(out []mut U8, input_len Int, @a Arena) Encoder {
         Chains(
             @a.slice.<I32>(1 << hash_bits, -1),
             unsafe @a.slice_uninit.<I32>(prev_len),
-            (32 - hash_bits).to_u32_wrapping()),
+            (32 - hash_bits).to_u32_wrapping(),
+            min_match),
         unsafe @a.slice_uninit.<U16>(symbols),
         unsafe @a.slice_uninit.<U16>(symbols),
         0, 0,
@@ -815,6 +831,7 @@ fun Encoder.deflate(e &mut Encoder, data []U8, end Int, last Bool) void {
     -- be reloaded after every store into the tables, which might change
     -- them for all the compiler knows.
     mut chains = e.chains
+    let min_match = chains.min_match
     let lits = e.lits
     let dists = e.dists
     mut count = e.count
@@ -861,7 +878,7 @@ fun Encoder.deflate(e &mut Encoder, data []U8, end Int, last Bool) void {
                 j = chains.prev[j & mask].to_int()
                 chain -= 1
             }
-            if match_len == min_match and match_dist > too_far {
+            if match_len == 3 and match_dist > too_far {
                 match_len = 0
             }
         }
@@ -936,7 +953,7 @@ fun Encoder.write_block(e &mut Encoder, data []U8, block_end Int, last Bool) voi
         if d == 0 {
             lit_freqs[e.lits[k].to_int()] += 1
         } else {
-            let lc = e.length_code[e.lits[k].to_int() - min_match].to_int()
+            let lc = e.length_code[e.lits[k].to_int() - 3].to_int()
             let dc = e.dist_symbol(d)
             lit_freqs[257 + lc] += 1
             dist_freqs[dc] += 1
@@ -1115,7 +1132,7 @@ fun Encoder.write_block(e &mut Encoder, data []U8, block_end Int, last Bool) voi
                 e.w.write(use_lit_codes[v].to_int(), use_lit_lens[v].to_int())
                 continue
             }
-            let lc = e.length_code[v - min_match].to_int()
+            let lc = e.length_code[v - 3].to_int()
             e.w.write(use_lit_codes[257 + lc].to_int(), use_lit_lens[257 + lc].to_int())
             e.w.write(v - length_base[lc].to_int(), length_extra[lc].to_int())
             let dc = e.dist_symbol(d)
@@ -1295,7 +1312,7 @@ pub fun compress(data []U8, out []mut U8) ?[]U8 {
         panic("deflate: out overlaps data")
     }
     let @local = Arena()
-    mut e = Encoder.new(out, data.len, @local)
+    mut e = Encoder.new(out, data.len, 3, @local)
     e.deflate(data, data.len, true)
     e.w.align()
     if e.w.overflow {
@@ -1316,13 +1333,18 @@ pub nocopy struct Compressor<W io.Writer<U8>> {
 
 --- Return a compressor that writes the compressed stream to `sink`.
 
-    Its buffers and tables, 512 KiB, come from `@a`. ---
-pub fun Compressor.new(sink &mut W, @a Arena) Compressor<W> {
+    Its buffers and tables, 512 KiB, come from `@a`.
+
+    Set `filtered` if `data` is the differences between neighbors, like the
+    filtered rows of a PNG image. Short matches do not help there. Without them
+    a photo takes half the time and gets a little smaller. This is similar to
+    the strategy `Z_FILTERED` of zlib. ---
+pub fun Compressor.new(sink &mut W, @a Arena, filtered Bool = false) Compressor<W> {
     -- One write of the encoder covers at most `win` bytes of input, and
     -- whichever block type it picks is never larger than storing them,
     -- so twice that much output buffer is plenty.
     let out = @a.slice.<U8>(4 * window_size, 0)
-    let e = Encoder.new(out, 2 * window_size, @a)
+    let e = Encoder.new(out, 2 * window_size, if filtered { 4 } else { 3 }, @a)
     Compressor(sink, e, @a.slice.<U8>(2 * window_size, 0), 0)
 }
 

@@ -147,6 +147,22 @@ pub fun main() void {
         mut out = [32 of U8(0)]
         try test.eq(b"hello hello hello", try zlib.decompress(stream, out[..]))
     })
+    -- "abc" comes back 8 times, and only the usual way makes use of it.
+    compressor_suite.test("filtered data has no matches of 3 bytes", fun() {
+        let @local = Arena()
+        let data = b"abc1abc2abc3abc4abc5abc6abc7abc8abc9"
+        let usual = List<U8>.new(64, @local)
+        mut z = zlib.Compressor<List<U8>>.new(usual, @local)
+        try z.write(data)
+        try z.close()
+        let filtered = List<U8>.new(64, @local)
+        mut f = zlib.Compressor<List<U8>>.new(filtered, @local, filtered = true)
+        try f.write(data)
+        try f.close()
+        try test.lt_int(usual.len, filtered.len)
+        mut out = [64 of U8(0)]
+        try test.eq(data, try zlib.decompress(filtered.to_slice(@local), out[..]))
+    })
     compressor_suite.test("nothing written", fun() {
         let @local = Arena()
         let sink = List<U8>.new(16, @local)

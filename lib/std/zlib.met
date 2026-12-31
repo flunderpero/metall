@@ -147,9 +147,10 @@ pub nocopy struct Compressor<W io.Writer<U8>> {
 
 --- Return a compressor that writes the compressed stream to `sink`.
 
-    Its buffers and tables, 512 KiB, come from `@a`. ---
-pub fun Compressor.new(sink &mut W, @a Arena) Compressor<W> {
-    Compressor(sink, deflate.Compressor<W>.new(sink, @a), Adler32.new(), false)
+    Its buffers and tables, 512 KiB, come from `@a`. `filtered` is the same as
+    in `deflate.Compressor.new()`. ---
+pub fun Compressor.new(sink &mut W, @a Arena, filtered Bool = false) Compressor<W> {
+    Compressor(sink, deflate.Compressor<W>.new(sink, @a, filtered), Adler32.new(), false)
 }
 
 --- Compress `data`. Some of the result stays buffered until `close()`. ---
