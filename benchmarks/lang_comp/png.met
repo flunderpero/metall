@@ -1,0 +1,73 @@
+use std.fs
+use std.image
+use std.io
+use std.list.List
+use std.os
+use std.png
+
+let decode_passes = 400
+let encode_passes = 40
+let small_passes = 2000
+let small_size = 64
+
+fun encode(img &image.Image, @a Arena) ![]U8 {
+    let out = List<U8>.new(4096, @a)
+    try png.encode(out, img)
+    out.to_slice(@a)
+}
+
+pub fun main() !void {
+    let args = os.args()
+    let mode = if args.len > 1 { args[1] } else { "decode" }
+    let @a = Arena()
+    let data = try fs.read_file(fs.Path.from_str("lang_comp/png/photo.png"), @a)
+    let photo = try png.decode(data, @a)
+
+    let out = when mode {
+        case "decode":
+            mut total = 0
+            for i in 0..decode_passes {
+                let @pass = Arena()
+                let img = try png.decode(data, @pass)
+                total += img.pixels[i].to_int()
+            }
+            for value in photo.pixels {
+                total += value.to_int()
+            }
+            f"{photo.width} {photo.height} {total}".build(@a)
+        case "encode":
+            for _ in 1..encode_passes {
+                let @pass = Arena()
+                _ = try encode(&photo, @pass)
+            }
+            let packed = try encode(&photo, @a)
+            let back = try png.decode(packed, @a)
+            if back.pixels != photo.pixels {
+                panic("the pixels differ")
+            }
+            f"{encode_passes}".build(@a)
+        case "small":
+            mut total = 0
+            let tile = @a.slice.<U8>(small_size * small_size * 3, 0)
+            for i in 0..small_passes {
+                let @pass = Arena()
+                let left = i * 37 % (photo.width - small_size)
+                let top = i * 23 % (photo.height - small_size)
+                for y in 0..small_size {
+                    let start = ((top + y) * photo.width + left) * 3
+                    _ = tile[y * small_size * 3..].set(photo.pixels[start..start + small_size * 3])
+                }
+                let img = image.Image(small_size, small_size, image.PixelFormat.rgb, tile)
+                let packed = try encode(&img, @pass)
+                let back = try png.decode(packed, @pass)
+                if back.pixels != tile {
+                    panic("the pixels differ")
+                }
+                total += back.pixels.len
+            }
+            f"{small_passes} {total}".build(@a)
+        else:
+            panic("unknown mode")
+    }
+    io.println(out)
+}
