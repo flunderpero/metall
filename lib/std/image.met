@@ -17,6 +17,8 @@ pub enum FileFormat U8 =
     | jpeg = 2
     --- A JP2 or JPX file, or only the codestream inside of one, see `std.jpeg2000`. ---
     | jpeg2000 = 3
+    --- See `std.gif`. ---
+    | gif = 4
 
 --- Tell from the first bytes which kind of image file the data is.
 
@@ -27,6 +29,7 @@ pub enum FileFormat U8 =
             case image.FileFormat.png: try png.decode(data, @a)
             case image.FileFormat.jpeg: try jpeg.decode(data, @a)
             case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
+            case image.FileFormat.gif: try gif.decode(data, @a)
         }
     ---
 pub fun detect(data []U8) ?FileFormat {
@@ -36,6 +39,7 @@ pub fun detect(data []U8) ?FileFormat {
     case data.starts_with(b"\xFF\xD8\xFF"): FileFormat.jpeg
     case data.starts_with(b"\x00\x00\x00\x0CjP  \r\n\x87\n"): FileFormat.jpeg2000
     case data.starts_with(b"\xFF\x4F\xFF\x51"): FileFormat.jpeg2000
+    case data.starts_with(b"GIF87a") or data.starts_with(b"GIF89a"): FileFormat.gif
     else: None()
     }
 }

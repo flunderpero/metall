@@ -1,0 +1,949 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.gif
+use std.image
+use std.list.List
+use std.lzw
+#if not os.wasm
+use std.os
+#end
+use std.test
+
+--- These are red, green, blue and yellow. ---
+let palette = b"\xFF\0\0\0\xFF\0\0\0\xFF\xFF\xFF\0"
+
+let none = b""
+
+--- Return the start of a file that has the colors of `palette`. ---
+fun header(width U8, height U8, @a Arena) []U8 {
+    b"GIF89a".concat([[width, 0, height, 0, U8(0x81), 0, 0][..], palette][..], @a)
+}
+
+--- Return a graphic control block.
+
+    `dispose` is what happens behind the next frame: 1 keeps it, 2 makes it transparent, and 3 brings
+    back what was there before. The delay is in 10 milliseconds. ---
+fun control(dispose U8, @a Arena, delay U8 = 0, transparent ?U8 = None()) []U8 {
+    let flag = if transparent.is_some() { U8(1) } else { U8(0) }
+    [U8(0x21), 0xF9, 4, (dispose << 2) | flag, delay, 0, transparent.or_default(0), 0][..].copy(@a)
+}
+
+--- Return a frame. Its colors are numbers from 0 to 3. ---
+fun frame(
+    x U8, y U8, width U8, height U8, pixels []U8, @a Arena, is_interlaced Bool = false, colors []U8 = none,
+) ![]U8 {
+    let packed = List<U8>.new(64, @a)
+    try lzw.compress(packed, pixels, 2)
+    let codes = packed.to_slice(@a)
+    let flags = (if is_interlaced { U8(0x40) } else { U8(0) }) | (if colors.len > 0 { U8(0x81) } else { U8(0) })
+    let head = [U8(0x2C), x, 0, y, 0, width, 0, height, 0, flags][..]
+    head.concat([colors, [2, codes.len.to_u8_wrapping()][..], codes, b"\0"][..], @a)
+}
+
+--- Return a file with these parts and the last byte. ---
+fun file(first []U8, parts [][]U8, @a Arena) []U8 {
+    first.concat(parts, @a).concat([b";"][..], @a)
+}
+
+--- Return a letter for each pixel and a space between the rows.
+
+    A dot is a transparent pixel, k is black, and the others are the colors of `palette`. ---
+fun letters(img &image.Image, @a Arena) Str {
+    let out = List<U8>.new(64, @a)
+    for i in 0..img.width * img.height {
+        if i > 0 and i % img.width == 0 {
+            out.push(b" "[0])
+        }
+        let p = img.pixels[4 * i..4 * i + 4]
+        out.push_all(when {
+            case p == b"\0\0\0\0": b"."
+            case p == b"\xFF\0\0\xFF": b"r"
+            case p == b"\0\xFF\0\xFF": b"g"
+            case p == b"\0\0\xFF\xFF": b"b"
+            case p == b"\xFF\xFF\0\xFF": b"y"
+            case p == b"\0\0\0\xFF": b"k"
+            else: b"?"
+        })
+    }
+    Str.from_utf8_lossy(out.to_slice(@a), @a)
+}
+
+--- Check what is on the screen for each frame of the file. ---
+fun check_frames(data []U8, want []Str, allow_damage Bool = false) !void {
+    let @local = Arena()
+    mut d = try gif.Decoder.new(data, @local, allow_damage)
+    for screen in want {
+        match try d.next() {
+            case None: return test.ok(false, "a frame is missing")
+            else shown: try test.eq(screen, letters(&shown.image, @local))
+        }
+    }
+    try test.ok((try d.next()).is_none(), "too many frames")
+    try test.ok((try d.next()).is_none())
+    try test.eq(want.len, (try gif.Info.parse(data, allow_damage)).frame_count)
+    -- This finds each frame by itself.
+    for screen, i in want {
+        let img = try gif.decode(data, @local, image.PixelFormat.rgba, allow_damage, frame = i)
+        try test.eq(screen, letters(&img, @local))
+    }
+    try test.err(
+        gif.decode(data, @local, allow_damage = allow_damage, frame = want.len), gif.DecodeErr.no_such_frame)
+}
+
+--- Check that nothing reads the data without an error. ---
+fun check_malformed(data []U8) !void {
+    let @local = Arena()
+    try test.err(gif.decode(data, @local), gif.DecodeErr.malformed)
+}
+
+fun encode(img &image.Image, @a Arena, dither Bool = true) ![]U8 {
+    let out = List<U8>.new(1024, @a)
+    try gif.encode(out, img, dither)
+    out.to_slice(@a)
+}
+
+--- Check that the image is the same after encoding and decoding it. ---
+fun check_exact(img &image.Image) !void {
+    let @local = Arena()
+    let data = try encode(img, @local)
+    let got = try gif.decode(data, @local, format = img.format)
+    try test.eq(img.width, got.width)
+    try test.eq(img.height, got.height)
+    try test.ok(img.pixels == got.pixels)
+}
+
+--- Return an image with this many colors, which has 32 pixels in each row. ---
+fun with_colors(count Int, format image.PixelFormat, @a Arena) image.Image {
+    let img = image.Image(32, 16, format, @a.slice.<U8>(32 * 16 * format.size, 255))
+    for i in 0..32 * 16 {
+        let c = i % count
+        img.pixels[i * format.size] = c.to_u8_wrapping()
+        img.pixels[i * format.size + 1] = (c >> 8).to_u8_wrapping()
+    }
+    img
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]U8 {
+    try fs.read_file(fs.Path.from_str(f"test/gif/{path}".build(@a)), @a)
+}
+
+--- Decode all frames of a sample, and compare the checksum of their `rgba` pixels. ---
+fun check_file(path Str, width Int, height Int, frame_count Int, plays Int, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try gif.Info.parse(data)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    try test.eq(frame_count, info.frame_count, path)
+    try test.eq(plays, info.plays, path)
+
+    let out = List<U8>.new(1024, @local)
+    mut d = try gif.Decoder.new(data, @local)
+    for {
+        match try d.next() {
+            case None: break
+            else shown: out.push_all(shown.image.pixels)
+        }
+    }
+    let pixels = out.to_slice(@local)
+    try test.eq(want, crc32.crc32(pixels), path)
+
+    -- The first frame says which format the image has.
+    let first = image.Image(width, height, image.PixelFormat.rgba, pixels[0..4 * width * height])
+    let img = try gif.decode(data, @local)
+    try test.ok(img.format == info.format, path)
+    try test.ok(img.pixels == first.convert(info.format, @local).pixels, path)
+
+    -- Writing the frames again gives the same animation. Here each frame has few enough colors.
+    mut has_alpha = false
+    for i in 0..pixels.len / 4 {
+        has_alpha = has_alpha or pixels[4 * i + 3] == 0
+    }
+    let packed = List<U8>.new(1024, @local)
+    mut old = try gif.Decoder.new(data, @local)
+    mut e = try gif.Encoder<List<U8>>.new(packed, width, height, @local, plays, has_alpha)
+    for {
+        match try old.next() {
+            case None: break
+            else shown: try e.write(&shown.image, shown.delay_ms)
+        }
+    }
+    try e.close()
+    let again = packed.to_slice(@local)
+    let new_info = try gif.Info.parse(again)
+    try test.eq(frame_count, new_info.frame_count, path)
+    try test.eq(plays, new_info.plays, path)
+    old = try gif.Decoder.new(data, @local)
+    mut new = try gif.Decoder.new(again, @local)
+    for {
+        let a = match try old.next() {
+            case None: break
+            else shown: shown
+        }
+        let b = match try new.next() {
+            case None: return test.ok(false, path)
+            else shown: shown
+        }
+        try test.eq(a.delay_ms, b.delay_ms, path)
+        try test.ok(a.image.pixels == b.image.pixels, path)
+    }
+}
+
+--- Check that a sample is an error, and that `allow_damage` gives these frames. ---
+fun check_damaged_file(path Str, frame_count Int, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    try test.err(gif.Info.parse(data), gif.DecodeErr.malformed)
+    let out = List<U8>.new(1024, @local)
+    mut d = try gif.Decoder.new(data, @local, allow_damage = true)
+    mut count = 0
+    for {
+        match try d.next() {
+            case None: break
+            else shown: out.push_all(shown.image.pixels)
+        }
+        count += 1
+    }
+    try test.eq(frame_count, count, path)
+    try test.eq(want, crc32.crc32(out.to_slice(@local)), path)
+}
+
+--- Check that a sample is an error with and without `allow_damage`. ---
+fun check_broken_file(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    try test.err(gif.decode(data, @local), gif.DecodeErr.malformed)
+    try test.err(gif.decode(data, @local, allow_damage = true), gif.DecodeErr.malformed)
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let decode_suite = test.Suite.new("decode", @local)
+    decode_suite.test("one frame", fun() {
+        let @local = Arena()
+        let data = file(header(3, 2, @local), [try frame(0, 0, 3, 2, b"\0\x01\x02\x03\0\x01", @local)][..], @local)
+        try check_frames(data, ["rgb yrg"][..])
+        let img = try gif.decode(data, @local)
+        try test.eq(3, img.width)
+        try test.eq(2, img.height)
+        try test.ok(img.format == image.PixelFormat.rgb)
+        try test.eq(b"\xFF\0\0\0\xFF\0\0\0\xFF\xFF\xFF\0\xFF\0\0\0\xFF\0", img.pixels)
+    })
+    decode_suite.test("the older version of the format", fun() {
+        let @local = Arena()
+        let data = file(header(1, 1, @local), [try frame(0, 0, 1, 1, b"\x01", @local)][..], @local)
+        let old = b"GIF87a".concat([data[6..]][..], @local)
+        try check_frames(old, ["g"][..])
+    })
+    decode_suite.test("an interlaced frame", fun() {
+        let @local = Arena()
+        -- The rows are stored in the order 0 8, 4, 2 6, 1 3 5 7 9.
+        let rows = b"\0\0\x01\x02\x02\x03\x03\x03\x03\x03"
+        let data = file(header(1, 10, @local), [try frame(0, 0, 1, 10, rows, @local, true)][..], @local)
+        try check_frames(data, ["r y b y g y b y r y"][..])
+        -- Most of the passes of a small frame have no rows.
+        let small = file(header(1, 2, @local), [try frame(0, 0, 1, 2, b"\0\x01", @local, true)][..], @local)
+        try check_frames(small, ["r g"][..])
+    })
+    decode_suite.test("a frame with its own palette", fun() {
+        let @local = Arena()
+        let own = b"\xFF\xFF\0\0\0\xFF\0\xFF\0\xFF\0\0"
+        let first = try frame(0, 0, 4, 1, b"\0\x01\x02\x03", @local, false, own)
+        let second = try frame(0, 0, 4, 1, b"\0\x01\x02\x03", @local)
+        try check_frames(file(header(4, 1, @local), [first, second][..], @local), ["ybgr", "rgby"][..])
+    })
+    decode_suite.test("a color outside of the palette is black", fun() {
+        let @local = Arena()
+        let front = b"GIF89a\x04\0\x01\0\x80\0\0\xFF\0\0\0\xFF\0"
+        let data = file(front, [try frame(0, 0, 4, 1, b"\0\x01\x02\x03", @local)][..], @local)
+        try check_frames(data, ["rgkk"][..])
+    })
+    decode_suite.test("transparent pixels", fun() {
+        let @local = Arena()
+        let pixels = try frame(0, 0, 4, 1, b"\0\x01\x02\x03", @local)
+        let green = control(0, @local, 0, U8(1))
+        let data = file(header(4, 1, @local), [green, pixels][..], @local)
+        try check_frames(data, ["r.by"][..])
+        let img = try gif.decode(data, @local)
+        try test.ok(img.format == image.PixelFormat.rgba)
+        try test.eq(b"\xFF\0\0\xFF\0\0\0\0\0\0\xFF\xFF\xFF\xFF\0\xFF", img.pixels)
+        -- They are black without alpha.
+        let rgb = try gif.decode(data, @local, format = image.PixelFormat.rgb)
+        try test.eq(b"\xFF\0\0\0\0\0\0\0\xFF\xFF\xFF\0", rgb.pixels)
+        -- The frame before shows through.
+        let red = try frame(0, 0, 4, 1, b"\0\0\0\0", @local)
+        try check_frames(file(header(4, 1, @local), [red, green, pixels][..], @local), ["rrrr", "rrby"][..])
+    })
+    decode_suite.test("a transparent color outside of the palette", fun() {
+        let @local = Arena()
+        let front = b"GIF89a\x04\0\x01\0\x80\0\0\xFF\0\0\0\xFF\0"
+        let pixels = try frame(0, 0, 4, 1, b"\0\x01\x02\x03", @local)
+        try check_frames(file(front, [control(0, @local, 0, U8(3)), pixels][..], @local), ["rgk."][..])
+    })
+    decode_suite.test("a first frame that does not cover the image", fun() {
+        let @local = Arena()
+        -- The file has the background color 1, which is green. Browsers do not use it.
+        let front = b"GIF89a\x04\0\x03\0\x81\x01\0".concat([palette][..], @local)
+        let data = file(front, [try frame(1, 1, 2, 1, b"\0\x02", @local)][..], @local)
+        try check_frames(data, [".... .rb. ...."][..])
+        try test.ok((try gif.Info.parse(data)).format == image.PixelFormat.rgba)
+        -- Only the width or only the height is right.
+        let wide = file(header(2, 2, @local), [try frame(0, 0, 2, 1, b"\0\x01", @local)][..], @local)
+        try test.ok((try gif.Info.parse(wide)).format == image.PixelFormat.rgba)
+        let high = file(header(2, 2, @local), [try frame(0, 0, 1, 2, b"\0\x01", @local)][..], @local)
+        try test.ok((try gif.Info.parse(high)).format == image.PixelFormat.rgba)
+    })
+    decode_suite.test("a first frame that is larger than the image", fun() {
+        let @local = Arena()
+        let pixels = try frame(1, 1, 2, 2, b"\0\x01\x02\x03", @local)
+        try check_frames(file(header(2, 2, @local), [pixels][..], @local), ["... .rg .by"][..])
+        -- Some files do not say how large the image is.
+        let whole = try frame(0, 0, 2, 2, b"\0\x01\x02\x03", @local)
+        try check_frames(file(header(0, 0, @local), [whole][..], @local), ["rg by"][..])
+    })
+    decode_suite.test("a later frame is cut off at the borders of the image", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 2, 2, b"\0\0\0\0", @local)
+        let partly = try frame(1, 1, 2, 2, b"\x01\x02\x03\0", @local)
+        let outside = try frame(5, 0, 1, 1, b"\x01", @local)
+        let below = try frame(0, 5, 1, 1, b"\x01", @local)
+        let empty = try frame(1, 1, 0, 0, b"", @local)
+        let clear = control(2, @local)
+        let restore = control(3, @local)
+        let data = file(
+            header(2, 2, @local),
+            [red, clear, partly, clear, outside, restore, below, clear, empty, restore, partly, red][..],
+            @local,
+        )
+        try check_frames(data, ["rr rr", "rr rg", "rr r.", "rr r.", "rr r.", "rr rg", "rr rr"][..])
+    })
+    decode_suite.test("a frame stays for the next one", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 3, 1, b"\0\0\0", @local)
+        let green = try frame(1, 0, 1, 1, b"\x01", @local)
+        let blue = try frame(0, 0, 1, 1, b"\x02", @local)
+        let want = ["rrr", "rgr", "bgr"]
+        for dispose in [U8(0), 1, 5, 6, 7][..] {
+            let keep = control(dispose, @local)
+            try check_frames(file(header(3, 1, @local), [red, keep, green, blue][..], @local), want[..])
+        }
+        try check_frames(file(header(3, 1, @local), [red, green, blue][..], @local), want[..])
+    })
+    decode_suite.test("a frame gets transparent for the next one", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 3, 2, b"\0\0\0\0\0\0", @local)
+        let green = try frame(1, 0, 1, 2, b"\x01\x01", @local)
+        let blue = try frame(0, 0, 1, 1, b"\x02", @local)
+        let clear = control(2, @local)
+        let data = file(header(3, 2, @local), [red, clear, green, blue, clear, red, blue][..], @local)
+        try check_frames(data, ["rrr rrr", "rgr rgr", "b.r r.r", "rrr rrr", "b.. ..."][..])
+        -- The highest 3 bits of the block are reserved. They change nothing.
+        let reserved = b"\x21\xF9\x04\xE8\0\0\0\0"
+        let same = file(header(3, 2, @local), [red, reserved, green, blue][..], @local)
+        try check_frames(same, ["rrr rrr", "rgr rgr", "b.r r.r"][..])
+    })
+    decode_suite.test("a frame is taken back for the next one", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 3, 1, b"\0\0\0", @local)
+        let green = try frame(1, 0, 1, 1, b"\x01", @local)
+        let blue = try frame(0, 0, 1, 1, b"\x02", @local)
+        -- The standard has only 3, but some old programs write 4 for it.
+        for dispose in [U8(3), 4][..] {
+            let restore = control(dispose, @local)
+            let data = file(header(3, 1, @local), [red, restore, green, restore, green, blue][..], @local)
+            try check_frames(data, ["rrr", "rgr", "rgr", "brr"][..])
+            -- There was nothing before the first frame.
+            let first = file(header(3, 1, @local), [restore, red, blue][..], @local)
+            try check_frames(first, ["rrr", "b.."][..])
+        }
+    })
+    decode_suite.test("a control block is only for the next frame", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 2, 1, b"\0\0", @local)
+        let green = try frame(0, 0, 2, 1, b"\x01\0", @local)
+        let without_red = control(2, @local, 7, U8(0))
+        let data = file(header(2, 1, @local), [red, without_red, green, green][..], @local)
+        try check_frames(data, ["rr", "gr", "gr"][..])
+        -- The last one counts if there are two.
+        let twice = file(header(2, 1, @local), [red, without_red, control(0, @local), green][..], @local)
+        try check_frames(twice, ["rr", "gr"][..])
+    })
+    decode_suite.test("the delay of a frame", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 1, 1, b"\0", @local)
+        let long = b"\x21\xF9\x04\0\xFF\xFF\0\0"
+        let data = file(header(1, 1, @local), [control(0, @local, 5), red, red, long, red][..], @local)
+        mut d = try gif.Decoder.new(data, @local)
+        for want in [50, 0, 655350][..] {
+            match try d.next() {
+                case None: return test.ok(false)
+                else shown: try test.eq(want, shown.delay_ms)
+            }
+        }
+    })
+    decode_suite.test("blocks that do not matter are skipped", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 1, 1, b"\0", @local)
+        let comment = b"\x21\xFE\x05Hello\x03 ,;\0"
+        let empty = b"\x21\xFE\0"
+        let text = b"\x21\x01\x0C\0\0\0\0\0\0\0\0\0\0\0\0\x01A\0"
+        let unknown = b"\x21\x47\x02,,\0"
+        let data = file(header(1, 1, @local), [comment, red, empty, text, unknown, red, comment][..], @local)
+        try check_frames(data, ["r", "r"][..])
+    })
+    decode_suite.test("the end of the file can be missing", fun() {
+        let @local = Arena()
+        let data = header(1, 1, @local).concat([try frame(0, 0, 1, 1, b"\x01", @local)][..], @local)
+        try check_frames(data, ["g"][..])
+        -- Nothing behind the end counts.
+        let more = file(data, [b";,,,"][..], @local)
+        try check_frames(more, ["g"][..])
+    })
+    decode_suite.test("more data than pixels", fun() {
+        let @local = Arena()
+        let long = try frame(0, 0, 2, 1, b"\x01\x02\x03\x03\x03\x03", @local)
+        try check_frames(file(header(2, 1, @local), [long][..], @local), ["gb"][..])
+        -- These are the codes 4, 1 and 2 without the code for the end, in blocks of 1 byte.
+        let short = b",\0\0\0\0\x02\0\x01\0\0\x02\x01\x8C\x01\0\0"
+        try check_frames(file(header(2, 1, @local), [short][..], @local), ["gb"][..])
+    })
+    decode_suite.test("another format", fun() {
+        let @local = Arena()
+        let data = file(header(2, 1, @local), [try frame(0, 0, 2, 1, b"\0\x01", @local)][..], @local)
+        let gray = try gif.decode(data, @local, format = image.PixelFormat.gray)
+        try test.eq(b"\x4C\x96", gray.pixels)
+        let rgba = try gif.decode(data, @local, format = image.PixelFormat.rgba)
+        try test.eq(b"\xFF\0\0\xFF\0\xFF\0\xFF", rgba.pixels)
+        -- The first frame picks its own format. All others have alpha.
+        try test.ok((try gif.decode(data, @local, frame = 0)).format == image.PixelFormat.rgb)
+        let red = try frame(0, 0, 1, 1, b"\0", @local)
+        let two = file(header(1, 1, @local), [red, red][..], @local)
+        try test.ok((try gif.decode(two, @local, frame = 1)).format == image.PixelFormat.rgba)
+    })
+    decode_suite.test("the limit for the memory", fun() {
+        let @local = Arena()
+        -- Every pixel takes 8 bytes, and 3 more for the result.
+        let data = file(header(3, 1, @local), [try frame(0, 0, 3, 1, b"\0\x01\x02", @local)][..], @local)
+        _ = try gif.decode(data, @local, max_size = 33)
+        try test.err(gif.decode(data, @local, max_size = 32), gif.DecodeErr.too_large)
+        _ = try gif.decode(data, @local, max_size = 36, format = image.PixelFormat.rgba)
+        try test.err(
+            gif.decode(data, @local, max_size = 35, format = image.PixelFormat.rgba), gif.DecodeErr.too_large)
+        _ = try gif.Decoder.new(data, @local, max_size = 24)
+        try test.err(gif.Decoder.new(data, @local, max_size = 23), gif.DecodeErr.too_large)
+        -- The image has 65535 by 65535 pixels here, which is far more than the default allows.
+        let huge = b"GIF89a\xFF\xFF\xFF\xFF\x81\0\0".concat([data[13..]][..], @local)
+        try test.err(gif.decode(huge, @local), gif.DecodeErr.too_large)
+        try test.eq(65535, (try gif.Info.parse(huge)).width)
+    })
+    decode_suite.test("the example of the documentation", fun() {
+        let @a = Arena()
+        let red = try frame(0, 0, 1, 1, b"\0", @a)
+        let data = file(header(1, 1, @a), [control(0, @a, 5), red, control(0, @a, 7), red][..], @a)
+        mut total_ms = 0
+        mut d = try gif.Decoder.new(data, @a)
+        try test.eq(2, d.info.frame_count)
+        for {
+            let frame = match try d.next() {
+                case None: break
+                else frame: frame
+            }
+            total_ms += frame.delay_ms
+        }
+        try test.eq(120, total_ms)
+    })
+    _ = decode_suite.run()
+
+    let damage_suite = test.Suite.new("damaged data", @local)
+    damage_suite.test("no GIF file", fun() {
+        let @local = Arena()
+        try check_malformed(b"")
+        try check_malformed(b"GIF89a")
+        try check_malformed(b"GIF88a\x01\0\x01\0\0\0\0,;")
+        -- The palette is cut off.
+        try check_malformed(header(1, 1, @local)[0..24])
+    })
+    damage_suite.test("no frame", fun() {
+        let @local = Arena()
+        try check_malformed(header(1, 1, @local))
+        try check_malformed(file(header(1, 1, @local), [none][..], @local))
+        try test.err(gif.Info.parse(header(1, 1, @local), allow_damage = true), gif.DecodeErr.malformed)
+        try test.err(
+            gif.Decoder.new(header(1, 1, @local), @local, allow_damage = true), gif.DecodeErr.malformed)
+    })
+    damage_suite.test("an image without pixels", fun() {
+        let @local = Arena()
+        let empty = try frame(0, 0, 0, 0, b"", @local)
+        try check_malformed(file(header(0, 1, @local), [empty][..], @local))
+        try check_malformed(file(header(1, 0, @local), [empty][..], @local))
+    })
+    damage_suite.test("a frame without a palette", fun() {
+        let @local = Arena()
+        let front = b"GIF89a\x01\0\x01\0\0\0\0"
+        let red = try frame(0, 0, 1, 1, b"\0", @local)
+        try check_malformed(file(front, [red][..], @local))
+        -- The first frame is still fine.
+        let own = try frame(0, 0, 1, 1, b"\x01", @local, false, palette)
+        let data = file(front, [own, red][..], @local)
+        try test.err(gif.Info.parse(data), gif.DecodeErr.malformed)
+        try check_frames(data, ["g"][..], allow_damage = true)
+    })
+    damage_suite.test("codes with a bad number of bits", fun() {
+        let @local = Arena()
+        for bits in [U8(0), 12, 255][..] {
+            let bad = b",\0\0\0\0\x01\0\x01\0\0".concat([[bits][..], b"\x01\x00\0"][..], @local)
+            try check_malformed(file(header(1, 1, @local), [bad][..], @local))
+        }
+    })
+    damage_suite.test("pixels are missing", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 2, 2, b"\0\0\0\0", @local)
+        let part = try frame(0, 0, 2, 2, b"\x01\x02\x03", @local)
+        let data = file(header(2, 2, @local), [part][..], @local)
+        try check_malformed(data)
+        try check_frames(data, ["gb y."][..], allow_damage = true)
+        -- They are black if the image has no alpha.
+        let img = try gif.decode(data, @local, allow_damage = true)
+        try test.eq(b"\0\xFF\0\0\0\xFF\xFF\xFF\0\0\0\0", img.pixels)
+        -- They show the frame before.
+        let two = file(header(2, 2, @local), [red, part, red][..], @local)
+        try test.err(gif.decode(two, @local, frame = 1), gif.DecodeErr.malformed)
+        try check_frames(two, ["rr rr", "gb yr", "rr rr"][..], allow_damage = true)
+        -- The damage is behind the first frame.
+        _ = try gif.decode(two, @local)
+    })
+    damage_suite.test("a code that stands for nothing", fun() {
+        let @local = Arena()
+        -- These are the codes 4, 1 and 7. Only 6 could follow.
+        let bad = b",\0\0\0\0\x02\0\x01\0\0\x02\x02\xCC\x01\0"
+        let data = file(header(2, 1, @local), [bad][..], @local)
+        try check_malformed(data)
+        try check_frames(data, ["g."][..], allow_damage = true)
+    })
+    damage_suite.test("a file that is cut off", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 2, 2, b"\0\0\0\0", @local)
+        let mixed = try frame(0, 0, 2, 2, b"\x01\x02\x03\x01", @local)
+        let data = header(2, 2, @local).concat([red, control(0, @local), mixed][..], @local)
+        -- The frame has 3 bytes of codes, and the first one has only one pixel.
+        let cut = data[0..data.len - 3]
+        try test.err(gif.Info.parse(cut), gif.DecodeErr.malformed)
+        try check_frames(cut, ["rr rr", "gr rr"][..], allow_damage = true)
+        -- Every other length must not panic, and the first frame stays.
+        for len in header(2, 2, @local).len + red.len..data.len {
+            mut d = try gif.Decoder.new(data[0..len], @local, allow_damage = true)
+            match try d.next() {
+                case None: return test.ok(false)
+                else shown: try test.eq("rr rr", letters(&shown.image, @local))
+            }
+            for {
+                if (try d.next()).is_none() {
+                    break
+                }
+            }
+        }
+    })
+    damage_suite.test("other data between the frames", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 1, 1, b"\0", @local)
+        let green = try frame(0, 0, 1, 1, b"\x01", @local)
+        let next = control(0, @local)
+        let data = file(header(1, 1, @local), [red, b"\x47\x11\x12\0", next, green][..], @local)
+        try test.err(gif.Info.parse(data), gif.DecodeErr.malformed)
+        _ = try gif.decode(data, @local)
+        try test.err(gif.decode(data, @local, frame = 1), gif.DecodeErr.malformed)
+        try check_frames(data, ["r", "g"][..], allow_damage = true)
+        -- There is no other frame behind it here.
+        let last = file(header(1, 1, @local), [red, b"\x47\x11\x12\0"][..], @local)
+        try check_frames(last, ["r"][..], allow_damage = true)
+    })
+    damage_suite.test("the example of the documentation", fun() {
+        let @a = Arena()
+        let data = file(header(2, 1, @a), [try frame(0, 0, 2, 1, b"\x01", @a)][..], @a)
+        let image = match gif.decode(data, @a) {
+            case Err: try gif.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+        try test.eq(b"\0\xFF\0\0\0\0", image.pixels)
+    })
+    _ = damage_suite.run()
+
+    let info_suite = test.Suite.new("Info", @local)
+    info_suite.test("one frame", fun() {
+        let @local = Arena()
+        let data = file(header(3, 2, @local), [try frame(0, 0, 3, 2, b"\0\0\0\0\0\0", @local)][..], @local)
+        let info = try gif.Info.parse(data)
+        try test.eq(3, info.width)
+        try test.eq(2, info.height)
+        try test.ok(info.format == image.PixelFormat.rgb)
+        try test.eq(1, info.frame_count)
+        try test.eq(1, info.plays)
+    })
+    info_suite.test("the size has 16 bits", fun() {
+        let @local = Arena()
+        let front = b"GIF89a\x02\x01\x01\x02\x81\0\0".concat([palette][..], @local)
+        let info = try gif.Info.parse(file(front, [try frame(0, 0, 1, 1, b"\0", @local)][..], @local))
+        try test.eq(258, info.width)
+        try test.eq(513, info.height)
+        try test.ok(info.format == image.PixelFormat.rgba)
+    })
+    info_suite.test("the pixels do not matter", fun() {
+        let @local = Arena()
+        let bad = b",\0\0\0\0\x02\0\x01\0\0\x02\x02\xFF\xFF\0"
+        try test.eq(1, (try gif.Info.parse(file(header(2, 1, @local), [bad][..], @local))).frame_count)
+    })
+    info_suite.test("how often an animation is played", fun() {
+        let @local = Arena()
+        let red = try frame(0, 0, 1, 1, b"\0", @local)
+        let forever = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\0\0\0"
+        let once_more = b"\x21\xFF\x0BNETSCAPE2.0\x03\x01\x01\0\0"
+        let often = b"\x21\xFF\x0BANIMEXTS1.0\x03\x01\xFF\xFF\0"
+        let other = b"\x21\xFF\x0BNETSCAPE3.0\x03\x01\0\0\0"
+        -- This says how much of the file should be loaded before it is shown.
+        let buffer = b"\x21\xFF\x0BNETSCAPE2.0\x05\x02\0\0\0\0\0"
+        let short = b"\x21\xFF\x0BNETSCAPE2.0\0"
+        let front = header(1, 1, @local)
+        try test.eq(0, (try gif.Info.parse(file(front, [forever, red, red][..], @local))).plays)
+        try test.eq(2, (try gif.Info.parse(file(front, [once_more, red, red][..], @local))).plays)
+        try test.eq(65536, (try gif.Info.parse(file(front, [often, red, red][..], @local))).plays)
+        try test.eq(1, (try gif.Info.parse(file(front, [other, red, red][..], @local))).plays)
+        try test.eq(1, (try gif.Info.parse(file(front, [buffer, red, red][..], @local))).plays)
+        try test.eq(1, (try gif.Info.parse(file(front, [short, red, red][..], @local))).plays)
+        -- It can be behind the frames.
+        try test.eq(0, (try gif.Info.parse(file(front, [red, red, forever][..], @local))).plays)
+    })
+    _ = info_suite.run()
+
+    let encode_suite = test.Suite.new("encode", @local)
+    encode_suite.test("the bytes of a small image", fun() {
+        let @local = Arena()
+        let img = image.Image(2, 1, image.PixelFormat.rgb, b"\xFF\0\0\0\xFF\0".copy(@local))
+        let want = b"GIF89a\x02\0\x01\0\x70\0\0,\0\0\0\0\x02\0\x01\0\x80\xFF\0\0\0\xFF\0\x02\x02\x44\x0A\0;"
+        try test.eq(want, try encode(&img, @local))
+    })
+    encode_suite.test("up to 256 colors stay as they are", fun() {
+        let @local = Arena()
+        try check_exact(&with_colors(1, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(2, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(3, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(4, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(5, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(128, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(129, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(256, image.PixelFormat.rgb, @local))
+        try check_exact(&with_colors(256, image.PixelFormat.rgba, @local))
+        -- One of these has to change.
+        let many = with_colors(257, image.PixelFormat.rgb, @local)
+        let got = try gif.decode(try encode(&many, @local), @local)
+        try test.ok(many.pixels != got.pixels)
+    })
+    encode_suite.test("transparent pixels count as one color", fun() {
+        let @local = Arena()
+        -- The two pixels with the color 7 get transparent, so 255 colors are left.
+        let img = with_colors(256, image.PixelFormat.rgba, @local)
+        _ = img.pixels[4 * 7..].set(b"\0\0\0\0")
+        _ = img.pixels[4 * 263..].set(b"\0\0\0\0")
+        try check_exact(&img)
+    })
+    encode_suite.test("too many colors do not change what is transparent", fun() {
+        let @local = Arena()
+        -- There are 256 colors, and a transparent pixel has one of them.
+        let img = with_colors(256, image.PixelFormat.rgba, @local)
+        _ = img.pixels[4 * 300..].set(b"\0\0\xFF\0")
+        let got = try gif.decode(try encode(&img, @local), @local)
+        for i in 0..512 {
+            try test.eq(img.pixels[4 * i + 3], got.pixels[4 * i + 3])
+        }
+        -- Black must not be mistaken for the transparent color.
+        _ = img.pixels[4 * 9..].set(b"\0\0\0\xFF")
+        let black = try gif.decode(try encode(&img, @local), @local)
+        for i in 0..512 {
+            try test.eq(img.pixels[4 * i + 3], black.pixels[4 * i + 3])
+        }
+    })
+    encode_suite.test("a pixel is transparent or opaque", fun() {
+        let @local = Arena()
+        let pixels = b"\x01\x02\x03\0\x01\x02\x03\x7F\x01\x02\x03\x80\x01\x02\x03\xFF".copy(@local)
+        let img = image.Image(4, 1, image.PixelFormat.rgba, pixels)
+        let got = try gif.decode(try encode(&img, @local), @local)
+        try test.eq(b"\0\0\0\0\0\0\0\0\x01\x02\x03\xFF\x01\x02\x03\xFF", got.pixels)
+        -- An image can be completely transparent.
+        let nothing = image.Image(2, 1, image.PixelFormat.rgba, @local.slice.<U8>(8, 0))
+        try check_exact(&nothing)
+    })
+    encode_suite.test("other formats", fun() {
+        let @local = Arena()
+        let gray = image.Image(2, 1, image.PixelFormat.gray, b"\x07\xC8".copy(@local))
+        try test.eq(b"\x07\x07\x07\xC8\xC8\xC8", (try gif.decode(try encode(&gray, @local), @local)).pixels)
+        let gray_alpha = image.Image(2, 1, image.PixelFormat.gray_alpha, b"\x07\xFF\xC8\0".copy(@local))
+        try test.eq(b"\x07\x07\x07\xFF\0\0\0\0", (try gif.decode(try encode(&gray_alpha, @local), @local)).pixels)
+        let deep = image.Image(1, 1, image.PixelFormat.gray_16, b"\0\0".copy(@local))
+        try test.eq(b"\0\0\0", (try gif.decode(try encode(&deep, @local), @local)).pixels)
+    })
+    encode_suite.test("many colors are mapped to similar ones", fun() {
+        let @local = Arena()
+        -- The red goes from left to right, and the green from top to bottom.
+        let img = image.Image(128, 128, image.PixelFormat.rgb, @local.slice.<U8>(128 * 128 * 3, 50))
+        for i in 0..128 * 128 {
+            img.pixels[3 * i] = (2 * (i % 128)).to_u8_wrapping()
+            img.pixels[3 * i + 1] = (2 * (i / 128)).to_u8_wrapping()
+        }
+        -- 256 colors in a square grid are 16 apart, so a channel is off by at most 8, and by 4 on
+        -- average.
+        let plain = try gif.decode(try encode(&img, @local, dither = false), @local)
+        mut worst = 0
+        mut sum = 0
+        for i in 0..img.pixels.len {
+            let off = (img.pixels[i].to_int() - plain.pixels[i].to_int()).abs()
+            worst = if off > worst { off } else { worst }
+            sum += off
+        }
+        try test.ok(worst <= 16, f"{worst}".build(@local))
+        try test.ok(sum <= 128 * 128 * 2 * 5, f"{sum}".build(@local))
+        -- Dithering keeps the average of an area, so an area of 8 by 8 pixels is nearly right.
+        let dithered = try gif.decode(try encode(&img, @local), @local)
+        for y in 1..15 {
+            for x in 1..15 {
+                mut want = 0
+                mut got = 0
+                for k in 0..64 {
+                    let at = 3 * ((8 * y + k / 8) * 128 + 8 * x + k % 8)
+                    want += img.pixels[at].to_int()
+                    got += dithered.pixels[at].to_int()
+                }
+                try test.ok((want - got).abs() < 64 * 1, f"{want / 64} {got / 64}".build(@local))
+            }
+        }
+    })
+    encode_suite.test("many colors that are nearly the same", fun() {
+        let @local = Arena()
+        -- These are 512 colors around 8 corners, so 8 colors are enough.
+        let img = image.Image(32, 16, image.PixelFormat.rgb, @local.slice.<U8>(32 * 16 * 3, 0))
+        for i in 0..512 {
+            img.pixels[3 * i] = ((i & 1) * 200 + ((i >> 3) & 3)).to_u8_wrapping()
+            img.pixels[3 * i + 1] = (((i >> 1) & 1) * 200 + ((i >> 5) & 3)).to_u8_wrapping()
+            img.pixels[3 * i + 2] = (((i >> 2) & 1) * 200 + ((i >> 7) & 3)).to_u8_wrapping()
+        }
+        let data = try encode(&img, @local, dither = false)
+        -- The frame begins behind the header. It has a palette for 1 << 3 colors.
+        try test.eq(b",\0\0\0\0\x20\0\x10\0\x82", data[13..23])
+        let got = try gif.decode(data, @local)
+        for i in 0..img.pixels.len {
+            try test.ok((img.pixels[i].to_int() - got.pixels[i].to_int()).abs() <= 2)
+        }
+    })
+    encode_suite.test("a size that does not fit", fun() {
+        let @local = Arena()
+        let none = image.Image(0, 1, image.PixelFormat.gray, @local.slice.<U8>(0, 0))
+        try test.err(encode(&none, @local), gif.EncodeErr.invalid_size)
+        let wide = image.Image(65536, 1, image.PixelFormat.gray, @local.slice.<U8>(65536, 0))
+        try test.err(encode(&wide, @local), gif.EncodeErr.invalid_size)
+        let high = image.Image(1, 65536, image.PixelFormat.gray, @local.slice.<U8>(65536, 0))
+        try test.err(encode(&high, @local), gif.EncodeErr.invalid_size)
+        try check_exact(&image.Image(65535, 1, image.PixelFormat.gray, @local.slice.<U8>(65535, 9)))
+    })
+    _ = encode_suite.run()
+
+    let animation_suite = test.Suite.new("Encoder", @local)
+    animation_suite.test("the example of the documentation", fun() {
+        let @a = Arena()
+        let red = image.Image(1, 1, image.PixelFormat.rgb, b"\xFF\0\0".copy(@a))
+        let green = image.Image(1, 1, image.PixelFormat.rgb, b"\0\xFF\0".copy(@a))
+        let out = List<U8>.new(1024, @a)
+        mut e = try gif.Encoder<List<U8>>.new(out, 1, 1, @a)
+        for picture in [red, green][..] {
+            try e.write(&picture, delay_ms = 500)
+        }
+        try e.close()
+        let data = out.to_slice(@a)
+        try check_frames(data, ["r", "g"][..])
+        try test.eq(0, (try gif.Info.parse(data)).plays)
+    })
+    animation_suite.test("only the part that changes is stored", fun() {
+        let @local = Arena()
+        let img = image.Image(5, 4, image.PixelFormat.rgb, @local.slice.<U8>(60, 0))
+        let out = List<U8>.new(1024, @local)
+        mut e = try gif.Encoder<List<U8>>.new(out, 5, 4, @local, plays = 1)
+        try e.write(&img, 0)
+        let first_len = out.to_slice(@local).len
+        -- These pixels are in the columns 1 and 3 and in the rows 1 and 2.
+        _ = img.pixels[3 * 6..].set(b"\xFF\0\0")
+        _ = img.pixels[3 * 13..].set(b"\0\xFF\0")
+        try e.write(&img, 10)
+        let second = out.to_slice(@local)[first_len..]
+        try test.eq(b"\x21\xF9\x04\x05\x01\0\0\0,\x01\0\x01\0\x03\0\x02\0", second[0..17])
+        -- Nothing changes here, but the frame still has a delay.
+        let second_len = second.len
+        try e.write(&img, 20)
+        let third = out.to_slice(@local)[first_len + second_len..]
+        try test.eq(b"\x21\xF9\x04\x05\x02\0\0\0,\x04\0\x03\0\x01\0\x01\0", third[0..17])
+        try e.close()
+        let data = out.to_slice(@local)
+        let want = "kkkkk krkkk kkkgk kkkkk"
+        try check_frames(data, ["kkkkk kkkkk kkkkk kkkkk", want, want][..])
+    })
+    animation_suite.test("a changed frame with 256 colors stays as it is", fun() {
+        let @local = Arena()
+        let img = with_colors(256, image.PixelFormat.rgb, @local)
+        let out = List<U8>.new(4096, @local)
+        mut e = try gif.Encoder<List<U8>>.new(out, 32, 16, @local)
+        try e.write(&img, 0)
+        -- Each color is still there, so there is none left for the pixels that do not change.
+        for i in 0..256 {
+            img.pixels[3 * i] = (i + 1).to_u8_wrapping()
+        }
+        try e.write(&img, 0)
+        try e.close()
+        let got = try gif.decode(out.to_slice(@local), @local, format = image.PixelFormat.rgb, frame = 1)
+        try test.ok(img.pixels == got.pixels)
+    })
+    animation_suite.test("frames with transparent pixels", fun() {
+        let @local = Arena()
+        let one = image.Image(2, 1, image.PixelFormat.rgba, b"\xFF\0\0\xFF\0\0\0\0".copy(@local))
+        let two = image.Image(2, 1, image.PixelFormat.rgba, b"\0\0\0\0\0\xFF\0\xFF".copy(@local))
+        let out = List<U8>.new(1024, @local)
+        mut e = try gif.Encoder<List<U8>>.new(out, 2, 1, @local, has_alpha = true)
+        try e.write(&one, 0)
+        try e.write(&two, 0)
+        try e.write(&two, 0)
+        try e.close()
+        try check_frames(out.to_slice(@local), ["r.", ".g", ".g"][..])
+        -- Without `has_alpha` the pixels are opaque.
+        let opaque = List<U8>.new(1024, @local)
+        mut o = try gif.Encoder<List<U8>>.new(opaque, 2, 1, @local)
+        try o.write(&one, 0)
+        try o.write(&two, 0)
+        try o.close()
+        try check_frames(opaque.to_slice(@local), ["rk", "kg"][..])
+    })
+    animation_suite.test("the delay is rounded", fun() {
+        let @local = Arena()
+        let img = image.Image(1, 1, image.PixelFormat.gray, b"\0".copy(@local))
+        let out = List<U8>.new(1024, @local)
+        mut e = try gif.Encoder<List<U8>>.new(out, 1, 1, @local)
+        for delay in [0, 4, 5, 14, 15, 2560, 655350][..] {
+            try e.write(&img, delay)
+        }
+        try test.err(e.write(&img, -1), gif.EncodeErr.invalid_delay)
+        try test.err(e.write(&img, 655351), gif.EncodeErr.invalid_delay)
+        try e.close()
+        mut d = try gif.Decoder.new(out.to_slice(@local), @local)
+        for want in [0, 0, 10, 10, 20, 2560, 655350][..] {
+            match try d.next() {
+                case None: return test.ok(false)
+                else shown: try test.eq(want, shown.delay_ms)
+            }
+        }
+    })
+    animation_suite.test("how often it is played", fun() {
+        let @local = Arena()
+        let img = image.Image(1, 1, image.PixelFormat.gray, b"\0".copy(@local))
+        for plays in [0, 1, 2, 300, 65536][..] {
+            let out = List<U8>.new(1024, @local)
+            mut e = try gif.Encoder<List<U8>>.new(out, 1, 1, @local, plays)
+            try e.write(&img, 0)
+            try e.close()
+            try test.eq(plays, (try gif.Info.parse(out.to_slice(@local))).plays)
+        }
+    })
+    animation_suite.test("a size that does not fit", fun() {
+        let @local = Arena()
+        let out = List<U8>.new(1024, @local)
+        try test.err(gif.Encoder<List<U8>>.new(out, 0, 1, @local), gif.EncodeErr.invalid_size)
+        try test.err(gif.Encoder<List<U8>>.new(out, 1, 65536, @local), gif.EncodeErr.invalid_size)
+    })
+    animation_suite.test("wrong arguments panic", fun() {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let out = List<U8>.new(1024, @local)
+            _ = try gif.Encoder<List<U8>>.new(out, 1, 1, @local, plays = 65537)
+        }, "`plays` must be from 0 to 65536")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let out = List<U8>.new(1024, @local)
+            mut e = try gif.Encoder<List<U8>>.new(out, 2, 1, @local)
+            let img = image.Image(1, 1, image.PixelFormat.gray, b"\0".copy(@local))
+            try e.write(&img, 0)
+        }, "another size")
+    })
+    _ = animation_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    -- The checksums were made with a small decoder in Python that was written for this. Pillow gives
+    -- the same pixels for most of the undamaged files, and Chrome for all of them.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun() {
+        try check_file("own/ffmpeg-animated.gif", 80, 50, 4, 0, 0x396d8d3a)
+        try check_file("own/ffmpeg.gif", 80, 50, 1, 0, 0x9916e9b5)
+        try check_file("own/imagemagick-87a.gif", 80, 50, 1, 1, 0x5a3bd242)
+        try check_file("own/imagemagick-background.gif", 40, 30, 3, 0, 0x6b8eb1e7)
+        try check_file("own/imagemagick-interlaced.gif", 80, 50, 1, 1, 0x36d7d37a)
+        try check_file("own/imagemagick-previous.gif", 40, 30, 3, 0, 0xce881995)
+        try check_file("own/imagemagick.gif", 80, 50, 1, 1, 0x766ed8f2)
+        try check_file("own/macos.gif", 80, 50, 1, 1, 0x986135e9)
+        try check_file("own/pillow-animated.gif", 40, 30, 4, 3, 0xbc60ad9b)
+        try check_file("own/pillow-few-colors.gif", 80, 50, 1, 1, 0x3dc27a20)
+        try check_file("own/pillow-interlaced.gif", 80, 50, 1, 1, 0xced0c6cd)
+        try check_file("own/pillow.gif", 80, 50, 1, 1, 0xced0c6cd)
+    })
+    samples_suite.test("files from the tests of Go", fun() {
+        try check_file("go/triangle-001.gif", 256, 128, 1, 1, 0x0f4f554a)
+        try check_file("go/video-001.5bpp.gif", 150, 103, 1, 1, 0x07faa7a9)
+        try check_file("go/video-001.interlaced.gif", 150, 103, 1, 1, 0x4f1b4b87)
+    })
+    samples_suite.test("files from the tests of image-gif", fun() {
+        try check_file("image_gif/2x2.gif", 2, 2, 1, 1, 0xe2a03178)
+        try check_file("image_gif/alpha_gif_a.gif", 256, 256, 1, 1, 0xe6c86941)
+        try check_file("image_gif/anim-gr.gif", 100, 50, 2, 0, 0x11622d9e)
+        try check_file("image_gif/beacon.gif", 6, 6, 2, 0, 0x92c17b39)
+        try check_file("image_gif/beacon_icc.gif", 6, 6, 2, 0, 0x92c17b39)
+        try check_file("image_gif/beacon_xmp.gif", 6, 6, 2, 0, 0x92c17b39)
+        try check_file("image_gif/issue-208-block-type.gif", 8, 8, 1, 1, 0x09c5dfcc)
+        try check_file("image_gif/issue-209-extension-block-type.gif", 1, 1, 1, 1, 0xffffffff)
+        try check_file("image_gif/sample_1.gif", 10, 10, 1, 1, 0xc33b036b)
+        try check_file("image_gif/set_hsts.gif", 1, 1, 1, 1, 0x2144df1c)
+    })
+    samples_suite.test("files from the tests of Pillow", fun() {
+        try check_file("pillow/background_outside_palette.gif", 1, 1, 2, 1, 0x5c41f199)
+        try check_file("pillow/decompression_bomb_extents.gif", 100, 100, 2, 1, 0xcc103594)
+        try check_file("pillow/dispose_bgnd.gif", 100, 100, 5, 0, 0x5a7efa7c)
+        try check_file("pillow/dispose_bgnd_transparency.gif", 38, 32, 10, 0, 0xb1cf94f3)
+        try check_file("pillow/dispose_none.gif", 100, 100, 5, 0, 0xa49ab7a8)
+        try check_file("pillow/dispose_prev.gif", 100, 100, 5, 0, 0xd7bf401d)
+        try check_file("pillow/dispose_prev_first_frame.gif", 100, 50, 2, 1, 0x7ce54da3)
+        try check_file("pillow/duplicate_number_of_loops.gif", 1, 1, 2, 4, 0x5c41f199)
+        try check_file("pillow/first_frame_transparency.gif", 75, 50, 1, 1, 0xcb988fab)
+        try check_file("pillow/missing_background.gif", 32, 32, 4, 0, 0xe4d9be5a)
+        try check_file("pillow/multiple_comments.gif", 100, 100, 5, 0, 0xd7bf401d)
+        try check_file("pillow/no_palette_with_background.gif", 1, 1, 2, 1, 0x8244f768)
+        try check_file("pillow/star.gif", 159, 159, 4, 0, 0x5190ab0d)
+        try check_file("pillow/test_extents.gif", 100, 100, 2, 1, 0xcc103594)
+        try check_file("pillow/text_mono.gif", 100, 30, 1, 1, 0x48213e3f)
+        try check_file("pillow/transparent_dispose.gif", 3, 1, 3, 1, 0x26f3f0c5)
+    })
+    samples_suite.test("codes with 9 bits for 256 colors", fun() {
+        -- Chrome cannot read this file, so the checksum is from Pillow.
+        try check_file("pillow/issue_2811.gif", 100, 100, 1, 1, 0xfa1ef941)
+    })
+    samples_suite.test("damaged files with allow_damage", fun() {
+        try check_damaged_file("pillow/no_palette_after_rgb.gif", 1, 0xac230c82)
+        try check_damaged_file("pillow/test_extents_transparency.gif", 2, 0xcc103594)
+    })
+    samples_suite.test("damaged files without a usable frame", fun() {
+        try check_broken_file("image_gif/issue-101-infinite-empty-loop.gif")
+        try check_broken_file("image_gif/issue-117-out-of-range.gif")
+        try check_broken_file("image_gif/issue-96-small-codesize-2.gif")
+        try check_broken_file("image_gif/issue-96-small-codesize.gif")
+        try check_broken_file("pillow/decompression_bomb.gif")
+        try check_broken_file("pillow/no_palette.gif")
+        try check_broken_file("pillow/zero_width.gif")
+    })
+    _ = samples_suite.run()
+    #end
+}

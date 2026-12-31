@@ -1,0 +1,785 @@
+--- # GIF
+
+    Decode and encode GIF images. `decode()` returns one picture, and `encode()` writes one. For
+    animations there are `Decoder` and `Encoder`, which handle one frame after the other.
+
+    An image has at most 256 colors for each frame, and a pixel is either opaque or transparent. ---
+use std.cmp
+use std.image
+use std.io
+use std.list.List
+use std.lzw
+use std.map.Map
+
+pub enum DecodeErr Err =
+    --- The data is no GIF file, or it is damaged or cut off. ---
+    | malformed
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+    --- The file has fewer frames. ---
+    | no_such_frame
+
+pub enum EncodeErr Err =
+    --- The width or the height is not in the range from 1 to 65535. ---
+    | invalid_size
+    --- The delay is not in the range from 0 to 655350 milliseconds. ---
+    | invalid_delay
+
+fun le16(b []U8, at Int) Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
+
+--- A frame as the file has it. ---
+struct Head {
+    --- These say which part of the image the frame covers. ---
+    x Int
+    y Int
+    width Int
+    height Int
+    is_interlaced Bool
+    --- These are 3 bytes for each color. ---
+    palette []U8
+    --- The pixels with this value are transparent. It is -1 if all are opaque. ---
+    transparent Int
+    --- This says what happens to this part of the image in front of the next frame.
+
+        It is 2 if it gets transparent, and 3 or 4 if it gets what it was before. Otherwise the part
+        stays. The standard has no 4, but browsers know it, because some old programs write it. ---
+    dispose Int
+    delay_ms Int
+    literal_bits Int
+    --- These are the compressed pixels. Each block starts with its length. ---
+    blocks []U8
+}
+
+--- This walks over a file without looking at the pixels. ---
+struct Parser {
+    data []U8
+    pos Int
+    palette []U8
+    --- This is what the file has said up to `pos`, see `Info.plays`. ---
+    plays Int
+    allow_damage Bool
+}
+
+fun Parser.new(data []U8, allow_damage Bool) !Parser {
+    if not data.starts_with(b"GIF87a") and not data.starts_with(b"GIF89a") or data.len < 13 {
+        return DecodeErr.malformed
+    }
+    mut p = Parser(data, 13, b"", 1, allow_damage)
+    p.palette = try p.read_palette(data[10])
+    p
+}
+
+fun Parser.take(p &mut Parser, len Int) ![]U8 {
+    if len > p.data.len - p.pos {
+        return DecodeErr.malformed
+    }
+    p.pos += len
+    p.data[p.pos - len..p.pos]
+}
+
+--- Read the colors behind a header with these `flags`. The result is empty if there are none. ---
+fun Parser.read_palette(p &mut Parser, flags U8) ![]U8 {
+    if flags & 0x80 == 0 {
+        return b""
+    }
+    p.take(6 << (flags & 7).to_int())
+}
+
+--- Read blocks up to the empty one behind them. ---
+fun Parser.read_blocks(p &mut Parser) ![]U8 {
+    let start = p.pos
+    for p.pos < p.data.len {
+        let len = p.data[p.pos].to_int()
+        if len == 0 {
+            p.pos += 1
+            return p.data[start..p.pos - 1]
+        }
+        p.pos += 1 + len
+    }
+    if not p.allow_damage {
+        return DecodeErr.malformed
+    }
+    p.pos = p.data.len
+    p.data[start..]
+}
+
+--- Return the next frame, or `None` at the end of the file.
+
+    A file whose last byte is missing is fine. Most programs do not notice this. ---
+fun Parser.next(p &mut Parser) !?Head {
+    let none ?Head = None()
+    mut transparent = -1
+    mut dispose = 0
+    mut delay_ms = 0
+    for p.pos < p.data.len {
+        let kind = (try p.take(1))[0]
+        when kind {
+            case 0x21:
+                let label = (try p.take(1))[0]
+                let blocks = try p.read_blocks()
+                when {
+                case label == 0xF9 and blocks.len >= 5:
+                    transparent = if blocks[1] & 1 == 1 { blocks[4].to_int() } else { -1 }
+                    dispose = (blocks[1] >> 2).to_int() & 7
+                    delay_ms = 10 * le16(blocks, 2)
+                case label == 0xFF and blocks.len >= 16 and
+                    (blocks.starts_with(b"\x0BNETSCAPE2.0") or blocks.starts_with(b"\x0BANIMEXTS1.0")):
+                    -- The file says how often the animation is repeated. Browsers also play it one
+                    -- more time.
+                    let repeats = le16(blocks, 14)
+                    if blocks[13] == 1 {
+                        p.plays = if repeats == 0 { 0 } else { repeats + 1 }
+                    }
+                else:
+                }
+            case 0x2C:
+                let d = try p.take(9)
+                let own = try p.read_palette(d[8])
+                let palette = if own.len > 0 { own } else { p.palette }
+                let literal_bits = (try p.take(1))[0].to_int()
+                let blocks = try p.read_blocks()
+                if palette.len == 0 or literal_bits < 1 or literal_bits > 11 {
+                    return DecodeErr.malformed
+                }
+                return Option(Head(
+                    le16(d, 0), le16(d, 2), le16(d, 4), le16(d, 6), d[8] & 0x40 != 0, palette, transparent, dispose,
+                    delay_ms, literal_bits, blocks))
+            case 0x3B:
+                p.pos = p.data.len
+            else:
+                if not p.allow_damage {
+                    return DecodeErr.malformed
+                }
+                -- A frame usually starts like this, so go on there.
+                p.pos = match p.data[p.pos..].lfind(b"\x00\x21\xF9\x04") {
+                    case None: p.data.len
+                    else r: p.pos + r.start + 1
+                }
+        }
+    }
+    none
+}
+
+--- What a GIF file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself for the first frame.
+
+        It is `rgba` if the frame has transparent pixels or does not cover the whole image. ---
+    pub format image.PixelFormat
+    --- It is 1 for an image without an animation. ---
+    pub frame_count Int
+    --- How often the animation is played, or 0 if it never ends. ---
+    pub plays Int
+}
+
+--- Read everything but the pixels.
+
+    With `allow_damage` only the frames in front of the damage count. ---
+pub fun Info.parse(data []U8, allow_damage Bool = false) !Info {
+    mut p = try Parser.new(data, allow_damage)
+    let first = match try p.next() {
+        case None: return DecodeErr.malformed
+        else head: head
+    }
+    -- Some files say that the image is smaller than its first frame. Browsers show all of the frame.
+    let width = cmp.max(le16(data, 6), first.x + first.width)
+    let height = cmp.max(le16(data, 8), first.y + first.height)
+    if width == 0 or height == 0 {
+        return DecodeErr.malformed
+    }
+    let is_opaque = first.transparent < 0 and first.width == width and first.height == height
+    let format = if is_opaque { image.PixelFormat.rgb } else { image.PixelFormat.rgba }
+    mut frame_count = 1
+    for {
+        let head = try p.next() else e {
+            if not allow_damage {
+                return e
+            }
+            break
+        }
+        if head.is_none() {
+            break
+        }
+        frame_count += 1
+    }
+    Info(width, height, format, frame_count, p.plays)
+}
+
+--- What is on the screen while a frame of an animation is shown. ---
+pub struct Frame {
+    --- It has the size of the whole image and the format `rgba`. The next frame overwrites it. ---
+    pub image image.Image
+    --- How long the frame is shown.
+
+        Browsers show a frame for 100 milliseconds if this is 10 or less. ---
+    pub delay_ms Int
+}
+
+--- Decodes the frames of an animation one after the other.
+
+        mut d = try gif.Decoder.new(data, @a)
+        for {
+            let frame = match try d.next() {
+                case None: break
+                else frame: frame
+            }
+            try show(&frame.image, frame.delay_ms)
+        } ---
+pub struct Decoder {
+    --- If the file is damaged, only the frames in front of the damage count. ---
+    pub info Info
+    parser Parser
+    screen image.Image
+    --- This is what the screen was before the last frame, if the frame wants it back. ---
+    saved []mut U8
+    last Head
+    @a Arena
+}
+
+--- Return a decoder in front of the first frame. The memory for the frames comes from `@a`.
+
+    See `decode()` for `allow_damage`. `max_size` is the limit for the memory, which is 8 bytes for
+    each pixel. ---
+pub fun Decoder.new(
+    data []U8, @a Arena, allow_damage Bool = false, max_size Int = image.default_max_size) !Decoder {
+    let parser = try Parser.new(data, allow_damage)
+    let info = try Info.parse(data, allow_damage = true)
+    let size = info.width * info.height * 4
+    if 2 * size > max_size {
+        return DecodeErr.too_large
+    }
+    let screen = image.Image(info.width, info.height, image.PixelFormat.rgba, @a.slice.<U8>(size, 0))
+    let nothing = Head(0, 0, 0, 0, false, b"", -1, 0, 0, 0, b"")
+    Decoder(info, parser, screen, screen.pixels[0..0], nothing, @a)
+}
+
+--- Decode the next frame, or return `None` behind the last one. ---
+pub fun Decoder.next(d &mut Decoder) !?Frame {
+    let none ?Frame = None()
+    let found = try d.parser.next() else e {
+        -- The frames in front of the damage are fine.
+        if d.parser.allow_damage {
+            return none
+        }
+        return e
+    }
+    let head = match found {
+        case None: return none
+        else head: head
+    }
+    let pixels = d.screen.pixels
+    let stride = 4 * d.screen.width
+    -- Transparent areas are transparent in browsers, although the file has a background color.
+    if d.last.dispose >= 2 and d.last.dispose <= 4 {
+        for y in d.last.y..cmp.min(d.last.y + d.last.height, d.screen.height) {
+            for i in y * stride + 4 * d.last.x..y * stride + 4 * cmp.min(d.last.x + d.last.width, d.screen.width) {
+                pixels[i] = if d.last.dispose == 2 { 0 } else { d.saved[i] }
+            }
+        }
+    }
+    d.last = head
+    if head.dispose == 3 or head.dispose == 4 {
+        if d.saved.len == 0 {
+            d.saved = d.@a.slice.<U8>(pixels.len, 0)
+        }
+        for y in head.y..cmp.min(head.y + head.height, d.screen.height) {
+            for i in y * stride + 4 * head.x..y * stride + 4 * cmp.min(head.x + head.width, d.screen.width) {
+                d.saved[i] = pixels[i]
+            }
+        }
+    }
+    let is_complete = draw(&head, &mut d.screen)
+    if not is_complete and not d.parser.allow_damage {
+        return DecodeErr.malformed
+    }
+    Option(Frame(d.screen, head.delay_ms))
+}
+
+--- The first row and the distance to the next one, for each pass of an interlaced frame. ---
+let passes = [[0, 8], [4, 8], [2, 4], [1, 2]]
+let whole_frame = [[0, 1]]
+
+--- Draw a frame on the screen. Return `false` if some of its pixels are missing. ---
+fun draw(head &Head, screen &mut image.Image) Bool {
+    let @local = Arena()
+    let packed = @local.slice.<U8>(head.blocks.len, 0)
+    mut len = 0
+    mut at = 0
+    for at < head.blocks.len {
+        let end = cmp.min(at + 1 + head.blocks[at].to_int(), head.blocks.len)
+        len += packed[len..].set(head.blocks[at + 1..end])
+        at = end
+    }
+    -- A color outside of the palette is black.
+    mut colors = [1024 of U8(0)]
+    for i in 0..256 {
+        if 3 * i < head.palette.len {
+            _ = colors[4 * i..].set(head.palette[3 * i..3 * i + 3])
+        }
+        colors[4 * i + 3] = 255
+    }
+    mut codes = lzw.Decompressor.new(packed[0..len], lzw.Format.gif, head.literal_bits, @local)
+    let row = @local.slice.<U8>(head.width, 0)
+    -- A frame can be partly or completely outside of the image.
+    let visible = cmp.max(cmp.min(head.width, screen.width - head.x), 0)
+    let rows = if head.is_interlaced { passes[..] } else { whole_frame[..] }
+    for pass in rows {
+        mut y = head.y + pass[0]
+        for y < head.y + head.height {
+            let part = try codes.read(row) else { return false }
+            if y < screen.height {
+                let start = 4 * (y * screen.width + head.x)
+                for value, x in part[0..cmp.min(part.len, visible)] {
+                    let i = value.to_int()
+                    if i != head.transparent {
+                        _ = screen.pixels[start + 4 * x..].set(colors[4 * i..4 * i + 4])
+                    }
+                }
+            }
+            if part.len < row.len {
+                return false
+            }
+            y += pass[1]
+        }
+    }
+    true
+}
+
+--- Decode one picture.
+
+    This is the first frame of an animation, or what is on the screen when the frame with the number
+    `frame` is shown. All frames in front of it are decoded for this, so use a `Decoder` to get one
+    after the other.
+
+    Without a `format` the first frame has the one of `Info.format`, and every other frame is `rgba`.
+    Areas that no frame covers are transparent. If you ask for a format without alpha, they are black.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and of
+    everything that decoding needs on the way, except for the size of the data and about 100 KB.
+    Return `DecodeErr.too_large` if the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match gif.decode(data, @a) {
+            case Err: try gif.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts show the frame before. In the first frame they are transparent, or black in a
+    format without alpha. Damage behind the frame that you ask for is never an error. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    frame Int = 0,
+) !image.Image {
+    let @local = Arena()
+    mut d = try Decoder.new(data, @local, allow_damage, max_size)
+    let format = format.or_default(if frame == 0 { d.info.format } else { image.PixelFormat.rgba })
+    if d.info.width * d.info.height * (8 + format.size) > max_size {
+        return DecodeErr.too_large
+    }
+    for _ in 0..frame {
+        if (try d.next()).is_none() {
+            return DecodeErr.no_such_frame
+        }
+    }
+    match try d.next() {
+        case None: DecodeErr.no_such_frame
+        else shown: shown.image.convert(format, @a)
+    }
+}
+
+--- Encode one picture.
+
+    An image with at most 256 colors stays as it is, and transparent pixels count as one color. With
+    more colors, the best ones are picked, and `dither` mixes them so that areas with soft colors get
+    no visible steps. Dithering makes the file larger.
+
+    A pixel with an alpha below 128 is transparent, and all others are opaque. ---
+pub fun encode<W io.Writer<U8>>(w &mut W, img &image.Image, dither Bool = true) !void {
+    try write_header(w, img.width, img.height, 1)
+    try write_frame(w, img, b"", img.format.channels % 2 == 0, 0, dither)
+    try w.write(b"\x3B")
+}
+
+--- Encodes an animation.
+
+        mut e = try gif.Encoder<List<U8>>.new(out, 320, 200, @a)
+        for picture in pictures {
+            try e.write(&picture, delay_ms = 500)
+        }
+        try e.close() ---
+pub nocopy struct Encoder<W io.Writer<U8>> {
+    w &mut W
+    width Int
+    height Int
+    has_alpha Bool
+    dither Bool
+    --- This is the last frame as `rgba`. It is empty in front of the first one. ---
+    last []U8
+    buffer []mut U8
+}
+
+--- Start an animation whose frames have this size, and write the header to `w`.
+
+    `plays` is how often the animation is played, from 1 to 65536, or 0 if it never ends.
+
+    Set `has_alpha` if the frames have transparent pixels. Then every frame is stored as a whole.
+    Without it the alpha is ignored, and only the parts that change are stored.
+
+    See `encode()` for `dither`. `@a` is used for a copy of a frame, which takes 4 bytes for each
+    pixel. ---
+pub fun Encoder.new(
+    w &mut W, width Int, height Int, @a Arena, plays Int = 0, has_alpha Bool = false, dither Bool = true) !Encoder<W> {
+    if plays < 0 or plays > 65536 {
+        panic("gif: `plays` must be from 0 to 65536")
+    }
+    try write_header(w, width, height, plays)
+    let buffer = @a.slice.<U8>(if has_alpha { 0 } else { 4 * width * height }, 0)
+    Encoder(w, width, height, has_alpha, dither, b"", buffer)
+}
+
+--- Add a frame that is shown for `delay_ms`, which is rounded to 10 milliseconds. ---
+pub fun Encoder.write(e &mut Encoder, img &image.Image, delay_ms Int) !void {
+    if img.width != e.width or img.height != e.height {
+        panic("gif: a frame has another size than the animation")
+    }
+    if delay_ms < 0 or delay_ms > 655350 {
+        return EncodeErr.invalid_delay
+    }
+    try write_frame(e.w, img, e.last, e.has_alpha, delay_ms, e.dither, is_animated = true)
+    if not e.has_alpha {
+        image.convert_pixels(img.pixels, img.format, e.buffer, image.PixelFormat.rgba)
+        e.last = e.buffer
+    }
+}
+
+--- End the animation. The writer stays open. ---
+pub fun Encoder.close(e &mut Encoder) !void {
+    try e.w.write(b"\x3B")
+}
+
+fun write_header<W io.Writer<U8>>(w &mut W, width Int, height Int, plays Int) !void {
+    if width < 1 or width > 65535 or height < 1 or height > 65535 {
+        return EncodeErr.invalid_size
+    }
+    try w.write(b"GIF89a")
+    try write_numbers(w, [width, height][..])
+    -- Every frame has its own colors, so there are none here.
+    try w.write(b"\x70\x00\x00")
+    if plays != 1 {
+        try w.write(b"\x21\xFF\x0BNETSCAPE2.0\x03\x01")
+        try write_numbers(w, [cmp.max(plays - 1, 0)][..])
+        try w.write(b"\x00")
+    }
+}
+
+--- Write numbers with 16 bits, the lowest byte first. ---
+fun write_numbers<W io.Writer<U8>>(w &mut W, numbers []Int) !void {
+    for n in numbers {
+        try w.write([n.to_u8_wrapping(), (n >> 8).to_u8_wrapping()][..])
+    }
+}
+
+--- Write the part of a frame that is not the same as in `last`, which is the frame in front of it. ---
+fun write_frame<W io.Writer<U8>>(
+    w &mut W,
+    img &image.Image,
+    last []U8,
+    has_alpha Bool,
+    delay_ms Int,
+    dither Bool,
+    is_animated Bool = false,
+) !void {
+    let @local = Arena()
+    let pixels = img.convert(image.PixelFormat.rgba, @local).pixels
+    mut left = 0
+    mut top = 0
+    mut right = img.width
+    mut bottom = img.height
+    if last.len > 0 {
+        left = img.width - 1
+        top = img.height - 1
+        right = 0
+        bottom = 0
+    }
+    mut any_transparent = false
+    for i in 0..img.width * img.height {
+        let is_same = last.len > 0 and pixels[4 * i..4 * i + 3] == last[4 * i..4 * i + 3]
+        if last.len > 0 and not is_same {
+            left = cmp.min(left, i % img.width)
+            right = cmp.max(right, i % img.width + 1)
+            top = cmp.min(top, i / img.width)
+            bottom = i / img.width + 1
+        }
+        -- From here on, a pixel is either transparent or opaque.
+        let is_transparent = is_same or (has_alpha and pixels[4 * i + 3] < 128)
+        pixels[4 * i + 3] = if is_transparent { 0 } else { 255 }
+        any_transparent = any_transparent or is_transparent
+    }
+    -- A frame without a change still has a delay, so it needs a pixel.
+    let width = cmp.max(right - left, 1)
+    let height = cmp.max(bottom - top, 1)
+    let part = @local.slice.<U8>(4 * width * height, 0)
+    for y in 0..height {
+        let start = 4 * ((top + y) * img.width + left)
+        _ = part[4 * y * width..].set(pixels[start..start + 4 * width])
+    }
+    mut exact = Reduced.exact(part, any_transparent, @local)
+    if exact.is_none() and not has_alpha {
+        -- Without transparent pixels there is room for one more color.
+        exact = Reduced.exact(part, false, @local)
+    }
+    let reduced = match exact {
+        case None: Reduced.closest(part, any_transparent, width, dither, @local)
+        else r: r
+    }
+
+    if is_animated or reduced.has_alpha {
+        -- The screen gets transparent behind a frame with alpha. All others stay.
+        let dispose = when { case not is_animated: 0 case has_alpha: 2 else: 1 }
+        let flags = (dispose << 2) | (if reduced.has_alpha { 1 } else { 0 })
+        try w.write([U8(0x21), 0xF9, 4, flags.to_u8_wrapping()][..])
+        try write_numbers(w, [(delay_ms + 5) / 10, 0][..])
+    }
+    try w.write(b"\x2C")
+    try write_numbers(w, [left, top, width, height][..])
+    mut bits = 1
+    for 1 << bits < reduced.count {
+        bits += 1
+    }
+    -- The rest of the palette is black.
+    try w.write([(0x80 | (bits - 1)).to_u8_wrapping()][..])
+    try w.write(reduced.palette[0..3 << bits])
+    -- GIF allows no codes for 1 bit.
+    bits = cmp.max(bits, 2)
+    try w.write([bits.to_u8_wrapping()][..])
+    let list = List<U8>.new(4096, @local)
+    try lzw.compress(list, reduced.pixels, bits)
+    let packed = list.to_slice(@local)
+    mut at = 0
+    for at < packed.len {
+        let block = packed[at..cmp.min(at + 255, packed.len)]
+        try w.write([block.len.to_u8_wrapping()][..])
+        try w.write(block)
+        at += block.len
+    }
+    try w.write(b"\x00")
+}
+
+--- An image with at most 256 colors. ---
+struct Reduced {
+    --- Each pixel is the number of its color. ---
+    pixels []mut U8
+    --- This has room for 256 colors, with 3 bytes for each. ---
+    palette []mut U8
+    count Int
+    --- The first color stands for the transparent pixels then. ---
+    has_alpha Bool
+}
+
+fun Reduced.new(total Int, has_alpha Bool, @a Arena) Reduced {
+    let count = if has_alpha { 1 } else { 0 }
+    Reduced(@a.slice.<U8>(total, 0), @a.slice.<U8>(768, 0), count, has_alpha)
+}
+
+--- Give each color a number. Return `None` if there are too many of them.
+
+    Without `has_alpha` the alpha does not count. ---
+fun Reduced.exact(rgba []U8, has_alpha Bool, @a Arena) ?Reduced {
+    let @local = Arena()
+    mut r = Reduced.new(rgba.len / 4, has_alpha, @a)
+    let numbers = Map<U32, U8>.new(512, @local)
+    mut last_key = U32(0xFFFFFFFF)
+    mut number = U8(0)
+    for i in 0..r.pixels.len {
+        if has_alpha and rgba[4 * i + 3] == 0 {
+            continue
+        }
+        let key = (rgba[4 * i].to_u32() << 16) | (rgba[4 * i + 1].to_u32() << 8) | rgba[4 * i + 2].to_u32()
+        if key != last_key {
+            number = match numbers.get(key) {
+                case None:
+                    if r.count == 256 {
+                        return None()
+                    }
+                    _ = r.palette[3 * r.count..].set(rgba[4 * i..4 * i + 3])
+                    let new = r.count.to_u8_wrapping()
+                    numbers.set(key, new)
+                    r.count += 1
+                    new
+                else n: n
+            }
+            last_key = key
+        }
+        r.pixels[i] = number
+    }
+    r
+}
+
+--- Colors with the same upper 6 bits in each channel are in the same cell. ---
+let cell_count = 1 << 18
+
+fun cell_of(red Int, green Int, blue Int) Int { ((red >> 2) << 12) | ((green >> 2) << 6) | (blue >> 2) }
+
+--- Colors that are nearly the same. ---
+struct Cell {
+    color [3]Float
+    count Float
+}
+
+--- A group of cells that becomes one color. ---
+struct Box {
+    start Int
+    end Int
+    average [3]Float
+    --- The channel with the largest differences, and the sum of their squares. ---
+    axis Int
+    spread Float
+}
+
+fun Box.new(cells []Cell, start Int, end Int) Box {
+    mut sums = [3 of 0.0]
+    mut squares = [3 of 0.0]
+    mut count = 0.0
+    for c in cells[start..end] {
+        for k in 0..3 {
+            sums[k] += c.color[k] * c.count
+            squares[k] += c.color[k] * c.color[k] * c.count
+        }
+        count += c.count
+    }
+    mut b = Box(start, end, sums, 0, -1.0)
+    for k in 0..3 {
+        b.average[k] = sums[k] / count
+        let spread = squares[k] - sums[k] * b.average[k]
+        if spread > b.spread {
+            b.spread = spread
+            b.axis = k
+        }
+    }
+    b
+}
+
+--- Pick the best colors, and give each opaque pixel the closest one.
+
+    The colors start as one group. The group with the largest differences is cut in two, again and
+    again. ---
+fun Reduced.closest(rgba []U8, has_alpha Bool, width Int, dither Bool, @a Arena) Reduced {
+    let @local = Arena()
+    mut r = Reduced.new(rgba.len / 4, has_alpha, @a)
+    let sums = @local.slice.<Int>(4 * cell_count, 0)
+    for i in 0..rgba.len / 4 {
+        if rgba[4 * i + 3] != 0 {
+            let at = 4 * cell_of(rgba[4 * i].to_int(), rgba[4 * i + 1].to_int(), rgba[4 * i + 2].to_int())
+            for k in 0..3 {
+                sums[at + k] += rgba[4 * i + k].to_int()
+            }
+            sums[at + 3] += 1
+        }
+    }
+    let cells = @local.slice.<Cell>(cmp.min(r.pixels.len, cell_count), Cell([3 of 0.0], 0.0))
+    mut len = 0
+    for i in 0..cell_count {
+        let count = sums[4 * i + 3].to_float()
+        if count > 0.0 {
+            let color = [
+                sums[4 * i].to_float() / count, sums[4 * i + 1].to_float() / count, sums[4 * i + 2].to_float() / count,
+            ]
+            cells[len] = Cell(color, count)
+            len += 1
+        }
+    }
+    let boxes = @local.slice.<Box>(256, Box.new(cells, 0, len))
+    let first = r.count
+    r.count += 1
+    for r.count < 256 {
+        mut widest = first
+        for i in first..r.count {
+            if boxes[i].spread > boxes[widest].spread {
+                widest = i
+            }
+        }
+        let b = boxes[widest]
+        -- Move the cells below the average to the front.
+        mut middle = b.start
+        for i in b.start..b.end {
+            if cells[i].color[b.axis] < b.average[b.axis] {
+                let c = cells[i]
+                cells[i] = cells[middle]
+                cells[middle] = c
+                middle += 1
+            }
+        }
+        if middle == b.start or middle == b.end {
+            break
+        }
+        boxes[widest] = Box.new(cells, b.start, middle)
+        boxes[r.count] = Box.new(cells, middle, b.end)
+        r.count += 1
+    }
+    for i in first..r.count {
+        for k in 0..3 {
+            r.palette[3 * i + k] = (boxes[i].average[k] + 0.5).to_int_clamped().to_u8_clamped()
+        }
+    }
+
+    -- This is the closest color for each cell, or -1 if nobody needed it yet.
+    let closest = @local.slice.<I16>(cell_count, -1)
+    -- Dithering passes on how far the color of a pixel is off, in 16ths. These are the pixels of the row and of
+    -- the next one, with one more on each side.
+    mut errors = @local.slice.<Int>(3 * (width + 2), 0)
+    mut below = @local.slice.<Int>(3 * (width + 2), 0)
+    for i in 0..rgba.len / 4 {
+        let x = i % width
+        if x == 0 {
+            let row = errors
+            errors = below
+            below = row
+            for k in 0..below.len {
+                below[k] = 0
+            }
+        }
+        if rgba[4 * i + 3] == 0 {
+            continue
+        }
+        let at = 3 * (x + 1)
+        mut color = [3 of 0]
+        for k in 0..3 {
+            color[k] = cmp.min(cmp.max(rgba[4 * i + k].to_int() + ((errors[at + k] + 8) >> 4), 0), 255)
+        }
+        let cell = cell_of(color[0], color[1], color[2])
+        if closest[cell] < 0 {
+            mut best = 1 << 62
+            for n in first..r.count {
+                mut distance = 0
+                for k in 0..3 {
+                    let d = (color[k] & 0xFC) + 2 - r.palette[3 * n + k].to_int()
+                    distance += d * d
+                }
+                if distance < best {
+                    best = distance
+                    closest[cell] = n.to_i16_wrapping()
+                }
+            }
+        }
+        let number = closest[cell].to_int()
+        r.pixels[i] = number.to_u8_wrapping()
+        if dither {
+            for k in 0..3 {
+                let e = color[k] - r.palette[3 * number + k].to_int()
+                errors[at + 3 + k] += 7 * e
+                below[at - 3 + k] += 3 * e
+                below[at + k] += 5 * e
+                below[at + 3 + k] += e
+            }
+        }
+    }
+    r
+}

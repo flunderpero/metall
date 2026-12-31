@@ -1,3 +1,4 @@
+use std.gif
 use std.image
 use std.jpeg
 use std.jpeg2000
@@ -112,6 +113,9 @@ pub fun main() void {
         let jpeg_data = List<U8>.new(1024, @local)
         try jpeg.encode(jpeg_data, &img)
         try check_detect(jpeg_data.to_slice(@local), image.FileFormat.jpeg)
+        let gif_data = List<U8>.new(1024, @local)
+        try gif.encode(gif_data, &img)
+        try check_detect(gif_data.to_slice(@local), image.FileFormat.gif)
     })
     detect_suite.test("the first bytes are enough", fun() {
         try check_detect(b"\x89PNG\r\n\x1A\n", image.FileFormat.png)
@@ -119,11 +123,14 @@ pub fun main() void {
         try check_detect(b"\x00\x00\x00\x0CjP  \r\n\x87\n", image.FileFormat.jpeg2000)
         -- This is a codestream without a file around it.
         try check_detect(b"\xFF\x4F\xFF\x51", image.FileFormat.jpeg2000)
+        try check_detect(b"GIF87a", image.FileFormat.gif)
+        try check_detect(b"GIF89a", image.FileFormat.gif)
     })
     detect_suite.test("other data and too few bytes", fun() {
         try test.ok(image.detect(b"").is_none())
         try test.ok(image.detect(b"This is only a text.").is_none())
-        try test.ok(image.detect(b"GIF89a").is_none())
+        try test.ok(image.detect(b"GIF88a").is_none())
+        try test.ok(image.detect(b"GIF89").is_none())
         try test.ok(image.detect(b"\x89PNG\r\n\x1A").is_none())
         try test.ok(image.detect(b"\xFF\xD8").is_none())
         try test.ok(image.detect(b"\x00\x00\x00\x0CjP  \r\n\x87").is_none())
@@ -142,6 +149,7 @@ pub fun main() void {
             case image.FileFormat.png: try png.decode(data, @a)
             case image.FileFormat.jpeg: try jpeg.decode(data, @a)
             case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
+            case image.FileFormat.gif: try gif.decode(data, @a)
         }
         try test.eq(b"\x07", img.pixels)
     })

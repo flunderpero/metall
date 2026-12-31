@@ -13,11 +13,13 @@
     The running time of the AES in here can give away parts of the key. Nothing else should use
     it. ---
 use std.aes
+use std.cmp
 use std.crypto
 use std.crypto.Key
 use std.deflate
 use std.io
 use std.list.List
+use std.lzw
 use std.map.Map
 use std.md5
 use std.pattern
@@ -1215,77 +1217,21 @@ fun decode_damaged_flate(body []U8, has_header Bool, data []U8, max_size Int, @a
     out.to_slice(@a)
 }
 
---- Decompress LZW data as TIFF has it, and stop soon after `max_size` bytes.
+--- Decompress LZW data, and stop soon after `max_size` bytes.
 
     With an `early_change` of 1 a code gets longer one code sooner than it has to. ---
 pub fun decode_lzw(data []U8, early_change Int, max_size Int, @a Arena) []U8 {
     let @local = Arena()
     let out = List<U8>.new(4 * data.len + 64, @local)
-    -- A code stands for the text of the code `prefix` and one more byte.
-    mut prefix = [4096 of U16(0)]
-    mut suffix = [4096 of U8(0)]
-    mut length = [4096 of U16(0)]
-    for i in 0..256 {
-        suffix[i] = i.to_u8_wrapping()
-        length[i] = 1
-    }
+    let format = if early_change == 0 { lzw.Format.late } else { lzw.Format.tiff }
+    mut d = lzw.Decompressor.new(data, format, 8, @local)
     let buf = @local.slice.<U8>(4096, 0)
-    mut next = 258
-    mut width = 9
-    mut previous = -1
-    mut bits = 0
-    mut count = 0
-    mut pos = 0
     for out.len <= max_size {
-        for count < width and pos < data.len {
-            bits = ((bits << 8) | data[pos].to_int()) & 0xFFFFFF
-            count += 8
-            pos += 1
-        }
-        if count < width {
+        let part = try d.read(buf[..cmp.min(buf.len, max_size + 1 - out.len)]) else { break }
+        if part.len == 0 {
             break
         }
-        let code = (bits >> (count - width)) & ((1 << width) - 1)
-        count -= width
-        if code == 257 {
-            break
-        }
-        if code == 256 {
-            next = 258
-            width = 9
-            previous = -1
-            continue
-        }
-        -- A code that is not in the table yet is the previous text and its first byte.
-        let is_new = code >= next
-        if is_new and (previous < 0 or code > next) {
-            break
-        }
-        let known = if is_new { previous } else { code }
-        let len = length[known].to_int()
-        mut at = known
-        for k in 0..len {
-            buf[len - 1 - k] = suffix[at]
-            at = prefix[at].to_int()
-        }
-        let first = buf[0]
-        out.push_all(buf[..len])
-        if is_new {
-            out.push(first)
-        }
-        if previous >= 0 and next < 4096 {
-            prefix[next] = previous.to_u16_wrapping()
-            suffix[next] = first
-            length[next] = length[previous] + 1
-            next += 1
-        }
-        previous = code
-        when {
-            case next + early_change >= 2048: width = 12
-            case next + early_change >= 1024: width = 11
-            case next + early_change >= 512: width = 10
-            else: width = 9
-        }
+        out.push_all(part)
     }
     out.to_slice(@a)
 }

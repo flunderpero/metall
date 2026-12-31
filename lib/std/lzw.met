@@ -1,0 +1,230 @@
+--- # LZW
+
+    Compress and decompress data with the method of Lempel, Ziv and Welch, which GIF, TIFF and PDF
+    files use. ---
+use std.io
+
+pub enum DecompressErr Err =
+    --- A code stands for nothing. ---
+    | malformed
+
+--- How the codes are stored. ---
+pub enum Format(is_high_first Bool, early_change Int) U8 =
+    --- The lowest bit of a code comes first. ---
+    | gif(false, 0) = 1
+    --- The highest bit comes first, and the codes get longer one code sooner than they have to.
+
+        Most PDF files have this format too. ---
+    | tiff(true, 1) = 2
+    --- The highest bit comes first. PDF files with an `EarlyChange` of 0 have this format. ---
+    | late(true, 0) = 3
+
+let max_codes = 4096
+let max_width = 12
+
+--- Decompresses LZW data. This is an `io.Reader<U8>`. ---
+pub struct Decompressor {
+    data []U8
+    pos Int
+    format Format
+    literal_bits Int
+    --- These bits are read from `data`, but do not belong to a code yet. ---
+    bits Int
+    count Int
+    --- The number of bits of the next code. ---
+    width Int
+    --- The next code that gets a text. ---
+    next Int
+    --- The last code, or -1 behind a clear. ---
+    previous Int
+    is_done Bool
+    is_broken Bool
+    --- A code stands for the text of the code `prefix` and the byte `suffix`. ---
+    prefix []mut U16
+    suffix []mut U8
+    length []mut U16
+    --- This has room for the longest text. ---
+    text []mut U8
+    --- The end of the last text, which did not fit into the buffer of the caller. ---
+    rest []U8
+}
+
+--- Return a decompressor for `data`. Its tables, 24 KiB, come from `@a`.
+
+    `literal_bits` is the number of bits of the uncompressed values. It is 8 for TIFF and PDF, and a
+    GIF file says it. Some GIF files say more than 8, so it can be from 1 to 11. ---
+pub fun Decompressor.new(data []U8, format Format, literal_bits Int, @a Arena) Decompressor {
+    if literal_bits < 1 or literal_bits > 11 {
+        panic("lzw: `literal_bits` must be from 1 to 11")
+    }
+    let clear = 1 << literal_bits
+    let suffix = @a.slice.<U8>(max_codes, 0)
+    for i in 0..clear {
+        suffix[i] = i.to_u8_wrapping()
+    }
+    let prefix = @a.slice.<U16>(max_codes, 0)
+    let length = @a.slice.<U16>(max_codes, 1)
+    let text = @a.slice.<U8>(max_codes, 0)
+    Decompressor(
+        data, 0, format, literal_bits, 0, 0, literal_bits + 1, clear + 2, -1, false, false, prefix, suffix, length,
+        text, b"")
+}
+
+--- Read up to `buf.len` bytes into `buf` and return the part of `buf` that holds them.
+
+    An empty result means that the data has ended. Many files have no code for the end, so its
+    absence is no error. An error comes only after everything in front of the damage was read. ---
+pub fun Decompressor.read(d &mut Decompressor, buf []mut U8) ![]mut U8 {
+    mut len = buf.set(d.rest)
+    d.rest = d.rest[len..]
+    -- The codes below this one stand for themselves. It clears the table, and the next one is the end.
+    let clear = 1 << d.literal_bits
+    for len < buf.len and not d.is_done {
+        for d.count < d.width and d.pos < d.data.len {
+            let byte = d.data[d.pos].to_int()
+            d.bits = if d.format.is_high_first { ((d.bits << 8) | byte) & 0xFFFFFF } else { d.bits | (byte << d.count) }
+            d.count += 8
+            d.pos += 1
+        }
+        if d.count < d.width {
+            d.is_done = true
+            break
+        }
+        d.count -= d.width
+        let shifted = if d.format.is_high_first { d.bits >> d.count } else { d.bits }
+        let code = shifted & ((1 << d.width) - 1)
+        if not d.format.is_high_first {
+            d.bits = d.bits >> d.width
+        }
+        if code == clear {
+            d.width = d.literal_bits + 1
+            d.next = clear + 2
+            d.previous = -1
+            continue
+        }
+        if code == clear + 1 {
+            d.is_done = true
+            break
+        }
+        -- A code that is not in the table yet is the previous text and its first byte.
+        let is_new = code == d.next and d.previous >= 0
+        if code >= d.next and not is_new {
+            d.is_done = true
+            d.is_broken = true
+            break
+        }
+        mut at = if is_new { d.previous } else { code }
+        let known_len = d.length[at].to_int()
+        let text_len = if is_new { known_len + 1 } else { known_len }
+        let is_fitting = text_len <= buf.len - len
+        let out = if is_fitting { buf[len..len + text_len] } else { d.text[0..text_len] }
+        for k in 0..known_len {
+            out[known_len - 1 - k] = d.suffix[at]
+            at = d.prefix[at].to_int()
+        }
+        let first = out[0]
+        if is_new {
+            out[known_len] = first
+        }
+        if is_fitting {
+            len += text_len
+        } else {
+            let n = buf[len..].set(out)
+            len += n
+            d.rest = out[n..]
+        }
+        if d.previous >= 0 and d.next < max_codes {
+            d.prefix[d.next] = d.previous.to_u16_wrapping()
+            d.suffix[d.next] = first
+            d.length[d.next] = d.length[d.previous] + 1
+            d.next += 1
+            if d.next + d.format.early_change >= 1 << d.width and d.width < max_width {
+                d.width += 1
+            }
+        }
+        d.previous = code
+    }
+    if len == 0 and d.is_broken {
+        return DecompressErr.malformed
+    }
+    buf[0..len]
+}
+
+--- Compress `data` into `Format.gif` and write it to `w`.
+
+    Every byte of `data` must be smaller than `1 << literal_bits`. GIF needs 2 bits even for two
+    colors, so it can be from 2 to 8. ---
+pub fun compress<W io.Writer<U8>>(w &mut W, data []U8, literal_bits Int) !void {
+    if literal_bits < 2 or literal_bits > 8 {
+        panic("lzw: `literal_bits` must be from 2 to 8")
+    }
+    let @local = Arena()
+    let clear = 1 << literal_bits
+    -- This is a hash table. An entry has the code of a text and a byte in its upper 20 bits, and the
+    -- code for both together in the lower ones.
+    let table = @local.slice.<U32>(16384, 0)
+    let out = @local.slice.<U8>(4096, 0)
+    mut len = 0
+    mut bits = clear
+    mut count = literal_bits + 1
+    mut width = literal_bits + 1
+    mut next = clear + 2
+    mut code = -1
+    for i in 0..data.len + 1 {
+        if i < data.len {
+            let byte = data[i].to_int()
+            if byte >= clear {
+                panic("lzw: a byte needs more than `literal_bits` bits")
+            }
+            if code < 0 {
+                code = byte
+                continue
+            }
+            let key = (code << 8) | byte
+            mut at = (key ^ (key >> 12)) % table.len
+            for table[at] != 0 and (table[at] >> 12).to_int() != key {
+                at = (at + 1) % table.len
+            }
+            if table[at] != 0 {
+                code = (table[at] & 0xFFF).to_int()
+                continue
+            }
+            table[at] = ((key << 12) | next).to_u32_wrapping()
+        }
+        if code >= 0 {
+            bits |= code << count
+            count += width
+            -- The decompressor knows a text one code later, so the codes get longer one code later too.
+            if next == 1 << width {
+                width += 1
+            }
+            next += 1
+        }
+        when {
+        case i == data.len:
+            bits |= (clear + 1) << count
+            count += width + 7
+        case next == max_codes:
+            bits |= clear << count
+            count += width
+            width = literal_bits + 1
+            next = clear + 2
+            for k in 0..table.len {
+                table[k] = 0
+            }
+        else:
+        }
+        for count >= 8 {
+            out[len] = (bits & 0xFF).to_u8_wrapping()
+            len += 1
+            bits = bits >> 8
+            count -= 8
+        }
+        if len > out.len - 8 {
+            try w.write(out[0..len])
+            len = 0
+        }
+        code = if i < data.len { data[i].to_int() } else { -1 }
+    }
+    try w.write(out[0..len])
+}

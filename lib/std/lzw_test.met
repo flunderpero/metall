@@ -1,0 +1,180 @@
+use std.list.List
+use std.lzw
+use std.rand
+use std.test
+
+--- Decompress `data` with a buffer of `buf_len` bytes. ---
+fun decompress(data []U8, format lzw.Format, literal_bits Int, @a Arena, buf_len Int = 4096) ![]U8 {
+    let @local = Arena()
+    let out = List<U8>.new(64, @local)
+    let buf = @local.slice.<U8>(buf_len, 0)
+    mut d = lzw.Decompressor.new(data, format, literal_bits, @local)
+    for {
+        let part = try d.read(buf)
+        if part.len == 0 {
+            break
+        }
+        out.push_all(part)
+    }
+    out.to_slice(@a)
+}
+
+--- Check that `data` is the same after compressing and decompressing it. ---
+fun check_round_trip(data []U8, literal_bits Int) !void {
+    let @local = Arena()
+    let packed = List<U8>.new(64, @local)
+    try lzw.compress(packed, data, literal_bits)
+    let bytes = packed.to_slice(@local)
+    try test.eq(data, try decompress(bytes, lzw.Format.gif, literal_bits, @local))
+    -- Long texts do not fit into this buffer.
+    try test.eq(data, try decompress(bytes, lzw.Format.gif, literal_bits, @local, buf_len = 7))
+}
+
+--- Return `count` codes without a clear, and then the code `last`. The codes are 0, 1, and so on up to
+    255 again and again. ---
+fun codes_without_clear(count Int, last Int, format lzw.Format, @a Arena) []U8 {
+    let out = @a.slice.<U8>(2 * count + 2, 0)
+    mut pos = 0
+    mut width = 9
+    for i in 0..count + 1 {
+        let code = if i < count { i % 256 } else { last }
+        for k in 0..width {
+            if format.is_high_first {
+                let bit = (code >> (width - 1 - k)) & 1
+                out[pos / 8] |= (bit << (7 - pos % 8)).to_u8_wrapping()
+            } else {
+                let bit = (code >> k) & 1
+                out[pos / 8] |= (bit << (pos % 8)).to_u8_wrapping()
+            }
+            pos += 1
+        }
+        -- The first code adds nothing to the table, which starts at 258.
+        if 258 + i + format.early_change == 1 << width and width < 12 {
+            width += 1
+        }
+    }
+    out[..(pos + 7) / 8]
+}
+
+pub fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("lzw", @local)
+    suite.test("the example of the PDF standard", fun() {
+        let @local = Arena()
+        let data = b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01"
+        try test.eq(b"-----A---B", try decompress(data, lzw.Format.tiff, 8, @local))
+        -- The codes have 9 bits here in both formats.
+        try test.eq(b"-----A---B", try decompress(data, lzw.Format.late, 8, @local))
+    })
+    suite.test("the codes of a small GIF image", fun() {
+        let @local = Arena()
+        -- These are 10 by 10 pixels in 4 colors, from "What's In A GIF" by Matthew Flickinger.
+        let data = b"\x8C\x2D\x99\x87\x2A\x1C\xDC\x33\xA0\x02\x75\xEC\x95\xFA\xA8\xDE\x60\x8C\x04\x91\x4C\x01"
+        let top = b"\x01\x01\x01\x01\x01\x02\x02\x02\x02\x02"
+        let upper = b"\x01\x01\x01\0\0\0\0\x02\x02\x02"
+        let lower = b"\x02\x02\x02\0\0\0\0\x01\x01\x01"
+        let bottom = b"\x02\x02\x02\x02\x02\x01\x01\x01\x01\x01"
+        let want []U8 = top.concat([top, top, upper, upper, lower, lower, bottom, bottom, bottom][..], @local)
+        try test.eq(want, try decompress(data, lzw.Format.gif, 2, @local))
+        let packed = List<U8>.new(64, @local)
+        try lzw.compress(packed, want, 2)
+        try test.eq(data, packed.to_slice(@local))
+    })
+    suite.test("nothing", fun() {
+        try check_round_trip(b"", 8)
+        try check_round_trip(b"\0", 2)
+    })
+    suite.test("one text that gets longer and longer", fun() {
+        let @local = Arena()
+        try check_round_trip(@local.slice.<U8>(1000000, 3), 2)
+    })
+    suite.test("a full table is cleared", fun() {
+        let @local = Arena()
+        let data = @local.slice.<U8>(100000, 0)
+        mut random = rand.PCG.new(1, 2)
+        for i in 0..data.len {
+            data[i] = (random.u64() >> 56).to_u8_wrapping()
+        }
+        try check_round_trip(data, 8)
+        -- With few values the codes start with few bits and get every length.
+        for i in 0..data.len {
+            data[i] = data[i] & 3
+        }
+        try check_round_trip(data, 2)
+        try check_round_trip(data, 5)
+    })
+    suite.test("codes of every length in every format", fun() {
+        let @local = Arena()
+        for format in [lzw.Format.gif, lzw.Format.tiff, lzw.Format.late][..] {
+            -- The code 1000 stands for the values 742 and 743, modulo 256.
+            let got = try decompress(codes_without_clear(3000, 1000, format, @local), format, 8, @local)
+            try test.eq(3002, got.len)
+            for i in 0..3000 {
+                try test.eq(i % 256, got[i].to_int())
+            }
+            try test.eq(b"\xE6\xE7", got[3000..])
+        }
+    })
+    suite.test("a table that is full and not cleared", fun() {
+        let @local = Arena()
+        -- 12 bits are the limit, and the table stays as it is then. The last code stands for the
+        -- values 3837 and 3838, modulo 256.
+        let codes = codes_without_clear(5000, 4095, lzw.Format.gif, @local)
+        let got = try decompress(codes, lzw.Format.gif, 8, @local)
+        try test.eq(5002, got.len)
+        try test.eq(b"\x86\x87\xFD\xFE", got[4998..])
+    })
+    suite.test("data without a code for the end", fun() {
+        let @local = Arena()
+        let data = b"\x80\x0B\x60\x50\x22\x0C\x0C\x85"
+        try test.eq(b"-----A---B", try decompress(data, lzw.Format.tiff, 8, @local))
+        try test.eq(b"", try decompress(b"", lzw.Format.gif, 8, @local))
+    })
+    suite.test("data behind the code for the end does not count", fun() {
+        let @local = Arena()
+        let data = b"\x80\x0B\x60\x50\x22\x0C\x0C\x85\x01\x80\x0B\x60"
+        try test.eq(b"-----A---B", try decompress(data, lzw.Format.tiff, 8, @local))
+    })
+    suite.test("a code that stands for nothing", fun() {
+        let @local = Arena()
+        -- These are the codes 1 and 7 with 3 bits. Only 6 could follow the first code.
+        mut d = lzw.Decompressor.new(b"\x39", lzw.Format.gif, 2, @local)
+        let buf = @local.slice.<U8>(16, 0)
+        try test.eq(b"\x01", try d.read(buf))
+        try test.err(d.read(buf), lzw.DecompressErr.malformed)
+        -- The first code has no text in front of it, so 6 stands for nothing.
+        try test.err(decompress(b"\x06", lzw.Format.gif, 2, @local), lzw.DecompressErr.malformed)
+    })
+    suite.test("values with 1 bit", fun() {
+        let @local = Arena()
+        -- These are the codes 2, 0 and 1 with 2 bits, and 4 and 3 with 3 bits. The 4 stands for 0 and 1.
+        try test.eq(b"\0\x01\0\x01", try decompress(b"\x12\x07", lzw.Format.gif, 1, @local))
+    })
+    suite.test("a bad number of bits panics", fun() {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            _ = lzw.Decompressor.new(b"", lzw.Format.gif, 0, @local)
+        }, "must be from 1 to 11")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            _ = lzw.Decompressor.new(b"", lzw.Format.gif, 12, @local)
+        }, "must be from 1 to 11")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            try lzw.compress(List<U8>.new(64, @local), b"", 1)
+        }, "must be from 2 to 8")
+        try test.panics(fun() !void {
+            let @local = Arena()
+            try lzw.compress(List<U8>.new(64, @local), b"", 9)
+        }, "must be from 2 to 8")
+    })
+    suite.test("a value that needs too many bits panics", fun() {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let out = List<U8>.new(64, @local)
+            try lzw.compress(out, b"\x04", 2)
+        }, "needs more than")
+    })
+    _ = suite.run()
+}
