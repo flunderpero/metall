@@ -1,0 +1,2101 @@
+--- # JPEG 2000
+
+    Decode JPEG 2000 images from ITU-T T.800 with `decode()`. The data is a JP2 or JPX file, or only
+    the codestream inside of one. PDF files have both.
+
+    `decode()` returns pixels with 8 or 16 bits for each channel. `decode_components()` returns the
+    samples as they are stored, for images with more bits or with channels that are no colors.
+    `Info.parse()` reads the size without decoding the pixels.
+
+    High-Throughput JPEG 2000 from T.814 is not supported. ---
+use std.cmp
+use std.image
+use std.list.List
+use std.mqcoder
+
+extern("llvm.ctlz.i64") fun ctlz(v U64, zero_is_poison Bool) U64
+
+pub enum DecodeErr Err =
+    --- The data is not a JPEG 2000 image, it is damaged, or it is cut off. ---
+    | malformed
+    --- The image uses a feature that is not supported, like High-Throughput JPEG 2000. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+
+let soc = b"\xFF\x4F"
+let siz = b"\xFF\x51"
+--- This is the marker SOT with the length of its segment, which is always the same. ---
+let tile_part_start = b"\xFF\x90\x00\x0A"
+let end_of_image = b"\xFF\xD9"
+--- This is the marker SOP.
+
+    With its segment it has 6 bytes, and the last two are the number of the packet. ---
+let packet_start = b"\xFF\x91"
+let end_of_packet_header = b"\xFF\x92"
+
+let cod = 0xFF52
+let coc = 0xFF53
+let qcd = 0xFF5C
+let qcc = 0xFF5D
+let rgn = 0xFF5E
+let poc = 0xFF5F
+let ppm = 0xFF60
+let ppt = 0xFF61
+let sot = 0xFF90
+let sod = 0xFF93
+
+--- Return the number of `len` bytes at `at`. ---
+fun number(data []U8, at Int, len Int) Int {
+    mut n = 0
+    for byte in data[at..at + len] {
+        n = (n << 8) | byte.to_int()
+    }
+    n
+}
+
+fun div_ceil(a Int, b Int) Int {
+    (a + b - 1) / b
+}
+
+fun clamp(v Int, low Int, high Int) Int {
+    cmp.max(low, cmp.min(v, high))
+}
+
+--- This is an area of samples. The last column and the last row are in front of `x1` and `y1`. ---
+struct Rect {
+    x0 Int
+    y0 Int
+    x1 Int
+    y1 Int
+}
+
+fun Rect.width(r Rect) Int { r.x1 - r.x0 }
+
+fun Rect.height(r Rect) Int { r.y1 - r.y0 }
+
+fun Rect.is_empty(r Rect) Bool { r.x0 >= r.x1 or r.y0 >= r.y1 }
+
+fun Rect.is_same(r Rect, o Rect) Bool {
+    r.x0 == o.x0 and r.y0 == o.y0 and r.x1 == o.x1 and r.y1 == o.y1
+}
+
+fun Rect.intersect(r Rect, o Rect) Rect {
+    Rect(cmp.max(r.x0, o.x0), cmp.max(r.y0, o.y0), cmp.min(r.x1, o.x1), cmp.min(r.y1, o.y1))
+}
+
+--- Return the area that is left if only every `dx`-th column and every `dy`-th row is kept. ---
+fun Rect.divide(r Rect, dx Int, dy Int) Rect {
+    Rect(div_ceil(r.x0, dx), div_ceil(r.y0, dy), div_ceil(r.x1, dx), div_ceil(r.y1, dy))
+}
+
+--- Decoding may still take this many bytes.
+
+    A few bytes can ask for a huge image, for millions of tiny blocks, or for going over all of them
+    again and again. Everything that takes memory or time is paid from here first. ---
+struct Budget { left Int }
+
+--- Pay for `count` things of `size` bytes.
+
+    The product of the two can be too large for an `Int`. ---
+fun Budget.spend(b &mut Budget, count Int, size Int) !void {
+    if size > 0 and count > b.left / size {
+        return DecodeErr.too_large
+    }
+    b.left -= count * size
+}
+
+--- Each of these is about the number of bytes that one such thing takes. ---
+let component_cost = 256
+let precinct_cost = 512
+let block_cost = 128
+let chunk_cost = 64
+--- A packet takes no memory, but a loop can go over it again and again. ---
+let packet_cost = 16
+
+--- This is what the colors of an image mean.
+
+    `channels` is the number of its channels without alpha. ---
+enum ColorModel(channels Int) U8 =
+    | gray(1) = 1
+    | rgb(3) = 2
+    | ycbcr(3) = 3
+    --- A value of 0 is no ink. ---
+    | cmyk(4) = 4
+    | ycck(4) = 5
+    | lab(3) = 6
+
+--- This says where the channels of the pixels come from. ---
+struct Channels {
+    model ColorModel
+    --- The first ones belong to the colors, and the last one is the alpha or -1. ---
+    indexes [5]Int
+    --- This is 16 if a channel has more than 8 bits, and 8 if not. ---
+    depth Int
+}
+
+--- This is the size of an image and of its tiles.
+
+    All positions are on a grid that is shared by all components. ---
+struct Size {
+    area Rect
+    --- This is the first tile. The other ones follow to the right and below. ---
+    tile Rect
+    --- Each component has 3 bytes. They are the kind of its samples and its steps on the grid. ---
+    components []U8
+}
+
+fun Size.parse(codestream []U8) !Size {
+    let len = if codestream.len < 45 { 0 } else { number(codestream, 4, 2) - 2 }
+    if len < 39 or codestream.len < 6 + len or not codestream.starts_with(soc) or
+        not codestream[2..].starts_with(siz) {
+        return DecodeErr.malformed
+    }
+    let s = codestream[6..6 + len]
+    let count = number(s, 34, 2)
+    let area = Rect(number(s, 10, 4), number(s, 14, 4), number(s, 2, 4), number(s, 6, 4))
+    let x = number(s, 26, 4)
+    let y = number(s, 30, 4)
+    let tile = Rect(x, y, x + number(s, 18, 4), y + number(s, 22, 4))
+    if count == 0 or len < 36 + 3 * count or area.is_empty() or tile.intersect(area).is_empty() or x > area.x0 or
+        y > area.y0 {
+        return DecodeErr.malformed
+    }
+    let components = s[36..36 + 3 * count]
+    for i in 0..count {
+        if components[3 * i + 1] == 0 or components[3 * i + 2] == 0 {
+            return DecodeErr.malformed
+        }
+        if components[3 * i] & 0x7F > 30 {
+            return DecodeErr.unsupported
+        }
+    }
+    Size(area, tile, components)
+}
+
+fun Size.count(s &Size) Int { s.components.len / 3 }
+
+--- Return the smallest steps of all components. They are the size of a pixel. ---
+fun Size.pixel(s &Size) [2]Int {
+    mut steps = [255, 255]
+    for i in 0..s.count() {
+        steps[0] = cmp.min(steps[0], s.components[3 * i + 1].to_int())
+        steps[1] = cmp.min(steps[1], s.components[3 * i + 2].to_int())
+    }
+    steps
+}
+
+--- These are the parts of a file. The boxes are empty if the file does not have them. ---
+struct File {
+    codestream []U8
+    size Size
+    colr []U8
+    pclr []U8
+    cmap []U8
+    cdef []U8
+}
+
+fun File.parse(data []U8, allow_damage Bool) !File {
+    let none = data[0..0]
+    mut codestream = none
+    mut colr = none
+    mut pclr = none
+    mut cmap = none
+    mut cdef = none
+    if data.starts_with(soc) {
+        codestream = data
+    }
+    mut pos = 0
+    for codestream.len == 0 and pos + 8 <= data.len {
+        let kind = data[pos + 4..pos + 8]
+        let is_long = number(data, pos, 4) == 1 and pos + 16 <= data.len
+        let start = if is_long { pos + 16 } else { pos + 8 }
+        let len = if is_long { number(data, pos + 8, 8) } else { number(data, pos, 4) }
+        -- Go up to the end of the file if the length is 0, or if it is wrong. OpenJPEG and hayro do
+        -- the same with a codestream whose box is too long.
+        let end = if len >= start - pos and len <= data.len - pos { pos + len } else { data.len }
+        let body = data[start..end]
+        when kind {
+            case b"jp2c": codestream = body
+            -- Only the first color space counts, as in OpenJPEG and hayro. Method 1 is a number and
+            -- method 2 is an ICC profile. Both decoders skip all other methods.
+            case b"colr":
+                if colr.len == 0 and body.len >= 7 and (body[0] == 1 or body[0] == 2) {
+                    colr = body
+                }
+            case b"pclr": pclr = body
+            case b"cmap": cmap = body
+            case b"cdef": cdef = body
+            else:
+        }
+        -- The box `jp2h` holds other boxes, and they come next.
+        pos = if kind == b"jp2h" { start } else { end }
+    }
+    if allow_damage and not codestream.starts_with(soc) {
+        codestream = match data.lfind(b"\xFF\x4F\xFF\x51") {
+            case None: return DecodeErr.malformed
+            else r: data[r.start..]
+        }
+    }
+    let size = try Size.parse(codestream)
+    File(codestream, size, colr, pclr, cmap, cdef)
+}
+
+--- Return what the file says about its colors, or `None` if it does not say anything.
+
+    Gray is not here, because it is also what an image with one color is taken for. ---
+fun File.declared_model(f &File) ?ColorModel {
+    if f.colr.len == 0 {
+        return None()
+    }
+    if f.colr[0] == 1 {
+        return when number(f.colr, 3, 4) {
+            case 12: ColorModel.cmyk
+            case 13: ColorModel.ycck
+            case 14: ColorModel.lab
+            -- These are sRGB, e-sRGB and ROMM-RGB.
+            case 16 or 20 or 21: ColorModel.rgb
+            case 18 or 24: ColorModel.ycbcr
+            else: None()
+        }
+    }
+    if f.colr.len < 3 + 20 {
+        return None()
+    }
+    when f.colr[19..23] {
+        case b"RGB ": ColorModel.rgb
+        case b"CMYK": ColorModel.cmyk
+        else: None()
+    }
+}
+
+--- Find out what the channels mean. ---
+fun File.channels(f &File) !Channels {
+    if f.pclr.len > 0 and (f.pclr.len < 4 or f.cmap.len < 4) {
+        return DecodeErr.malformed
+    }
+    let count = if f.pclr.len > 0 { f.cmap.len / 4 } else { f.size.count() }
+    mut indexes = [0, 1, 2, 3, -1]
+    for i in 0..(cmp.max(f.cdef.len, 2) - 2) / 6 {
+        let channel = number(f.cdef, 2 + 6 * i, 2)
+        let kind = number(f.cdef, 4 + 6 * i, 2)
+        let color = number(f.cdef, 6 + 6 * i, 2)
+        when {
+        case channel >= count:
+        case kind == 0 and color >= 1 and color <= 4: indexes[color - 1] = channel
+        case kind == 1 or kind == 2: indexes[4] = channel
+        else:
+        }
+    }
+    let colors = if indexes[4] < 0 { count } else { count - 1 }
+    -- The file can be wrong about its colors. hayro also guesses them then.
+    let model = match f.declared_model() {
+        case ColorModel m if m.channels <= colors: m
+        else: when colors {
+            case 1 or 2: ColorModel.gray
+            case 3:
+                -- Only the colors of YCbCr are stored with fewer pixels than the brightness.
+                -- OpenJPEG and hayro guess the same.
+                let steps = f.size.components
+                let is_smaller = steps.len == 9 and steps[1] <= steps[4] and steps[2] <= steps[5] and
+                    steps[1..3] != steps[4..6] and steps[4..6] == steps[7..9]
+                if is_smaller { ColorModel.ycbcr } else { ColorModel.rgb }
+            case 4: ColorModel.rgb
+            else: return DecodeErr.unsupported
+        }
+    }
+    -- One more channel is the alpha, even if the file does not say so. OpenJPEG, Pillow, FFmpeg and
+    -- hayro agree.
+    if indexes[4] < 0 and count == model.channels + 1 {
+        indexes[4] = model.channels
+    }
+    -- Each column of a palette has its own number of bits.
+    let kinds = if f.pclr.len > 0 { f.pclr[3..cmp.min(3 + f.pclr[2].to_int(), f.pclr.len)] } else { f.size.components }
+    let step = if f.pclr.len > 0 { 1 } else { 3 }
+    mut depth = 8
+    for i in 0..kinds.len / step {
+        if kinds[i * step] & 0x7F > 7 {
+            depth = 16
+        }
+    }
+    Channels(model, indexes, depth)
+}
+
+fun Channels.format(c &Channels) image.PixelFormat {
+    let colors = if c.model == ColorModel.gray { 1 } else { 3 }
+    image.PixelFormat.new(colors + if c.indexes[4] < 0 { 0 } else { 1 }, c.depth)
+}
+
+--- What a JPEG 2000 file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself. ---
+    pub format image.PixelFormat
+    --- How many bits a sample of the first component has. ---
+    pub bits Int
+    --- The ICC color profile. It is a slice of the data.
+
+        `decode()` does not convert the colors, so an image with a profile other than sRGB looks
+        wrong if it is shown as sRGB. ---
+    pub icc_profile ?[]U8
+}
+
+--- Read everything in front of the pixels. ---
+pub fun Info.parse(data []U8) !Info {
+    let f = try File.parse(data, false)
+    let channels = try f.channels()
+    let pixel = f.size.pixel()
+    let area = f.size.area.divide(pixel[0], pixel[1])
+    let profile ?[]U8 = if f.colr.len > 0 and f.colr[0] != 1 { f.colr[3..] } else { None() }
+    let bits = (f.size.components[0] & 0x7F).to_int() + 1
+    Info(area.width(), area.height(), channels.format(), bits, profile)
+}
+
+--- One of the planes that an image is stored as, for example its red channel. ---
+pub struct Component {
+    pub width Int
+    pub height Int
+    --- A sample covers this many columns of the image. ---
+    pub step_x Int
+    --- A sample covers this many rows of the image. ---
+    pub step_y Int
+    --- The number of bits of a sample. ---
+    pub bits Int
+    --- Half of the values are negative. Otherwise a sample goes from 0 to `(1 << bits) - 1`. ---
+    pub signed Bool
+    --- The rows follow each other from top to bottom without a gap. ---
+    pub samples []mut I32
+    area Rect
+}
+
+--- Decode the samples of all components without changing them.
+
+    The colors are not converted and a palette is not applied, so this is for programs that know
+    what the samples mean. A PDF file for example says it outside of the image.
+
+    `allow_damage` and `max_size` are the same as in `decode()`. ---
+pub fun decode_components(
+    data []U8, @a Arena, allow_damage Bool = false, max_size Int = image.default_max_size) ![]Component {
+    let f = try File.parse(data, allow_damage)
+    mut budget = Budget(max_size)
+    decode_codestream(&f, allow_damage, &mut budget, @a)
+}
+
+--- Decode an image.
+
+    Without a `format` the pixels are `gray` for an image without colors and `rgb` for every other.
+    With alpha they are `gray_alpha` and `rgba`. The colors are not converted from the profile of
+    the image, see `Info.icc_profile`.
+
+    An image with more than 8 bits has a format with 16 bits then, for example `rgb_16`. Ask for
+    `rgb` to get 8 bits. The values always go over the whole range, so white is 255 or 65535. If the
+    image has more than 16 bits, `decode_components()` returns all of them.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match jpeg2000.decode(data, @a) {
+            case Err: try jpeg2000.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts are gray or less sharp. Damage in front of the pixels is still an error, because
+    the size is there.
+
+    A few bytes can ask for an image that fills the whole memory. So decoding can only take about
+    `max_size` bytes. Otherwise the error is `DecodeErr.too_large`. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+) !image.Image {
+    let @local = Arena()
+    let f = try File.parse(data, allow_damage)
+    let channels = try f.channels()
+    let format = match format {
+        case None: channels.format()
+        else p: p
+    }
+    let pixel = f.size.pixel()
+    let area = f.size.area.divide(pixel[0], pixel[1])
+    let width = area.width()
+    mut budget = Budget(max_size)
+    try budget.spend(width, area.height() * format.size + 26)
+    let components = try decode_codestream(&f, allow_damage, &mut budget, @local)
+    let pixels = @a.slice.<U8>(width * area.height() * format.size, 255)
+    let max = if format.depth == 16 { 65535 } else { 255 }
+    -- These are the channels of one row.
+    let rows = @local.slice.<U16>(5 * width, max.to_u16_wrapping())
+    -- This is the row with its pixels joined, first as numbers and then as bytes. Gray has only one
+    -- channel, so there is nothing to join.
+    let has_alpha = format.channels % 2 == 0
+    let count = (if channels.model == ColorModel.gray { 1 } else { 3 }) + if has_alpha { 1 } else { 0 }
+    let joined = image.PixelFormat.new(count, format.depth)
+    let values = if count == 1 { rows[0..width] } else { @local.slice.<U16>(count * width, 0) }
+    let row = @local.slice.<U8>(joined.size * width, 0)
+    for y in 0..area.height() {
+        let grid_y = (area.y0 + y) * pixel[1]
+        mut middle = [5 of 0]
+        for i in 0..5 {
+            let channel = channels.indexes[i]
+            if i < channels.model.channels or (i == 4 and channel >= 0) {
+                middle[i] = try f.read_row(components, channel, grid_y, pixel[0], max, rows[i * width..(i + 1) * width])
+            }
+        }
+        for x in 0..(if count == 1 { 0 } else { width }) {
+            let c = [
+                rows[x].to_int(), rows[width + x].to_int(), rows[2 * width + x].to_int(), rows[3 * width + x].to_int(),
+            ]
+            let rgb = match channels.model {
+                case ColorModel.gray or ColorModel.rgb: [c[0], c[1], c[2]]
+                case ColorModel.ycbcr: ycbcr_to_rgb(c, middle, max)
+                case ColorModel.cmyk: add_black([max - c[0], max - c[1], max - c[2]], c[3], max)
+                -- The inks are stored as if they were red, green and blue light.
+                case ColorModel.ycck: add_black(ycbcr_to_rgb(c, middle, max), c[3], max)
+                case ColorModel.lab: f.lab_to_rgb(c, max)
+            }
+            let target = values[x * count..(x + 1) * count]
+            target[0] = rgb[0].to_u16_wrapping()
+            if count > 2 {
+                target[1] = rgb[1].to_u16_wrapping()
+                target[2] = rgb[2].to_u16_wrapping()
+            }
+            if has_alpha {
+                target[count - 1] = rows[4 * width + x]
+            }
+        }
+        if format.depth == 16 {
+            for v, i in values {
+                row[2 * i] = (v >> 8).to_u8_wrapping()
+                row[2 * i + 1] = v.to_u8_wrapping()
+            }
+        } else {
+            for v, i in values {
+                row[i] = v.to_u8_wrapping()
+            }
+        }
+        image.convert_pixels(row, joined, pixels[y * width * format.size..(y + 1) * width * format.size], format)
+    }
+    image.Image(width, area.height(), format, pixels)
+}
+
+--- Convert a color of YCbCr with values from 0 to `max`.
+
+    Gray has the values of `middle` in its second and third channel. The factors have 16 bits behind
+    the point. ---
+fun ycbcr_to_rgb(c [4]Int, middle [5]Int, max Int) [3]Int {
+    let b = c[1] - middle[1]
+    let r = c[2] - middle[2]
+    [
+        clamp(c[0] + ((r * 91881 + 32768) >> 16), 0, max),
+        clamp(c[0] + ((32768 - b * 22554 - r * 46802) >> 16), 0, max),
+        clamp(c[0] + ((b * 116130 + 32768) >> 16), 0, max),
+    ]
+}
+
+--- Darken a color with black ink. The values go from 0 to `max`. ---
+fun add_black(rgb [3]Int, black Int, max Int) [3]Int {
+    let light = max - black
+    [(rgb[0] * light + max / 2) / max, (rgb[1] * light + max / 2) / max, (rgb[2] * light + max / 2) / max]
+}
+
+--- Convert a CIELab color with a white of D50 to sRGB. The values go from 0 to `max`. ---
+fun File.lab_to_rgb(f &File, c [4]Int, max Int) [3]Int {
+    let values = (2 << (f.size.components[0] & 0x7F).to_int()).to_f32()
+    mut ranges = [F32(100.0), 170.0, 200.0]
+    mut offsets = [F32(0.0), values / 2.0, values * 0.375]
+    -- The box can have a range and an offset for each channel. The offset is a sample, so it
+    -- depends on the number of bits.
+    if f.colr.len >= 7 + 28 {
+        for i in 0..3 {
+            ranges[i] = number(f.colr, 7 + 8 * i, 4).to_f32()
+            offsets[i] = number(f.colr, 11 + 8 * i, 4).to_f32()
+        }
+    }
+    let value = fun[c, max, values, ranges, offsets](i Int) F32 {
+        (c[i].to_f32() / max.to_f32() - offsets[i] / (values - 1.0)) * ranges[i]
+    }
+    let y = (value(0) + 16.0) / 116.0
+    let to_linear = fun(t F32) F32 { if t > 6.0 / 29.0 { t * t * t } else { (t - 4.0 / 29.0) * (108.0 / 841.0) } }
+    let xn = to_linear(y + value(1) / 500.0) * 0.9642
+    let yn = to_linear(y)
+    let zn = to_linear(y - value(2) / 200.0) * 0.8249
+    -- This matrix also moves the white from D50 to the one of sRGB, which is D65.
+    let light = [
+        xn * 3.1338561 - yn * 1.6168667 - zn * 0.4906146,
+        yn * 1.9161415 - xn * 0.9787684 + zn * 0.0334540,
+        xn * 0.0719453 - yn * 0.2289914 + zn * 1.4052427,
+    ]
+    mut rgb = [3 of 0]
+    for i in 0..3 {
+        let v = if light[i] <= 0.0031308 { light[i] * 12.92 } else { light[i].pow(1.0 / 2.4) * 1.055 - 0.055 }
+        rgb[i] = clamp((v * max.to_f32() + 0.5).floor().to_int_clamped(), 0, max)
+    }
+    rgb
+}
+
+--- Write a row of a channel to `out`, with values from 0 to `max`. Return the value in the middle.
+
+    `y` is the position of the row on the grid, and `step` is the width of a pixel. A component with
+    fewer samples than the image repeats them. ---
+fun File.read_row(
+    f &File, components []Component, channel Int, y Int, step Int, max Int, out []mut U16) !Int {
+    let has_palette = f.pclr.len > 0
+    let index = if has_palette { number(f.cmap, 4 * channel, 2) } else { channel }
+    -- A small image can lie between the samples of a component.
+    if index >= components.len or components[index].samples.len == 0 {
+        return DecodeErr.malformed
+    }
+    let c = components[index]
+    let row_index = clamp(y / c.step_y - c.area.y0, 0, c.height - 1)
+    let row = c.samples[row_index * c.width..(row_index + 1) * c.width]
+    let first = div_ceil(f.size.area.x0, step) * step
+    let offset = if c.signed { 1 << (c.bits - 1) } else { 0 }
+    -- Some files with one component apply the palette only to the first channel. OpenJPEG and
+    -- FFmpeg apply it to all of them.
+    let is_applied = has_palette and (f.cmap[4 * channel + 2] != 0 or f.size.count() == 1)
+    if not is_applied {
+        let last = (1 << c.bits) - 1
+        for x in 0..out.len {
+            let i = clamp((first + x * step) / c.step_x - c.area.x0, 0, c.width - 1)
+            out[x] = (((row[i].to_int() + offset) * max + last / 2) / last).to_u16_wrapping()
+        }
+        return ((last / 2 + 1) * max + last / 2) / last
+    }
+    -- The entries of the palette have a value for each of its columns.
+    let column = if f.cmap[4 * channel + 2] == 0 { channel } else { f.cmap[4 * channel + 3].to_int() }
+    let entries = number(f.pclr, 0, 2)
+    let columns = f.pclr[2].to_int()
+    if column >= columns or f.pclr.len < 3 + columns {
+        return DecodeErr.malformed
+    }
+    mut entry_len = 0
+    mut at = 0
+    for i in 0..columns {
+        at = if i == column { entry_len } else { at }
+        entry_len += ((f.pclr[3 + i] & 0x7F).to_int() + 8) / 8
+    }
+    let bits = (f.pclr[3 + column] & 0x7F).to_int() + 1
+    let table = f.pclr[3 + columns..]
+    if bits > 32 or entries == 0 or table.len < entries * entry_len {
+        return DecodeErr.malformed
+    }
+    let last = (1 << bits) - 1
+    for x in 0..out.len {
+        let i = clamp((first + x * step) / c.step_x - c.area.x0, 0, c.width - 1)
+        -- A lossy image can have indexes outside of the palette.
+        let entry = clamp(row[i].to_int(), 0, entries - 1)
+        let value = number(table, entry * entry_len + at, (bits + 7) / 8) & last
+        out[x] = ((value * max + last / 2) / last).to_u16_wrapping()
+    }
+    ((last / 2 + 1) * max + last / 2) / last
+}
+
+--- These are the settings for the data of a component. ---
+struct Coding {
+    --- This is the end of a COD or COC segment, from the number of levels on. ---
+    style []U8
+    has_precincts Bool
+    --- This is a QCD or QCC segment without the index of the component. ---
+    quant []U8
+    --- The samples of a region of interest are stored with this many more bits. ---
+    shift Int
+}
+
+fun Coding.levels(c &Coding) Int { c.style[0].to_int() }
+
+fun Coding.is_reversible(c &Coding) Bool { c.style[4] == 1 }
+
+--- Set the style, or refuse one that the rest of the decoder cannot work with. ---
+fun Coding.set_style(c &mut Coding, flags U8, style []U8) !void {
+    if style.len < 5 or style[0] > 32 or style[1] > 8 or style[2] > 8 or style[1] + style[2] > 8 or style[4] > 1 {
+        return DecodeErr.malformed
+    }
+    -- These bits are for High-Throughput JPEG 2000.
+    if style[3] & 0xC0 != 0 {
+        return DecodeErr.unsupported
+    }
+    c.style = style
+    c.has_precincts = flags & 1 == 1
+    if c.has_precincts {
+        if style.len < 6 + c.levels() {
+            return DecodeErr.malformed
+        }
+        -- A subband has half the size, so a precinct above the lowest resolution has at least 2 by
+        -- 2 samples.
+        for size in style[6..6 + c.levels()] {
+            if size & 15 == 0 or size >> 4 == 0 {
+                return DecodeErr.malformed
+            }
+        }
+    }
+}
+
+fun Coding.set_quant(c &mut Coding, quant []U8) !void {
+    if quant.len < 2 or quant[0] & 31 > 2 {
+        return DecodeErr.malformed
+    }
+    c.quant = quant
+}
+
+--- Return the width and the height of a precinct as powers of two. ---
+fun Coding.precinct(c &Coding, resolution Int) [2]Int {
+    if not c.has_precincts {
+        return [15, 15]
+    }
+    let size = c.style[5 + resolution].to_int()
+    [size & 15, size >> 4]
+}
+
+--- Return the exponent and the mantissa of the step between two values of a subband. ---
+fun Coding.step(c &Coding, resolution Int, kind Int) [2]Int {
+    let index = if resolution == 0 { 0 } else { 3 * (resolution - 1) + kind }
+    when c.quant[0] & 31 {
+        case 0: [c.quant[1 + index].to_int() >> 3, 0]
+        case 1:
+            let step = number(c.quant, 1, 2)
+            [(step >> 11) - cmp.max(resolution - 1, 0), step & 0x7FF]
+        else:
+            let step = number(c.quant, 1 + 2 * index, 2)
+            [step >> 11, step & 0x7FF]
+    }
+}
+
+--- These are the settings from the header of the image or of a tile. ---
+struct Params {
+    codings []mut Coding
+    order Int
+    layers Int
+    --- The first three components are stored as brightness and two differences of colors. ---
+    is_mixed Bool
+    --- These are the POC segments. ---
+    changes &mut List<[]U8>
+    --- These are the headers of the packets, if they are not in front of the packets. ---
+    packed &mut List<[]U8>
+}
+
+--- Read the segments of a header and return the position of the marker `end` behind them. ---
+fun Params.read_header(p &mut Params, data []U8, start Int, end Int) !Int {
+    mut pos = start
+    -- The settings for a single component win over the ones for all, whatever comes first. So they
+    -- are read in a second pass.
+    for pass in 0..2 {
+        pos = start
+        for {
+            if pos + 2 > data.len {
+                return DecodeErr.malformed
+            }
+            let marker = number(data, pos, 2)
+            if marker == end {
+                break
+            }
+            pos += 2
+            -- These markers have no segment.
+            if marker >= 0xFF30 and marker <= 0xFF3F {
+                continue
+            }
+            let len = if pos + 2 > data.len { 0 } else { number(data, pos, 2) }
+            if marker < 0xFF01 or len < 2 or pos + len > data.len {
+                return DecodeErr.malformed
+            }
+            let segment = data[pos + 2..pos + len]
+            pos += len
+            let is_single = marker == coc or marker == qcc or marker == rgn
+            when {
+                case is_single and pass == 1: try p.read_component_segment(marker, segment)
+                case not is_single and pass == 0: try p.read_segment(marker, segment)
+                else:
+            }
+        }
+    }
+    pos
+}
+
+fun Params.read_segment(p &mut Params, marker Int, segment []U8) !void {
+    when marker {
+        case cod:
+            if segment.len < 5 or segment[1] > 4 or number(segment, 2, 2) == 0 {
+                return DecodeErr.malformed
+            }
+            if segment[4] > 1 {
+                return DecodeErr.unsupported
+            }
+            p.order = segment[1].to_int()
+            p.layers = number(segment, 2, 2)
+            p.is_mixed = segment[4] == 1
+            for i in 0..p.codings.len {
+                try p.codings[i].set_style(segment[0], segment[5..])
+            }
+        case qcd:
+            for i in 0..p.codings.len {
+                try p.codings[i].set_quant(segment)
+            }
+        case poc: p.changes.push(segment)
+        case ppm or ppt:
+            if segment.len < 1 {
+                return DecodeErr.malformed
+            }
+            p.packed.push(segment)
+        else:
+    }
+}
+
+--- Read a segment that starts with the index of the component that it is for. ---
+fun Params.read_component_segment(p &mut Params, marker Int, segment []U8) !void {
+    let index_len = if p.codings.len < 257 { 1 } else { 2 }
+    if segment.len < index_len + 2 or number(segment, 0, index_len) >= p.codings.len {
+        return DecodeErr.malformed
+    }
+    let coding = &mut p.codings[number(segment, 0, index_len)]
+    let rest = segment[index_len..]
+    when marker {
+        case coc: try coding.set_style(rest[0], rest[1..])
+        case qcc: try coding.set_quant(rest)
+        else:
+            if rest[0] != 0 {
+                return DecodeErr.unsupported
+            }
+            coding.shift = rest[1].to_int()
+    }
+}
+
+--- Return the headers of the packets.
+
+    The first byte of a segment is its number, and some images have the segments in another
+    order. ---
+fun Params.packed_headers(p &mut Params, @a Arena) []U8 {
+    p.packed.sort_in_place(fun(a []U8, b []U8) Ordering { a[0].cmp(b[0]) })
+    for i in 0..p.packed.len {
+        let segment = p.packed.get(i)
+        p.packed.set(i, segment[1..])
+    }
+    join(p.packed, @a)
+}
+
+--- This is a part of the data of a tile. ---
+struct TilePart {
+    tile Int
+    --- The parts are counted in the order of the file. ---
+    number Int
+    --- This starts behind the SOT segment. ---
+    data []U8
+    --- These are the headers of its packets, if they are in the header of the image. ---
+    packed []U8
+}
+
+--- This is the state of `decode_codestream()`. ---
+struct Decoder {
+    size Size
+    params Params
+    components []mut Component
+    allow_damage Bool
+    --- The data ends with the marker EOC, so nothing was cut off. ---
+    has_end Bool
+    budget &mut Budget
+    blocks &mut BlockDecoder
+}
+
+fun decode_codestream(f &File, allow_damage Bool, budget &mut Budget, @a Arena) ![]Component {
+    let @local = Arena()
+    let data = f.codestream
+    let size = f.size
+    let count = size.count()
+    try budget.spend(count, component_cost)
+    let no_coding = Coding(data[0..0], false, data[0..0], 0)
+    let codings = @local.slice.<Coding>(count, no_coding)
+    let changes = List<[]U8>.new(4, @local)
+    let packed = List<[]U8>.new(4, @local)
+    mut params = Params(codings, 0, 0, false, changes, packed)
+    mut pos = try params.read_header(data, 4 + number(data, 4, 2), sot)
+    for coding in codings {
+        if coding.style.len == 0 or coding.quant.len == 0 {
+            return DecodeErr.malformed
+        }
+    }
+    let components = @a.slice.<Component>(count, Component(0, 0, 1, 1, 1, false, [], Rect(0, 0, 0, 0)))
+    for i in 0..count {
+        let kind = size.components[3 * i].to_int()
+        let step_x = size.components[3 * i + 1].to_int()
+        let step_y = size.components[3 * i + 2].to_int()
+        let area = size.area.divide(step_x, step_y)
+        let bits = (kind & 0x7F) + 1
+        let is_signed = kind >> 7 == 1
+        try budget.spend(area.width(), area.height() * 4)
+        -- Tiles that are lost stay gray.
+        let gray = if is_signed { 0 } else { 1 << (bits - 1) }
+        let samples = @a.slice.<I32>(area.width() * area.height(), gray.to_i32_wrapping())
+        components[i] = Component(area.width(), area.height(), step_x, step_y, bits, is_signed, samples, area)
+    }
+
+    let packed_headers = params.packed_headers(@local)
+    mut packed_pos = 0
+    let parts = List<TilePart>.new(16, @local)
+    let columns = div_ceil(size.area.x1 - size.tile.x0, size.tile.width())
+    let rows = div_ceil(size.area.y1 - size.tile.y0, size.tile.height())
+    if columns > 65535 / rows {
+        return DecodeErr.malformed
+    }
+    mut has_end = false
+    for not has_end {
+        let start = find(data, tile_part_start, pos)
+        -- Bytes that belong to no tile can only follow behind the last one.
+        if start > pos and start < data.len and not allow_damage {
+            return DecodeErr.malformed
+        }
+        if start + 12 > data.len {
+            break
+        }
+        let tile = number(data, start + 4, 2)
+        let len = number(data, start + 6, 4)
+        mut end = start + len
+        if len == 0 {
+            end = match data[start..].rfind(end_of_image) {
+                case None: data.len
+                else r: start + r.start
+            }
+        }
+        let is_good = end >= start + 12 and end <= data.len and tile < columns * rows
+        if not is_good and not allow_damage {
+            return DecodeErr.malformed
+        }
+        -- The length can be damaged too.
+        let rest = if is_good { data[end..] } else { data[0..0] }
+        has_end = rest.starts_with(end_of_image)
+        if allow_damage and (not is_good or (rest.len > 0 and not has_end and not rest.starts_with(tile_part_start))) {
+            end = find(data, tile_part_start, start + 12)
+        }
+        mut packed_part = data[0..0]
+        if packed.len > 0 and packed_pos + 4 <= packed_headers.len {
+            let part_end = packed_pos + 4 + number(packed_headers, packed_pos, 4)
+            if part_end > packed_headers.len {
+                return DecodeErr.malformed
+            }
+            packed_part = packed_headers[packed_pos + 4..part_end]
+            packed_pos = part_end
+        }
+        parts.push(TilePart(tile, parts.len, data[start + 12..end], packed_part))
+        pos = end
+    }
+    if parts.len == 0 {
+        return DecodeErr.malformed
+    }
+    parts.sort_in_place(fun(a TilePart, b TilePart) Ordering {
+        if a.tile == b.tile { a.number.cmp(b.number) } else { a.tile.cmp(b.tile) }
+    })
+
+    let blocks = BlockDecoder.new(@local)
+    mut d = Decoder(size, params, components, allow_damage, has_end, budget, blocks)
+    let sorted = parts.to_slice(@local)
+    mut first = 0
+    mut failed ?Err = None()
+    mut decoded = 0
+    for tile in 0..columns * rows {
+        mut last = first
+        for last < sorted.len and sorted[last].tile == tile {
+            last += 1
+        }
+        let x = size.tile.x0 + tile % columns * size.tile.width()
+        let y = size.tile.y0 + tile / columns * size.tile.height()
+        let area = Rect(x, y, x + size.tile.width(), y + size.tile.height()).intersect(size.area)
+        let result = d.decode_tile(area, sorted[first..last])
+        match result {
+            case Err e if allow_damage and e != DecodeErr.too_large: failed = e
+            else:
+                try result
+                decoded += 1
+        }
+        first = last
+    }
+    -- An image without a single tile is of no use.
+    match failed {
+        case Err e if decoded == 0: return e
+        else: components
+    }
+}
+
+--- Return where `pattern` is found from `pos` on, or the length of the data. ---
+fun find(data []U8, pattern []U8, pos Int) Int {
+    match data[pos..].lfind(pattern) {
+        case None: data.len
+        else r: pos + r.start
+    }
+}
+
+--- Return the bytes of all `slices` behind each other. ---
+fun join(slices &List<[]U8>, @a Arena) []U8 {
+    if slices.len == 1 {
+        return slices.get(0)
+    }
+    let @local = Arena()
+    let none []U8 = [][..]
+    none.concat(slices.to_slice(@local), @a)
+}
+
+fun Decoder.decode_tile(d &mut Decoder, area Rect, parts []TilePart) !void {
+    let count = d.components.len
+    try d.budget.spend(count, component_cost)
+    let @tile = Arena()
+    let codings = d.params.codings.copy(@tile)
+    let changes = List<[]U8>.new(4, @tile)
+    let packed = List<[]U8>.new(4, @tile)
+    let image_packed = List<[]U8>.new(4, @tile)
+    mut params = Params(codings, d.params.order, d.params.layers, d.params.is_mixed, changes, packed)
+    let bodies = List<[]U8>.new(4, @tile)
+    for part in parts {
+        image_packed.push(part.packed)
+        -- A part can have nothing but its first segment.
+        if part.data.len > 0 {
+            let pos = try params.read_header(part.data, 0, sod)
+            bodies.push(part.data[pos + 2..])
+        }
+    }
+
+    let list = List<&mut Precinct>.new(64, @tile)
+    for i in 0..count {
+        let c = &d.components[i]
+        -- A small tile can lie between the samples of all components, and then it can be missing.
+        if bodies.len == 0 and not area.divide(c.step_x, c.step_y).is_empty() {
+            return DecodeErr.malformed
+        }
+        try add_precincts(list, area, i, c, &codings[i], d.budget, @tile)
+    }
+    let precincts = list.to_slice(@tile)
+    let is_packed = d.params.packed.len > 0 or packed.len > 0
+    let headers = if d.params.packed.len > 0 { join(image_packed, @tile) } else { params.packed_headers(@tile) }
+    let body = join(bodies, @tile)
+    mut packets = Packets(
+        body, 0, headers, 0, is_packed, d.allow_damage, body.starts_with(packet_start), 0, 0, false, d.budget,
+        @tile)
+    let order_changes = join(if changes.len == 0 { d.params.changes } else { changes }, @tile)
+    let is_complete = try packets.read_all(&params, order_changes, precincts)
+    if not is_complete and not d.has_end and not d.allow_damage {
+        return DecodeErr.malformed
+    }
+
+    mut at = 0
+    for i in 0..count {
+        let c = &mut d.components[i]
+        let coding = &codings[i]
+        let part = area.divide(c.step_x, c.step_y)
+        mut end = at
+        for end < precincts.len and precincts[end].component == i {
+            end += 1
+        }
+        try d.decode_component(c, coding, part, precincts[at..end])
+        at = end
+    }
+    d.finish_tile(area, &params)
+}
+
+--- This is a rectangle of a component at one resolution, which is decoded on its own. ---
+struct Precinct {
+    component Int
+    resolution Int
+    --- This is its position on the grid, which decides about the order of the packets. ---
+    x Int
+    y Int
+    --- This is the style of the blocks. ---
+    style U8
+    --- This many packets were read. There is one for each layer. ---
+    layers Int
+    --- A packet is missing, so the ones behind it cannot be read. ---
+    is_broken Bool
+    bands []mut Subband
+}
+
+--- This is the part of a subband that belongs to a precinct. ---
+struct Subband {
+    --- The subband has the details of the image in one or two directions.
+
+        This is 1 for left to right, 2 for top to bottom, 3 for both and 0 for none. ---
+    kind Int
+    area Rect
+    --- The width and the height of a block are these powers of two. ---
+    block_width Int
+    block_height Int
+    --- This many blocks are next to each other. ---
+    columns Int
+    blocks []mut Block
+    --- This is the first layer that has data for a block. ---
+    first_layers TagTree
+    --- This is the number of upper bits of a block that are all 0. ---
+    zero_bits TagTree
+}
+
+--- This is a rectangle of samples that is compressed on its own. ---
+struct Block {
+    zero_bits Int
+    --- This many passes are in the headers of the packets that were read. ---
+    passes Int
+    --- The next length has at least this many bits. ---
+    length_bits Int
+    first ?&mut Chunk
+    last ?&mut Chunk
+}
+
+--- This is the data of a block that comes from one packet.
+
+    It never goes over the end of a segment. ---
+struct Chunk {
+    block &mut Block
+    --- This is shorter than `len` if the data is cut off. ---
+    data []U8
+    len Int
+    passes Int
+    next ?&mut Chunk
+}
+
+--- Add the precincts of a component, sorted by their resolution and then by their position. ---
+fun add_precincts(
+    list &mut List<&mut Precinct>, tile Rect, index Int, c &Component, coding &Coding, budget &mut Budget, @a Arena,
+) !void {
+    let levels = coding.levels()
+    let steps_len = when coding.quant[0] & 31 {
+        case 0: 3 * levels + 1
+        case 1: 2
+        else: 2 * (3 * levels + 1)
+    }
+    if coding.quant.len < 1 + steps_len {
+        return DecodeErr.malformed
+    }
+    let whole = tile.divide(c.step_x, c.step_y)
+    for resolution in 0..levels + 1 {
+        let scale = levels - resolution
+        let area = whole.divide(1 << scale, 1 << scale)
+        if area.is_empty() {
+            continue
+        }
+        let size = coding.precinct(resolution)
+        -- The subbands of all resolutions but the lowest one have half the size.
+        let half = if resolution == 0 { 0 } else { 1 }
+        for y in area.y0 >> size[1]..((area.y1 - 1) >> size[1]) + 1 {
+            for x in area.x0 >> size[0]..((area.x1 - 1) >> size[0]) + 1 {
+                try budget.spend(1, precinct_cost)
+                let left = x << size[0]
+                let top = y << size[1]
+                let grid_x = if left < area.x0 { tile.x0 } else { left * (c.step_x << scale) }
+                let grid_y = if top < area.y0 { tile.y0 } else { top * (c.step_y << scale) }
+                let no_tree = TagTree([])
+                let no_band = Subband(0, area, 0, 0, 0, [], no_tree, no_tree)
+                let bands = @a.slice.<Subband>(1 + 2 * half, no_band)
+                for i in 0..bands.len {
+                    let kind = i + half
+                    let band = area.subband(kind, half).intersect(Rect(
+                        left >> half, top >> half, (left >> half) + (1 << (size[0] - half)),
+                        (top >> half) + (1 << (size[1] - half))))
+                    if band.is_empty() {
+                        continue
+                    }
+                    let block_width = coding.style[1].to_int() + 2
+                    let block_height = coding.style[2].to_int() + 2
+                    let columns = ((band.x1 - 1) >> block_width) - (band.x0 >> block_width) + 1
+                    let rows = ((band.y1 - 1) >> block_height) - (band.y0 >> block_height) + 1
+                    try budget.spend(columns * rows, block_cost)
+                    let blocks = @a.slice.<Block>(columns * rows, Block(0, 0, 3, None(), None()))
+                    let first_layers = TagTree.new(columns, rows, @a)
+                    let zero_bits = TagTree.new(columns, rows, @a)
+                    bands[i] = Subband(kind, band, block_width, block_height, columns, blocks, first_layers, zero_bits)
+                }
+                list.push(@a.new(Precinct(index, resolution, grid_x, grid_y, coding.style[3], 0, false, bands)))
+            }
+        }
+    }
+}
+
+--- Return the area of a subband. `half` is 0 if the subband has the size of `r`. ---
+fun Rect.subband(r Rect, kind Int, half Int) Rect {
+    let x = half - (kind & 1)
+    let y = half - (kind >> 1)
+    Rect((r.x0 + x) >> half, (r.y0 + y) >> half, (r.x1 + x) >> half, (r.y1 + y) >> half)
+}
+
+--- This holds a number for each block.
+
+    Above the blocks are nodes for groups of 2 by 2, then for groups of these, and so on up to a
+    single one. A node has the lowest number of its group. ---
+struct TagTree { nodes []mut TagNode }
+
+struct TagNode {
+    --- The number is at least this one. ---
+    low Int
+    is_known Bool
+    --- This is the index of the node above it, or -1. ---
+    parent Int
+}
+
+fun TagTree.new(columns Int, rows Int, @a Arena) TagTree {
+    mut count = 1
+    mut w = columns
+    mut h = rows
+    for w * h > 1 {
+        count += w * h
+        w = (w + 1) >> 1
+        h = (h + 1) >> 1
+    }
+    let nodes = @a.slice.<TagNode>(count, TagNode(0, false, -1))
+    w = columns
+    h = rows
+    mut start = 0
+    for w * h > 1 {
+        let next = start + w * h
+        for i in 0..w * h {
+            nodes[start + i].parent = next + (i / w >> 1) * ((w + 1) >> 1) + (i % w >> 1)
+        }
+        start = next
+        w = (w + 1) >> 1
+        h = (h + 1) >> 1
+    }
+    TagTree(nodes)
+}
+
+--- Read as much as needed to say whether the number of a block is below `limit`. ---
+fun TagTree.is_below(t &mut TagTree, r &mut BitReader, block Int, limit Int) Bool {
+    -- A precinct has at most 8192 blocks next to each other, which makes 14 nodes.
+    mut path = [16 of 0]
+    mut len = 0
+    mut at = block
+    for at >= 0 {
+        path[len] = at
+        len += 1
+        at = t.nodes[at].parent
+    }
+    mut low = 0
+    for len > 0 {
+        len -= 1
+        let node = &mut t.nodes[path[len]]
+        low = cmp.max(low, node.low)
+        for low < limit and not node.is_known {
+            if r.bit() == 1 {
+                node.is_known = true
+            } else {
+                low += 1
+            }
+        }
+        node.low = low
+    }
+    low < limit
+}
+
+--- This reads bits. A byte behind 0xFF has only 7 of them. ---
+struct BitReader {
+    data []U8
+    pos Int
+    byte Int
+    left Int
+}
+
+--- Return the next bit. All bits behind the end of the data are 1. ---
+fun BitReader.bit(r &mut BitReader) Int {
+    if r.left == 0 {
+        r.left = if r.byte == 0xFF { 7 } else { 8 }
+        r.byte = if r.pos < r.data.len { r.data[r.pos].to_int() } else { 0xFF }
+        r.pos += 1
+    }
+    r.left -= 1
+    (r.byte >> r.left) & 1
+}
+
+fun BitReader.take(r &mut BitReader, n Int) Int {
+    mut value = 0
+    for _ in 0..n {
+        value = (value << 1) | r.bit()
+    }
+    value
+}
+
+--- Read how many passes a packet has for a block. ---
+fun BitReader.passes(r &mut BitReader) Int {
+    if r.bit() == 0 {
+        return 1
+    }
+    if r.bit() == 0 {
+        return 2
+    }
+    let few = r.take(2)
+    if few < 3 {
+        return 3 + few
+    }
+    let more = r.take(5)
+    if more < 31 { 6 + more } else { 37 + r.take(7) }
+}
+
+let bypass = U8(1)
+let reset_contexts = U8(2)
+let terminate_all = U8(4)
+let vertically_causal = U8(8)
+let segment_symbols = U8(32)
+
+--- Return how many passes from the pass `first` on are in the same segment. ---
+fun passes_in_segment(style U8, first Int) Int {
+    when {
+        case style & terminate_all != 0: 1
+        -- No block has more passes than this.
+        case style & bypass == 0: 1000
+        case first < 10: 10 - first
+        case first % 3 == 1: 2
+        else: 1
+    }
+}
+
+--- This reads the packets of a tile. ---
+struct Packets {
+    data []U8
+    pos Int
+    --- The headers of the packets are here if `is_packed` is set. ---
+    headers []U8
+    headers_pos Int
+    is_packed Bool
+    allow_damage Bool
+    --- Every packet starts with a marker that has the number of the packet. ---
+    is_numbered Bool
+    --- This is the number of the next packet. ---
+    index Int
+    --- This is the position of the first marker from `pos` on. ---
+    marker Int
+    --- A packet was damaged, so `pos` is not the start of the next one. ---
+    is_lost Bool
+    budget &mut Budget
+    @a Arena
+}
+
+--- Read the packets of all precincts and return whether none is missing. ---
+fun Packets.read_all(p &mut Packets, params &Params, changes []U8, precincts []mut &mut Precinct) !Bool {
+    let @local = Arena()
+    let wide = if params.codings.len < 257 { 1 } else { 2 }
+    let entry_len = 5 + 2 * wide
+    if changes.len % entry_len != 0 {
+        return DecodeErr.malformed
+    }
+    if precincts.len == 0 {
+        return true
+    }
+    let selected = @local.slice.<&mut Precinct>(precincts.len, precincts[0])
+    -- Without a change, everything has the order of the tile.
+    for i in 0..cmp.max(changes.len / entry_len, 1) {
+        mut order = params.order
+        mut layers = params.layers
+        mut len = 0
+        try p.budget.spend(precincts.len, precinct_cost / 8)
+        if changes.len == 0 {
+            len = selected.set(precincts)
+        } else {
+            let e = changes[i * entry_len..(i + 1) * entry_len]
+            let resolution = e[0].to_int()
+            let component = number(e, 1, wide)
+            let resolution_end = e[3 + wide].to_int()
+            let component_end = number(e, 4 + wide, wide)
+            layers = cmp.min(layers, number(e, 1 + wide, 2))
+            order = e[4 + 2 * wide].to_int()
+            if order > 4 {
+                return DecodeErr.malformed
+            }
+            for precinct in precincts {
+                -- An end of 0 means 256, because that does not fit into a byte.
+                if precinct.resolution >= resolution and precinct.resolution < resolution_end and
+                    precinct.component >= component and
+                    (precinct.component < component_end or component_end == 0) {
+                    selected[len] = precinct
+                    len += 1
+                }
+            }
+        }
+        let is_complete = try p.read_in_order(selected[0..len], order, layers)
+        if not is_complete {
+            return false
+        }
+    }
+    true
+}
+
+--- Read the packets of `precincts` for the first `layers` layers.
+
+    Return whether none is missing. ---
+fun Packets.read_in_order(p &mut Packets, precincts []mut &mut Precinct, order Int, layers Int) !Bool {
+    let key = fun[order](q &mut Precinct) [4]Int {
+        when order {
+            -- These are LRCP and RLCP. The loop below takes care of the layers.
+            case 0 or 1: [q.resolution, q.component, q.y, q.x]
+            -- This is RPCL, then PCRL and CPRL.
+            case 2: [q.resolution, q.y, q.x, q.component]
+            case 3: [q.y, q.x, q.component, q.resolution]
+            else: [q.component, q.y, q.x, q.resolution]
+        }
+    }
+    precincts.sort_in_place(fun[key](a &mut Precinct, b &mut Precinct) Ordering {
+        let first = key(a)
+        let second = key(b)
+        first[..].cmp(second[..])
+    })
+    mut first = 0
+    for first < precincts.len {
+        -- All precincts of a group get their first layer, then all get their second one, and so on.
+        mut last = first + 1
+        for last < precincts.len and
+            (order == 0 or (order == 1 and precincts[last].resolution == precincts[first].resolution)) {
+            last += 1
+        }
+        for layer in 0..layers {
+            for precinct in precincts[first..last] {
+                -- A change of the order can come back to packets that were already read.
+                if precinct.layers > layer {
+                    try p.budget.spend(1, packet_cost)
+                    continue
+                }
+                let is_at_end = if p.is_packed { p.headers_pos >= p.headers.len } else { p.pos >= p.data.len }
+                if is_at_end {
+                    return false
+                }
+                precinct.layers += 1
+                if p.allow_damage {
+                    try p.budget.spend(1, packet_cost)
+                    p.find_packet(precinct)
+                    if p.is_lost {
+                        continue
+                    }
+                }
+                let result = p.read_packet(precinct, layer)
+                match result {
+                    case Err e if p.allow_damage and e != DecodeErr.too_large:
+                        precinct.is_broken = true
+                        p.is_lost = true
+                    else: try result
+                }
+            }
+        }
+        first = last
+    }
+    true
+}
+
+--- Go to the start of the next packet, or set `is_lost` if it cannot be read.
+
+    If the packets are numbered, a damaged one does not take the ones behind it with it. ---
+fun Packets.find_packet(p &mut Packets, precinct &mut Precinct) void {
+    let index = p.index
+    p.index += 1
+    if not p.is_numbered or p.is_packed {
+        if p.is_lost {
+            p.pos = p.data.len
+            p.headers_pos = p.headers.len
+        }
+        return void
+    }
+    p.find_marker()
+    if p.is_lost or p.marker != p.pos {
+        -- The number has only 16 bits. Skip the packets that come before this one.
+        for p.marker + 6 <= p.data.len and (number(p.data, p.marker + 4, 2) - index) & 0xFFFF >= 0x8000 {
+            p.marker = find(p.data, packet_start, p.marker + 6)
+        }
+        if p.marker + 6 > p.data.len {
+            p.pos = p.data.len
+            p.is_lost = true
+            return void
+        }
+        p.pos = p.marker
+        p.is_lost = number(p.data, p.marker + 4, 2) != index & 0xFFFF
+    }
+    -- The header of a packet cannot be read without the ones of the layers before it.
+    precinct.is_broken = precinct.is_broken or p.is_lost
+    p.is_lost = precinct.is_broken
+}
+
+--- Set `marker` again after `pos` went over it. ---
+fun Packets.find_marker(p &mut Packets) void {
+    if p.marker < p.pos {
+        -- The last packet can go over the end of data that is cut off.
+        p.marker = find(p.data, packet_start, cmp.min(p.pos, p.data.len))
+    }
+}
+
+--- Read the packet of a layer and add its data to the blocks. ---
+fun Packets.read_packet(p &mut Packets, precinct &mut Precinct, layer Int) !void {
+    let @local = Arena()
+    -- Look for the markers even if the header of the image does not announce them. No packet can
+    -- start with these bytes.
+    if p.data[cmp.min(p.pos, p.data.len)..].starts_with(packet_start) {
+        p.pos += 6
+    }
+    mut r = if p.is_packed { BitReader(p.headers, p.headers_pos, 0, 0) } else { BitReader(p.data, p.pos, 0, 0) }
+    let chunks = List<&mut Chunk>.new(16, @local)
+    if r.bit() == 1 {
+        for b in 0..precinct.bands.len {
+            let band = &mut precinct.bands[b]
+            for i in 0..band.blocks.len {
+                try p.read_block_header(&mut r, band, i, precinct.style, layer, chunks)
+            }
+        }
+    }
+    -- A byte of 0xFF at the end is followed by one more byte.
+    if r.byte == 0xFF {
+        r.pos += 1
+    }
+    if r.pos > r.data.len {
+        return DecodeErr.malformed
+    }
+    if r.data[r.pos..].starts_with(end_of_packet_header) {
+        r.pos += 2
+    }
+    if p.is_packed {
+        p.headers_pos = r.pos
+    } else {
+        p.pos = r.pos
+    }
+
+    mut end = p.pos
+    for chunk in chunks.iter() {
+        end += chunk.len
+    }
+    if end > p.data.len and not p.allow_damage {
+        return DecodeErr.malformed
+    }
+    -- The header was damaged if it does not lead to the marker of the next packet.
+    if p.allow_damage and p.is_numbered {
+        p.find_marker()
+        if p.marker < cmp.min(end, p.data.len) or (p.marker > end and end + 6 <= p.data.len) {
+            return DecodeErr.malformed
+        }
+    }
+    for chunk in chunks.iter() {
+        let start = cmp.min(p.pos, p.data.len)
+        p.pos += chunk.len
+        chunk.data = p.data[start..cmp.min(p.pos, p.data.len)]
+        -- A block only gets its data here, so a packet with a damaged header adds nothing to it.
+        let block = chunk.block
+        match block.last {
+            case None: block.first = chunk
+            else last: last.next = chunk
+        }
+        block.last = chunk
+    }
+}
+
+--- Read what a packet has for a block. The data follows behind the headers of all blocks. ---
+fun Packets.read_block_header(
+    p &mut Packets, r &mut BitReader, band &mut Subband, index Int, style U8, layer Int, chunks &mut List<&mut Chunk>,
+) !void {
+    let block = &mut band.blocks[index]
+    if block.passes > 0 {
+        if r.bit() == 0 {
+            return void
+        }
+    } else {
+        if not band.first_layers.is_below(r, index, layer + 1) {
+            return void
+        }
+        mut zero_bits = 0
+        for not band.zero_bits.is_below(r, index, zero_bits + 1) {
+            zero_bits += 1
+        }
+        block.zero_bits = zero_bits
+    }
+    mut passes = r.passes()
+    for r.bit() == 1 {
+        block.length_bits += 1
+        if block.length_bits > 32 {
+            return DecodeErr.malformed
+        }
+    }
+    for passes > 0 {
+        let count = cmp.min(passes, passes_in_segment(style, block.passes))
+        let zeros = unsafe ctlz(count.to_u64_wrapping(), true)
+        let log2 = 63 - zeros.to_int_wrapping()
+        try p.budget.spend(1, chunk_cost)
+        let len = r.take(block.length_bits + log2)
+        let chunk = p.@a.new(Chunk(block, p.data[0..0], len, count, None()))
+        chunks.push(chunk)
+        block.passes += count
+        passes -= count
+    }
+}
+
+--- These bits say which of the 8 samples around a sample are not 0.
+
+    The ones on the left and on the right are 1 and 2, the ones above and below are 4 and 8, and the
+    corners follow. ---
+let any_neighbor = U16(0xFF)
+--- These bits say which of the first 4 neighbors are negative. ---
+let negative_left = U16(0x100)
+let negative_right = U16(0x200)
+let negative_above = U16(0x400)
+let negative_below = U16(0x800)
+let significant = U16(0x1000)
+--- The sample was already decoded for this bit. ---
+let visited = U16(0x2000)
+let refined = U16(0x4000)
+--- These are all bits about the row below. ---
+let row_below = U16(0x8C8)
+
+--- These are two of the three kinds of passes. The third one refines samples that are not 0. ---
+let cleanup = 0
+let propagation = 1
+
+let run_context = 17
+let uniform_context = 18
+
+--- This decodes the blocks, one after the other. ---
+struct BlockDecoder {
+    --- These are the samples with a frame of one sample around them.
+
+        They are twice as large as in the image. The lowest bit is set if a sample is not 0, which
+        puts it into the middle of the values that are still possible. ---
+    values []mut I32
+    --- These are the bits of each sample. The constants above name them. ---
+    flags []mut U16
+    width Int
+    height Int
+    style U8
+    contexts [19]U8
+    coder mqcoder.Decoder
+    --- This is used instead of `coder` for the passes that are not compressed. ---
+    raw BitReader
+    is_raw Bool
+    --- These are the contexts for all neighbors, with 256 for each kind of a subband. ---
+    zero_contexts []mut U8
+    --- These are the contexts of the sign for the first 4 neighbors and their signs.
+
+        The upper bit flips the result. ---
+    sign_contexts []mut U8
+    --- This is the data of the segment. ---
+    data []mut U8
+    @a Arena
+}
+
+fun BlockDecoder.new(@a Arena) &mut BlockDecoder {
+    let zero_contexts = @a.slice.<U8>(4 * 256, 0)
+    let sign_contexts = @a.slice.<U8>(256, 0)
+    for i in 0..256 {
+        let across = (i & 1) + (i >> 1 & 1)
+        let down = (i >> 2 & 1) + (i >> 3 & 1)
+        let corners = (i >> 4 & 1) + (i >> 5 & 1) + (i >> 6 & 1) + (i >> 7)
+        let straight = across + down
+        zero_contexts[i] = zero_context(across, down, corners)
+        zero_contexts[256 + i] = zero_context(down, across, corners)
+        zero_contexts[512 + i] = zero_contexts[i]
+        zero_contexts[768 + i] = when {
+            case corners >= 3: 8
+            case corners == 2: if straight >= 1 { 7 } else { 6 }
+            case corners == 1: 3 + cmp.min(straight, 2).to_u8_wrapping()
+            else: cmp.min(straight, 2).to_u8_wrapping()
+        }
+        -- A neighbor counts 1 if it is positive and -1 if it is negative.
+        let sign = fun[i](at Int) Int { (i >> at & 1) * (1 - 2 * (i >> (at + 4) & 1)) }
+        let h = clamp(sign(0) + sign(1), -1, 1)
+        let v = clamp(sign(2) + sign(3), -1, 1)
+        let sum = 3 * h + v
+        sign_contexts[i] = if sum >= 0 { (9 + sum).to_u8_wrapping() } else { (0x80 | (9 - sum)).to_u8_wrapping() }
+    }
+    let none = zero_contexts[0..0]
+    @a.new(BlockDecoder(
+        -- A block has at most 4096 samples, and its sides go from 4 to 1024.
+        @a.slice.<I32>(6 * 1026, 0), @a.slice.<U16>(6 * 1026, 0), 0, 0, 0, [19 of U8(0)],
+        mqcoder.Decoder.new(none), BitReader(none, 0, 0, 0), false, zero_contexts, sign_contexts,
+        @a.slice.<U8>(8192, 0), @a))
+}
+
+fun zero_context(across Int, down Int, corners Int) U8 {
+    when {
+        case across == 2: 8
+        case across == 1 and down > 0: 7
+        case across == 1: 5 + cmp.min(corners, 1).to_u8_wrapping()
+        case down > 0: (2 + down).to_u8_wrapping()
+        else: cmp.min(corners, 2).to_u8_wrapping()
+    }
+}
+
+fun BlockDecoder.reset_contexts(d &mut BlockDecoder) void {
+    d.contexts = [19 of U8(0)]
+    d.contexts[0] = 4 << 1
+    d.contexts[run_context] = 3 << 1
+    d.contexts[uniform_context] = 46 << 1
+}
+
+--- Decode a block into `values`. `planes` is the number of bits of its largest sample.
+
+    If data is missing, this stops where it is missing. ---
+fun BlockDecoder.decode(d &mut BlockDecoder, block &Block, kind Int, planes Int, allow_damage Bool) !void {
+    -- The values have 32 bits, with one bit for the sign and one for the half.
+    if planes > 30 {
+        return DecodeErr.unsupported
+    }
+    let size = (d.width + 2) * (d.height + 2)
+    for i in 0..size {
+        d.values[i] = 0
+        d.flags[i] = 0
+    }
+    d.reset_contexts()
+    mut next = block.first
+    -- These are the first pass of the segment and the one behind the passes that have data.
+    mut first = 0
+    mut last = 0
+    mut len = 0
+    for {
+        let chunk = match next {
+            case None: break
+            else c: c
+        }
+        next = chunk.next
+        if len + chunk.data.len > d.data.len {
+            let grown = d.@a.slice.<U8>(2 * (len + chunk.data.len), 0)
+            _ = grown.set(d.data[0..len])
+            d.data = grown
+        }
+        len += d.data[len..].set(chunk.data)
+        -- Some files have more passes than bits. OpenJPEG, FFmpeg and JasPer ignore the rest too.
+        last = cmp.min(last + chunk.passes, 3 * planes - 2)
+        let is_cut = chunk.data.len < chunk.len
+        if last < first + passes_in_segment(d.style, first) and next.is_some() and not is_cut {
+            continue
+        }
+
+        let data = d.data[0..len]
+        d.is_raw = d.style & bypass != 0 and first >= 10 and first % 3 != cleanup
+        if d.is_raw {
+            d.raw = BitReader(data, 0, 0, 0)
+        } else {
+            d.coder = mqcoder.Decoder.new(data)
+        }
+        for pass in first..last {
+            d.decode_pass(pass % 3, planes - 1 - (pass + 2) / 3, kind)
+            if pass % 3 == cleanup and d.style & segment_symbols != 0 {
+                mut symbol = 0
+                for _ in 0..4 {
+                    symbol = (symbol << 1) | d.bit(uniform_context)
+                }
+                if symbol != 0b1010 {
+                    if allow_damage {
+                        return void
+                    }
+                    return DecodeErr.malformed
+                }
+            }
+            if d.style & reset_contexts != 0 {
+                d.reset_contexts()
+            }
+            if is_cut and (if d.is_raw { d.raw.pos > len } else { d.coder.missing > 0 }) {
+                return void
+            }
+        }
+        if is_cut {
+            return void
+        }
+        first = last
+        len = 0
+    }
+}
+
+fun BlockDecoder.bit(d &mut BlockDecoder, context Int) Int {
+    if d.is_raw { d.raw.bit() } else { d.coder.bit(d.contexts[..], context) }
+}
+
+--- Decode one bit of the samples, for those that belong to this kind of a pass.
+
+    The bit has the value `1 << plane`. ---
+fun BlockDecoder.decode_pass(d &mut BlockDecoder, pass Int, plane Int, kind Int) void {
+    let stride = d.width + 2
+    let half = (1 << plane).to_i32_wrapping()
+    let zero_contexts = d.zero_contexts[256 * kind..256 * kind + 256]
+    -- The samples are decoded in stripes of 4 rows, and in a stripe column by column.
+    for stripe in 0..(d.height + 3) / 4 {
+        let rows = cmp.min(d.height - 4 * stripe, 4)
+        for x in 0..d.width {
+            let top = (4 * stripe + 1) * stride + x + 1
+            mut y = 0
+            if rows == 4 {
+                let below = d.flags[top + 3 * stride] & d.mask(3)
+                if d.flags[top] | d.flags[top + stride] | d.flags[top + 2 * stride] | below == 0 {
+                    -- Nothing is around these 4 samples. One bit says if all of them stay 0.
+                    if pass != cleanup or d.bit(run_context) == 0 {
+                        continue
+                    }
+                    let upper = d.bit(uniform_context)
+                    y = 2 * upper + d.bit(uniform_context)
+                    d.add_sample(top + y * stride, d.mask(y), half)
+                    y += 1
+                }
+            }
+            for y < rows {
+                let i = top + y * stride
+                let mask = d.mask(y)
+                let flags = d.flags[i] & mask
+                y += 1
+                when pass {
+                    case cleanup:
+                        if flags & (significant | visited) == 0 {
+                            if d.bit(zero_contexts[(flags & any_neighbor).to_int()].to_int()) == 1 {
+                                d.add_sample(i, mask, half)
+                            }
+                        }
+                        d.flags[i] = d.flags[i] & ~visited
+                    case propagation:
+                        if flags & significant == 0 and flags & any_neighbor != 0 {
+                            if d.bit(zero_contexts[(flags & any_neighbor).to_int()].to_int()) == 1 {
+                                d.add_sample(i, mask, half)
+                            }
+                            d.flags[i] = d.flags[i] | visited
+                        }
+                    else:
+                        if flags & (significant | visited) == significant {
+                            let context = when {
+                                case flags & refined != 0: 16
+                                case flags & any_neighbor != 0: 15
+                                else: 14
+                            }
+                            let is_larger = d.bit(context) == 1
+                            let value = d.values[i]
+                            d.values[i] = if is_larger == (value > 0) { value +% half } else { value -% half }
+                            d.flags[i] = d.flags[i] | refined
+                        }
+                }
+            }
+        }
+    }
+}
+
+--- Return the flags that count in a row of a stripe.
+
+    The last row can be decoded as if everything below the stripe is 0. ---
+fun BlockDecoder.mask(d &BlockDecoder, row Int) U16 {
+    if row == 3 and d.style & vertically_causal != 0 { ~row_below } else { 0xFFFF }
+}
+
+--- Read the sign of a sample whose highest bit was found, and tell its neighbors. ---
+fun BlockDecoder.add_sample(d &mut BlockDecoder, i Int, mask U16, half I32) void {
+    let stride = d.width + 2
+    let flags = (d.flags[i] & mask).to_int()
+    let is_negative = if d.is_raw {
+        d.raw.bit() == 1
+    } else {
+        let context = d.sign_contexts[(flags & 0xF) | (flags >> 4 & 0xF0)].to_int()
+        d.coder.bit(d.contexts[..], context & 0x7F) != context >> 7
+    }
+    d.values[i] = if is_negative { -3 * half } else { 3 * half }
+    let sign = if is_negative { U16(0xFFFF) } else { any_neighbor }
+    d.flags[i] = d.flags[i] | significant
+    d.flags[i - stride - 1] = d.flags[i - stride - 1] | 128
+    d.flags[i - stride] = d.flags[i - stride] | ((negative_below | 8) & sign)
+    d.flags[i - stride + 1] = d.flags[i - stride + 1] | 64
+    d.flags[i - 1] = d.flags[i - 1] | ((negative_right | 2) & sign)
+    d.flags[i + 1] = d.flags[i + 1] | ((negative_left | 1) & sign)
+    d.flags[i + stride - 1] = d.flags[i + stride - 1] | 32
+    d.flags[i + stride] = d.flags[i + stride] | ((negative_above | 4) & sign)
+    d.flags[i + stride + 1] = d.flags[i + stride + 1] | 16
+}
+
+--- The samples are fractions while the 9/7 transform is undone.
+
+    They are stored in the same memory as the integers. ---
+fun to_fraction(v I32) F32 { F32.from_bits(v.to_u32_wrapping()) }
+
+fun from_fraction(v F32) I32 { v.to_bits().to_i32_wrapping() }
+
+--- Decode the part of a component that belongs to a tile. ---
+fun Decoder.decode_component(
+    d &mut Decoder, c &mut Component, coding &Coding, tile Rect, precincts []&mut Precinct) !void {
+    if tile.is_empty() {
+        return void
+    }
+    let @local = Arena()
+    let left = d.budget.left
+    let levels = coding.levels()
+    let blocks = d.blocks
+    blocks.style = coding.style[3]
+    mut at = 0
+    -- This is the image of the resolution before, which has half the size.
+    mut low = Rect(0, 0, 0, 0)
+    mut low_samples = @local.slice.<I32>(0, 0)
+    for resolution in 0..levels + 1 {
+        let scale = 1 << (levels - resolution)
+        let area = tile.divide(scale, scale)
+        let previous = low
+        let previous_samples = low_samples
+        low = area
+        if area.is_empty() {
+            low_samples = low_samples[0..0]
+            continue
+        }
+        let width = area.width()
+        -- The last resolution goes into the image. The other ones are only needed for the next one.
+        let is_last = resolution == levels
+        let stride = if is_last { c.width } else { width }
+        let out = if is_last {
+            c.samples[(area.y0 - c.area.y0) * stride + area.x0 - c.area.x0..]
+        } else {
+            try d.budget.spend(width, area.height() * 4)
+            @local.slice.<I32>(width * area.height(), 0)
+        }
+        low_samples = out
+        if is_last {
+            for y in 0..area.height() {
+                for x in y * stride..y * stride + width {
+                    out[x] = 0
+                }
+            }
+        }
+        -- Before the transform, each row has its low half first. The rows of the two halves
+        -- alternate.
+        let half = if resolution == 0 { 0 } else { 1 }
+        if not previous.is_empty() {
+            for y in 0..previous.height() {
+                let row = previous_samples[y * previous.width()..(y + 1) * previous.width()]
+                _ = out[(2 * (previous.y0 + y) - area.y0) * stride..].set(row)
+            }
+        }
+        for at < precincts.len and precincts[at].resolution == resolution {
+            for band in precincts[at].bands {
+                let whole = area.subband(band.kind, half)
+                let exponents = coding.step(resolution, band.kind)
+                let planes = (coding.quant[0] >> 5).to_int() + exponents[0] - 1 + coding.shift
+                let step = coding.fraction(c.bits, resolution, band.kind)
+                for i in 0..band.blocks.len {
+                    let block = &band.blocks[i]
+                    if block.first.is_none() {
+                        continue
+                    }
+                    let x = ((band.area.x0 >> band.block_width) + i % band.columns) << band.block_width
+                    let y = ((band.area.y0 >> band.block_height) + i / band.columns) << band.block_height
+                    let part = Rect(x, y, x + (1 << band.block_width), y + (1 << band.block_height))
+                        .intersect(band.area)
+                    blocks.width = part.width()
+                    blocks.height = part.height()
+                    let result = blocks.decode(block, band.kind, planes - block.zero_bits, d.allow_damage)
+                    match result {
+                        case Err if d.allow_damage: continue
+                        else: try result
+                    }
+                    let left = part.x0 - whole.x0 + (band.kind & 1) * previous.width()
+                    for y in 0..part.height() {
+                        let row = if half == 0 {
+                            part.y0 + y - area.y0
+                        } else {
+                            2 * (part.y0 + y) + (band.kind >> 1) - area.y0
+                        }
+                        blocks.write_row(
+                            y, out[row * stride + left..row * stride + left + part.width()], coding.shift, step)
+                    }
+                }
+            }
+            at += 1
+        }
+        if resolution > 0 {
+            -- The transform takes two halves of a row.
+            try d.budget.spend(width + 8, 4)
+            undo_transform(out, stride, area, coding.is_reversible(), @local)
+        }
+    }
+    -- The memory in `@local` is free again.
+    d.budget.left = left
+}
+
+--- Return the factor for the values of a subband, or 0 if they are not multiplied.
+
+    It includes the factors of the 9/7 transform for all levels, so `lift()` does not need them. ---
+fun Coding.fraction(c &Coding, bits Int, resolution Int, kind Int) F32 {
+    if c.is_reversible() {
+        return 0.0
+    }
+    let step = c.step(resolution, kind)
+    let gain = (kind & 1) + (kind >> 1)
+    let above = if resolution == 0 { c.levels() } else { c.levels() - resolution }
+    let factors = 2 * above - (if kind == 3 { 2 } else { 0 })
+    -- The values are twice as large as they should be.
+    let n = bits + gain - step[0] - 1
+    let size = if n < 0 { 1.0 / (1 << -n).to_float() } else { (1 << n).to_float() }
+    ((1.0 + step[1].to_float() / 2048.0) * size * scale_low.to_float().pow(factors.to_float())).to_f32()
+}
+
+--- Write a row of the decoded block. ---
+fun BlockDecoder.write_row(d &mut BlockDecoder, y Int, out []mut I32, shift Int, step F32) void {
+    let start = (y + 1) * (d.width + 2) + 1
+    let values = d.values[start..start + out.len]
+    -- A region of interest is stored with more bits than the rest, so its values are larger.
+    if shift > 0 and shift < 30 {
+        let limit = 2 << shift
+        for x in 0..out.len {
+            let v = values[x].to_int()
+            if v >= limit or v <= -limit {
+                values[x] = (v / (1 << shift)).to_i32_wrapping()
+            }
+        }
+    }
+    if step == 0.0 {
+        for x in 0..out.len {
+            out[x] = values[x] / 2
+        }
+    } else {
+        for x in 0..out.len {
+            out[x] = from_fraction(values[x].to_int().to_f32() * step)
+        }
+    }
+}
+
+--- These are the factors for the steps of the 9/7 transform, from the last one to the first. ---
+let lift_factors = [F32(0.443506852043971), 0.882911075530934, -0.052980118572961, -1.586134342059924]
+--- This is the factor for the low half. The high half is divided by it. ---
+let scale_low = F32(1.230174104914001)
+
+--- Do one step of the transform.
+
+    It changes the values of `out` by the ones before and after them. The steps 0 and 2 are for the
+    low half, and 1 and 3 are for the high half. ---
+fun lift(out []mut I32, before []I32, after []I32, step Int, is_reversible Bool) void {
+    let before = before[0..out.len]
+    let after = after[0..out.len]
+    when {
+    case not is_reversible:
+        let factor = lift_factors[step]
+        for i in 0..out.len {
+            let sum = to_fraction(before[i]) + to_fraction(after[i])
+            out[i] = from_fraction(to_fraction(out[i]) - factor * sum)
+        }
+    case step == 0:
+        for i in 0..out.len {
+            out[i] = out[i] -% ((before[i] +% after[i] +% 2) >> 2)
+        }
+    else:
+        for i in 0..out.len {
+            out[i] = out[i] +% ((before[i] +% after[i]) >> 1)
+        }
+    }
+}
+
+--- Undo one level of the wavelet transform. ---
+fun undo_transform(out []mut I32, stride Int, area Rect, is_reversible Bool, @a Arena) void {
+    let width = area.width()
+    let height = area.height()
+    let steps = if is_reversible { 2 } else { 4 }
+    let odd_x = area.x0 & 1
+    let odd_y = area.y0 & 1
+    -- These are the halves of a row, with room for one more value at both ends.
+    let low_len = (width + 1 - odd_x) / 2
+    let high_len = width - low_len
+    let low = @a.slice.<I32>(width / 2 + 4, 0)
+    let high = @a.slice.<I32>(width / 2 + 4, 0)
+    let low_start = 1 + odd_x
+    for y in 0..height {
+        let row = out[y * stride..y * stride + width]
+        if width == 1 {
+            undo_single(row, odd_x, is_reversible)
+            continue
+        }
+        _ = low[low_start..].set(row[0..low_len])
+        _ = high[1..].set(row[low_len..])
+        for step in 0..steps {
+            -- The row goes on as in a mirror at both ends.
+            if step & 1 == 0 {
+                high[0] = high[1]
+                high[high_len + 1] = high[high_len]
+                lift(low[low_start..low_start + low_len], high[low_start - 1..], high[low_start..], step, is_reversible)
+            } else {
+                low[low_start - 1] = low[low_start]
+                low[low_start + low_len] = low[low_start + low_len - 1]
+                lift(high[1..1 + high_len], low[1..], low[2..], step, is_reversible)
+            }
+        }
+        let first = if odd_x == 0 { low[1..] } else { high[1..] }
+        let second = if odd_x == 0 { high[1..] } else { low[2..] }
+        for x in 0..width / 2 {
+            row[2 * x] = first[x]
+            row[2 * x + 1] = second[x]
+        }
+        if width & 1 == 1 {
+            row[width - 1] = first[width / 2]
+        }
+    }
+    if height == 1 {
+        undo_single(out[0..width], odd_y, is_reversible)
+        return void
+    }
+    -- Every step runs one row behind the step before it. So a row stays in the cache until all of
+    -- its steps are done.
+    for n in 0..height + steps - 1 {
+        for step in 0..steps {
+            let y = n - step
+            if y < 0 or y >= height or (y + odd_y) & 1 != step & 1 {
+                continue
+            }
+            let above = if y == 0 { 1 } else { y - 1 }
+            let below = if y == height - 1 { y - 1 } else { y + 1 }
+            lift(out[y * stride..y * stride + width], out[above * stride..], out[below * stride..], step, is_reversible)
+        }
+    }
+}
+
+--- Undo the transform of a single sample. Only its scale has changed. ---
+fun undo_single(row []mut I32, odd Int, is_reversible Bool) void {
+    let factor = if odd == 1 { scale_low / 2.0 } else { 1.0 / scale_low }
+    let divisor = (1 + odd).to_i32_wrapping()
+    for x in 0..row.len {
+        row[x] = if is_reversible { row[x] / divisor } else { from_fraction(to_fraction(row[x]) * factor) }
+    }
+}
+
+--- Undo the mixing of the colors and turn the values of a tile into samples. ---
+fun Decoder.finish_tile(d &mut Decoder, tile Rect, params &Params) void {
+    let codings = params.codings
+    let is_reversible = codings[0].is_reversible()
+    -- OpenJPEG and hayro also ignore the mixing if the components do not fit together.
+    let is_mixed = params.is_mixed and codings.len >= 3 and
+        d.components[0].area.is_same(d.components[1].area) and d.components[0].area.is_same(d.components[2].area) and
+        codings[1].is_reversible() == is_reversible and codings[2].is_reversible() == is_reversible
+    for i in 0..codings.len {
+        let c = &mut d.components[i]
+        let area = tile.divide(c.step_x, c.step_y)
+        if area.is_empty() {
+            continue
+        }
+        let offset = if c.signed { 0 } else { 1 << (c.bits - 1) }
+        let min = if c.signed { -(1 << (c.bits - 1)) } else { 0 }
+        let max = min + (1 << c.bits) - 1
+        for y in area.y0 - c.area.y0..area.y1 - c.area.y0 {
+            let start = y * c.width + area.x0 - c.area.x0
+            let end = start + area.width()
+            if i == 0 and is_mixed {
+                unmix(
+                    c.samples[start..end], d.components[1].samples[start..end], d.components[2].samples[start..end],
+                    is_reversible)
+            }
+            finish_row(
+                c.samples[start..end], codings[i].is_reversible(), offset.to_i32_wrapping(), min.to_i32_wrapping(),
+                max.to_i32_wrapping())
+        }
+    }
+}
+
+--- Turn brightness and two differences of colors into red, green and blue. ---
+fun unmix(first []mut I32, second []mut I32, third []mut I32, is_reversible Bool) void {
+    let second = second[0..first.len]
+    let third = third[0..first.len]
+    if is_reversible {
+        for x in 0..first.len {
+            let green = first[x] -% ((second[x] +% third[x]) >> 2)
+            first[x] = third[x] +% green
+            third[x] = second[x] +% green
+            second[x] = green
+        }
+        return void
+    }
+    for x in 0..first.len {
+        let y = to_fraction(first[x])
+        let b = to_fraction(second[x])
+        let r = to_fraction(third[x])
+        first[x] = from_fraction(y + r * 1.402)
+        second[x] = from_fraction(y - b * 0.344136 - r * 0.714136)
+        third[x] = from_fraction(y + b * 1.772)
+    }
+}
+
+fun finish_row(row []mut I32, is_reversible Bool, offset I32, min I32, max I32) void {
+    if is_reversible {
+        for x in 0..row.len {
+            row[x] = cmp.max(min, cmp.min(row[x] +% offset, max))
+        }
+        return void
+    }
+    for x in 0..row.len {
+        let value = (to_fraction(row[x]) + 0.5).floor().to_int_clamped()
+        row[x] = clamp(value + offset.to_int(), min.to_int(), max.to_int()).to_i32_wrapping()
+    }
+}

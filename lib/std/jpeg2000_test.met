@@ -1,0 +1,1148 @@
+use std.base64
+use std.crc32
+use std.image
+use std.jpeg2000
+use std.test
+#if not os.wasm
+use std.fs
+#end
+
+-- These codestreams were written by OpenJPEG, without the comment that it adds.
+
+--- This is a gray image of 4 by 2 pixels: 0, 1, 2, 3 and 60, 120, 180, 240. ---
+let tiny_gray = m"
+    /0//UQApAAAAAAAEAAAAAgAAAAAAAAAAAAAABAAAAAIAAAAAAAAAAAABBwEB/1IADAAAAAEAAQQEAAH/XAAHQEBISFD/kAAKAAAA
+    AAAlAAH/k8+0DAZCwcHzgp+AJB9QEAsSCwPqfwsQ/9k=
+    "
+
+--- These are 2 by 2 pixels: (255, 0, 0), (0, 255, 0), (0, 0, 255) and (200, 100, 50). ---
+let tiny_rgb = m"
+    /0//UQAvAAAAAAACAAAAAgAAAAAAAAAAAAAAAgAAAAIAAAAAAAAAAAADBwEBBwEBBwEB/1IADAAAAAEAAAQEAAH/XAAEQED/kAAK
+    AAAAAAAnAAH/k9+AKAvvFu+n34AoCPUxkULfgDAGQScJq1//2Q==
+    "
+
+--- These are 2 by 2 pixels with alpha.
+
+    They are (0, 0, 0, 0), (255, 0, 0, 0), (0, 255, 51, 0) and (10, 20, 30, 128). ---
+let tiny_rgba = m"
+    /0//UQAyAAAAAAACAAAAAgAAAAAAAAAAAAAAAgAAAAIAAAAAAAAAAAAEBwEBBwEBBwEBBwEB/1IADAAAAAEAAAQEAAH/XAAEQED/
+    kAAKAAAAAAAtAAH/k9+AMAjyftrAv9+AMAZBJAuW39+AKAZH5oF734AQCLH/2Q==
+    "
+
+--- This is a codestream with 2 components of 1000 by 1000 samples, which are all 0.
+
+    There is one smaller image of 500 by 500 samples in front of each of them. ---
+let large_empty = m"
+    /0//UQAsAAAAAAPoAAAD6AAAAAAAAAAAAAAD6AAAA+gAAAAAAAAAAAACBwEBBwEB/1IADAAAAAEAAQQEAAH/XAAHQEhISEj/kAAK
+    AAAAAAASAAH/kwAAAAD/2Q==
+    "
+
+--- Return the bytes of a test image. ---
+fun bytes(text Str, @a Arena) []mut U8 {
+    let @local = Arena()
+    let packed = @local.slice.<U8>(text.data.len, 0)
+    mut len = 0
+    for c in text.data {
+        if c != '\n' {
+            packed[len] = c
+            len += 1
+        }
+    }
+    let out = @a.slice.<U8>(len, 0)
+    let data = try base64.std.decode(packed[0..len], out) else { panic("a test image is not base64") }
+    out[0..data.len]
+}
+
+--- Return a JP2 file with these boxes in its header. ---
+fun jp2(boxes []U8, codestream []U8, @a Arena) []mut U8 {
+    let @local = Arena()
+    let header = box(b"jp2h", boxes, @local)
+    let content = box(b"jp2c", codestream, @local)
+    let out = @a.slice.<U8>(header.len + content.len, 0)
+    _ = out.set(header)
+    _ = out[header.len..].set(content)
+    out
+}
+
+fun box(kind []U8, body []U8, @a Arena) []mut U8 {
+    let out = @a.slice.<U8>(8 + body.len, 0)
+    out[2] = (out.len >> 8).to_u8_wrapping()
+    out[3] = out.len.to_u8_wrapping()
+    _ = out[4..].set(kind)
+    _ = out[8..].set(body)
+    out
+}
+
+--- Change the number of bits of the components, give the image a color space, and check its pixels.
+
+    `want` has values up to 65535, which were calculated from the formulas with 64 bits. A pixel can
+    be `limit` away from them. ---
+fun check_colors(text Str, bits []U8, color_space U8, limit Int, want []Int) !void {
+    let @local = Arena()
+    let data = bytes(text, @local)
+    for count, i in bits {
+        data[42 + 3 * i] = count - 1
+    }
+    let img = try jpeg2000.decode(jp2(colr(color_space, @local), data, @local), @local)
+    try check_16_bits(&img, limit, want)
+}
+
+fun check_16_bits(img &image.Image, limit Int, want []Int) !void {
+    try test.ok(img.format == image.PixelFormat.rgb_16)
+    for v, i in want {
+        let got = (img.pixels[2 * i].to_int() << 8) | img.pixels[2 * i + 1].to_int()
+        try test.lte_int((got - v).abs(), limit)
+    }
+}
+
+--- Return the box for a color space with this number. ---
+fun colr(number U8, @a Arena) []mut U8 {
+    box(b"colr", [U8(1), 0, 0, 0, 0, 0, number][..], @a)
+}
+
+--- Return the data with some more bytes at `at`. ---
+fun insert(data []U8, at Int, more []U8, @a Arena) []mut U8 {
+    let out = @a.slice.<U8>(data.len + more.len, 0)
+    _ = out.set(data[0..at])
+    _ = out[at..].set(more)
+    _ = out[at + more.len..].set(data[at..])
+    out
+}
+
+fun decode_with(boxes []U8, codestream Str, @a Arena) !image.Image {
+    let @local = Arena()
+    jpeg2000.decode(jp2(boxes, bytes(codestream, @local), @local), @a)
+}
+
+pub fun main() void {
+    let @a = Arena()
+
+    let format_suite = test.Suite.new("jpeg2000: formats", @a)
+    format_suite.test("the format follows the image", fun() {
+        let @local = Arena()
+        let gray = try jpeg2000.decode(bytes(tiny_gray, @local), @local)
+        try test.eq(4, gray.width)
+        try test.eq(2, gray.height)
+        try test.eq(1, gray.format.size)
+        try test.eq(b"\x00\x01\x02\x03\x3C\x78\xB4\xF0", gray.pixels)
+        let rgb = try jpeg2000.decode(bytes(tiny_rgb, @local), @local)
+        try test.eq(3, rgb.format.size)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", rgb.pixels)
+        let rgba = try jpeg2000.decode(bytes(tiny_rgba, @local), @local)
+        try test.eq(4, rgba.format.size)
+        try test.eq(b"\x00\x00\x00\x00\xFF\x00\x00\x00\x00\xFF\x33\x00\x0A\x14\x1E\x80", rgba.pixels)
+    })
+    format_suite.test("the caller picks the format", fun() {
+        let @local = Arena()
+        let gray = bytes(tiny_gray, @local)
+        let as_rgb = try jpeg2000.decode(gray, @local, image.PixelFormat.rgb)
+        try test.eq(b"\x00\x00\x00\x01\x01\x01\x02\x02\x02\x03\x03\x03", as_rgb.pixels[0..12])
+        let as_rgba = try jpeg2000.decode(gray, @local, image.PixelFormat.rgba)
+        try test.eq(b"\x00\x00\x00\xFF\x01\x01\x01\xFF", as_rgba.pixels[0..8])
+        let as_gray = try jpeg2000.decode(bytes(tiny_rgb, @local), @local, image.PixelFormat.gray)
+        try test.eq(b"\x4C\x96\x1D\x7C", as_gray.pixels)
+        -- The alpha is left out, and the colors stay as they are.
+        let no_alpha = try jpeg2000.decode(bytes(tiny_rgba, @local), @local, image.PixelFormat.rgb)
+        try test.eq(b"\x00\x00\x00\xFF\x00\x00\x00\xFF\x33\x0A\x14\x1E", no_alpha.pixels)
+        let gray_alpha = try jpeg2000.decode(bytes(tiny_rgba, @local), @local, image.PixelFormat.gray_alpha)
+        try test.eq(b"\x00\x00\x4C\x00\x9C\x00\x12\x80", gray_alpha.pixels)
+        -- 8 bits are spread over the whole range of 16 bits.
+        let as_gray_16 = try jpeg2000.decode(gray, @local, image.PixelFormat.gray_16)
+        try test.eq(b"\x00\x00\x01\x01\x02\x02\x03\x03\x3C\x3C\x78\x78\xB4\xB4\xF0\xF0", as_gray_16.pixels)
+        let as_rgba_16 = try jpeg2000.decode(gray, @local, image.PixelFormat.rgba_16)
+        try test.eq(b"\x00\x00\x00\x00\x00\x00\xFF\xFF\x01\x01\x01\x01\x01\x01\xFF\xFF", as_rgba_16.pixels[0..16])
+    })
+    format_suite.test("the components are returned as they are stored", fun() {
+        let @local = Arena()
+        let components = try jpeg2000.decode_components(bytes(tiny_rgb, @local), @local)
+        try test.eq(3, components.len)
+        let red = components[0]
+        try test.eq(2, red.width)
+        try test.eq(2, red.height)
+        try test.eq(1, red.step_x)
+        try test.eq(1, red.step_y)
+        try test.eq(8, red.bits)
+        try test.ok(not red.signed)
+        try test.eq([I32(255), 0, 0, 200][..], red.samples)
+        try test.eq([I32(0), 255, 0, 100][..], components[1].samples)
+        try test.eq([I32(0), 0, 255, 50][..], components[2].samples)
+    })
+    format_suite.test("the size and the format without the pixels", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_rgba, @local)
+        let info = try jpeg2000.Info.parse(data)
+        try test.eq(2, info.width)
+        try test.eq(2, info.height)
+        try test.eq(4, info.format.size)
+        try test.eq(8, info.bits)
+        try test.ok(info.icc_profile.is_none())
+    })
+    _ = format_suite.run()
+
+    let color_suite = test.Suite.new("jpeg2000: colors", @a)
+    color_suite.test("sRGB", fun() {
+        let @local = Arena()
+        let image = try decode_with(colr(16, @local), tiny_rgb, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+        -- The number of a color space is no profile.
+        let info = try jpeg2000.Info.parse(jp2(colr(16, @local), bytes(tiny_rgb, @local), @local))
+        try test.ok(info.icc_profile.is_none())
+    })
+    color_suite.test("sYCC", fun() {
+        let @local = Arena()
+        let image = try decode_with(colr(18, @local), tiny_rgb, @local)
+        -- The first pixel has a brightness of 255, and its two colors are as low as possible.
+        try test.eq(b"\x4C\xFF\x1C", image.pixels[0..3])
+    })
+    color_suite.test("CMYK", fun() {
+        let @local = Arena()
+        let image = try decode_with(colr(12, @local), tiny_rgba, @local)
+        try test.eq(3, image.format.size)
+        -- No ink is white, and cyan takes the red away. Half of the black ink is half of the light.
+        try test.eq(b"\xFF\xFF\xFF\x00\xFF\xFF\xFF\x00\xCC\x7A\x75\x70", image.pixels)
+    })
+    color_suite.test("YCbCr with black", fun() {
+        let @local = Arena()
+        let image = try decode_with(colr(13, @local), tiny_rgba, @local)
+        try test.eq(b"\x00\x87\x00\x4C\xFF\x1C\x00\x0B\xE1\x00\x3A\x00", image.pixels)
+    })
+    color_suite.test("CIELab", fun() {
+        let @local = Arena()
+        let image = try decode_with(colr(14, @local), tiny_rgb, @local)
+        -- These were calculated from the formulas of CIELab and sRGB with 64 bits.
+        try test.eq(b"\x00\xFF\xFF\x33\x00\x6F\x00\x25\x00\x6B\xCE\xFF", image.pixels)
+    })
+    color_suite.test("color spaces with more than 8 bits", fun() {
+        -- This is YCbCr.
+        try check_colors(
+            tiny_rgb, b"\x0C\x0C\x0C", 18, 2,
+            [31936, 36976, 31178, 27855, 31490, 34329, 33577, 29981, 27097, 32178, 34973, 33134][..])
+        -- This is CMYK.
+        try check_colors(
+            tiny_rgba, b"\x0C\x0C\x0C\x0C", 12, 0,
+            [18488, 18488, 18488, 16320, 18488, 18488, 18488, 16320, 18054, 17320, 17240, 17160][..])
+        -- This is CIELab.
+        try check_colors(
+            tiny_rgb, b"\x0C\x0C\x0C", 14, 2,
+            [32645, 33162, 24180, 32905, 27626, 20495, 29662, 29046, 14598, 33785, 31692, 22301][..])
+        -- Here only the brightness of YCbCr has 12 bits. The middle of the others is 128 of 255, and
+        -- that is not the same as 2048 of 4095.
+        try check_colors(
+            tiny_rgb, b"\x0C\x08\x08", 18, 2,
+            [0, 65535, 0, 0, 42987, 65535, 65535, 18739, 0, 5823, 50720, 21176][..])
+    })
+    color_suite.test("CIELab with its own ranges and offsets", fun() {
+        let @local = Arena()
+        -- The lightness goes from 0 to 100. The two colors go from -128 to 127.
+        let lightness = b"\x01\x00\x00\x00\x00\x00\x0E\x00\x00\x00\x64\x00\x00\x00\x00"
+        let colors = b"\x00\x00\x00\xFF\x00\x00\x00\x80\x00\x00\x00\xFF\x00\x00\x00\x80\x00\x44\x35\x30"
+        let space = box(b"colr", lightness.concat([colors][..], @local), @local)
+        let image = try decode_with(space, tiny_rgb, @local)
+        -- These were calculated from the formulas of CIELab and sRGB with 64 bits. OpenJPEG gets
+        -- the same.
+        try test.eq(b"\x00\xFF\xFF\x00\x00\xC4\x00\x2F\x00\x00\xD6\xFF", image.pixels)
+    })
+    color_suite.test("the color space of an ICC profile", fun() {
+        let @local = Arena()
+        let body = @local.slice.<U8>(3 + 128, 0)
+        body[0] = 2
+        _ = body[19..].set(b"CMYK")
+        let data = jp2(box(b"colr", body, @local), bytes(tiny_rgba, @local), @local)
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(b"\xFF\xFF\xFF\x00\xFF\xFF", image.pixels[0..6])
+        let info = try jpeg2000.Info.parse(data)
+        try test.eq(3, info.format.size)
+        match info.icc_profile {
+            case None: try test.ok(false, "the profile is missing")
+            else profile:
+                try test.eq(128, profile.len)
+                try test.eq(b"CMYK", profile[16..20])
+        }
+    })
+    color_suite.test("a color space that does not fit is ignored", fun() {
+        let @local = Arena()
+        -- This is CMYK, but there are only three channels.
+        let image = try decode_with(colr(12, @local), tiny_rgb, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    color_suite.test("the first of two color spaces counts", fun() {
+        let @local = Arena()
+        let boxes = colr(16, @local).concat([colr(18, @local)][..], @local)
+        let image = try decode_with(boxes, tiny_rgb, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    color_suite.test("the alpha in front of the colors", fun() {
+        let @local = Arena()
+        let order = box(
+            b"cdef",
+            b"\x00\x04\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x01\x00\x02\x00\x00\x00\x02\x00\x03\x00\x00\x00\x03",
+            @local)
+        let image = try decode_with(order, tiny_rgba, @local)
+        try test.eq(b"\x00\x00\x00\x00\x00\x00\x00\xFF\xFF\x33\x00\x00\x14\x1E\x80\x0A", image.pixels)
+    })
+    color_suite.test("channels in another order", fun() {
+        let @local = Arena()
+        -- The first channel is blue and the last one is red.
+        let order = box(
+            b"cdef", b"\x00\x03\x00\x00\x00\x00\x00\x03\x00\x01\x00\x00\x00\x02\x00\x02\x00\x00\x00\x01", @local)
+        let image = try decode_with(order, tiny_rgb, @local)
+        try test.eq(b"\x00\x00\xFF\x00\xFF\x00\xFF\x00\x00\x32\x64\xC8", image.pixels)
+    })
+    color_suite.test("a palette", fun() {
+        let @local = Arena()
+        -- It has the colors (10, 20, 30), (40, 50, 60) and (70, 80, 90).
+        let palette = box(b"pclr", b"\x00\x03\x03\x07\x07\x07\x0A\x14\x1E\x28\x32\x3C\x46\x50\x5A", @local)
+        let columns = box(b"cmap", b"\x00\x00\x01\x00\x00\x00\x01\x01\x00\x00\x01\x02", @local)
+        let image = try decode_with(palette.concat([columns][..], @local), tiny_gray, @local)
+        try test.eq(3, image.format.size)
+        -- All indexes behind the palette are the last color.
+        try test.eq(b"\x0A\x14\x1E\x28\x32\x3C\x46\x50\x5A\x46\x50\x5A", image.pixels[0..12])
+        -- Some files apply the palette only to the first channel. OpenJPEG and FFmpeg apply it to
+        -- all of them.
+        let first = box(b"cmap", b"\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00", @local)
+        let repaired = try decode_with(palette.concat([first][..], @local), tiny_gray, @local)
+        try test.eq(b"\x0A\x14\x1E\x28\x32\x3C\x46\x50\x5A\x46\x50\x5A", repaired.pixels[0..12])
+    })
+    color_suite.test("a palette with YCbCr colors of 8 and 16 bits", fun() {
+        let @local = Arena()
+        -- Only the second column has 16 bits. The colors are (100, 0x9000, 60) and (200, 0x8000, 128),
+        -- and the second one is gray.
+        let palette = box(b"pclr", b"\x00\x02\x03\x07\x0F\x07\x64\x90\x00\x3C\xC8\x80\x00\x80", @local)
+        let columns = box(b"cmap", b"\x00\x00\x01\x00\x00\x00\x01\x01\x00\x00\x01\x02", @local)
+        let img = try decode_with(palette.concat([columns, colr(18, @local)][..], @local), tiny_gray, @local)
+        try check_16_bits(&img, 2, [1199, 36771, 32958, 51400, 51400, 51400][..])
+    })
+    color_suite.test("a palette that is broken", fun() {
+        let @local = Arena()
+        let columns = box(b"cmap", b"\x00\x00\x01\x00", @local)
+        -- There is no color, then the only color is cut off, and then the column does not exist.
+        let empty = box(b"pclr", b"\x00\x00\x01\x07", @local).concat([columns][..], @local)
+        try test.err(decode_with(empty, tiny_gray, @local), jpeg2000.DecodeErr.malformed)
+        let cut = box(b"pclr", b"\x00\x01\x01\x07", @local).concat([columns][..], @local)
+        try test.err(decode_with(cut, tiny_gray, @local), jpeg2000.DecodeErr.malformed)
+        let wrong = box(b"cmap", b"\x00\x00\x01\x01", @local)
+        let column = box(b"pclr", b"\x00\x01\x01\x07\x0A", @local).concat([wrong][..], @local)
+        try test.err(decode_with(column, tiny_gray, @local), jpeg2000.DecodeErr.malformed)
+        -- Here it is the second column that has 128 bits, and nothing uses it.
+        let unused = box(b"pclr", b"\x00\x01\x02\x07\x7F\x0A", @local).concat([columns][..], @local)
+        try test.err(decode_with(unused, tiny_gray, @local), jpeg2000.DecodeErr.malformed)
+        -- Here the box that applies the palette is missing.
+        let alone = box(b"pclr", b"\x00\x01\x01\x07\x0A", @local)
+        try test.err(decode_with(alone, tiny_gray, @local), jpeg2000.DecodeErr.malformed)
+        -- The components do not need the palette. OpenJPEG returns them too.
+        let data = jp2(alone, bytes(tiny_gray, @local), @local)
+        let components = try jpeg2000.decode_components(data, @local)
+        try test.eq([I32(0), 1, 2, 3, 60, 120, 180, 240][..], components[0].samples)
+    })
+    _ = color_suite.run()
+
+    let header_suite = test.Suite.new("jpeg2000: boxes and segments", @a)
+    header_suite.test("a box whose length has 64 bits", fun() {
+        let @local = Arena()
+        let long = b"\x00\x00\x00\x01xml \x00\x00\x00\x00\x00\x00\x00\x14<x/>"
+        let data = insert(jp2(colr(16, @local), bytes(tiny_rgb, @local), @local), 0, long, @local)
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    header_suite.test("a codestream that goes up to the end of the file", fun() {
+        let @local = Arena()
+        let data = insert(bytes(tiny_rgb, @local), 0, b"\x00\x00\x00\x00jp2c", @local)
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    header_suite.test("a marker without a segment", fun() {
+        let @local = Arena()
+        let data = insert(bytes(tiny_rgb, @local), 65, b"\xFF\x35", @local)
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    header_suite.test("the settings of a component in front of the ones for all", fun() {
+        let @local = Arena()
+        let steps = b"\xFF\x5D\x00\x05\x00\x40\x40\xFF\x5D\x00\x05\x01\x40\x40\xFF\x5D\x00\x05\x02\x40\x40"
+        let data = insert(bytes(tiny_rgb, @local), 65, steps, @local)
+        -- This is the step for all components, which is wrong now.
+        data[65 + steps.len + 5] = 0x50
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    header_suite.test("a tile that goes up to the end of the data", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)
+        -- This is the length of the tile.
+        _ = data[74..].set(b"\x00\x00\x00\x00")
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(b"\x00\x01\x02\x03\x3C\x78\xB4\xF0", image.pixels)
+        -- Now only the packets can tell that something is missing.
+        for len in 82..105 {
+            try test.err(jpeg2000.decode(data[0..len], @local), jpeg2000.DecodeErr.malformed)
+        }
+    })
+    _ = header_suite.run()
+
+    let limit_suite = test.Suite.new("jpeg2000: limits", @a)
+    limit_suite.test("an image that is larger than max_size", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)
+        try test.err(jpeg2000.decode(data, @local, max_size = 1000), jpeg2000.DecodeErr.too_large)
+        try test.err(jpeg2000.decode_components(data, @local, max_size = 1000), jpeg2000.DecodeErr.too_large)
+        -- This is not damage, so it stays an error.
+        try test.err(
+            jpeg2000.decode(data, @local, allow_damage = true, max_size = 1000), jpeg2000.DecodeErr.too_large)
+        _ = try jpeg2000.decode(data, @local, max_size = 10000)
+    })
+    limit_suite.test("a few bytes that ask for a huge image", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)
+        -- The image and its only tile have 4294967044 by 4294967042 pixels.
+        for at in [8, 12, 24, 28] {
+            _ = data[at..].set(b"\xFF\xFF\xFF")
+        }
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.too_large)
+        try test.err(jpeg2000.decode_components(data, @local), jpeg2000.DecodeErr.too_large)
+        -- Nothing is decoded here, so the size is only a number.
+        try test.eq(4294967044, (try jpeg2000.Info.parse(data)).width)
+    })
+    limit_suite.test("the smaller images in front of the last one count too", fun() {
+        let @local = Arena()
+        let data = bytes(large_empty, @local)
+        -- The samples take 8 MB. One smaller image takes 1 MB, and it is free again before the
+        -- next component needs one. Everything else takes less than 0.1 MB.
+        try test.err(
+            jpeg2000.decode_components(data, @local, max_size = 8_500_000), jpeg2000.DecodeErr.too_large)
+        let components = try jpeg2000.decode_components(data, @local, max_size = 9_500_000)
+        try test.eq(2, components.len)
+    })
+    limit_suite.test("the rows of a wide image count too", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)
+        -- The image and its only tile have 1000000 pixels in one row. The samples take 4 MB. The
+        -- pixels take 1 MB, and up to 26 MB on the way.
+        for at in [8, 24] {
+            _ = data[at..].set(b"\x00\x0F\x42\x40\x00\x00\x00\x01")
+        }
+        try test.err(
+            jpeg2000.decode(data, @local, allow_damage = true, max_size = 25_000_000), jpeg2000.DecodeErr.too_large)
+        let img = try jpeg2000.decode(data, @local, allow_damage = true, max_size = 60_000_000)
+        try test.eq(1000000, img.width)
+    })
+    limit_suite.test("millions of precincts of one sample", fun() {
+        let @local = Arena()
+        let data = insert(bytes(tiny_gray, @local), 59, b"\x00", @local)
+        -- The image and its only tile have 2048 by 2048 pixels.
+        for at in [10, 14, 26, 30] {
+            _ = data[at..].set(b"\x08\x00")
+        }
+        -- The segment has no levels now. It has the size of a precinct, which is 1 by 1.
+        data[48] = 0x0D
+        data[49] = 1
+        data[54] = 0
+        -- The samples take 16 MiB. The precincts would take much more.
+        try test.err(jpeg2000.decode_components(data, @local, max_size = 100_000_000), jpeg2000.DecodeErr.too_large)
+    })
+    limit_suite.test("sizes that are not allowed", fun() {
+        let @local = Arena()
+        let no_tile = bytes(tiny_gray, @local)
+        -- This is the width of a tile.
+        no_tile[27] = 0
+        try test.err(jpeg2000.decode(no_tile, @local), jpeg2000.DecodeErr.malformed)
+        let short_part = bytes(tiny_gray, @local)
+        -- This is the length of the tile, which is shorter than its first segment now.
+        short_part[77] = 5
+        try test.err(jpeg2000.decode(short_part, @local), jpeg2000.DecodeErr.malformed)
+        -- The precincts of the first level have a width of 1. Its subbands have half of that.
+        let no_precinct = insert(bytes(tiny_gray, @local), 59, b"\x11\x10", @local)
+        no_precinct[48] = 0x0E
+        no_precinct[49] = 1
+        try test.err(jpeg2000.decode(no_precinct, @local), jpeg2000.DecodeErr.malformed)
+    })
+    limit_suite.test("values that are not allowed", fun() {
+        let @local = Arena()
+        let order = bytes(tiny_gray, @local)
+        -- There are only the orders 0 to 4.
+        order[50] = 5
+        try test.err(jpeg2000.decode(order, @local), jpeg2000.DecodeErr.malformed)
+        let mixed = bytes(tiny_gray, @local)
+        -- Part 2 of the standard has more ways to mix the components.
+        mixed[53] = 2
+        try test.err(jpeg2000.decode(mixed, @local), jpeg2000.DecodeErr.unsupported)
+        let block = bytes(tiny_gray, @local)
+        -- A block has 64 by 128 samples now, and 4096 is the limit.
+        block[55] = 4
+        block[56] = 5
+        try test.err(jpeg2000.decode(block, @local), jpeg2000.DecodeErr.malformed)
+        let transform = bytes(tiny_gray, @local)
+        -- There are only the transforms 0 and 1.
+        transform[58] = 2
+        try test.err(jpeg2000.decode(transform, @local), jpeg2000.DecodeErr.malformed)
+    })
+    limit_suite.test("High-Throughput JPEG 2000 is not supported", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)
+        -- This is the style of the blocks.
+        data[57] = 0x40
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.unsupported)
+        try test.err(jpeg2000.decode(data, @local, allow_damage = true), jpeg2000.DecodeErr.unsupported)
+    })
+    limit_suite.test("a component without samples", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_rgb, @local)
+        -- The image starts at the column 1 now, and the last component has a sample in every 255th.
+        data[11] = 3
+        data[19] = 1
+        data[35] = 1
+        data[49] = 255
+        let components = try jpeg2000.decode_components(data, @local)
+        try test.eq([I32(255), 0, 0, 200][..], components[0].samples)
+        try test.eq(0, components[2].samples.len)
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.malformed)
+    })
+    limit_suite.test("data that is not JPEG 2000", fun() {
+        let @local = Arena()
+        try test.err(jpeg2000.decode(b"", @local), jpeg2000.DecodeErr.malformed)
+        try test.err(jpeg2000.decode(b"This is only a text.", @local), jpeg2000.DecodeErr.malformed)
+        try test.err(
+            jpeg2000.decode(b"This is only a text.", @local, allow_damage = true), jpeg2000.DecodeErr.malformed)
+        try test.err(jpeg2000.Info.parse(b"This is only a text."), jpeg2000.DecodeErr.malformed)
+    })
+    _ = limit_suite.run()
+
+    let damage_suite = test.Suite.new("jpeg2000: damaged data", @a)
+    damage_suite.test("an image that is cut off anywhere", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)
+        let want = try jpeg2000.decode(data, @local)
+        -- The pixels start at 82, and the last two bytes are only the marker for the end.
+        for len in 0..data.len - 2 {
+            try test.err(jpeg2000.decode(data[0..len], @local), jpeg2000.DecodeErr.malformed)
+        }
+        for len in 0..82 {
+            try test.err(jpeg2000.decode(data[0..len], @local, allow_damage = true), jpeg2000.DecodeErr.malformed)
+        }
+        for len in 82..data.len - 2 {
+            let image = try jpeg2000.decode(data[0..len], @local, allow_damage = true)
+            try test.eq(8, image.pixels.len)
+        }
+        let no_end = try jpeg2000.decode(data[0..data.len - 2], @local)
+        try test.eq(want.pixels, no_end.pixels)
+    })
+    damage_suite.test("every damaged byte is an error or an image", fun() {
+        let @local = Arena()
+        for text in [tiny_gray, tiny_rgb] {
+            let data = bytes(text, @local)
+            for at in 0..data.len {
+                let old = data[at]
+                for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+                    let @image = Arena()
+                    data[at] = old ^ change
+                    -- Some of these ask for a larger image, so this needs a limit to be fast.
+                    match jpeg2000.decode(data, @image, max_size = 100000) {
+                        case Err:
+                        else image: try test.eq(image.width * image.height * image.format.size, image.pixels.len)
+                    }
+                    match jpeg2000.decode(data, @image, allow_damage = true, max_size = 100000) {
+                        case Err:
+                        else image: try test.eq(image.width * image.height * image.format.size, image.pixels.len)
+                    }
+                }
+                data[at] = old
+            }
+        }
+    })
+    damage_suite.test("damaged boxes in front of the codestream", fun() {
+        let @local = Arena()
+        let data = jp2(colr(16, @local), bytes(tiny_rgb, @local), @local)
+        -- The header goes on up to 2 bytes behind the start of the next box.
+        data[3] += 2
+        data[11] += 2
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.malformed)
+        let image = try jpeg2000.decode(data, @local, allow_damage = true)
+        try test.eq(b"\xFF\x00\x00\x00\xFF\x00\x00\x00\xFF\xC8\x64\x32", image.pixels)
+    })
+    damage_suite.test("the example of the documentation", fun() {
+        let @local = Arena()
+        let data = bytes(tiny_gray, @local)[0..100]
+        let image = match jpeg2000.decode(data, @local) {
+            case Err: try jpeg2000.decode(data, @local, allow_damage = true)
+            else image: image
+        }
+        try test.eq(4, image.width)
+    })
+    _ = damage_suite.run()
+
+    #if not os.wasm
+    test_samples()
+    #end
+}
+
+#if not os.wasm
+-- `hayro` draws the same picture with almost every sample. These are the checksums of its pixels.
+let main_gray = U32(0x0602F62F)
+let main_rgb = U32(0x76009388)
+let main_palette = U32(0x31713F6F)
+--- This is the checksum of `own/openjpeg-lossless.jp2` and of the photo that it was made from. ---
+let photo = U32(0xE887A2AF)
+let small_photo = U32(0xFA3ACA9B)
+
+fun load(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/jpeg2000/{path}".build(@a)), @a)
+}
+
+--- Check the pixels of a file in `test/jpeg2000` by their CRC-32. ---
+fun check(want U32, path Str) !void {
+    let @local = Arena()
+    let image = try jpeg2000.decode(try load(path, @local), @local)
+    try test.eq(want, crc32.crc32(image.pixels), path)
+}
+
+--- Return the CRC-32 of the samples of a component as little-endian numbers with 32 bits. ---
+fun checksum(c &jpeg2000.Component) U32 {
+    let @local = Arena()
+    let out = @local.slice.<U8>(4 * c.samples.len, 0)
+    for v, i in c.samples {
+        for k in 0..4 {
+            out[4 * i + k] = (v.to_int() >> (8 * k)).to_u8_wrapping()
+        }
+    }
+    crc32.crc32(out)
+}
+
+--- Return the largest and the average difference of two images. The average is in hundredths. ---
+fun differences(a []U8, b []U8) [2]Int {
+    mut largest = 0
+    mut sum = 0
+    for i in 0..a.len {
+        let d = (a[i].to_int() - b[i].to_int()).abs()
+        largest = if d > largest { d } else { largest }
+        sum += d
+    }
+    [largest, 100 * sum / a.len]
+}
+
+--- Check that no pixel is farther than `limit` from the one of another file, with 8 bits. ---
+fun check_close(path Str, other Str, limit Int) !void {
+    let @local = Arena()
+    let a = try jpeg2000.decode(try load(path, @local), @local, image.PixelFormat.rgb)
+    let b = try jpeg2000.decode(try load(other, @local), @local, image.PixelFormat.rgb)
+    try test.eq(b.pixels.len, a.pixels.len, path)
+    try test.lte_int(differences(a.pixels, b.pixels)[0], limit, path)
+}
+
+--- Check that a strongly compressed file still looks like another one. ---
+fun check_similar(path Str, other Str, average Int) !void {
+    let @local = Arena()
+    let a = try jpeg2000.decode(try load(path, @local), @local)
+    let b = try jpeg2000.decode(try load(other, @local), @local)
+    try test.eq(b.pixels.len, a.pixels.len, path)
+    try test.lte_int(differences(a.pixels, b.pixels)[1], average, path)
+}
+
+fun check_err(path Str, want Err) !void {
+    let @local = Arena()
+    try test.err(jpeg2000.decode(try load(path, @local), @local), want, path)
+}
+
+--- Return a part of an image. ---
+fun crop(image &image.Image, x0 Int, y0 Int, x1 Int, y1 Int, @a Arena) []mut U8 {
+    let len = (x1 - x0) * image.format.size
+    let out = @a.slice.<U8>(len * (y1 - y0), 0)
+    for y in y0..y1 {
+        let start = (y * image.width + x0) * image.format.size
+        _ = out[(y - y0) * len..].set(image.pixels[start..start + len])
+    }
+    out
+}
+
+fun test_samples() void {
+    let @a = Arena()
+
+    let encoder_suite = test.Suite.new("jpeg2000: files of many programs", @a)
+    encoder_suite.test("OpenJPEG", fun() {
+        try check(photo, "own/openjpeg-lossless.jp2")
+        try check_similar("own/openjpeg-layers.jp2", "own/openjpeg-lossless.jp2", 360)
+        -- These are the five orders for the packets, each with tiles, layers and small precincts.
+        try check(small_photo, "own/order-lrcp.j2k")
+        try check(small_photo, "own/order-rlcp.j2k")
+        try check(small_photo, "own/order-rpcl.j2k")
+        try check(small_photo, "own/order-pcrl.j2k")
+        try check(small_photo, "own/order-cprl.j2k")
+        -- The last tiles are one pixel wide or high.
+        try check(U32(0x3F7D0276), "gdal/513x513.jp2")
+    })
+    encoder_suite.test("JasPer", fun() {
+        try check_similar("own/jasper.jp2", "own/openjpeg-lossless.jp2", 230)
+    })
+    encoder_suite.test("FFmpeg", fun() {
+        -- The colors are stored as YCbCr with half the size.
+        try check_similar("own/ffmpeg.jp2", "own/openjpeg-lossless.jp2", 310)
+    })
+    encoder_suite.test("Apple", fun() {
+        try check_similar("own/apple.jp2", "own/openjpeg-lossless.jp2", 470)
+    })
+    encoder_suite.test("Kakadu", fun() {
+        try check(U32(0x4BA93DF5), "gdal/byte.jp2")
+        try check(U32(0xC552BDFF), "gdal/rgbwcmyk01_YeGeo_kakadu.jp2")
+        try check(U32(0xCE1CC816), "gdal/small_200ppcm.jp2")
+        try check_close("gdal/int16.jp2", "gdal/int16_lossless.jp2", 1)
+    })
+    encoder_suite.test("ECW", fun() {
+        -- Three components have 13 bits, and the alpha has 1.
+        try check(U32(0x84D9D210), "gdal/3_13bit_and_1bit.jp2")
+        try check(U32(0xB0FF6D15), "gdal/byte_with_xmp.jp2")
+        -- This one has no marker for the end, and its only tile does not say how long it is.
+        -- OpenJPEG and FFmpeg lose the last 2 bytes then. FFmpeg gives the same pixels as we do if
+        -- the marker is added.
+        try check(U32(0xF4FAC89D), "gdal/rgb16_ecwsdk.jp2")
+    })
+    encoder_suite.test("Aware", fun() {
+        let @local = Arena()
+        -- Only the start of the file is here. It is larger than the profile in it.
+        let info = try jpeg2000.Info.parse(try load("pillow/balloon_eciRGBv2_aware.jp2", @local))
+        try test.eq(2717, info.width)
+        try test.eq(3701, info.height)
+        try test.eq(3, info.format.size)
+        match info.icc_profile {
+            case None: try test.ok(false, "the profile is missing")
+            else profile: try test.eq(b"acsp", profile[36..40])
+        }
+    })
+    _ = encoder_suite.run()
+
+    let sample_suite = test.Suite.new("jpeg2000: samples", @a)
+    sample_suite.test("more and less than 8 bits", fun() {
+        let @local = Arena()
+        try check(U32(0x1816F96C), "hayro/codestream_precision_4.j2k")
+        try check(U32(0x1816F96C), "hayro/codestream_signed_4.j2k")
+        try check(U32(0xA0DA58D3), "hayro/codestream_precision_12.j2k")
+        try check(U32(0x9C5084D8), "pillow/9bit.j2k")
+        try check(U32(0x931C4B80), "pillow/16bit.cropped.jp2")
+        -- The colors have 5 bits and the alpha has 1.
+        try check(U32(0xB7F34D6A), "hayro/codestream_precision_mixed.j2k")
+        let twelve = try jpeg2000.decode_components(
+            try load("hayro/codestream_precision_12.j2k", @local), @local)
+        try test.eq(12, twelve[0].bits)
+        try test.eq(U32(0xB3525156), checksum(&twelve[0]))
+        let sixteen = try jpeg2000.decode_components(try load("pillow/16bit.cropped.jp2", @local), @local)
+        try test.eq(16, sixteen[0].bits)
+        try test.eq(U32(0x7F3F8A27), checksum(&sixteen[0]))
+    })
+    sample_suite.test("an image with more than 8 bits has 16 bits, or 8 if the caller wants that", fun() {
+        let @local = Arena()
+        let gray = try load("hayro/codestream_precision_12.j2k", @local)
+        try test.ok((try jpeg2000.Info.parse(gray)).format == image.PixelFormat.gray_16)
+        try test.ok((try jpeg2000.decode(gray, @local)).format == image.PixelFormat.gray_16)
+        let small = try jpeg2000.decode(gray, @local, image.PixelFormat.gray)
+        try test.eq(U32(0x4EA8646D), crc32.crc32(small.pixels))
+        -- Only the colors have more than 8 bits here. The alpha has 1.
+        let colors = try load("gdal/3_13bit_and_1bit.jp2", @local)
+        try test.ok((try jpeg2000.decode(colors, @local)).format == image.PixelFormat.rgba_16)
+        let small_colors = try jpeg2000.decode(colors, @local, image.PixelFormat.rgba)
+        try test.eq(U32(0xC5D41A8D), crc32.crc32(small_colors.pixels))
+        -- These samples have 20 bits.
+        try check(U32(0x109C197E), "gdal/uint32_2x2_lossless_nbits_20.j2k")
+    })
+    sample_suite.test("signed samples", fun() {
+        let @local = Arena()
+        try check(U32(0xB2CA1017), "gdal/int16_lossless.jp2")
+        let four = try jpeg2000.decode_components(try load("hayro/codestream_signed_4.j2k", @local), @local)
+        try test.ok(four[0].signed)
+        try test.eq(U32(0xE5A698A1), checksum(&four[0]))
+        let data = try load("gdal/int16_lossless.jp2", @local)
+        let sixteen = try jpeg2000.decode_components(data, @local)
+        try test.ok(sixteen[0].signed)
+        try test.eq(16, (try jpeg2000.Info.parse(data)).bits)
+        try test.eq(U32(0x781B3B62), checksum(&sixteen[0]))
+    })
+    sample_suite.test("samples of 1, 20 and 23 bits", fun() {
+        let @local = Arena()
+        -- These are floating-point numbers, split into the sign, the exponent and the mantissa.
+        let parts = try jpeg2000.decode_components(
+            try load("gdal/float32_ieee754_split_reversible.jp2", @local), @local)
+        try test.eq(3, parts.len)
+        try test.eq(U32(0xC5117D35), checksum(&parts[0]))
+        try test.eq(U32(0xEC963325), checksum(&parts[1]))
+        try test.eq(23, parts[2].bits)
+        try test.eq(U32(0x89BA942E), checksum(&parts[2]))
+        let twenty = try jpeg2000.decode_components(
+            try load("gdal/uint32_2x2_lossless_nbits_20.j2k", @local), @local)
+        try test.eq([I32(0), 1048575, 1048574, 524288][..], twenty[0].samples)
+    })
+    sample_suite.test("samples out of their range are clamped", fun() {
+        try check(U32(0x4533D390), "hayro/codestream_out_of_range.j2k")
+        try check(U32(0x4533D390), "hayro/codestream_out_of_range_signed.j2k")
+    })
+    sample_suite.test("more components than colors", fun() {
+        let @local = Arena()
+        let data = try load("hayro/codestream_components_5_subsampled.j2k", @local)
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.unsupported)
+        let components = try jpeg2000.decode_components(data, @local)
+        try test.eq(5, components.len)
+        try test.eq(U32(0xA65AC350), checksum(&components[0]))
+        try test.eq(U32(0xA642793D), checksum(&components[1]))
+        try test.eq(U32(0xCFFB66C5), checksum(&components[2]))
+        -- The last two have half the width and half the height.
+        try test.eq(2, components[3].step_x)
+        try test.eq(64, components[3].width)
+        try test.eq(U32(0x27D6BC18), checksum(&components[3]))
+        try test.eq(U32(0x0F3DBC1A), checksum(&components[4]))
+        let many = try jpeg2000.decode_components(try load("hayro/packets_components_256.j2k", @local), @local)
+        try test.eq(256, many.len)
+        try test.eq(U32(0x7A5438C8), checksum(&many[0]))
+        try test.eq(U32(0x7A5438C8), checksum(&many[4]))
+    })
+    _ = sample_suite.run()
+
+    let size_suite = test.Suite.new("jpeg2000: sizes, tiles and steps", @a)
+    size_suite.test("small and odd sizes", fun() {
+        try check(U32(0xA027A7E4), "hayro/codestream_tiny.j2k")
+        try check(U32(0x16503682), "hayro/codestream_odd_size.j2k")
+        try check(U32(0xA0AF7707), "hayro/codestream_single_row.j2k")
+        try check(U32(0xA0AF7707), "hayro/codestream_single_row_odd_offset.j2k")
+        try check(U32(0x42843B24), "pillow/00r0_gray_l.jp2")
+    })
+    size_suite.test("images that do not start at 0", fun() {
+        try check(main_gray, "hayro/codestream_offset_large.j2k")
+        try check(main_gray, "hayro/codestream_tiles_offset_many.j2k")
+        try check(U32(0xD4057158), "gdal/byte_image_origin_not_zero.jp2")
+    })
+    size_suite.test("components with fewer samples than pixels", fun() {
+        try check(U32(0x894FA51E), "hayro/codestream_subsampling_2x2.j2k")
+        try check(U32(0x619B737D), "hayro/codestream_subsampling_all_odd.j2k")
+        try check(U32(0xFD7E48ED), "hayro/codestream_subsampling_odd_factors.j2k")
+        try check(U32(0x953337BC), "hayro/codestream_subsampling_with_offset.j2k")
+        try check(U32(0x848199B3), "hayro/codestream_tall_narrow_subsampled_offset.j2k")
+        -- The alpha has its own width.
+        try check(U32(0x7159AD65), "pillow/00r1_graya_la.jp2")
+    })
+    size_suite.test("the levels of the transform", fun() {
+        try check(main_gray, "hayro/codestream_levels_0.j2k")
+        try check(main_gray, "hayro/codestream_levels_8.j2k")
+        try check(U32(0x60A49F46), "hayro/codestream_levels_more_than_size.j2k")
+        try check(main_rgb, "hayro/codestream_levels_per_component.j2k")
+    })
+    size_suite.test("the sizes of blocks and precincts", fun() {
+        try check(main_gray, "hayro/codestream_codeblock_4x16.j2k")
+        try check(main_gray, "hayro/codestream_codeblock_128x32.j2k")
+        try check(main_gray, "hayro/codestream_codeblock_precinct_limited.j2k")
+        try check(U32(0x1F07F5D8), "hayro/codestream_precincts_1x1.j2k")
+        try check(main_gray, "hayro/codestream_precincts_non_square.j2k")
+        -- The tile starts in the middle of a precinct.
+        try check(U32(0xF8E2A97E), "hayro/wavelet_reduced_precinct_limited.j2k")
+        let @local = Arena()
+        let whole = try jpeg2000.decode(try load("own/openjpeg-lossless.jp2", @local), @local)
+        let part = try jpeg2000.decode(try load("own/precinct-middle.j2k", @local), @local)
+        try test.eq(crop(&whole, 30, 20, 62, 52, @local), part.pixels)
+    })
+    size_suite.test("tiles with their own settings", fun() {
+        try check(main_gray, "hayro/codestream_tile_cod_layers.j2k")
+        try check(main_rgb, "hayro/codestream_tile_coc_qcc.j2k")
+        -- Some tiles use the lossy transform and some the lossless one.
+        try check_close("hayro/mct_tile_cod_wavelet.j2k", "hayro/mct_rct.j2k", 3)
+    })
+    size_suite.test("tiles in several parts", fun() {
+        try check(main_gray, "hayro/tile_parts_interleaved.j2k")
+        try check(main_gray, "hayro/tile_parts_split_layer.j2k")
+        try check(main_gray, "hayro/tile_parts_sot_only_tile_part.j2k")
+        try check(main_gray, "hayro/tile_parts_cod_qcd_in_later_tile_part.j2k")
+        -- The number of the parts is wrong here.
+        try check(main_gray, "hayro/tile_parts_tnsot_too_small.j2k")
+        try check(main_gray, "hayro/tile_parts_trailing_packet_data.j2k")
+    })
+    _ = size_suite.run()
+
+    let block_suite = test.Suite.new("jpeg2000: blocks and packets", @a)
+    block_suite.test("the styles of the blocks", fun() {
+        try check(main_gray, "hayro/code_blocks_vcausal.j2k")
+        try check(main_gray, "hayro/code_blocks_termall_layers.j2k")
+        try check(main_gray, "hayro/code_blocks_bypass_termall.j2k")
+        try check(main_gray, "hayro/code_blocks_bypass_segment_spans_layers.j2k")
+        try check(main_gray, "hayro/code_blocks_all_but_termall.j2k")
+        try check(main_gray, "hayro/code_blocks_all_styles.j2k")
+    })
+    block_suite.test("the headers of the packets", fun() {
+        try check(main_gray, "hayro/packets_layers_many.j2k")
+        try check(main_gray, "hayro/packets_late_inclusion.j2k")
+        -- These have more passes and longer lengths than a usual image.
+        try check(U32(0x7A8D73EB), "hayro/packets_lblock_large.j2k")
+        try check(U32(0x7A8D73EB), "hayro/packets_passes_codeword_long.j2k")
+        -- This one has more passes than bits. The rest of the passes is ignored.
+        try check(U32(0xE7B1B831), "hayro/code_blocks_missing_bitplanes_exceed.j2k")
+    })
+    block_suite.test("markers around the packets", fun() {
+        try check(main_gray, "hayro/packets_sop_eph.j2k")
+        -- The header says that there are markers, but some are missing.
+        try check(main_gray, "hayro/packets_sop_missing.j2k")
+    })
+    block_suite.test("headers that are apart from the packets", fun() {
+        let @local = Arena()
+        try check(main_gray, "hayro/packets_ppm_many_tiles.j2k")
+        try check(main_gray, "hayro/packets_ppm_spanning_segments.j2k")
+        -- The segments have numbers, so their order in the file does not matter.
+        let data = try load("hayro/packets_ppm_spanning_segments.j2k", @local)
+        let first = data[80..123].copy(@local)
+        _ = data[80..].set(data[123..166])
+        _ = data[123..].set(first)
+        let image = try jpeg2000.decode(data, @local)
+        try test.eq(main_gray, crc32.crc32(image.pixels))
+        try check(U32(0x8135C398), "hayro/packets_ppt_sop_eph_tiny_tiles.j2k")
+    })
+    block_suite.test("orders with components of different sizes", fun() {
+        try check(main_rgb, "hayro/packets_mixed_levels_rpcl.j2k")
+        try check(main_rgb, "hayro/packets_mixed_levels_pcrl.j2k")
+    })
+    block_suite.test("an order that changes in the middle", fun() {
+        let @local = Arena()
+        let data = try load("gdal/byte_one_poc.j2k", @local)
+        try test.eq(U32(0xD4057158), crc32.crc32((try jpeg2000.decode(data, @local)).pixels))
+        -- This is the end of the components, and 0 means 256.
+        try test.eq(U8(1), data[92])
+        data[92] = 0
+        try test.eq(U32(0xD4057158), crc32.crc32((try jpeg2000.decode(data, @local)).pixels))
+        try check(U32(0x2A6A577A), "hayro/packets_poc_subsampled.j2k")
+        -- OpenJPEG 2.5.4 gets these two wrong. FFmpeg gets the same pixels as hayro.
+        try check(main_rgb, "hayro/packets_poc_main_header_tile_override.j2k")
+        -- This one asks for more layers, levels and components than there are.
+        try check(main_rgb, "hayro/packets_poc_clamped_values.j2k")
+    })
+    block_suite.test("lengths that only help to skip data", fun() {
+        try check(U32(0xD4057158), "gdal/byte_tlm_plt.jp2")
+    })
+    _ = block_suite.run()
+
+    let value_suite = test.Suite.new("jpeg2000: values and colors", @a)
+    value_suite.test("the lossy transform", fun() {
+        try check_close("hayro/quantization_irreversible.j2k", "hayro/code_blocks_vcausal.j2k", 2)
+        try check_close("hayro/quantization_scalar_derived.j2k", "hayro/code_blocks_vcausal.j2k", 1)
+        try check_close("hayro/quantization_irreversible_12bit.j2k", "hayro/codestream_precision_12.j2k", 1)
+        try check_close("hayro/mct_ict.j2k", "hayro/mct_rct.j2k", 3)
+        -- Some of these tiles have a single row or column in a level.
+        try check_close(
+            "hayro/quantization_irreversible_tiny_tiles.j2k", "hayro/packets_ppt_sop_eph_tiny_tiles.j2k", 2)
+    })
+    value_suite.test("a single lossy column at an odd position", fun() {
+        let @local = Arena()
+        let image = try jpeg2000.decode(try load("own/column-lossy.j2k", @local), @local)
+        -- OpenJPEG, JasPer and FFmpeg get the same pixels.
+        try test.eq(b"\xA7\x5C\x58\xAA\x5F\x5B\xA6\x5C\x59", image.pixels[0..9])
+    })
+    value_suite.test("images with few bytes", fun() {
+        try check_similar("hayro/quantization_lossy_layers.j2k", "hayro/code_blocks_vcausal.j2k", 346)
+        try check_similar("hayro/quantization_irreversible_rate.j2k", "hayro/mct_rct.j2k", 738)
+        try check_similar(
+            "hayro/quantization_irreversible_offset_large.j2k", "hayro/code_blocks_vcausal.j2k", 95)
+        -- The lossless transform can be cut off too, and then its result is still exact.
+        try check(U32(0xF99EC72B), "hayro/quantization_reversible_lossy_layers.j2k")
+    })
+    value_suite.test("guard bits", fun() {
+        try check(main_gray, "hayro/codestream_guard_bits_zero.j2k")
+        try check(main_gray, "hayro/codestream_guard_bits_high.j2k")
+    })
+    value_suite.test("a region of interest", fun() {
+        let @local = Arena()
+        let data = try load("hayro/roi_reversible.j2k", @local)
+        try test.eq(main_rgb, crc32.crc32((try jpeg2000.decode(data, @local)).pixels))
+        -- This is the style of the region. The standard only has the style 0.
+        try test.eq(b"\xFF\x5E", data[86..88])
+        data[91] = 1
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.unsupported)
+    })
+    value_suite.test("YCbCr", fun() {
+        try check(U32(0x5B259D21), "hayro/jp2_colr_sycc_420.jp2")
+        try check(U32(0x380E0CB5), "hayro/jp2_colr_sycc_422.jp2")
+        try check(U32(0xC9B870B7), "hayro/jp2_colr_sycc_signed_chroma.jp2")
+        -- Nothing says that this is YCbCr. But only two components have half the size.
+        try check(U32(0xFDA85B2D), "hayro/mct_raw_ycbcr_guess.j2k")
+    })
+    value_suite.test("alpha", fun() {
+        try check(U32(0x0E9AAB2A), "hayro/jp2_gray_alpha.jp2")
+        let @local = Arena()
+        let gray = try jpeg2000.decode(try load("hayro/jp2_gray_alpha.jp2", @local), @local)
+        try test.ok(gray.format == image.PixelFormat.gray_alpha)
+        try check(U32(0xEC189FCB), "gdal/stefan_full_rgba_alpha_1bit.jp2")
+        try check(U32(0xBEFBF1D7), "pillow/rgb_trns_ycbc.jp2")
+    })
+    value_suite.test("palettes", fun() {
+        try check(main_palette, "hayro/palette_basic.jp2")
+        try check(main_palette, "hayro/palette_cdef.jp2")
+        try check(main_palette, "hayro/palette_cmap_outside_jp2h.jp2")
+        try check(main_palette, "hayro/palette_signed_indices.jp2")
+        -- The header of a packet ends with the byte 0xFF here.
+        try check(main_palette, "hayro/palette_tiled.jp2")
+        try check(U32(0x745C40B6), "hayro/palette_four_bit_entries.jp2")
+        try check(U32(0xD0D9899E), "hayro/palette_out_of_range_indices.jp2")
+        try check(U32(0x7A44068E), "hayro/palette_small.jp2")
+    })
+    _ = value_suite.run()
+
+    let damage_suite = test.Suite.new("jpeg2000: damaged files", @a)
+    damage_suite.test("damaged files are errors", fun() {
+        try check_err("hayro/tile_parts_truncated_layers.j2k", jpeg2000.DecodeErr.malformed)
+        try check_err("hayro/tile_parts_truncated_in_packet_header.j2k", jpeg2000.DecodeErr.malformed)
+        try check_err("hayro/tile_parts_truncated_in_packet_body.j2k", jpeg2000.DecodeErr.malformed)
+        try check_err("gdal/small_world_truncated.jp2", jpeg2000.DecodeErr.malformed)
+        try check_err("pillow/balloon_eciRGBv2_aware.jp2", jpeg2000.DecodeErr.malformed)
+        try check_err("pillow/zero_height.j2k", jpeg2000.DecodeErr.malformed)
+        -- The first has no tile. The second has a tile without data. The third has too few steps
+        -- for its levels.
+        try check_err("hayro/malformed_coding_pass_count_overflow.jp2", jpeg2000.DecodeErr.malformed)
+        try check_err("hayro/malformed_max_resolution_reached.j2k", jpeg2000.DecodeErr.malformed)
+        try check_err("hayro/errors_too_few_exponents.j2k", jpeg2000.DecodeErr.malformed)
+    })
+    damage_suite.test("a damaged header that is still allowed", fun() {
+        let @local = Arena()
+        let data = try load("pillow/crash-ccca68ff40171fdae983d924e127a721cab2bd50.j2k", @local)
+        -- The first component has 25 bits now, and 2 by 2 samples. OpenJPEG gets the same.
+        let components = try jpeg2000.decode_components(data, @local)
+        try test.eq(2, components.len)
+        try test.eq(25, components[0].bits)
+        try test.eq(U32(0x9ABB7A15), checksum(&components[0]))
+        try test.eq(U32(0x190261D0), checksum(&components[1]))
+    })
+    damage_suite.test("files that are not supported or too large", fun() {
+        try check_err("own/openjph.j2c", jpeg2000.DecodeErr.unsupported)
+        try check_err("hayro/errors_too_many_bitplanes.j2k", jpeg2000.DecodeErr.unsupported)
+        try check_err("gdal/single_block_32769_16385.jp2", jpeg2000.DecodeErr.too_large)
+        try check_err("gdal/dimensions_above_31bit.jp2", jpeg2000.DecodeErr.too_large)
+    })
+    damage_suite.test("a cut off file gives the image with less detail", fun() {
+        let @local = Arena()
+        let whole = try jpeg2000.decode(try load("own/openjpeg-lossless.jp2", @local), @local)
+        let data = try load("own/openjpeg-layers.jp2", @local)
+        -- The file has three layers, and each one makes the whole image better. The first two end
+        -- in front of the byte 1600, and OpenJPEG gets 956 from them.
+        let half = try jpeg2000.decode(data[0..1600], @local, allow_damage = true)
+        try test.lte_int(differences(whole.pixels, half.pixels)[1], 956)
+        let more = try jpeg2000.decode(data[0..2600], @local, allow_damage = true)
+        try test.lt_int(differences(whole.pixels, more.pixels)[1], 600)
+    })
+    damage_suite.test("the samples that are cut off", fun() {
+        let @local = Arena()
+        let want = try jpeg2000.decode(try load("hayro/code_blocks_vcausal.j2k", @local), @local)
+        let layers = try jpeg2000.decode(
+            try load("hayro/tile_parts_truncated_layers.j2k", @local), @local, allow_damage = true)
+        try test.lt_int(differences(want.pixels, layers.pixels)[1], 1100)
+        let header = try jpeg2000.decode(
+            try load("hayro/tile_parts_truncated_in_packet_header.j2k", @local), @local, allow_damage = true)
+        try test.lt_int(differences(want.pixels, header.pixels)[1], 120)
+        let body = try jpeg2000.decode(
+            try load("hayro/tile_parts_truncated_in_packet_body.j2k", @local), @local, allow_damage = true)
+        try test.lt_int(differences(want.pixels, body.pixels)[1], 50)
+    })
+    damage_suite.test("the packets behind a damaged one are kept", fun() {
+        let @local = Arena()
+        let data = try load("own/openjpeg-layers.jp2", @local)
+        let want = try jpeg2000.decode(data, @local)
+        -- This is the header of the packet 40 of 108, and every packet starts with a marker.
+        try test.eq(b"\xFF\x91\x00\x04\x00\x28", data[820..826])
+        data[826] = 0xFF
+        data[827] = 0xFF
+        let image = try jpeg2000.decode(data, @local, allow_damage = true)
+        try test.lt_int(differences(want.pixels, image.pixels)[1], 100)
+        let cut = try jpeg2000.decode(data[0..820], @local, allow_damage = true)
+        try test.gt_int(differences(want.pixels, cut.pixels)[1], 1000)
+    })
+    damage_suite.test("a damaged packet in the first layer", fun() {
+        let @local = Arena()
+        let data = try load("own/openjpeg-layers.jp2", @local)
+        let want = try jpeg2000.decode(data, @local)
+        -- The packets of the other layers for the same blocks cannot be read either. They would
+        -- make the image much worse.
+        try test.eq(b"\xFF\x91\x00\x04\x00\x05", data[317..323])
+        for damage in [U8(0x00), 0xFF] {
+            data[323] = damage
+            let image = try jpeg2000.decode(data, @local, allow_damage = true)
+            try test.lt_int(differences(want.pixels, image.pixels)[1], 1500)
+        }
+        let first = try load("own/openjpeg-layers.jp2", @local)
+        -- This packet says that it has no data, but it does.
+        first[252] = 0
+        let image = try jpeg2000.decode(first, @local, allow_damage = true)
+        try test.lt_int(differences(want.pixels, image.pixels)[1], 1500)
+    })
+    damage_suite.test("a file that ends at a packet", fun() {
+        let @local = Arena()
+        let data = try load("own/openjpeg-layers.jp2", @local)
+        let want = try jpeg2000.decode(data[0..2836], @local, allow_damage = true)
+        -- One byte of the next packet does not make the one before it bad.
+        let image = try jpeg2000.decode(data[0..2837], @local, allow_damage = true)
+        try test.eq(crc32.crc32(want.pixels), crc32.crc32(image.pixels))
+    })
+    damage_suite.test("headers that are apart from their packets", fun() {
+        let @local = Arena()
+        let data = try load("hayro/packets_ppt_sop_eph_tiny_tiles.j2k", @local)
+        for len in 200..data.len {
+            match jpeg2000.decode(data[0..len], @local, allow_damage = true) {
+                case Err:
+                else image: try test.eq(12 * 12 * 3, image.pixels.len)
+            }
+        }
+        -- Now the headers of the first tile are said to be longer than all headers together.
+        let packed = try load("hayro/packets_ppm_spanning_segments.j2k", @local)
+        packed[85] = 1
+        try test.err(jpeg2000.decode(packed, @local), jpeg2000.DecodeErr.malformed)
+        try test.err(jpeg2000.decode(packed, @local, allow_damage = true), jpeg2000.DecodeErr.malformed)
+    })
+    damage_suite.test("damage inside of a block", fun() {
+        let @local = Arena()
+        let data = try load("hayro/code_blocks_all_styles.j2k", @local)
+        let want = try jpeg2000.decode(data, @local)
+        -- The blocks of this file have marks that show damage.
+        data[4000] = data[4000] ^ 0xFF
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.malformed)
+        let image = try jpeg2000.decode(data, @local, allow_damage = true)
+        try test.lt_int(differences(want.pixels, image.pixels)[1], 140)
+    })
+    damage_suite.test("a tile that is lost is gray, and the other ones are complete", fun() {
+        let @local = Arena()
+        let data = try load("own/order-lrcp.j2k", @local)
+        let want = try jpeg2000.decode(data, @local)
+        -- The second tile starts here. It has the last 14 columns of the first 27 rows.
+        try test.eq(b"\xFF\x90\x00\x0A\x00\x01", data[2060..2066])
+        data[2060] = 0
+        try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.malformed)
+        let image = try jpeg2000.decode(data, @local, allow_damage = true)
+        try test.eq(crop(&want, 0, 0, 34, 27, @local), crop(&image, 0, 0, 34, 27, @local))
+        try test.eq(crop(&want, 0, 27, 48, 40, @local), crop(&image, 0, 27, 48, 40, @local))
+        let gray = @local.slice.<U8>(14 * 27 * 3, 128)
+        try test.eq(gray, crop(&image, 34, 0, 48, 27, @local))
+    })
+    damage_suite.test("a tile of signed samples that is lost is 0", fun() {
+        let @local = Arena()
+        let data = try load("own/order-lrcp.j2k", @local)
+        -- These are the kinds of the three components.
+        data[42] = 0x87
+        data[45] = 0x87
+        data[48] = 0x87
+        data[2060] = 0
+        let components = try jpeg2000.decode_components(data, @local, allow_damage = true)
+        try test.eq(I32(0), components[0].samples[34])
+        try test.eq(I32(0), components[2].samples[26 * 48 + 47])
+        try test.ok(components[0].samples[33] != 0)
+    })
+    damage_suite.test("a wrong length of a tile", fun() {
+        let @local = Arena()
+        let data = try load("own/order-lrcp.j2k", @local)
+        -- This is the length of the first tile. The tile ends where the next one starts.
+        for wrong in [b"\x00\x00\x00\x20", b"\x00\x00\x07\x00", b"\x00\x00\x09\x00", b"\x7F\xFF\xFF\xFF"] {
+            _ = data[129..].set(wrong)
+            try test.err(jpeg2000.decode(data, @local), jpeg2000.DecodeErr.malformed)
+            let image = try jpeg2000.decode(data, @local, allow_damage = true)
+            try test.eq(small_photo, crc32.crc32(image.pixels))
+        }
+    })
+    damage_suite.test("an image without a tile is an error", fun() {
+        let @local = Arena()
+        let data = try load("own/order-lrcp.j2k", @local)
+        try test.err(jpeg2000.decode(data[0..123], @local, allow_damage = true), jpeg2000.DecodeErr.malformed)
+    })
+    damage_suite.test("a good file is the same with allow_damage", fun() {
+        let @local = Arena()
+        let image = try jpeg2000.decode(try load("own/order-pcrl.j2k", @local), @local, allow_damage = true)
+        try test.eq(small_photo, crc32.crc32(image.pixels))
+        let layers = try load("own/openjpeg-layers.jp2", @local)
+        let want = try jpeg2000.decode(layers, @local)
+        let got = try jpeg2000.decode(layers, @local, allow_damage = true)
+        try test.eq(crc32.crc32(want.pixels), crc32.crc32(got.pixels))
+    })
+    _ = damage_suite.run()
+}
+#end
