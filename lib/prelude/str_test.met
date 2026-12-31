@@ -595,7 +595,7 @@ fun main() void {
     })
     -- The two tests below are slow. On wasm, the program starts again at every call of
     -- `test.panics()` and repeats all tests before that call. So the slow tests come last.
-    suite.test("all runes have the case of Unicode 15.0.0", fun() !void {
+    suite.test("all runes have the case of Unicode 18.0.0", fun() !void {
         -- The sums find a wrong rune that does not change the count.
         fun check(s Str, count Int, sum Int) !void {
             mut got_count = 0
@@ -613,11 +613,11 @@ fun main() void {
             sw.write(try Rune.from_u32_checked(code.to_u32_wrapping()) else { continue })
         }
         let all = sw.as_str()
-        try check(all.fold_case(@local), 1112184, 620502419478)
-        try check(all.to_lower(@local), 1112065, 620509567515)
-        try check(all.to_upper(@local), 1112182, 620503216271)
+        try check(all.fold_case(@local), 1112185, 620502128682)
+        try check(all.to_lower(@local), 1112065, 620509399262)
+        try check(all.to_upper(@local), 1112183, 620503261917)
     })
-    suite.test("the same runes as in Unicode 15.0.0 make a sigma the end of a word", fun() !void {
+    suite.test("the same runes as in Unicode 18.0.0 make a sigma the end of a word", fun() !void {
         mut cased_count = 0
         mut cased_sum = 0
         mut ignorable_count = 0
@@ -642,10 +642,10 @@ fun main() void {
             }
         }
         -- The sums find a wrong rune that does not change the count.
-        try test.eq(4259, cased_count)
-        try test.eq(199246493, cased_sum)
-        try test.eq(2707, ignorable_count)
-        try test.eq(409384014, ignorable_sum)
+        try test.eq(4467, cased_count)
+        try test.eq(219738657, cased_sum)
+        try test.eq(2890, ignorable_count)
+        try test.eq(423025291, ignorable_sum)
     })
     _ = suite.run()
 }

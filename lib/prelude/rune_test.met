@@ -161,8 +161,8 @@ fun main() void {
         try test.eq(false, 'ä'.is_punct())
         try test.eq(false, '漢'.is_punct())
         -- The last rune of the last range, and the one after it.
-        try test.eq(true, '\u{1FBCA}'.is_punct())
-        try test.eq(false, '\u{1FBCB}'.is_punct())
+        try test.eq(true, '\u{1FBFA}'.is_punct())
+        try test.eq(false, '\u{1FBFB}'.is_punct())
     })
     suite.test("is_lower", fun() !void {
         try test.eq(true, 'a'.is_lower())
@@ -224,7 +224,7 @@ fun main() void {
         try test.eq(false, ' '.is_alphanumeric())
         try test.eq(false, '€'.is_alphanumeric())
     })
-    suite.test("the categories have as many runes as in Unicode 15.0.0", fun() !void {
+    suite.test("the categories have as many runes as in Unicode 18.0.0", fun() !void {
         -- The sums find a wrong rune that does not change the count.
         fun check(is_in fun(Rune) Bool, count Int, sum Int) !void {
             mut got_count = 0
@@ -239,11 +239,11 @@ fun main() void {
             try test.eq(count, got_count)
             try test.eq(sum, got_sum)
         }
-        try check(Rune.is_punct, 8612, 560792066)
-        try check(Rune.is_lower, 2233, 103102186)
-        try check(Rune.is_upper, 1831, 85228200)
-        try check(Rune.is_alpha, 136104, 14773782966)
-        try check(Rune.is_digit, 680, 32783620)
+        try check(Rune.is_punct, 9620, 676589512)
+        try check(Rune.is_lower, 2366, 117285269)
+        try check(Rune.is_upper, 1906, 91537281)
+        try check(Rune.is_alpha, 158172, 19184861017)
+        try check(Rune.is_digit, 770, 40623335)
     })
     suite.test("cmp", fun() !void {
         -- Runes compare by Unicode codepoint (the u32 value).
