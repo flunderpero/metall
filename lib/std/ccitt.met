@@ -1,0 +1,460 @@
+--- # CCITT fax
+
+    Decode the black and white images of fax machines from ITU-T T.4 (Group 3) and T.6 (Group 4)
+    with `decode()`. Scans in PDF and TIFF files use the format too. ---
+use std.cmp
+use std.list.List
+
+--- These settings say how the image is stored.
+
+    The fields have the meaning of the `DecodeParms` of `CCITTFaxDecode` in ISO 32000. ---
+pub struct Params {
+    --- A negative number is Group 4, 0 is Group 3 with runs only, and others are Group 3 with both
+        kinds of rows. ---
+    pub k Int
+    --- A row has this many pixels. ---
+    pub columns Int
+    --- The image has this many rows, or 0 if the number is unknown. ---
+    pub rows Int
+    --- Every row starts with an end-of-line code.
+
+        The decoder finds such codes without this too. ---
+    pub end_of_line Bool
+    --- Every row starts at a full byte. ---
+    pub byte_align Bool
+    --- The data ends with a special code.
+
+        The decoder always looks for the code, so this has no effect. ---
+    pub end_of_block Bool
+    --- A black pixel is 1 and not 0 in the result. ---
+    pub black_is_1 Bool
+}
+
+--- A row has at most this many pixels, as in pdfium. ---
+let max_columns = 65535
+--- The result has at most this many bytes.
+
+    pdfium is less strict. It only limits both sides, which allows at most four times as much. ---
+let max_size = 1 << 27
+
+--- These are the codes of the white runs.
+
+    The last hexadecimal digit is the number of bits, and the digits in front of it are the bits.
+    The first 64 codes are for the runs from 0 to 63. The others are for 64, 128, 192 and so on up
+    to 2560. ---
+let white_runs = [
+    0x358, 0x76, 0x74, 0x84, 0xB4, 0xC4, 0xE4, 0xF4, 0x135, 0x145, 0x75, 0x85, 0x86,
+    0x36, 0x346, 0x356, 0x2A6, 0x2B6, 0x277, 0xC7, 0x87, 0x177, 0x37, 0x47, 0x287, 0x2B7,
+    0x137, 0x247, 0x187, 0x28, 0x38, 0x1A8, 0x1B8, 0x128, 0x138, 0x148, 0x158, 0x168, 0x178,
+    0x288, 0x298, 0x2A8, 0x2B8, 0x2C8, 0x2D8, 0x48, 0x58, 0xA8, 0xB8, 0x528, 0x538, 0x548,
+    0x558, 0x248, 0x258, 0x588, 0x598, 0x5A8, 0x5B8, 0x4A8, 0x4B8, 0x328, 0x338, 0x348, 0x1B5,
+    0x125, 0x176, 0x377, 0x368, 0x378, 0x648, 0x658, 0x688, 0x678, 0xCC9, 0xCD9, 0xD29, 0xD39,
+    0xD49, 0xD59, 0xD69, 0xD79, 0xD89, 0xD99, 0xDA9, 0xDB9, 0x989, 0x999, 0x9A9, 0x186, 0x9B9,
+    0x8B, 0xCB, 0xDB, 0x12C, 0x13C, 0x14C, 0x15C, 0x16C, 0x17C, 0x1CC, 0x1DC, 0x1EC, 0x1FC,
+]
+
+--- These are the codes of the black runs, stored like `white_runs`. ---
+let black_runs = [
+    0x37A, 0x23, 0x32, 0x22, 0x33, 0x34, 0x24, 0x35, 0x56, 0x46, 0x47, 0x57, 0x77,
+    0x48, 0x78, 0x189, 0x17A, 0x18A, 0x8A, 0x67B, 0x68B, 0x6CB, 0x37B, 0x28B, 0x17B, 0x18B,
+    0xCAC, 0xCBC, 0xCCC, 0xCDC, 0x68C, 0x69C, 0x6AC, 0x6BC, 0xD2C, 0xD3C, 0xD4C, 0xD5C, 0xD6C,
+    0xD7C, 0x6CC, 0x6DC, 0xDAC, 0xDBC, 0x54C, 0x55C, 0x56C, 0x57C, 0x64C, 0x65C, 0x52C, 0x53C,
+    0x24C, 0x37C, 0x38C, 0x27C, 0x28C, 0x58C, 0x59C, 0x2BC, 0x2CC, 0x5AC, 0x66C, 0x67C, 0xFA,
+    0xC8C, 0xC9C, 0x5BC, 0x33C, 0x34C, 0x35C, 0x6CD, 0x6DD, 0x4AD, 0x4BD, 0x4CD, 0x4DD, 0x72D,
+    0x73D, 0x74D, 0x75D, 0x76D, 0x77D, 0x52D, 0x53D, 0x54D, 0x55D, 0x5AD, 0x5BD, 0x64D, 0x65D,
+    0x8B, 0xCB, 0xDB, 0x12C, 0x13C, 0x14C, 0x15C, 0x16C, 0x17C, 0x1CC, 0x1DC, 0x1EC, 0x1FC,
+]
+
+--- The longest code has this many bits. ---
+let max_code_len = 13
+
+--- These are the codes of the run lengths, ready for decoding. ---
+pub struct Codes {
+    --- The next `max_code_len` bits are the index.
+
+        An entry is the run length shifted left by 4 with the length of its code in the low 4 bits,
+        or 0 if no code matches. ---
+    white [8192]U16
+    black [8192]U16
+}
+
+pub fun Codes.new(@a Arena) &Codes {
+    let c = @a.new(Codes([8192 of U16(0)], [8192 of U16(0)]))
+    for i in 0..white_runs.len {
+        let run = if i < 64 { i } else { (i - 63) * 64 }
+        add_code(c.white[..], white_runs[i], run)
+        add_code(c.black[..], black_runs[i], run)
+    }
+    c
+}
+
+fun add_code(table []mut U16, code Int, run Int) void {
+    let len = code & 15
+    let span = 1 << (max_code_len - len)
+    let first = (code >> 4) * span
+    for i in first..first + span {
+        table[i] = ((run << 4) | len).to_u16_wrapping()
+    }
+}
+
+--- This reads bits, and behind the end of the data there are only zeros. ---
+struct BitReader {
+    data []U8
+    --- This is the position of the next bit. ---
+    pos Int
+}
+
+--- Return the next `n` bits, from 1 to 32, without moving behind them. ---
+fun BitReader.peek(r &BitReader, n Int) Int {
+    let at = r.pos >> 3
+    mut bits = 0
+    if at + 5 <= r.data.len {
+        let b = r.data[at..at + 5]
+        bits = (b[0].to_int() << 32) | (b[1].to_int() << 24) | (b[2].to_int() << 16) | (b[3].to_int() << 8) |
+            b[4].to_int()
+    } else {
+        for i in at..at + 5 {
+            let byte = if i < r.data.len { r.data[i].to_int() } else { 0 }
+            bits = (bits << 8) | byte
+        }
+    }
+    (bits >> (40 - (r.pos & 7) - n)) & ((1 << n) - 1)
+}
+
+fun BitReader.is_at_end(r &BitReader) Bool {
+    r.pos >= r.data.len * 8
+}
+
+fun BitReader.align(r &mut BitReader) void {
+    r.pos = (r.pos + 7) & -8
+}
+
+--- Move behind the next end-of-line code if nothing but zeros is in front of it.
+
+    Such a code is a 1 behind at least 11 zeros. If there are only zeros up to the end of the data,
+    move there. ---
+fun BitReader.skip_end_of_line(r &mut BitReader) Bool {
+    if r.peek(11) != 0 {
+        return false
+    }
+    for r.peek(12) == 0 and not r.is_at_end() {
+        r.pos += 1
+    }
+    r.pos += 12
+    not r.is_at_end()
+}
+
+struct Decoder {
+    r BitReader
+    codes &Codes
+    k Int
+    columns Int
+    --- The next row is stored as differences and not as runs. ---
+    differences Bool
+    --- These are the columns where the color changes in the row that was read last and in the one
+        above it.
+
+        A row starts with white, so the first number is the start of the first black run. Behind the
+        last change there are three entries with the number of columns. ---
+    row []mut Int
+    above []mut Int
+    --- The row has this many changes. ---
+    len Int
+}
+
+fun Decoder.new(data []U8, codes &Codes, k Int, columns Int, @a Arena) Decoder {
+    let row = @a.slice.<Int>(columns + 3, columns)
+    let above = @a.slice.<Int>(columns + 3, columns)
+    Decoder(BitReader(data, 0), codes, k, columns, k < 0, row, above, 0)
+}
+
+--- Find out how the next row is stored, which is in a bit of its own if `k` is positive. ---
+fun Decoder.read_kind(d &mut Decoder) void {
+    if d.k > 0 {
+        d.differences = d.r.peek(1) == 0
+        d.r.pos += 1
+    }
+}
+
+--- Move behind all end-of-line codes and return their number. ---
+fun Decoder.skip_ends_of_line(d &mut Decoder) Int {
+    mut count = 0
+    for d.r.skip_end_of_line() {
+        count += 1
+        d.read_kind()
+    }
+    count
+}
+
+--- Change the color at column `x`. ---
+fun Decoder.change_color(d &mut Decoder, x Int) void {
+    when {
+    case d.len > 0 and d.row[d.len - 1] == x:
+        -- The run between the two changes is empty, so neither of them is a change.
+        d.len -= 1
+    case x < d.columns:
+        d.row[d.len] = x
+        d.len += 1
+    else:
+    }
+}
+
+--- Read the length of a run, or return -1 if there is no valid code. ---
+fun Decoder.read_run(d &mut Decoder, black Bool) Int {
+    let table = if black { &d.codes.black } else { &d.codes.white }
+    mut run = 0
+    for {
+        let bits = d.r.peek(max_code_len)
+        let entry = table[bits].to_int()
+        if entry == 0 {
+            return -1
+        }
+        d.r.pos += entry & 15
+        run += entry >> 4
+        if entry >> 4 < 64 {
+            return run
+        }
+    }
+}
+
+--- Read a row that is stored as runs.
+
+    Return `false` if it is damaged. The rest of the row is white then. ---
+fun Decoder.read_runs(d &mut Decoder) Bool {
+    d.len = 0
+    mut black = false
+    mut x = 0
+    mut run = 0
+    for x < d.columns and run >= 0 {
+        run = d.read_run(black)
+        if run >= 0 {
+            x += run
+            d.change_color(x)
+            black = not black
+        }
+    }
+    d.finish_row(black and run < 0, x)
+    x == d.columns
+}
+
+--- Read a row that is stored as differences to the row above it.
+
+    Return `false` if it is damaged. The rest of the row is white then. ---
+fun Decoder.read_differences(d &mut Decoder) Bool {
+    let last = d.above
+    d.above = d.row
+    d.row = last
+    d.len = 0
+    let above = d.above
+    mut black = false
+    -- The row is done up to here. It starts in front of the first column, because a change at the
+    -- first column of the row above counts too.
+    mut x = -1
+    -- This is the index of the next change above that is behind `x` and to the other color.
+    mut b = 0
+    mut ok = true
+    for ok and x < d.columns {
+        let bits = d.r.peek(7)
+        when {
+        case bits >> 3 == 1:
+            -- The run above ends before the color changes here.
+            d.r.pos += 4
+            x = above[b + 1]
+        case bits >> 4 == 1:
+            d.r.pos += 3
+            let first = d.read_run(black)
+            let second = if first < 0 { -1 } else { d.read_run(not black) }
+            if second < 0 {
+                ok = false
+                break
+            }
+            x = cmp.max(x, 0) + first
+            d.change_color(x)
+            x += second
+            d.change_color(x)
+        else:
+            -- The color changes near the change above. These are the distance and the number of
+            -- bits.
+            let change [2]Int = when bits {
+                case 64..128: [0, 1]
+                case 48..64: [1, 3]
+                case 32..48: [-1, 3]
+                case 6 or 7: [2, 6]
+                case 4 or 5: [-2, 6]
+                case 3: [3, 7]
+                case 2: [-3, 7]
+                else: [0, 0]
+            }
+            let next = above[b] + change[0]
+            if change[1] == 0 or next < x or next < 0 {
+                ok = false
+                break
+            }
+            d.r.pos += change[1]
+            x = next
+            d.change_color(x)
+            black = not black
+            b = if b > 0 { b - 1 } else { 1 }
+        }
+        for above[b] <= x and above[b] < d.columns {
+            b += 2
+        }
+    }
+    d.finish_row(black and not ok, x)
+    ok
+}
+
+--- Add the entries behind the last change.
+
+    With `turn_white` the rest of the row from `x` on is white. ---
+fun Decoder.finish_row(d &mut Decoder, turn_white Bool, x Int) void {
+    if turn_white {
+        d.change_color(cmp.max(x, 0))
+    }
+    for i in d.len..d.len + 3 {
+        d.row[i] = d.columns
+    }
+}
+
+--- Invert the bits of the black pixels in `out`, which has one bit per pixel. ---
+fun Decoder.draw_row(d &Decoder, out []mut U8) void {
+    mut i = 0
+    for i < d.len {
+        let start = d.row[i]
+        let end = d.row[i + 1]
+        let first = start >> 3
+        let last = end >> 3
+        let first_mask = U8(0xFF) >> (start & 7).to_u8_wrapping()
+        -- These bits are in front of `end`.
+        let last_mask = (0xFF00 >> (end & 7)).to_u8_wrapping()
+        if first == last {
+            out[first] = out[first] ^ (first_mask & last_mask)
+        } else {
+            out[first] = out[first] ^ first_mask
+            for k in first + 1..last {
+                out[k] = out[k] ^ 0xFF
+            }
+            if last_mask != 0 {
+                out[last] = out[last] ^ last_mask
+            }
+        }
+        i += 2
+    }
+}
+
+--- Decode an image.
+
+    The rows follow each other from top to bottom. A row has one bit per pixel, the first one
+    highest, and is filled up to a full byte with white.
+
+    This never fails. A damaged image has fewer rows, or rows that are partly white. If
+    `params.rows` is known, there are always as many rows, and the missing ones are white.
+
+    The result is empty if there is no column, if there are more than 65535, or if `params.rows`
+    makes the image larger than 128 MB. ---
+pub fun decode(data []U8, params Params, @a Arena) []mut U8 {
+    let columns = params.columns
+    let stride = (columns + 7) >> 3
+    if columns < 1 or columns > max_columns or params.rows < 0 or params.rows > max_size / stride {
+        return @a.slice.<U8>(0, 0)
+    }
+    let @local = Arena()
+    let max_rows = if params.rows > 0 { params.rows } else { max_size / stride }
+    let white = if params.black_is_1 { U8(0) } else { U8(0xFF) }
+    let codes = Codes.new(@local)
+    mut d = Decoder.new(data, codes, params.k, columns, @local)
+    let row = @local.slice.<U8>(stride, 0)
+    let rows = List<U8>.new(stride * 64, @local)
+    mut count = 0
+    -- The search for an end-of-line code has reached the end of the data before. Another search
+    -- would only take time.
+    mut searched = false
+    for count < max_rows {
+        -- Without `end_of_line`, skip the zeros in front of the full byte first. poppler agrees.
+        -- Together with the zeros of the next row they can look like an end-of-line code. A row
+        -- that follows such a code does not have to start at a full byte.
+        mut ends = if params.end_of_line { d.skip_ends_of_line() } else { 0 }
+        if ends == 0 {
+            if params.byte_align {
+                d.r.align()
+            }
+            ends = d.skip_ends_of_line()
+        }
+        if ends == 0 {
+            d.read_kind()
+        }
+        -- Two end-of-line codes in a row are the end of the image.
+        if ends > 1 or d.r.is_at_end() {
+            break
+        }
+        let ok = if d.differences { d.read_differences() } else { d.read_runs() }
+        if not ok and params.k < 0 and d.len == 0 {
+            break
+        }
+        for k in 0..stride {
+            row[k] = white
+        }
+        d.draw_row(row)
+        rows.push_all(row)
+        count += 1
+        if ok {
+            continue
+        }
+        -- A damaged row of Group 4 damages all rows below it.
+        if params.k < 0 {
+            break
+        }
+        let damaged_at = d.r.pos
+        for not searched and d.r.peek(12) != 1 {
+            d.r.pos += 1
+            if d.r.is_at_end() {
+                searched = true
+                d.r.pos = damaged_at
+            }
+        }
+        -- Without an end-of-line code, go on behind the bits that are no code. pdfium agrees. The
+        -- runs often fit to the rows again after a while. No code starts with 8 zeros.
+        if searched and d.r.peek(8) == 0 {
+            for d.r.peek(1) == 0 and not d.r.is_at_end() {
+                d.r.pos += 1
+            }
+            d.r.pos += 1
+        }
+    }
+    let out_rows = if params.rows > 0 { params.rows } else { count }
+    let out = @a.slice.<U8>(out_rows * stride, white)
+    mut at = 0
+    for segment in rows.segments() {
+        at += out[at..].set(segment)
+    }
+    out
+}
+
+--- Decode an image of Group 4 inside of a JBIG2 image, which calls it MMR.
+
+    `out` holds `rows` rows with one bit per pixel, each filled up to a full byte. They must all be
+    0, and a black pixel becomes 1. The rows behind a damaged one stay white.
+
+    Return the number of bytes that the image takes in `data`. This is 0 if the image has no
+    pixels. ---
+pub fun decode_mmr(data []U8, columns Int, rows Int, codes &Codes, out []mut U8) Int {
+    if columns < 1 or rows < 1 {
+        return 0
+    }
+    let @local = Arena()
+    let stride = (columns + 7) >> 3
+    mut d = Decoder.new(data, codes, -1, columns, @local)
+    for y in 0..rows {
+        let ok = d.read_differences()
+        d.draw_row(out[y * stride..(y + 1) * stride])
+        if not ok {
+            break
+        }
+    }
+    -- The code for the end of the image is optional.
+    if d.r.peek(24) == 0x001001 {
+        d.r.pos += 24
+    }
+    d.r.align()
+    cmp.min(d.r.pos >> 3, data.len)
+}

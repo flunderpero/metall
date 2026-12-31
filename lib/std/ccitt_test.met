@@ -1,0 +1,163 @@
+use std.base64
+use std.ccitt
+use std.cmp
+use std.test
+
+-- All streams were made by a small encoder that was written for these tests, and most of them show
+-- the same picture.
+
+let picture = m"
+    ..########..
+    .#........#.
+    #..#....#..#
+    #..........#
+    #..#....#..#
+    #...####...#
+    .#........#.
+    ..########..
+    "
+
+--- Return the bytes of a test image. ---
+fun load(text Str, @a Arena) []U8 {
+    let out = @a.slice.<U8>(text.data.len, 0)
+    let data = try base64.std.decode(text.data, out) else { panic("a test image is not base64") }
+    data
+}
+
+--- Return a text with a line for each row and a `#` for each black pixel. ---
+fun draw(rows []U8, width Int, @a Arena) Str {
+    let stride = (width + 7) >> 3
+    let height = rows.len / stride
+    let text = @a.slice.<U8>((width + 1) * height, '\n')
+    for y in 0..height {
+        for x in 0..width {
+            let bit = (rows[y * stride + (x >> 3)].to_int() >> (7 - (x & 7))) & 1
+            text[y * (width + 1) + x] = if bit == 0 { '#' } else { '.' }
+        }
+    }
+    let len = cmp.max(text.len - 1, 0)
+    try Str.from_utf8_checked(text[0..len], @a) else { panic("the text is not UTF-8") }
+}
+
+--- Return the parameters of the picture, with the defaults of PDF for all others. ---
+fun params(k Int, rows Int) ccitt.Params {
+    ccitt.Params(k, 12, rows, false, false, true, false)
+}
+
+fun main() !void {
+    let @a = Arena()
+    let s = test.Suite.new("ccitt", @a)
+    s.test("group 4", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoEC9rZU1agAgAg", @local)
+        let rows = ccitt.decode(data, params(-1, 8), @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    s.test("group 4 without a known number of rows", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoEC9rZU1agAgAg", @local)
+        let rows = ccitt.decode(data, params(-1, 0), @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    s.test("group 3 with runs only", fun() {
+        let @local = Arena()
+        let data = load("ABcVwAR1NDgAmqdWnQAJqjoAE1Tq06ABNVDhAAjqaHABcVwAQAQAQAQAQAQ=", @local)
+        let rows = ccitt.decode(data, params(0, 0), @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    s.test("group 3 without any end-of-line codes", fun() {
+        let @local = Arena()
+        let data = load("cVx1NDmqdWnRqjo1Tq06NVDhDqaHcVw=", @local)
+        let rows = ccitt.decode(data, params(0, 8), @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    s.test("group 3 with both kinds of rows", fun() {
+        let @local = Arena()
+        let data = load("ABuK4AJFTUAEkXQQTgAsRwAZqnVp0AC2sAEypqACagAwAYAMAGADABg=", @local)
+        let rows = ccitt.decode(data, params(4, 0), @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    s.test("rows that start at a full byte", fun() {
+        let @local = Arena()
+        let data = load("cVwdTQ41Tq06NUdANU6tOjVQ4QAdTQ5xXA==", @local)
+        mut p = params(0, 8)
+        p.byte_align = true
+        let rows = ccitt.decode(data, p, @local)
+        try test.eq(picture, draw(rows, 12, @local))
+    })
+    s.test("runs that need several codes", fun() {
+        let @local = Arena()
+        -- The first row has 100 white, 2700 black and 2500 white pixels. In the second one, only
+        -- the last pixel is black.
+        let data = load("2KgPhkBwHrAfAfkqIA==", @local)
+        let rows = ccitt.decode(data, ccitt.Params(0, 5300, 2, false, false, true, true), @local)
+        try test.eq(663 * 2, rows.len)
+        try test.eq(b"\0\x0F\xFF", rows[11..14])
+        try test.eq(b"\xFF\xFF\0", rows[348..351])
+        try test.eq(b"\0\x10", rows[663 * 2 - 2..])
+    })
+    s.test("black is 1", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoEC9rZU1agAgAg", @local)
+        mut p = params(-1, 2)
+        p.black_is_1 = true
+        try test.eq(b"\x3F\xC0\x40\x20", ccitt.decode(data, p, @local))
+    })
+    s.test("missing rows are white", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoEC9rZU1agAgAg", @local)
+        -- The data is cut off in the third row.
+        let rows = ccitt.decode(data[0..4], params(-1, 4), @local)
+        try test.eq(8, rows.len)
+        try test.eq(b"\xC0\x3F\xBF\xDF", rows[0..4])
+        try test.eq(b"\xFF\xFF", rows[6..8])
+    })
+    s.test("a damaged row of group 3 does not damage the rows below it", fun() {
+        let @local = Arena()
+        let data = load("ABcVwAR1NDgAgGqdWnQAJqjoAE1Tq06ABNVDhAAjqaHABcVw", @local)
+        let rows = ccitt.decode(data, params(0, 8), @local)
+        let text = draw(rows, 12, @local)
+        -- Every row of the text has 13 bytes, and the third one is damaged.
+        try test.eq(picture.data[0..26], text.data[0..26])
+        try test.eq(picture.data[39..], text.data[39..])
+    })
+    s.test("a damaged row of group 4 ends the image", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoECwDrZU1agA==", @local)
+        let rows = ccitt.decode(data, params(-1, 8), @local)
+        try test.eq(m"
+            ..########..
+            .#........#.
+            #..#....#..#
+            #..........#
+            #..#....#..#
+            ............
+            ............
+            ............
+            ", draw(rows, 12, @local))
+    })
+    s.test("sizes that make no sense", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoEC9rZU1agAgAg", @local)
+        mut p = params(-1, 8)
+        p.columns = 0
+        try test.eq(b"", ccitt.decode(data, p, @local))
+        p.columns = 1 << 40
+        try test.eq(b"", ccitt.decode(data, p, @local))
+        p.columns = 65535
+        p.rows = 1 << 40
+        try test.eq(b"", ccitt.decode(data, p, @local))
+    })
+    s.test("the bytes behind an image inside of JBIG2 are not used", fun() {
+        let @local = Arena()
+        let data = load("Li0VNUi6CCfEfLoEC9rZU1agAgAg", @local)
+        let more = @local.slice.<U8>(data.len + 3, 0x55)
+        _ = more.set(data)
+        let codes = ccitt.Codes.new(@local)
+        let out = @local.slice.<U8>(16, 0)
+        try test.eq(data.len, ccitt.decode_mmr(more, 12, 8, codes, out))
+        try test.eq(b"\x3F\xC0\x40\x20", out[0..4])
+        try test.eq(b"\x40\x20\x3F\xC0", out[12..16])
+    })
+    _ = s.run()
+}
