@@ -719,6 +719,7 @@ fun Runner.set_font(r &mut Runner, object obj.Object, size Float, @a Arena) void
 fun Runner.show(r &mut Runner, bytes []U8, @a Arena) void {
     let font = r.state.font
     mut s = Scanner.new(bytes)
+    mut before ?Int = None()
     for {
         let char = try font.next(&mut s, @a) else { break }
         let trm = r.text.then(r.state.ctm)
@@ -750,9 +751,18 @@ fun Runner.show(r &mut Runner, bytes []U8, @a Arena) void {
             }
             -- Nobody sees the font of invisible text, so it says nothing about the text.
             let has_look = not r.state.is_invisible
+            -- `Tc` sets the letters of a word apart. The file says so, so the space between them is no
+            -- gap between words.
+            match before {
+                case Int b if r.state.char_spacing > 0.0: r.content.glyphs.get_ref_mut(b).end = start
+                else:
+            }
+            before = Option(r.content.glyphs.len)
             r.content.glyphs.push(Glyph(
                 char.text, start, end, size, direction, font.is_bold and has_look, font.is_italic and has_look,
                 font.is_mono and has_look, ""))
+        } else {
+            before = None()
         }
         let spacing = r.state.char_spacing + if char.is_space { r.state.word_spacing } else { 0.0 }
         r.advance(width + spacing * if font.is_vertical { -1.0 } else { r.state.scale })

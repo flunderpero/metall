@@ -277,6 +277,13 @@ fun main() void {
 
             ", text)
     })
+    layout_suite.test("letters with `Tc` between them are one word", fun() !void {
+        let @local = Arena()
+        let text = try text_of("BT 3 Tc /R 10 Tf 50 700 Td (Two words) Tj ET", @local)
+        try test.eq("Two words\n", text)
+        let code = try text_of("BT 1.4 Tc /M 10 Tf 50 700 Td (Two words) Tj ET", @local)
+        try test.eq("`Two words`\n", code)
+    })
     -- A scanner puts the text that it found behind the image, in a font that nobody sees.
     layout_suite.test("invisible text in a font with a fixed width is no code", fun() !void {
         let @local = Arena()
