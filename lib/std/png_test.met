@@ -1,0 +1,1763 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+use std.list.List
+#if not os.wasm
+use std.os
+#end
+use std.png
+use std.rand
+use std.test
+use std.zlib
+
+let signature = b"\x89PNG\r\n\x1A\n"
+let iend = b"\0\0\0\0IEND\xAEB\x60\x82"
+
+--- Return the 4 bytes of a number in a PNG file. ---
+fun be32(v Int, @a Arena) []U8 {
+    let bytes = [(v >> 24).to_u8_wrapping(), (v >> 16).to_u8_wrapping(), (v >> 8).to_u8_wrapping(), v.to_u8_wrapping()]
+    bytes[..].copy(@a)
+}
+
+--- Return a chunk with the right length and the right checksum. ---
+fun chunk(kind []U8, data []U8, @a Arena) []U8 {
+    let checked = kind.concat([data][..], @a)
+    let sum = crc32.crc32(checked).to_int()
+    let len = be32(data.len, @a)
+    let checksum = be32(sum, @a)
+    len.concat([checked, checksum][..], @a)
+}
+
+--- Return the header chunk. The types of color are 0 gray, 2 RGB, 3 palette, 4 gray and alpha, 6 RGBA. ---
+fun ihdr(width Int, height Int, depth U8, color U8, @a Arena, interlaced U8 = 0) []U8 {
+    let w = be32(width, @a)
+    let h = be32(height, @a)
+    let data = w.concat([h, [depth, color, U8(0), U8(0), interlaced][..]][..], @a)
+    chunk(b"IHDR", data, @a)
+}
+
+fun compress(data []U8, @a Arena) ![]U8 {
+    let out = List<U8>.new(1024, @a)
+    mut z = zlib.Compressor<List<U8>>.new(out, @a)
+    try z.write(data)
+    try z.close()
+    out.to_slice(@a)
+}
+
+--- Return a chunk with pixels. Each row starts with the number of its filter. ---
+fun idat(rows []U8, @a Arena) ![]U8 {
+    let packed = try compress(rows, @a)
+    chunk(b"IDAT", packed, @a)
+}
+
+--- Return a file with these chunks and the last one, which is always the same. ---
+fun file(chunks [][]U8, @a Arena) []U8 {
+    let front = signature.concat(chunks, @a)
+    front.concat([iend][..], @a)
+}
+
+--- Return a gray image of 3 by 3 pixels with the values 1 to 9. ---
+fun nine(@a Arena) ![]U8 {
+    let header = ihdr(3, 3, 8, 0, @a)
+    let pixels = try idat(b"\0\x01\x02\x03\0\x04\x05\x06\0\x07\x08\x09", @a)
+    file([header, pixels][..], @a)
+}
+
+--- Return the chunk in front of the pixels of a frame.
+
+    `dispose` is 0 if the frame stays, 1 if it gets transparent and 2 if it gets what was there
+    before. `blend` is 1 if it covers what is there with its alpha. ---
+fun fctl(number Int, width Int, height Int, x Int, y Int, dispose U8, blend U8, @a Arena) []U8 {
+    let delay = [U8(0), 1, 0, 10, dispose, blend]
+    let data = be32(number, @a).concat([
+        be32(width, @a), be32(height, @a), be32(x, @a), be32(y, @a), delay[..],
+    ][..], @a)
+    chunk(b"fcTL", data, @a)
+}
+
+--- Return a chunk with the pixels of a frame. ---
+fun fdat(number Int, rows []U8, @a Arena) ![]U8 {
+    let packed = try compress(rows, @a)
+    let data = be32(number, @a).concat([packed][..], @a)
+    chunk(b"fdAT", data, @a)
+}
+
+--- Return a gray image with alpha of 2 by 1 pixels, the header of an animation and `chunks`. ---
+fun animation(chunks [][]U8, @a Arena) []U8 {
+    let front = ihdr(2, 1, 8, 4, @a).concat([chunk(b"acTL", b"\0\0\0\x02\0\0\0\0", @a)][..], @a)
+    let all = front.concat(chunks, @a)
+    file([all][..], @a)
+}
+
+--- Check the brightness and the alpha of the two pixels of a frame. ---
+fun check_frame(data []U8, index Int, want []U8) !void {
+    let @local = Arena()
+    let img = try png.decode(data, @local, format = image.PixelFormat.gray_alpha, frame = index)
+    try test.eq(want, img.pixels)
+}
+
+--- Return where the kind of the first chunk `kind` stands. ---
+fun find_chunk(data []U8, kind []U8) Int {
+    match data.lfind(kind) {
+        case None: panic("the chunk is not in the test image")
+        else r: r.start
+    }
+}
+
+--- Return the kinds of all chunks, separated by spaces. ---
+fun chunk_kinds(data []U8, @a Arena) Str {
+    let sw = StrWriter.new(256, @a)
+    mut at = signature.len
+    for at < data.len {
+        let len = (data[at + 1].to_int() << 16) | (data[at + 2].to_int() << 8) | data[at + 3].to_int()
+        if at > signature.len {
+            sw.write(" ")
+        }
+        sw.write(Str.from_utf8_lossy(data[at + 4..at + 8], @a))
+        at += len + 12
+    }
+    sw.as_str()
+}
+
+--- Check that `data` is an error, and that `allow_damage` gives the pixels `want`. ---
+fun check_damaged(data []U8, want []U8) !void {
+    let @local = Arena()
+    try test.err(png.decode(data, @local), png.DecodeErr.malformed)
+    let img = try png.decode(data, @local, allow_damage = true)
+    try test.eq(want, img.pixels)
+}
+
+--- Check the pixels that `data` has in `format`. ---
+fun check_format(data []U8, format image.PixelFormat, want []U8) !void {
+    let @local = Arena()
+    let img = try png.decode(data, @local, format = format)
+    try test.ok(format == img.format)
+    try test.eq(want, img.pixels)
+}
+
+--- Encode an image into memory. ---
+fun encode(
+    img &image.Image,
+    @a Arena,
+    exif ?[]U8 = None(),
+    icc_profile ?[]U8 = None(),
+    texts ?[]png.Text = None(),
+    density ?png.Density = None(),
+) ![]U8 {
+    let out = List<U8>.new(1024, @a)
+    try png.encode(out, img, exif, icc_profile, texts, density)
+    out.to_slice(@a)
+}
+
+--- Encode an image, check that its pixels come back, and return the depth and the type of color of the file. ---
+fun stored_as(img &image.Image, @a Arena, icc_profile ?[]U8 = None()) ![]U8 {
+    let data = try encode(img, @a, icc_profile = icc_profile)
+    let got = try png.decode(data, @a, format = img.format)
+    try test.eq(img.width, got.width)
+    try test.eq(img.height, got.height)
+    try test.ok(img.pixels == got.pixels, "the pixels are not the same")
+    data[24..26]
+}
+
+--- Return an image that does not compress. ---
+fun noise(width Int, height Int, format image.PixelFormat, @a Arena) image.Image {
+    mut random = rand.PCG.new(1, 2)
+    let pixels = @a.slice.<U8>(width * height * format.size, 0)
+    for i in 0..pixels.len {
+        pixels[i] = (random.u64() >> 56).to_u8_wrapping()
+    }
+    image.Image(width, height, format, pixels)
+}
+
+--- Return an image of 64 by 64 pixels that repeats these pixels. ---
+fun repeated(pixels []U8, format image.PixelFormat, @a Arena) image.Image {
+    let all = @a.slice.<U8>(64 * 64 * format.size, 0)
+    for i in 0..all.len {
+        all[i] = pixels[i % pixels.len]
+    }
+    image.Image(64, 64, format, all)
+}
+
+--- Return `count` different colors. ---
+fun colors(count Int, @a Arena) []U8 {
+    let out = @a.slice.<U8>(count * 3, 0)
+    for i in 0..count {
+        out[i * 3] = i.to_u8_wrapping()
+        out[i * 3 + 1] = (i >> 8).to_u8_wrapping()
+        out[i * 3 + 2] = 77
+    }
+    out
+}
+
+--- Return the smallest data that passes for a color profile. ---
+fun profile(color_space []U8, @a Arena) []U8 {
+    let out = @a.slice.<U8>(200, 1)
+    _ = out[16..].set(color_space)
+    _ = out[36..].set(b"acsp")
+    out
+}
+
+--- Accepts nothing, like a full disk. ---
+struct FullDisk {
+    writes Int
+}
+
+pub fun FullDisk.write(f &mut FullDisk, data []U8) !void {
+    f.writes += 1
+    test.AssertErr.mismatch
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]U8 {
+    try fs.read_file(fs.Path.from_str(f"test/png/{path}".build(@a)), @a)
+}
+
+fun load(path Str, @a Arena) !image.Image {
+    let data = try read_sample(path, @a)
+    try png.decode(data, @a)
+}
+
+--- Decode a sample, compare it with the result of libpng, and encode it again. ---
+fun check_file(path Str, format image.PixelFormat, width Int, height Int, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let img = try png.decode(data, @local)
+    try test.ok(format == img.format, path)
+    try test.eq(width, img.width, path)
+    try test.eq(height, img.height, path)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+
+    let same = try png.decode(data, @local, allow_damage = true)
+    try test.ok(img.pixels == same.pixels, path)
+    let info = try png.Info.parse(data, @local, allow_damage = true)
+    try test.ok(format == info.format, path)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    _ = try stored_as(&img, @local)
+}
+
+--- Check the RGBA pixels of all frames of a sample. ---
+fun check_frames(path Str, want []U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try png.Info.parse(data, @local)
+    try test.eq(want.len, info.frame_count, path)
+    for sum, i in want {
+        let img = try png.decode(data, @local, format = image.PixelFormat.rgba, frame = i)
+        try test.eq(sum, crc32.crc32(img.pixels), path)
+    }
+    try test.err(png.decode(data, @local, frame = want.len), png.DecodeErr.no_such_frame)
+}
+
+--- Check that a sample is an error, and that `allow_damage` gives pixels with the checksum `want`. ---
+fun check_damaged_file(path Str, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    try test.err(png.decode(data, @local), png.DecodeErr.malformed)
+    let img = try png.decode(data, @local, allow_damage = true)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let decode_suite = test.Suite.new("decode", @local)
+    decode_suite.test("the smallest image", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x07", @local)
+        let img = try png.decode(file([ihdr(1, 1, 8, 0, @local), pixels][..], @local), @local)
+        try test.eq(1, img.width)
+        try test.eq(1, img.height)
+        try test.ok(img.format == image.PixelFormat.gray)
+        try test.eq(b"\x07", img.pixels)
+    })
+    -- Every row builds on the one above. The first number of a row is its filter.
+    decode_suite.test("every filter", fun() {
+        let @local = Arena()
+        let rows = [
+            [U8(0), 10, 20, 30][..], [U8(1), 1, 2, 3][..], [U8(2), 1, 1, 1][..], [U8(3), 10, 10, 10][..],
+            [U8(4), 1, 1, 1][..], [U8(1), 250, 10, 0][..],
+        ]
+        let pixels = try idat(b"".concat(rows[..], @local), @local)
+        let img = try png.decode(file([ihdr(3, 6, 8, 0, @local), pixels][..], @local), @local)
+        try test.eq([U8(10), 20, 30][..], img.pixels[0..3])
+        try test.eq([U8(1), 3, 6][..], img.pixels[3..6])
+        try test.eq([U8(2), 4, 7][..], img.pixels[6..9])
+        try test.eq([U8(11), 17, 22][..], img.pixels[9..12])
+        try test.eq([U8(12), 18, 23][..], img.pixels[12..15])
+        try test.eq([U8(250), 4, 4][..], img.pixels[15..18])
+    })
+    decode_suite.test("fewer than 8 bits are spread to the whole range", fun() {
+        let @local = Arena()
+        let bits1 = try idat(b"\0\xA0", @local)
+        let bits2 = try idat(b"\0\x1B", @local)
+        let bits4 = try idat(b"\0\x0F\x80", @local)
+        try check_format(
+            file([ihdr(3, 1, 1, 0, @local), bits1][..], @local), image.PixelFormat.gray, [U8(255), 0, 255][..])
+        try check_format(
+            file([ihdr(4, 1, 2, 0, @local), bits2][..], @local), image.PixelFormat.gray, [U8(0), 85, 170, 255][..])
+        try check_format(
+            file([ihdr(3, 1, 4, 0, @local), bits4][..], @local), image.PixelFormat.gray, [U8(0), 255, 136][..])
+    })
+    decode_suite.test("16 bits have the high byte first", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x12\x34\xAB\xCD", @local)
+        let img = try png.decode(file([ihdr(2, 1, 16, 0, @local), pixels][..], @local), @local)
+        try test.ok(img.format == image.PixelFormat.gray_16)
+        try test.eq(b"\x12\x34\xAB\xCD", img.pixels)
+    })
+    decode_suite.test("a color outside of the palette is black", fun() {
+        let @local = Arena()
+        let palette = chunk(b"PLTE", b"\x01\x02\x03", @local)
+        let pixels = try idat(b"\0\0\x01", @local)
+        let data = file([ihdr(2, 1, 8, 3, @local), palette, pixels][..], @local)
+        try check_format(data, image.PixelFormat.rgb, b"\x01\x02\x03\0\0\0")
+    })
+    decode_suite.test("alpha for the first colors of a palette", fun() {
+        let @local = Arena()
+        let palette = chunk(b"PLTE", b"\x01\x02\x03\x04\x05\x06", @local)
+        let alphas = chunk(b"tRNS", b"\x80", @local)
+        let pixels = try idat(b"\0\0\x01", @local)
+        let data = file([ihdr(2, 1, 8, 3, @local), palette, alphas, pixels][..], @local)
+        let img = try png.decode(data, @local)
+        try test.ok(img.format == image.PixelFormat.rgba)
+        try test.eq(b"\x01\x02\x03\x80\x04\x05\x06\xFF", img.pixels)
+    })
+    -- The header says how many values a transparent color has.
+    decode_suite.test("a transparent color in front of the header is an error", fun() {
+        let @local = Arena()
+        let transparency = chunk(b"tRNS", b"\0\x01", @local)
+        let pixels = try idat(b"\0\x01\x02\x03", @local)
+        let data = file([transparency, ihdr(1, 1, 8, 2, @local), pixels][..], @local)
+        try test.err(png.decode(data, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(data, @local, allow_damage = true), png.DecodeErr.malformed)
+    })
+    decode_suite.test("one color is transparent", fun() {
+        let @local = Arena()
+        let gray = chunk(b"tRNS", b"\0\x07", @local)
+        let gray_pixels = try idat(b"\0\x07\x08", @local)
+        let gray_file = file([ihdr(2, 1, 8, 0, @local), gray, gray_pixels][..], @local)
+        try test.ok((try png.decode(gray_file, @local)).format == image.PixelFormat.gray_alpha)
+        try check_format(gray_file, image.PixelFormat.gray_alpha, b"\x07\0\x08\xFF")
+
+        let rgb = chunk(b"tRNS", b"\0\x01\0\x02\0\x03", @local)
+        let rgb_pixels = try idat(b"\0\x01\x02\x03\x01\x02\x04", @local)
+        let rgb_file = file([ihdr(2, 1, 8, 2, @local), rgb, rgb_pixels][..], @local)
+        try test.ok((try png.decode(rgb_file, @local)).format == image.PixelFormat.rgba)
+        try check_format(rgb_file, image.PixelFormat.rgba, b"\x01\x02\x03\0\x01\x02\x04\xFF")
+    })
+    -- The colors differ only in their low byte, so the comparison has to use all 16 bits.
+    decode_suite.test("one color of 16 bits is transparent", fun() {
+        let @local = Arena()
+        let transparent = chunk(b"tRNS", b"\x12\x34", @local)
+        let pixels = try idat(b"\0\x12\x34\x12\x35", @local)
+        let data = file([ihdr(2, 1, 16, 0, @local), transparent, pixels][..], @local)
+        try check_format(data, image.PixelFormat.gray_alpha_16, b"\x12\x34\0\0\x12\x35\xFF\xFF")
+        try check_format(data, image.PixelFormat.gray_alpha, b"\x12\0\x12\xFF")
+    })
+    decode_suite.test("gray in other formats", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x07", @local)
+        let data = file([ihdr(1, 1, 8, 0, @local), pixels][..], @local)
+        try check_format(data, image.PixelFormat.gray_alpha, b"\x07\xFF")
+        try check_format(data, image.PixelFormat.rgb, b"\x07\x07\x07")
+        try check_format(data, image.PixelFormat.rgba, b"\x07\x07\x07\xFF")
+        try check_format(data, image.PixelFormat.gray_16, b"\x07\x07")
+        try check_format(data, image.PixelFormat.rgba_16, b"\x07\x07\x07\x07\x07\x07\xFF\xFF")
+    })
+    decode_suite.test("RGB in other formats", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x03\xFF\xFF\xFF", @local)
+        let data = file([ihdr(2, 1, 8, 2, @local), pixels][..], @local)
+        try check_format(data, image.PixelFormat.rgba, b"\x01\x02\x03\xFF\xFF\xFF\xFF\xFF")
+        try check_format(data, image.PixelFormat.rgb_16, b"\x01\x01\x02\x02\x03\x03\xFF\xFF\xFF\xFF\xFF\xFF")
+        try check_format(data, image.PixelFormat.gray, b"\x02\xFF")
+    })
+    decode_suite.test("RGBA without alpha keeps the colors of transparent pixels", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x03\0", @local)
+        let data = file([ihdr(1, 1, 8, 6, @local), pixels][..], @local)
+        try check_format(data, image.PixelFormat.rgb, b"\x01\x02\x03")
+        try check_format(data, image.PixelFormat.gray_alpha, b"\x02\0")
+    })
+    -- 0x0180 is 1.494 in 8 bits and 0x0181 is 1.498, 0x0182 is 1.502.
+    decode_suite.test("16 bits are rounded to 8 bits", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x80\x01\x81\x01\x82\xFF\x7F\xFF\xFF", @local)
+        let data = file([ihdr(5, 1, 16, 0, @local), pixels][..], @local)
+        try check_format(data, image.PixelFormat.gray, b"\x01\x01\x02\xFF\xFF")
+    })
+    decode_suite.test("a file without its last chunk", fun() {
+        let @local = Arena()
+        let data = try nine(@local)
+        let img = try png.decode(data[..data.len - iend.len], @local)
+        try test.eq(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09", img.pixels)
+    })
+    -- Some programs write more rows than the header says.
+    decode_suite.test("more data than pixels", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\0\x03\x04\0\x05\x06", @local)
+        let data = file([ihdr(2, 1, 8, 0, @local), pixels][..], @local)
+        try check_format(data, image.PixelFormat.gray, b"\x01\x02")
+    })
+    -- The palette of an RGB image is a hint for screens with few colors, so it is skipped. The text has
+    -- a wrong checksum.
+    decode_suite.test("chunks that the pixels do not need", fun() {
+        let @local = Arena()
+        let hint = chunk(b"PLTE", b"\x01\x02\x03", @local)
+        let text = chunk(b"tEXt", b"Title\0one", @local).copy(@local)
+        text[15] = 'X'
+        let pixels = try idat(b"\0\x01\x02\x03", @local)
+        let data = file([ihdr(1, 1, 8, 2, @local), hint, text, pixels][..], @local)
+        try check_format(data, image.PixelFormat.rgb, b"\x01\x02\x03")
+    })
+    decode_suite.test("the size limit", fun() {
+        let @local = Arena()
+        let data = try nine(@local)
+        -- 9 pixels and two rows of 3 pixels with the number of their filter.
+        try test.eq(9, (try png.decode(data, @local, max_size = 17)).pixels.len)
+        try test.err(png.decode(data, @local, max_size = 16), png.DecodeErr.too_large)
+        let rgb = image.PixelFormat.rgb
+        try test.eq(27, (try png.decode(data, @local, format = rgb, max_size = 35)).pixels.len)
+        try test.err(png.decode(data, @local, format = rgb, max_size = 34), png.DecodeErr.too_large)
+    })
+    -- The result has 10 bytes, but two rows of the file have 162.
+    decode_suite.test("the size limit counts the rows of the file", fun() {
+        let @local = Arena()
+        let pixels = try idat(@local.slice.<U8>(81, 0), @local)
+        let data = file([ihdr(10, 1, 16, 6, @local), pixels][..], @local)
+        let gray = image.PixelFormat.gray
+        try test.eq(10, (try png.decode(data, @local, format = gray, max_size = 172)).pixels.len)
+        try test.err(png.decode(data, @local, format = gray, max_size = 171), png.DecodeErr.too_large)
+    })
+    -- Each one needs memory for one more row.
+    decode_suite.test("the size limit counts what interlaced and transparent images need", fun() {
+        let @local = Arena()
+        let interlaced_pixels = try idat(b"\0\x01", @local)
+        let interlaced = file([ihdr(1, 1, 8, 0, @local, interlaced = 1), interlaced_pixels][..], @local)
+        try test.eq(1, (try png.decode(interlaced, @local, max_size = 6)).pixels.len)
+        try test.err(png.decode(interlaced, @local, max_size = 5), png.DecodeErr.too_large)
+        let transparency = chunk(b"tRNS", b"\0\x01\0\x02\0\x03", @local)
+        let pixels = try idat(b"\0\x01\x02\x03", @local)
+        let transparent = file([ihdr(1, 1, 8, 2, @local), transparency, pixels][..], @local)
+        try test.eq(4, (try png.decode(transparent, @local, max_size = 16)).pixels.len)
+        try test.err(png.decode(transparent, @local, max_size = 15), png.DecodeErr.too_large)
+    })
+    -- libpng has the same limit.
+    decode_suite.test("no side has more than 1000000 pixels", fun() {
+        let @local = Arena()
+        let row = try idat(@local.slice.<U8>(1 + 125_000, 0), @local)
+        let widest = file([ihdr(1_000_000, 1, 1, 0, @local), row][..], @local)
+        try test.eq(1_000_000, (try png.decode(widest, @local)).width)
+        let too_wide = file([ihdr(1_000_001, 1, 1, 0, @local), row][..], @local)
+        let too_high = file([ihdr(1, 1_000_001, 1, 0, @local), row][..], @local)
+        try test.err(png.decode(too_wide, @local), png.DecodeErr.too_large)
+        try test.err(png.decode(too_high, @local), png.DecodeErr.too_large)
+        try test.err(png.decode(too_wide, @local, allow_damage = true), png.DecodeErr.too_large)
+        try test.err(png.Info.parse(too_wide, @local), png.DecodeErr.too_large)
+    })
+    -- This must not take memory for the pixels.
+    decode_suite.test("the largest image is over the default limit", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0", @local)
+        let data = file([ihdr(1_000_000, 1_000_000, 16, 6, @local), pixels][..], @local)
+        try test.err(png.decode(data, @local), png.DecodeErr.too_large)
+        try test.err(png.decode(data, @local, allow_damage = true), png.DecodeErr.too_large)
+    })
+    _ = decode_suite.run()
+
+    let errors_suite = test.Suite.new("decode errors", @local)
+    errors_suite.test("no PNG", fun() {
+        let @local = Arena()
+        try test.err(png.decode(b"", @local), png.DecodeErr.malformed)
+        try test.err(png.decode(b"\xFF\xD8\xFF\xE0", @local), png.DecodeErr.malformed)
+        try test.err(png.decode(signature, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(file([], @local), @local), png.DecodeErr.malformed)
+    })
+    errors_suite.test("cut off anywhere in front of the last chunk", fun() {
+        let @local = Arena()
+        let data = try nine(@local)
+        for len in 0..data.len - iend.len {
+            try test.err(png.decode(data[..len], @local), png.DecodeErr.malformed)
+        }
+    })
+    errors_suite.test("one wrong bit anywhere in front of the last chunk", fun() {
+        let @local = Arena()
+        let data = try nine(@local)
+        for i in 0..data.len - iend.len {
+            let bad = data.copy(@local)
+            bad[i] = bad[i] ^ 1
+            match png.decode(bad, @local) {
+                case Err:
+                else: return test.AssertErr.not_an_error
+            }
+        }
+    })
+    errors_suite.test("a header that makes no sense", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\0\0\0\0\0\0\0\0", @local)
+        let no_width = file([ihdr(0, 1, 8, 0, @local), pixels][..], @local)
+        let no_height = file([ihdr(1, 0, 8, 0, @local), pixels][..], @local)
+        let too_wide = file([ihdr(2147483648, 1, 8, 0, @local), pixels][..], @local)
+        let depth_3 = file([ihdr(1, 1, 3, 0, @local), pixels][..], @local)
+        let color_5 = file([ihdr(1, 1, 8, 5, @local), pixels][..], @local)
+        let rgb_4 = file([ihdr(1, 1, 4, 2, @local), pixels][..], @local)
+        let palette_16 = file([ihdr(1, 1, 16, 3, @local), pixels][..], @local)
+        let short = file([chunk(b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\0\0\0", @local), pixels][..], @local)
+        let twice = file([ihdr(1, 1, 8, 0, @local), ihdr(1, 1, 8, 0, @local), pixels][..], @local)
+        try test.err(png.decode(no_width, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(no_height, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(too_wide, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(depth_3, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(color_5, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(rgb_4, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(palette_16, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(short, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(twice, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(file([pixels][..], @local), @local), png.DecodeErr.malformed)
+    })
+    errors_suite.test("methods that PNG does not define", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\0", @local)
+        let compression = chunk(b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\0\x01\0\0", @local)
+        let filter = chunk(b"IHDR", b"\0\0\0\x01\0\0\0\x01\x08\0\0\x01\0", @local)
+        let interlacing = ihdr(1, 1, 8, 0, @local, interlaced = 2)
+        try test.err(png.decode(file([compression, pixels][..], @local), @local), png.DecodeErr.unsupported)
+        try test.err(png.decode(file([filter, pixels][..], @local), @local), png.DecodeErr.unsupported)
+        try test.err(png.decode(file([interlacing, pixels][..], @local), @local), png.DecodeErr.unsupported)
+    })
+    -- The first chunk of an image in an iOS app is `CgBI`. The upper case letter in front says that
+    -- nobody can decode the pixels who does not know the chunk.
+    errors_suite.test("an unknown chunk that is needed", fun() {
+        let @local = Arena()
+        let apple = chunk(b"CgBI", b"\x50\0\x20\x02", @local)
+        let pixels = try idat(b"\0\0", @local)
+        let data = file([apple, ihdr(1, 1, 8, 0, @local), pixels][..], @local)
+        try test.err(png.decode(data, @local), png.DecodeErr.unsupported)
+        try test.err(png.decode(data, @local, allow_damage = true), png.DecodeErr.unsupported)
+    })
+    errors_suite.test("a palette that makes no sense", fun() {
+        let @local = Arena()
+        let header = ihdr(1, 1, 8, 3, @local)
+        let good = chunk(b"PLTE", b"\x01\x02\x03", @local)
+        let empty = chunk(b"PLTE", b"", @local)
+        let four_bytes = chunk(b"PLTE", b"\x01\x02\x03\x04", @local)
+        let too_long = chunk(b"PLTE", @local.slice.<U8>(771, 0), @local)
+        let pixels = try idat(b"\0\0", @local)
+        try test.err(png.decode(file([header, pixels][..], @local), @local), png.DecodeErr.malformed)
+        try test.err(png.decode(file([header, empty, pixels][..], @local), @local), png.DecodeErr.malformed)
+        try test.err(png.decode(file([header, four_bytes, pixels][..], @local), @local), png.DecodeErr.malformed)
+        try test.err(png.decode(file([header, too_long, pixels][..], @local), @local), png.DecodeErr.malformed)
+        try test.err(png.decode(file([header, good, good, pixels][..], @local), @local), png.DecodeErr.malformed)
+    })
+    errors_suite.test("transparency that does not fit the colors", fun() {
+        let @local = Arena()
+        let palette = chunk(b"PLTE", b"\x01\x02\x03", @local)
+        let one = chunk(b"tRNS", b"\x01", @local)
+        let two = chunk(b"tRNS", b"\0\x01", @local)
+        let pixels = try idat(b"\0\0\0\0\0", @local)
+        let two_alphas = file([ihdr(1, 1, 8, 3, @local), palette, two, pixels][..], @local)
+        let in_front = file([ihdr(1, 1, 8, 3, @local), one, palette, pixels][..], @local)
+        let gray = file([ihdr(1, 1, 8, 0, @local), one, pixels][..], @local)
+        let rgb = file([ihdr(1, 1, 8, 2, @local), two, pixels][..], @local)
+        let rgba = file([ihdr(1, 1, 8, 6, @local), two, pixels][..], @local)
+        try test.err(png.decode(two_alphas, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(in_front, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(gray, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(rgb, @local), png.DecodeErr.malformed)
+        try test.err(png.decode(rgba, @local), png.DecodeErr.malformed)
+    })
+    errors_suite.test("a filter that does not exist", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\x05\0", @local)
+        let data = file([ihdr(1, 1, 8, 0, @local), pixels][..], @local)
+        try test.err(png.decode(data, @local), png.DecodeErr.malformed)
+    })
+    errors_suite.test("fewer pixels than the header says", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x03\0\x04\x05\x06\0\x07\x08", @local)
+        let data = file([ihdr(3, 3, 8, 0, @local), pixels][..], @local)
+        try test.err(png.decode(data, @local), png.DecodeErr.malformed)
+    })
+    errors_suite.test("another chunk between the pixels", fun() {
+        let @local = Arena()
+        let packed = try compress(b"\0\x01\x02\x03", @local)
+        let first = chunk(b"IDAT", packed[..4], @local)
+        let text = chunk(b"tEXt", b"Title\0one", @local)
+        let second = chunk(b"IDAT", packed[4..], @local)
+        let together = file([ihdr(3, 1, 8, 0, @local), first, second][..], @local)
+        let apart = file([ihdr(3, 1, 8, 0, @local), first, text, second][..], @local)
+        try check_format(together, image.PixelFormat.gray, b"\x01\x02\x03")
+        try test.err(png.decode(apart, @local), png.DecodeErr.malformed)
+    })
+    _ = errors_suite.run()
+
+    let damage_suite = test.Suite.new("decode with allow_damage", @local)
+    damage_suite.test("rows that are missing are black", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x03\0\x04", @local)
+        let data = file([ihdr(3, 3, 8, 0, @local), pixels][..], @local)
+        try check_damaged(data, b"\x01\x02\x03\x04\0\0\0\0\0")
+    })
+    damage_suite.test("rows that are missing are transparent if there is alpha", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x03\xFF", @local)
+        let data = file([ihdr(1, 2, 8, 6, @local), pixels][..], @local)
+        try check_damaged(data, b"\x01\x02\x03\xFF\0\0\0\0")
+    })
+    -- Half of a pixel is not used.
+    damage_suite.test("a pixel that is not complete is missing", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x03\x04\x05", @local)
+        let data = file([ihdr(2, 1, 8, 2, @local), pixels][..], @local)
+        try check_damaged(data, b"\x01\x02\x03\0\0\0")
+    })
+    -- The second row has 4 of its 6 bytes. The filters still have to add what is on the left and above.
+    damage_suite.test("a filtered row that is not complete", fun() {
+        let @local = Arena()
+        let header = ihdr(2, 2, 8, 2, @local)
+        let left = try idat([U8(0), 10, 20, 30, 40, 50, 60, 1, 1, 2, 3, 4][..], @local)
+        let average = try idat([U8(0), 10, 20, 30, 40, 50, 60, 3, 1, 2, 3, 4][..], @local)
+        let paeth = try idat([U8(0), 10, 20, 30, 40, 50, 60, 4, 1, 2, 3, 4][..], @local)
+        try check_damaged(
+            file([header, left][..], @local), [U8(10), 20, 30, 40, 50, 60, 1, 2, 3, 0, 0, 0][..])
+        try check_damaged(
+            file([header, average][..], @local), [U8(10), 20, 30, 40, 50, 60, 6, 12, 18, 0, 0, 0][..])
+        try check_damaged(
+            file([header, paeth][..], @local), [U8(10), 20, 30, 40, 50, 60, 11, 22, 33, 0, 0, 0][..])
+    })
+    -- 10 pixels with one bit need 2 bytes, and only the first one is there.
+    damage_suite.test("a row with fewer than 8 bits per pixel that is not complete", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\xFF", @local)
+        let data = file([ihdr(10, 1, 1, 0, @local), pixels][..], @local)
+        try check_damaged(data, [U8(255), 255, 255, 255, 255, 255, 255, 255, 0, 0][..])
+    })
+    -- Noise does not compress, so the pixels are in the file as they are.
+    damage_suite.test("an image that is cut off keeps its first rows", fun() {
+        let @local = Arena()
+        let want = noise(40, 40, image.PixelFormat.gray, @local)
+        let data = try encode(&want, @local)
+        let img = try png.decode(data[..data.len / 2], @local, allow_damage = true)
+        try test.ok(img.format == image.PixelFormat.gray)
+        try test.eq(want.pixels[..40 * 18], img.pixels[..40 * 18])
+        try test.eq(@local.slice.<U8>(40 * 18, 0), img.pixels[40 * 22..])
+    })
+    -- The first pass has one pixel for 8 by 8 of them.
+    damage_suite.test("an interlaced image that is cut off is less sharp", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\0\x03\x04", @local)
+        let data = file([ihdr(10, 9, 8, 0, @local, interlaced = 1), pixels][..], @local)
+        try test.err(png.decode(data, @local), png.DecodeErr.malformed)
+        let img = try png.decode(data, @local, allow_damage = true)
+        let top = b"\x01\x01\x01\x01\x01\x01\x01\x01\x02\x02"
+        try test.eq(top, img.pixels[0..10])
+        try test.eq(top, img.pixels[70..80])
+        try test.eq(b"\x03\x03\x03\x03\x03\x03\x03\x03\x04\x04", img.pixels[80..90])
+    })
+    -- The passes of this image have 1, 1, 1 and 2 rows of 1, 1, 2 and 2 pixels, and the last row is
+    -- missing. So the lower half has the third pass, and the upper half the fourth one.
+    damage_suite.test("an interlaced image that is cut off in a later pass", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\0\x02\0\x03\x04\0\x05\x06", @local)
+        let data = file([ihdr(8, 8, 8, 0, @local, interlaced = 1), pixels][..], @local)
+        let img = try png.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x01\x01\x05\x05\x02\x02\x06\x06", img.pixels[0..8])
+        try test.eq(b"\x01\x01\x05\x05\x02\x02\x06\x06", img.pixels[24..32])
+        try test.eq(b"\x03\x03\x03\x03\x04\x04\x04\x04", img.pixels[32..40])
+        try test.eq(b"\x03\x03\x03\x03\x04\x04\x04\x04", img.pixels[56..64])
+    })
+    -- Going on would replace good pixels with wrong ones.
+    damage_suite.test("an interlaced image ends in front of a filter that does not exist", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x09\x02", @local)
+        let data = file([ihdr(8, 1, 8, 0, @local, interlaced = 1), pixels][..], @local)
+        try check_damaged(data, b"\x01\x01\x01\x01\x01\x01\x01\x01")
+    })
+    damage_suite.test("a filter that does not exist changes nothing", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\x01\x02\x09\x03\x04\x02\x01\x01", @local)
+        let data = file([ihdr(2, 3, 8, 0, @local), pixels][..], @local)
+        try check_damaged(data, b"\x01\x02\x03\x04\x04\x05")
+    })
+    damage_suite.test("wrong checksums do not matter", fun() {
+        let @local = Arena()
+        let want = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09"
+        let data = try nine(@local)
+        let header = data.copy(@local)
+        header[find_chunk(data, b"IHDR") + 17] = 99
+        try check_damaged(header, want)
+        let pixels = data.copy(@local)
+        let end = find_chunk(data, b"IEND")
+        pixels[end - 5] = pixels[end - 5] ^ 1
+        try check_damaged(pixels, want)
+        -- This is the checksum of the unpacked data. The one of the chunk is wrong with it.
+        let unpacked = data.copy(@local)
+        unpacked[end - 9] = unpacked[end - 9] ^ 1
+        try check_damaged(unpacked, want)
+    })
+    damage_suite.test("the start of the compressed data does not matter", fun() {
+        let @local = Arena()
+        let data = (try nine(@local)).copy(@local)
+        let at = find_chunk(data, b"IDAT") + 4
+        data[at] = 0
+        data[at + 1] = 0
+        try check_damaged(data, b"\x01\x02\x03\x04\x05\x06\x07\x08\x09")
+    })
+    damage_suite.test("a chunk with a wrong length ends at the next one", fun() {
+        let @local = Arena()
+        let packed = try compress(b"\0\x01\x02\x03", @local)
+        let first = chunk(b"IDAT", packed[..4], @local)
+        let second = chunk(b"IDAT", packed[4..], @local)
+        let want = b"\x01\x02\x03"
+        let data = file([ihdr(3, 1, 8, 0, @local), first, second][..], @local)
+        let at = find_chunk(data, b"IDAT")
+        let longer = data.copy(@local)
+        longer[at - 1] = 5
+        try check_damaged(longer, want)
+        let shorter = data.copy(@local)
+        shorter[at - 1] = 3
+        try check_damaged(shorter, want)
+        let huge = data.copy(@local)
+        huge[at - 4] = 0xFF
+        try check_damaged(huge, want)
+        -- The length of the first chunk is right, but the one of the next chunk is not.
+        let next = data.copy(@local)
+        next[at + 8 + 4] = 0xFF
+        try check_damaged(next, want)
+    })
+    damage_suite.test("a chunk with a wrong length in front of the pixels", fun() {
+        let @local = Arena()
+        let text = chunk(b"tEXt", b"Title\0one", @local).copy(@local)
+        text[0] = 0xFF
+        let pixels = try idat(b"\0\x01\x02\x03", @local)
+        let data = file([ihdr(3, 1, 8, 0, @local), text, pixels][..], @local)
+        try check_damaged(data, b"\x01\x02\x03")
+    })
+    damage_suite.test("a chunk with a damaged name between the pixels", fun() {
+        let @local = Arena()
+        let packed = try compress(b"\0\x01\x02\x03", @local)
+        let first = chunk(b"IDAT", packed[..4], @local)
+        let second = chunk(b"IDAT", packed[4..], @local).copy(@local)
+        second[5] = 'X'
+        let data = file([ihdr(3, 1, 8, 0, @local), first, second][..], @local)
+        try check_damaged(data, b"\x01\x02\x03")
+    })
+    damage_suite.test("transparency that does not fit is left out", fun() {
+        let @local = Arena()
+        let transparency = chunk(b"tRNS", b"\x01", @local)
+        let pixels = try idat(b"\0\x01", @local)
+        let data = file([ihdr(1, 1, 8, 0, @local), transparency, pixels][..], @local)
+        try check_damaged(data, b"\x01")
+    })
+    damage_suite.test("damage in front of the pixels is an error", fun() {
+        let @local = Arena()
+        let pixels = try idat(b"\0\0", @local)
+        let no_signature = (try nine(@local)).copy(@local)
+        no_signature[0] = 0
+        let no_header = file([pixels][..], @local)
+        let no_palette = file([ihdr(1, 1, 8, 3, @local), pixels][..], @local)
+        let no_pixels = file([ihdr(1, 1, 8, 0, @local)][..], @local)
+        try test.err(png.decode(b"", @local, allow_damage = true), png.DecodeErr.malformed)
+        try test.err(png.decode(no_signature, @local, allow_damage = true), png.DecodeErr.malformed)
+        try test.err(png.decode(no_header, @local, allow_damage = true), png.DecodeErr.malformed)
+        try test.err(png.decode(no_palette, @local, allow_damage = true), png.DecodeErr.malformed)
+        try test.err(png.decode(no_pixels, @local, allow_damage = true), png.DecodeErr.malformed)
+    })
+    -- Nothing may panic, and an image that is fine without `allow_damage` must be the same with it.
+    damage_suite.test("every wrong byte of a small image", fun() {
+        let @local = Arena()
+        let data = try nine(@local)
+        for i in 0..data.len {
+            for value in [U8(0), 1, 127, 128, 255][..] {
+                let @pass = Arena()
+                let bad = data.copy(@pass)
+                bad[i] = value
+                let damaged = png.decode(bad, @pass, allow_damage = true, max_size = 1_000_000)
+                match png.decode(bad, @pass, max_size = 1_000_000) {
+                    case Err:
+                    else img: try test.eq(img.pixels, (try damaged).pixels)
+                }
+            }
+        }
+    })
+    damage_suite.test("the example of the documentation", fun() {
+        let @local = Arena()
+        let data = (try nine(@local))[..50]
+        let img = match png.decode(data, @local) {
+            case Err: try png.decode(data, @local, allow_damage = true)
+            else img: img
+        }
+        try test.eq(9, img.pixels.len)
+    })
+    _ = damage_suite.run()
+
+    let frame_suite = test.Suite.new("decode a frame", @local)
+    frame_suite.test("the still image can be the first frame", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let second = try fdat(2, b"\0\x03\xFF\x04\xFF", @local)
+        let data = animation([
+            fctl(0, 2, 1, 0, 0, 0, 0, @local), still, fctl(1, 2, 1, 0, 0, 0, 0, @local), second,
+        ][..], @local)
+        try check_format(data, image.PixelFormat.gray_alpha, b"\x01\xFF\x02\xFF")
+        try check_frame(data, 0, b"\x01\xFF\x02\xFF")
+        try check_frame(data, 1, b"\x03\xFF\x04\xFF")
+    })
+    frame_suite.test("the still image can be no frame", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let first = try fdat(1, b"\0\x03\xFF\x04\xFF", @local)
+        let data = animation([still, fctl(0, 2, 1, 0, 0, 0, 0, @local), first][..], @local)
+        try check_format(data, image.PixelFormat.gray_alpha, b"\x01\xFF\x02\xFF")
+        try check_frame(data, 0, b"\x03\xFF\x04\xFF")
+    })
+    -- The second frame has only the right pixel. The third one is transparent, so what is left of
+    -- the other two can be seen.
+    frame_suite.test("what happens to a frame when the next one comes", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let second = try fdat(2, b"\0\x03\xFF", @local)
+        let third = try fdat(4, b"\0\x09\0", @local)
+        let first = fctl(0, 2, 1, 0, 0, 0, 0, @local)
+        let last = fctl(3, 1, 1, 0, 0, 0, 1, @local)
+        let stays = animation([first, still, fctl(1, 1, 1, 1, 0, 0, 0, @local), second, last, third][..], @local)
+        let clears = animation([first, still, fctl(1, 1, 1, 1, 0, 1, 0, @local), second, last, third][..], @local)
+        let goes_back = animation([first, still, fctl(1, 1, 1, 1, 0, 2, 0, @local), second, last, third][..], @local)
+        try check_frame(stays, 1, b"\x01\xFF\x03\xFF")
+        try check_frame(clears, 1, b"\x01\xFF\x03\xFF")
+        try check_frame(goes_back, 1, b"\x01\xFF\x03\xFF")
+        try check_frame(stays, 2, b"\x01\xFF\x03\xFF")
+        try check_frame(clears, 2, b"\x01\xFF\0\0")
+        try check_frame(goes_back, 2, b"\x01\xFF\x02\xFF")
+    })
+    -- The left pixel is opaque and the right one is half transparent. Half transparent paint on an
+    -- opaque pixel does not make it transparent.
+    frame_suite.test("a frame with alpha", fun() {
+        let @local = Arena()
+        let still = try idat([U8(0), 100, 255, 100, 128][..], @local)
+        let second = try fdat(2, [U8(0), 200, 128, 200, 128][..], @local)
+        let first = fctl(0, 2, 1, 0, 0, 0, 0, @local)
+        let covers = animation([first, still, fctl(1, 2, 1, 0, 0, 0, 1, @local), second][..], @local)
+        let replaces = animation([first, still, fctl(1, 2, 1, 0, 0, 0, 0, @local), second][..], @local)
+        try check_frame(covers, 1, [U8(150), 255, 167, 192][..])
+        try check_frame(replaces, 1, [U8(200), 128, 200, 128][..])
+    })
+    frame_suite.test("a frame with 16 bits", fun() {
+        let @local = Arena()
+        let header = ihdr(1, 1, 16, 0, @local)
+        let count = chunk(b"acTL", b"\0\0\0\x01\0\0\0\0", @local)
+        let still = try idat(b"\0\x12\x34", @local)
+        let data = file([header, count, fctl(0, 1, 1, 0, 0, 0, 1, @local), still][..], @local)
+        let img = try png.decode(data, @local, frame = 0)
+        try test.ok(img.format == image.PixelFormat.rgba_16)
+        try test.eq(b"\x12\x34\x12\x34\x12\x34\xFF\xFF", img.pixels)
+    })
+    -- Red is (0xFFFF * 0x4000 * 65535 + 0x1234 * 0x8000 * (65535 - 0x4000)) / (65535 * 0xA000).
+    frame_suite.test("a frame with alpha and 16 bits", fun() {
+        let @local = Arena()
+        let header = ihdr(1, 1, 16, 6, @local)
+        let count = chunk(b"acTL", b"\0\0\0\x02\0\0\0\0", @local)
+        let still = try idat(b"\0\x12\x34\x80\x00\xFF\xFF\x80\x00", @local)
+        let second = try fdat(2, b"\0\xFF\xFF\x00\x00\x40\x00\x40\x00", @local)
+        let first = fctl(0, 1, 1, 0, 0, 0, 0, @local)
+        let data = file([header, count, first, still, fctl(1, 1, 1, 0, 0, 0, 1, @local), second][..], @local)
+        let img = try png.decode(data, @local, frame = 1)
+        try test.eq(b"\x71\x52\x4C\xCD\xB3\x33\xA0\x00", img.pixels)
+    })
+    frame_suite.test("a frame that does not exist", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let data = animation([fctl(0, 2, 1, 0, 0, 0, 0, @local), still][..], @local)
+        try test.err(png.decode(data, @local, frame = 1), png.DecodeErr.no_such_frame)
+        try test.err(png.decode(data, @local, frame = -1), png.DecodeErr.no_such_frame)
+        try test.err(png.decode(try nine(@local), @local, frame = 0), png.DecodeErr.no_such_frame)
+    })
+    frame_suite.test("a frame that makes no sense", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let first = try fdat(1, b"\0\x03\xFF\x04\xFF", @local)
+        let good = fctl(0, 2, 1, 0, 0, 0, 0, @local)
+        for bad in [
+            fctl(0, 0, 1, 0, 0, 0, 0, @local), fctl(0, 2, 0, 0, 0, 0, 0, @local), fctl(0, 2, 1, 1, 0, 0, 0, @local),
+            fctl(0, 2, 1, 0, 1, 0, 0, @local), fctl(0, 2, 1, 0, 0, 3, 0, @local), fctl(0, 2, 1, 0, 0, 0, 2, @local),
+            fctl(1, 2, 1, 0, 0, 0, 0, @local), chunk(b"fcTL", b"\0\0\0\0", @local),
+        ][..] {
+            let data = animation([still, bad, first][..], @local)
+            try test.err(png.decode(data, @local, frame = 0), png.DecodeErr.malformed)
+        }
+        -- The still image has to fill the whole picture if it is a frame.
+        let small = animation([fctl(0, 1, 1, 0, 0, 0, 0, @local), still][..], @local)
+        try test.err(png.decode(small, @local, frame = 0), png.DecodeErr.malformed)
+        let no_pixels = animation([still, good, fctl(1, 2, 1, 0, 0, 0, 0, @local), first][..], @local)
+        try test.err(png.decode(no_pixels, @local, frame = 0), png.DecodeErr.malformed)
+    })
+    frame_suite.test("a damaged header of a frame", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let header = fctl(0, 2, 1, 0, 0, 0, 0, @local).copy(@local)
+        -- This changes only the delay.
+        header[29] = 7
+        let data = animation([header, still][..], @local)
+        try test.err(png.decode(data, @local, frame = 0), png.DecodeErr.malformed)
+        try test.err(png.decode(data, @local, frame = 0, allow_damage = true), png.DecodeErr.malformed)
+    })
+    -- Every chunk has its own number, so the second frame starts with 4.
+    frame_suite.test("a frame behind one whose pixels are in two chunks", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let packed = try compress(b"\0\x03\xFF\x04\xFF", @local)
+        let half = chunk(b"fdAT", b"\0\0\0\x01".concat([packed[..5]][..], @local), @local)
+        let rest = chunk(b"fdAT", b"\0\0\0\x02".concat([packed[5..]][..], @local), @local)
+        let last = try fdat(4, b"\0\x05\xFF\x06\xFF", @local)
+        let data = animation([
+            still, fctl(0, 2, 1, 0, 0, 0, 0, @local), half, rest, fctl(3, 2, 1, 0, 0, 0, 0, @local), last,
+        ][..], @local)
+        try check_frame(data, 0, b"\x03\xFF\x04\xFF")
+        try check_frame(data, 1, b"\x05\xFF\x06\xFF")
+    })
+    frame_suite.test("an animation that starts behind the still image is none", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let count = chunk(b"acTL", b"\0\0\0\x01\0\0\0\0", @local)
+        let first = try fdat(1, b"\0\x03\xFF\x04\xFF", @local)
+        let data = file([
+            ihdr(2, 1, 8, 4, @local), still, count, fctl(0, 2, 1, 0, 0, 0, 0, @local), first,
+        ][..], @local)
+        try test.err(png.decode(data, @local, frame = 0), png.DecodeErr.no_such_frame)
+        try test.eq(0, (try png.Info.parse(data, @local)).frame_count)
+    })
+    -- The screen and the frame are RGBA and need 8 bytes each. The rows of the file have 10 bytes and
+    -- the result has 2.
+    frame_suite.test("the size limit", fun() {
+        let @local = Arena()
+        let still = try idat(b"\0\x01\xFF\x02\xFF", @local)
+        let data = animation([fctl(0, 2, 1, 0, 0, 0, 0, @local), still][..], @local)
+        let gray = image.PixelFormat.gray
+        try test.eq(2, (try png.decode(data, @local, format = gray, max_size = 28, frame = 0)).pixels.len)
+        try test.err(png.decode(data, @local, format = gray, max_size = 27, frame = 0), png.DecodeErr.too_large)
+    })
+    frame_suite.test("only the last frame can be damaged", fun() {
+        let @local = Arena()
+        let short = try idat(b"\0\x01\xFF", @local)
+        let second = try fdat(2, b"\0\x03\xFF\x04\xFF", @local)
+        let data = animation([
+            fctl(0, 2, 1, 0, 0, 0, 0, @local), short, fctl(1, 2, 1, 0, 0, 0, 0, @local), second,
+        ][..], @local)
+        try test.err(png.decode(data, @local, frame = 0), png.DecodeErr.malformed)
+        let first = try png.decode(data, @local, frame = 0, allow_damage = true)
+        try test.eq(b"\x01\x01\x01\xFF\0\0\0\0", first.pixels)
+        try test.err(png.decode(data, @local, frame = 1, allow_damage = true), png.DecodeErr.malformed)
+    })
+    _ = frame_suite.run()
+
+    let encode_suite = test.Suite.new("encode", @local)
+    encode_suite.test("every format", fun() {
+        let @local = Arena()
+        let gray = noise(40, 30, image.PixelFormat.gray, @local)
+        let gray_alpha = noise(40, 30, image.PixelFormat.gray_alpha, @local)
+        let rgb = noise(40, 30, image.PixelFormat.rgb, @local)
+        let rgba = noise(40, 30, image.PixelFormat.rgba, @local)
+        let gray_16 = noise(40, 30, image.PixelFormat.gray_16, @local)
+        let gray_alpha_16 = noise(40, 30, image.PixelFormat.gray_alpha_16, @local)
+        let rgb_16 = noise(40, 30, image.PixelFormat.rgb_16, @local)
+        let rgba_16 = noise(40, 30, image.PixelFormat.rgba_16, @local)
+        try test.eq(b"\x08\0", try stored_as(&gray, @local))
+        try test.eq(b"\x08\x04", try stored_as(&gray_alpha, @local))
+        try test.eq(b"\x08\x02", try stored_as(&rgb, @local))
+        try test.eq(b"\x08\x06", try stored_as(&rgba, @local))
+        try test.eq(b"\x10\0", try stored_as(&gray_16, @local))
+        try test.eq(b"\x10\x04", try stored_as(&gray_alpha_16, @local))
+        try test.eq(b"\x10\x02", try stored_as(&rgb_16, @local))
+        try test.eq(b"\x10\x06", try stored_as(&rgba_16, @local))
+    })
+    encode_suite.test("every size up to 9 by 9", fun() {
+        for width in 1..10 {
+            for height in 1..10 {
+                let @local = Arena()
+                let img = noise(width, height, image.PixelFormat.rgb, @local)
+                _ = try stored_as(&img, @local)
+            }
+        }
+    })
+    encode_suite.test("alpha is left out if all pixels are opaque", fun() {
+        let @local = Arena()
+        let rgba = noise(40, 30, image.PixelFormat.rgba, @local)
+        let gray_alpha_16 = noise(40, 30, image.PixelFormat.gray_alpha_16, @local)
+        for i in 0..40 * 30 {
+            rgba.pixels[i * 4 + 3] = 255
+            gray_alpha_16.pixels[i * 4 + 2] = 255
+            gray_alpha_16.pixels[i * 4 + 3] = 255
+        }
+        try test.eq(b"\x08\x02", try stored_as(&rgba, @local))
+        try test.eq(b"\x10\0", try stored_as(&gray_alpha_16, @local))
+        -- Only the last pixel is transparent now, and only a little.
+        rgba.pixels[40 * 30 * 4 - 1] = 254
+        gray_alpha_16.pixels[40 * 30 * 4 - 1] = 254
+        try test.eq(b"\x08\x06", try stored_as(&rgba, @local))
+        try test.eq(b"\x10\x04", try stored_as(&gray_alpha_16, @local))
+    })
+    encode_suite.test("an image without colors is gray", fun() {
+        let @local = Arena()
+        let gray = noise(100, 100, image.PixelFormat.gray, @local)
+        let rgb = image.Image(100, 100, image.PixelFormat.rgb, @local.slice.<U8>(100 * 100 * 3, 0))
+        for i in 0..rgb.pixels.len {
+            rgb.pixels[i] = gray.pixels[i / 3]
+        }
+        try test.eq(b"\x08\0", try stored_as(&rgb, @local))
+        -- All 256 gray values are there, so the new color is one too many for a palette.
+        let last = rgb.pixels.len - 1
+        rgb.pixels[last] = rgb.pixels[last] ^ 1
+        try test.eq(b"\x08\x02", try stored_as(&rgb, @local))
+    })
+    encode_suite.test("16 bits and alpha without colors are gray", fun() {
+        let @local = Arena()
+        let gray_16 = noise(40, 30, image.PixelFormat.gray_16, @local)
+        let gray_alpha = noise(40, 30, image.PixelFormat.gray_alpha, @local)
+        let rgb_16 = gray_16.convert(image.PixelFormat.rgb_16, @local)
+        let rgba = gray_alpha.convert(image.PixelFormat.rgba, @local)
+        try test.eq(b"\x10\0", try stored_as(&rgb_16, @local))
+        try test.eq(b"\x08\x04", try stored_as(&rgba, @local))
+        -- Only the low byte of a color differs.
+        rgb_16.pixels[5] = rgb_16.pixels[5] ^ 1
+        try test.eq(b"\x10\x02", try stored_as(&rgb_16, @local))
+    })
+    -- Without a filter, this image takes more than 10 times as much.
+    encode_suite.test("filters make a smooth image small", fun() {
+        let @local = Arena()
+        let smooth = image.Image(100, 100, image.PixelFormat.rgb, @local.slice.<U8>(100 * 100 * 3, 0))
+        for i in 0..100 * 100 {
+            smooth.pixels[i * 3] = (i % 100 + i / 100).to_u8_wrapping()
+            smooth.pixels[i * 3 + 1] = (i % 100 * 2).to_u8_wrapping()
+            smooth.pixels[i * 3 + 2] = (i / 100 * 2).to_u8_wrapping()
+        }
+        try test.eq(b"\x08\x02", try stored_as(&smooth, @local))
+        try test.lt_int((try encode(&smooth, @local)).len, 400)
+    })
+    encode_suite.test("few gray values need fewer bits", fun() {
+        let @local = Arena()
+        let bits1 = repeated([U8(255), 0][..], image.PixelFormat.gray, @local)
+        let bits2 = repeated([U8(0), 85, 170, 255][..], image.PixelFormat.gray, @local)
+        let bits4 = repeated([U8(0), 17, 34, 51, 255][..], image.PixelFormat.gray, @local)
+        try test.eq(b"\x01\0", try stored_as(&bits1, @local))
+        try test.eq(b"\x02\0", try stored_as(&bits2, @local))
+        try test.eq(b"\x04\0", try stored_as(&bits4, @local))
+    })
+    -- 10 is not among the values that fewer than 8 bits can have.
+    encode_suite.test("two gray values that need 8 bits get a palette", fun() {
+        let @local = Arena()
+        let img = repeated([U8(10), 255][..], image.PixelFormat.gray, @local)
+        try test.eq(b"\x01\x03", try stored_as(&img, @local))
+    })
+    encode_suite.test("few colors get a palette", fun() {
+        let @local = Arena()
+        let two = repeated(colors(2, @local), image.PixelFormat.rgb, @local)
+        let three = repeated(colors(3, @local), image.PixelFormat.rgb, @local)
+        let five = repeated(colors(5, @local), image.PixelFormat.rgb, @local)
+        let sixteen = repeated(colors(16, @local), image.PixelFormat.rgb, @local)
+        let seventeen = repeated(colors(17, @local), image.PixelFormat.rgb, @local)
+        let most = repeated(colors(256, @local), image.PixelFormat.rgb, @local)
+        let too_many = repeated(colors(257, @local), image.PixelFormat.rgb, @local)
+        try test.eq(b"\x01\x03", try stored_as(&two, @local))
+        try test.eq(b"\x02\x03", try stored_as(&three, @local))
+        try test.eq(b"\x04\x03", try stored_as(&five, @local))
+        try test.eq(b"\x04\x03", try stored_as(&sixteen, @local))
+        try test.eq(b"\x08\x03", try stored_as(&seventeen, @local))
+        try test.eq(b"\x08\x03", try stored_as(&most, @local))
+        try test.eq(b"\x08\x02", try stored_as(&too_many, @local))
+    })
+    -- The transparent color comes first, so that `tRNS` needs no entry for the others.
+    encode_suite.test("a palette with alpha", fun() {
+        let @local = Arena()
+        let img = repeated(b"\x01\x02\x03\xFF\x04\x05\x06\x80", image.PixelFormat.rgba, @local)
+        try test.eq(b"\x01\x03", try stored_as(&img, @local))
+        let data = try encode(&img, @local)
+        try test.eq("IHDR PLTE tRNS IDAT IEND", chunk_kinds(data, @local))
+        let palette = find_chunk(data, b"PLTE")
+        try test.eq(b"\x04\x05\x06\x01\x02\x03", data[palette + 4..palette + 10])
+        let gray_alpha = repeated(b"\x0A\xFF\x14\x80", image.PixelFormat.gray_alpha, @local)
+        try test.eq(b"\x01\x03", try stored_as(&gray_alpha, @local))
+        let alphas = find_chunk(data, b"tRNS")
+        try test.eq(b"\0\0\0\x01tRNS\x80", data[alphas - 4..alphas + 5])
+    })
+    encode_suite.test("a palette would make a tiny image larger", fun() {
+        let @local = Arena()
+        let red = image.Image(1, 1, image.PixelFormat.rgb, b"\xFF\0\0".copy(@local))
+        try test.eq(b"\x08\x02", try stored_as(&red, @local))
+    })
+    encode_suite.test("the type of color fits the color profile", fun() {
+        let @local = Arena()
+        let gray = noise(40, 30, image.PixelFormat.gray, @local)
+        let rgb = noise(40, 30, image.PixelFormat.rgb, @local)
+        let two_grays = repeated([U8(10), 255][..], image.PixelFormat.gray, @local)
+        let for_gray = profile(b"GRAY", @local)
+        let for_rgb = profile(b"RGB ", @local)
+        try test.eq(b"\x08\0", try stored_as(&gray, @local, icc_profile = for_gray))
+        -- The gray values are the palette here, because gray does not go with a profile for RGB.
+        try test.eq(b"\x08\x03", try stored_as(&gray, @local, icc_profile = for_rgb))
+        try test.eq(b"\x08\x02", try stored_as(&rgb, @local, icc_profile = for_rgb))
+        -- A palette has colors, so it does not go with a profile for gray.
+        try test.eq(b"\x08\0", try stored_as(&two_grays, @local, icc_profile = for_gray))
+        try test.eq(b"\x01\x03", try stored_as(&two_grays, @local, icc_profile = for_rgb))
+        try test.err(encode(&rgb, @local, icc_profile = for_gray), png.EncodeErr.invalid_icc_profile)
+    })
+    encode_suite.test("what is not a color profile for PNG", fun() {
+        let @local = Arena()
+        let img = noise(4, 4, image.PixelFormat.rgb, @local)
+        let no_mark = profile(b"RGB ", @local).copy(@local)
+        no_mark[36] = 'x'
+        try test.err(encode(&img, @local, icc_profile = b""), png.EncodeErr.invalid_icc_profile)
+        try test.err(encode(&img, @local, icc_profile = no_mark), png.EncodeErr.invalid_icc_profile)
+        try test.err(encode(&img, @local, icc_profile = profile(b"CMYK", @local)), png.EncodeErr.invalid_icc_profile)
+    })
+    -- 100 by 500 pixels of noise are a little more than 3 times 65536 bytes.
+    encode_suite.test("many pixels are split into chunks", fun() {
+        let @local = Arena()
+        let img = noise(100, 500, image.PixelFormat.rgba, @local)
+        try test.eq(b"\x08\x06", try stored_as(&img, @local))
+        try test.eq("IHDR IDAT IDAT IDAT IDAT IEND", chunk_kinds(try encode(&img, @local), @local))
+    })
+    encode_suite.test("the order of the chunks", fun() {
+        let @local = Arena()
+        let img = repeated(colors(2, @local), image.PixelFormat.rgb, @local)
+        let data = try encode(
+            &img, @local, exif = b"II*\0\x08\0\0\0\0\0", icc_profile = profile(b"RGB ", @local),
+            texts = [png.Text("Title", "one"), png.Text("Author", "two")][..], density = png.Density(5669, 5669))
+        try test.eq("IHDR iCCP pHYs eXIf iTXt iTXt PLTE IDAT IEND", chunk_kinds(data, @local))
+    })
+    encode_suite.test("a size that PNG cannot store", fun() {
+        let @local = Arena()
+        let empty = image.Image(0, 0, image.PixelFormat.gray, @local.slice.<U8>(0, 0))
+        let no_height = image.Image(1, 0, image.PixelFormat.gray, @local.slice.<U8>(0, 0))
+        let too_wide = image.Image(1_000_001, 1, image.PixelFormat.gray, @local.slice.<U8>(0, 0))
+        try test.err(encode(&empty, @local), png.EncodeErr.invalid_size)
+        try test.err(encode(&no_height, @local), png.EncodeErr.invalid_size)
+        try test.err(encode(&too_wide, @local), png.EncodeErr.invalid_size)
+    })
+    encode_suite.test("keywords", fun() {
+        let @local = Arena()
+        let img = noise(2, 2, image.PixelFormat.gray, @local)
+        let longest = "k".repeat(79, @local)
+        let too_long = "k".repeat(80, @local)
+        for good in ["T", "Größe", "two words", "\u{A1}\u{FF}", longest][..] {
+            let data = try encode(&img, @local, texts = [png.Text(good, "x")][..])
+            let texts = try (try png.Info.parse(data, @local)).texts(@local)
+            try test.eq(good, texts[0].keyword)
+        }
+        for bad in [
+            "", too_long, " T", "T ", "two  words", "a\0b", "a\nb", "\u{7F}", "\u{A0}", "日本",
+        ][..] {
+            try test.err(encode(&img, @local, texts = [png.Text(bad, "x")][..]), png.EncodeErr.invalid_keyword)
+        }
+    })
+    encode_suite.test("a text with a NUL character", fun() {
+        let @local = Arena()
+        let img = noise(2, 2, image.PixelFormat.gray, @local)
+        try test.err(encode(&img, @local, texts = [png.Text("Title", "a\0b")][..]), png.EncodeErr.invalid_text)
+    })
+    encode_suite.test("nothing is written in front of an error", fun() {
+        let @local = Arena()
+        let img = noise(2, 2, image.PixelFormat.gray, @local)
+        let out = List<U8>.new(16, @local)
+        try test.err(png.encode(out, &img, texts = [png.Text("", "x")][..]), png.EncodeErr.invalid_keyword)
+        try test.eq(0, out.len)
+    })
+    encode_suite.test("an error of the writer", fun() {
+        let @local = Arena()
+        let img = noise(2, 2, image.PixelFormat.gray, @local)
+        mut disk = FullDisk(0)
+        try test.err(png.encode(&mut disk, &img), test.AssertErr.mismatch)
+        try test.eq(1, disk.writes)
+    })
+    encode_suite.test("pixels that do not match the size panic", fun() {
+        try test.panics(fun() !void {
+            let @local = Arena()
+            let img = image.Image(2, 2, image.PixelFormat.rgb, @local.slice.<U8>(11, 0))
+            _ = try encode(&img, @local)
+        }, "png.encode: pixels does not match")
+    })
+    _ = encode_suite.run()
+
+    let info_suite = test.Suite.new("Info", @local)
+    info_suite.test("nothing but pixels", fun() {
+        let @local = Arena()
+        let info = try png.Info.parse(try nine(@local), @local)
+        let no_bytes ?[]U8 = None()
+        let no_number ?Int = None()
+        try test.eq(3, info.width)
+        try test.eq(3, info.height)
+        try test.ok(info.format == image.PixelFormat.gray)
+        try test.eq(0, info.frame_count)
+        try test.eq(no_bytes, info.exif)
+        try test.eq(no_number, info.orientation())
+        try test.ok(info.density.is_none())
+        try test.eq(no_bytes, try info.icc_profile(@local))
+        try test.eq(0, (try info.texts(@local)).len)
+    })
+    info_suite.test("everything that encode() writes", fun() {
+        let @local = Arena()
+        let img = noise(20, 10, image.PixelFormat.rgb, @local)
+        let exif = b"MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x08\0\0"
+        let icc_profile = profile(b"RGB ", @local)
+        let texts = [png.Text("Title", "Größe 日本"), png.Text("XML:com.adobe.xmp", "<x/>"), png.Text("Comment", "")]
+        let data = try encode(
+            &img, @local, exif = exif, icc_profile = icc_profile, texts = texts[..], density = png.Density(100, 200))
+        let info = try png.Info.parse(data, @local)
+        try test.eq(20, info.width)
+        try test.eq(10, info.height)
+        try test.ok(info.format == image.PixelFormat.rgb)
+        try test.eq(Option(exif), info.exif)
+        try test.eq(Option(8), info.orientation())
+        try test.eq(Option(icc_profile), try info.icc_profile(@local))
+        let density = info.density.or_default(png.Density(0, 0))
+        try test.eq(100, density.x)
+        try test.eq(200, density.y)
+        let got = try info.texts(@local)
+        try test.eq(3, got.len)
+        try test.eq("Title", got[0].keyword)
+        try test.eq("Größe 日本", got[0].text)
+        try test.eq("XML:com.adobe.xmp", got[1].keyword)
+        try test.eq("<x/>", got[1].text)
+        try test.eq("Comment", got[2].keyword)
+        try test.eq("", got[2].text)
+        _ = try png.decode(data, @local)
+    })
+    info_suite.test("every kind of text", fun() {
+        let @local = Arena()
+        let packed = try compress(b"gr\xFCn", @local)
+        let packed_utf8 = try compress("grün 日".data, @local)
+        let plain = chunk(b"tEXt", b"Farbe\0gr\xFCn", @local)
+        let compressed = chunk(b"zTXt", b"Farbe\0\0".concat([packed][..], @local), @local)
+        let utf8 = chunk(b"iTXt", b"Color\0\0\0de\0Farbe\0".concat(["grün 日".data][..], @local), @local)
+        let compressed_utf8 = chunk(b"iTXt", b"Color\0\x01\0\0\0".concat([packed_utf8][..], @local), @local)
+        let pixels = try idat(b"\0\0", @local)
+        -- The last one stands behind the pixels.
+        let data = file([
+            ihdr(1, 1, 8, 0, @local), plain, compressed, utf8, pixels, compressed_utf8,
+        ][..], @local)
+        let texts = try (try png.Info.parse(data, @local)).texts(@local)
+        try test.eq(4, texts.len)
+        try test.eq("Farbe", texts[0].keyword)
+        try test.eq("grün", texts[0].text)
+        try test.eq("grün", texts[1].text)
+        try test.eq("Color", texts[2].keyword)
+        try test.eq("grün 日", texts[2].text)
+        try test.eq("grün 日", texts[3].text)
+    })
+    -- 1000 bytes take about 20 in the file, so a small file can ask for a lot of memory.
+    info_suite.test("the size limit for texts counts all of them", fun() {
+        let @local = Arena()
+        let packed = try compress(@local.slice.<U8>(1000, 'a'), @local)
+        let text = chunk(b"zTXt", b"Title\0\0".concat([packed][..], @local), @local)
+        let pixels = try idat(b"\0\0", @local)
+        let info = try png.Info.parse(file([ihdr(1, 1, 8, 0, @local), text, text, pixels][..], @local), @local)
+        try test.eq(2, (try info.texts(@local, max_size = 2000)).len)
+        try test.err(info.texts(@local, max_size = 1999), png.DecodeErr.too_large)
+    })
+    info_suite.test("the size limit for a color profile", fun() {
+        let @local = Arena()
+        let img = noise(4, 4, image.PixelFormat.rgb, @local)
+        let data = try encode(&img, @local, icc_profile = profile(b"RGB ", @local))
+        let info = try png.Info.parse(data, @local)
+        try test.ok((try info.icc_profile(@local, max_size = 200)).is_some())
+        try test.err(info.icc_profile(@local, max_size = 199), png.DecodeErr.too_large)
+    })
+    -- The last byte of the chunk says whether the numbers are pixels per meter.
+    info_suite.test("a density without a unit is not reported", fun() {
+        let @local = Arena()
+        let density = chunk(b"pHYs", b"\0\0\0\x01\0\0\0\x02\0", @local)
+        let pixels = try idat(b"\0\0", @local)
+        let info = try png.Info.parse(file([ihdr(1, 1, 8, 0, @local), density, pixels][..], @local), @local)
+        try test.ok(info.density.is_none())
+    })
+    info_suite.test("EXIF data with the header from JPEG", fun() {
+        let @local = Arena()
+        let exif = chunk(b"eXIf", b"Exif\0\0II*\0", @local)
+        let pixels = try idat(b"\0\0", @local)
+        let info = try png.Info.parse(file([ihdr(1, 1, 8, 0, @local), pixels, exif][..], @local), @local)
+        try test.eq(Option(b"II*\0"), info.exif)
+    })
+    info_suite.test("the format has alpha if a color is transparent", fun() {
+        let @local = Arena()
+        let transparency = chunk(b"tRNS", b"\0\0", @local)
+        let pixels = try idat(b"\0\0\0", @local)
+        let info = try png.Info.parse(file([ihdr(1, 1, 16, 0, @local), transparency, pixels][..], @local), @local)
+        try test.ok(info.format == image.PixelFormat.gray_alpha_16)
+    })
+    -- `decode()` reads nothing behind the pixels, so it finds no alpha there.
+    info_suite.test("a transparent color behind the pixels does not count", fun() {
+        let @local = Arena()
+        let transparency = chunk(b"tRNS", b"\0\0", @local)
+        let pixels = try idat(b"\0\0", @local)
+        let data = file([ihdr(1, 1, 8, 0, @local), pixels, transparency][..], @local)
+        let info = try png.Info.parse(data, @local)
+        try test.ok(info.format == image.PixelFormat.gray)
+        try test.ok((try png.decode(data, @local)).format == image.PixelFormat.gray)
+    })
+    -- Texts can follow behind the pixels, so nobody knows whether something is missing.
+    info_suite.test("a file that is cut off", fun() {
+        let @local = Arena()
+        let text = chunk(b"tEXt", b"Title\0one", @local)
+        let data = file([ihdr(1, 1, 8, 0, @local), text, try idat(b"\0\0", @local)][..], @local)
+        let cut = data[..data.len - 14]
+        try test.err(png.Info.parse(cut, @local), png.DecodeErr.malformed)
+        let info = try png.Info.parse(cut, @local, allow_damage = true)
+        try test.eq("one", (try info.texts(@local))[0].text)
+        -- Without the start of the pixels, the size and the format can still be wrong.
+        try test.err(
+            png.Info.parse(data[..find_chunk(data, b"tEXt")], @local, allow_damage = true), png.DecodeErr.malformed)
+    })
+    info_suite.test("damaged metadata", fun() {
+        let @local = Arena()
+        let bad = chunk(b"tEXt", b"Title\0one", @local).copy(@local)
+        bad[15] = 'X'
+        let no_text = chunk(b"zTXt", b"Title\0\0no zlib data", @local)
+        let no_end = chunk(b"tEXt", b"Title", @local)
+        let no_method = chunk(b"zTXt", b"Title\0", @local)
+        let no_language = chunk(b"iTXt", b"Title\0\0\0de", @local)
+        let good = chunk(b"tEXt", b"Title\0two", @local)
+        let header = ihdr(1, 1, 8, 0, @local)
+        let pixels = try idat(b"\0\0", @local)
+        try test.err(
+            png.Info.parse(file([header, bad, pixels][..], @local), @local), png.DecodeErr.malformed)
+        let strict = try png.Info.parse(file([header, no_text, pixels][..], @local), @local)
+        try test.err(strict.texts(@local), png.DecodeErr.malformed)
+        for short in [no_end, no_method, no_language][..] {
+            let info = try png.Info.parse(file([header, short, pixels][..], @local), @local)
+            try test.err(info.texts(@local), png.DecodeErr.malformed)
+        }
+        let all = file([header, bad, no_text, no_end, no_method, no_language, good, pixels][..], @local)
+        let texts = try (try png.Info.parse(all, @local, allow_damage = true)).texts(@local)
+        try test.eq(1, texts.len)
+        try test.eq("two", texts[0].text)
+    })
+    -- With `allow_damage` it is as if the chunk was not there.
+    info_suite.test("metadata with a wrong checksum", fun() {
+        let @local = Arena()
+        let header = ihdr(1, 1, 8, 0, @local)
+        let pixels = try idat(b"\0\0", @local)
+        for good in [
+            chunk(b"eXIf", b"II*\0", @local), chunk(b"iCCP", b"name\0\0", @local),
+            chunk(b"pHYs", b"\0\0\0\x01\0\0\0\x02\x01", @local),
+            chunk(b"acTL", b"\0\0\0\x01\0\0\0\0", @local),
+        ][..] {
+            let bad = good.copy(@local)
+            bad[bad.len - 1] = bad[bad.len - 1] ^ 1
+            let data = file([header, bad, pixels][..], @local)
+            try test.err(png.Info.parse(data, @local), png.DecodeErr.malformed)
+            let info = try png.Info.parse(data, @local, allow_damage = true)
+            try test.ok(info.exif.is_none())
+            try test.ok(info.density.is_none())
+            try test.ok((try info.icc_profile(@local)).is_none())
+            try test.eq(0, info.frame_count)
+        }
+    })
+    info_suite.test("a file without a header or without pixels", fun() {
+        let @local = Arena()
+        let header = ihdr(1, 1, 8, 0, @local)
+        let pixels = try idat(b"\0\0", @local)
+        let palette_header = ihdr(1, 1, 8, 3, @local)
+        try test.err(png.Info.parse(b"", @local), png.DecodeErr.malformed)
+        try test.err(png.Info.parse(file([header][..], @local), @local), png.DecodeErr.malformed)
+        try test.err(png.Info.parse(file([pixels][..], @local), @local), png.DecodeErr.malformed)
+        try test.err(png.Info.parse(file([palette_header, pixels][..], @local), @local), png.DecodeErr.malformed)
+    })
+    info_suite.test("a color profile that makes no sense", fun() {
+        let @local = Arena()
+        let header = ihdr(1, 1, 8, 0, @local)
+        let pixels = try idat(b"\0\0", @local)
+        let no_name = chunk(b"iCCP", b"name", @local)
+        let method_1 = chunk(b"iCCP", b"name\0\x01", @local)
+        let no_data = chunk(b"iCCP", b"name\0\0", @local)
+        for bad in [no_name, method_1, no_data][..] {
+            let info = try png.Info.parse(file([header, bad, pixels][..], @local), @local)
+            try test.err(info.icc_profile(@local), png.DecodeErr.malformed)
+        }
+    })
+    _ = info_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    -- Every checksum was made with libpng 1.6 from the pixels that it decodes. So the decoder is
+    -- checked against a program that was not written alongside it. Each image is encoded again too.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("every format", fun() {
+        try check_file("pngsuite/basn0g01.png", image.PixelFormat.gray, 32, 32, 0x7238c005)
+        try check_file("pngsuite/basn0g02.png", image.PixelFormat.gray, 32, 32, 0x74c9bbb5)
+        try check_file("pngsuite/basn0g04.png", image.PixelFormat.gray, 32, 32, 0x03735de8)
+        try check_file("pngsuite/basn0g08.png", image.PixelFormat.gray, 32, 32, 0x784b4a4e)
+        try check_file("pngsuite/basn0g16.png", image.PixelFormat.gray_16, 32, 32, 0x9362f0f0)
+        try check_file("pngsuite/basn2c08.png", image.PixelFormat.rgb, 32, 32, 0x7855b9bf)
+        try check_file("pngsuite/basn2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/basn3p01.png", image.PixelFormat.rgb, 32, 32, 0x31ec284b)
+        try check_file("pngsuite/basn3p02.png", image.PixelFormat.rgb, 32, 32, 0x279a463a)
+        try check_file("pngsuite/basn3p04.png", image.PixelFormat.rgb, 32, 32, 0x3a9e038e)
+        try check_file("pngsuite/basn3p08.png", image.PixelFormat.rgb, 32, 32, 0xff6e2940)
+        try check_file("pngsuite/basn4a08.png", image.PixelFormat.gray_alpha, 32, 32, 0xb076606c)
+        try check_file("pngsuite/basn4a16.png", image.PixelFormat.gray_alpha_16, 32, 32, 0x5264d303)
+        try check_file("pngsuite/basn6a08.png", image.PixelFormat.rgba, 32, 32, 0xa74df32c)
+        try check_file("pngsuite/basn6a16.png", image.PixelFormat.rgba_16, 32, 32, 0x632e0a2a)
+    })
+    samples_suite.test("every format, interlaced", fun() {
+        try check_file("pngsuite/basi0g01.png", image.PixelFormat.gray, 32, 32, 0x7238c005)
+        try check_file("pngsuite/basi0g02.png", image.PixelFormat.gray, 32, 32, 0x74c9bbb5)
+        try check_file("pngsuite/basi0g04.png", image.PixelFormat.gray, 32, 32, 0x03735de8)
+        try check_file("pngsuite/basi0g08.png", image.PixelFormat.gray, 32, 32, 0x784b4a4e)
+        try check_file("pngsuite/basi0g16.png", image.PixelFormat.gray_16, 32, 32, 0x9362f0f0)
+        try check_file("pngsuite/basi2c08.png", image.PixelFormat.rgb, 32, 32, 0x7855b9bf)
+        try check_file("pngsuite/basi2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/basi3p01.png", image.PixelFormat.rgb, 32, 32, 0x31ec284b)
+        try check_file("pngsuite/basi3p02.png", image.PixelFormat.rgb, 32, 32, 0x279a463a)
+        try check_file("pngsuite/basi3p04.png", image.PixelFormat.rgb, 32, 32, 0x3a9e038e)
+        try check_file("pngsuite/basi3p08.png", image.PixelFormat.rgb, 32, 32, 0xff6e2940)
+        try check_file("pngsuite/basi4a08.png", image.PixelFormat.gray_alpha, 32, 32, 0xb076606c)
+        try check_file("pngsuite/basi4a16.png", image.PixelFormat.gray_alpha_16, 32, 32, 0x5264d303)
+        try check_file("pngsuite/basi6a08.png", image.PixelFormat.rgba, 32, 32, 0xa74df32c)
+        try check_file("pngsuite/basi6a16.png", image.PixelFormat.rgba_16, 32, 32, 0x632e0a2a)
+    })
+    -- The passes of an interlaced image are empty or end inside of a byte for some of these sizes.
+    samples_suite.test("every size up to 9 by 9 and around 32 by 32", fun() {
+        try check_file("pngsuite/s01i3p01.png", image.PixelFormat.rgb, 1, 1, 0xd243369f)
+        try check_file("pngsuite/s01n3p01.png", image.PixelFormat.rgb, 1, 1, 0xd243369f)
+        try check_file("pngsuite/s02i3p01.png", image.PixelFormat.rgb, 2, 2, 0x9e931d85)
+        try check_file("pngsuite/s02n3p01.png", image.PixelFormat.rgb, 2, 2, 0x9e931d85)
+        try check_file("pngsuite/s03i3p01.png", image.PixelFormat.rgb, 3, 3, 0x6916380e)
+        try check_file("pngsuite/s03n3p01.png", image.PixelFormat.rgb, 3, 3, 0x6916380e)
+        try check_file("pngsuite/s04i3p01.png", image.PixelFormat.rgb, 4, 4, 0xc2e0d49b)
+        try check_file("pngsuite/s04n3p01.png", image.PixelFormat.rgb, 4, 4, 0xc2e0d49b)
+        try check_file("pngsuite/s05i3p02.png", image.PixelFormat.rgb, 5, 5, 0x1242b6fb)
+        try check_file("pngsuite/s05n3p02.png", image.PixelFormat.rgb, 5, 5, 0x1242b6fb)
+        try check_file("pngsuite/s06i3p02.png", image.PixelFormat.rgb, 6, 6, 0xd7589540)
+        try check_file("pngsuite/s06n3p02.png", image.PixelFormat.rgb, 6, 6, 0xd7589540)
+        try check_file("pngsuite/s07i3p02.png", image.PixelFormat.rgb, 7, 7, 0xd2ccf489)
+        try check_file("pngsuite/s07n3p02.png", image.PixelFormat.rgb, 7, 7, 0xd2ccf489)
+        try check_file("pngsuite/s08i3p02.png", image.PixelFormat.rgb, 8, 8, 0x2ba1b03e)
+        try check_file("pngsuite/s08n3p02.png", image.PixelFormat.rgb, 8, 8, 0x2ba1b03e)
+        try check_file("pngsuite/s09i3p02.png", image.PixelFormat.rgb, 9, 9, 0x9762d2ed)
+        try check_file("pngsuite/s09n3p02.png", image.PixelFormat.rgb, 9, 9, 0x9762d2ed)
+        try check_file("pngsuite/s32i3p04.png", image.PixelFormat.rgb, 32, 32, 0xad01f44d)
+        try check_file("pngsuite/s32n3p04.png", image.PixelFormat.rgb, 32, 32, 0xad01f44d)
+        try check_file("pngsuite/s33i3p04.png", image.PixelFormat.rgb, 33, 33, 0xd2f4ae68)
+        try check_file("pngsuite/s33n3p04.png", image.PixelFormat.rgb, 33, 33, 0xd2f4ae68)
+        try check_file("pngsuite/s34i3p04.png", image.PixelFormat.rgb, 34, 34, 0xbbeda3f7)
+        try check_file("pngsuite/s34n3p04.png", image.PixelFormat.rgb, 34, 34, 0xbbeda3f7)
+        try check_file("pngsuite/s35i3p04.png", image.PixelFormat.rgb, 35, 35, 0x99293acf)
+        try check_file("pngsuite/s35n3p04.png", image.PixelFormat.rgb, 35, 35, 0x99293acf)
+        try check_file("pngsuite/s36i3p04.png", image.PixelFormat.rgb, 36, 36, 0xf51a96e0)
+        try check_file("pngsuite/s36n3p04.png", image.PixelFormat.rgb, 36, 36, 0xf51a96e0)
+        try check_file("pngsuite/s37i3p04.png", image.PixelFormat.rgb, 37, 37, 0x920758a4)
+        try check_file("pngsuite/s37n3p04.png", image.PixelFormat.rgb, 37, 37, 0x920758a4)
+        try check_file("pngsuite/s38i3p04.png", image.PixelFormat.rgb, 38, 38, 0xeb3bf324)
+        try check_file("pngsuite/s38n3p04.png", image.PixelFormat.rgb, 38, 38, 0xeb3bf324)
+        try check_file("pngsuite/s39i3p04.png", image.PixelFormat.rgb, 39, 39, 0xc06d7da1)
+        try check_file("pngsuite/s39n3p04.png", image.PixelFormat.rgb, 39, 39, 0xc06d7da1)
+        try check_file("pngsuite/s40i3p04.png", image.PixelFormat.rgb, 40, 40, 0x0d4658a0)
+        try check_file("pngsuite/s40n3p04.png", image.PixelFormat.rgb, 40, 40, 0x0d4658a0)
+    })
+    samples_suite.test("every filter", fun() {
+        try check_file("pngsuite/f00n0g08.png", image.PixelFormat.gray, 32, 32, 0x1f18265f)
+        try check_file("pngsuite/f00n2c08.png", image.PixelFormat.rgb, 32, 32, 0x3f1d66ad)
+        try check_file("pngsuite/f01n0g08.png", image.PixelFormat.gray, 32, 32, 0x1868217f)
+        try check_file("pngsuite/f01n2c08.png", image.PixelFormat.rgb, 32, 32, 0x11c1b27e)
+        try check_file("pngsuite/f02n0g08.png", image.PixelFormat.gray, 32, 32, 0x79b9c9de)
+        try check_file("pngsuite/f02n2c08.png", image.PixelFormat.rgb, 32, 32, 0x7f1ca785)
+        try check_file("pngsuite/f03n0g08.png", image.PixelFormat.gray, 32, 32, 0xa373c644)
+        try check_file("pngsuite/f03n2c08.png", image.PixelFormat.rgb, 32, 32, 0x31645d89)
+        try check_file("pngsuite/f04n0g08.png", image.PixelFormat.gray, 32, 32, 0xb8006228)
+        try check_file("pngsuite/f04n2c08.png", image.PixelFormat.rgb, 32, 32, 0x77056a6f)
+        try check_file("pngsuite/f99n0g04.png", image.PixelFormat.gray, 32, 32, 0x3cffc235)
+    })
+    samples_suite.test("a transparent color", fun() {
+        try check_file("pngsuite/tbbn0g04.png", image.PixelFormat.gray_alpha, 32, 32, 0x8d94cbac)
+        try check_file("pngsuite/tbbn2c16.png", image.PixelFormat.rgba_16, 32, 32, 0xdbfe830f)
+        try check_file("pngsuite/tbbn3p08.png", image.PixelFormat.rgba, 32, 32, 0x9d56cd67)
+        try check_file("pngsuite/tbgn2c16.png", image.PixelFormat.rgba_16, 32, 32, 0xdbfe830f)
+        try check_file("pngsuite/tbgn3p08.png", image.PixelFormat.rgba, 32, 32, 0x9d56cd67)
+        try check_file("pngsuite/tbrn2c08.png", image.PixelFormat.rgba, 32, 32, 0x0370ef89)
+        try check_file("pngsuite/tbwn0g16.png", image.PixelFormat.gray_alpha_16, 32, 32, 0xc48021ab)
+        try check_file("pngsuite/tbwn3p08.png", image.PixelFormat.rgba, 32, 32, 0x9d56cd67)
+        try check_file("pngsuite/tbyn3p08.png", image.PixelFormat.rgba, 32, 32, 0x9d56cd67)
+        try check_file("pngsuite/tm3n3p02.png", image.PixelFormat.rgba, 32, 32, 0xe7daa7f5)
+        try check_file("pngsuite/tp0n0g08.png", image.PixelFormat.gray, 32, 32, 0xc3dda42e)
+        try check_file("pngsuite/tp0n2c08.png", image.PixelFormat.rgb, 32, 32, 0xb426b350)
+        try check_file("pngsuite/tp0n3p08.png", image.PixelFormat.rgb, 32, 32, 0x15493236)
+        try check_file("pngsuite/tp1n3p08.png", image.PixelFormat.rgba, 32, 32, 0x9d56cd67)
+    })
+    samples_suite.test("alpha with a background color", fun() {
+        try check_file("pngsuite/bgai4a08.png", image.PixelFormat.gray_alpha, 32, 32, 0xb076606c)
+        try check_file("pngsuite/bgai4a16.png", image.PixelFormat.gray_alpha_16, 32, 32, 0x5264d303)
+        try check_file("pngsuite/bgan6a08.png", image.PixelFormat.rgba, 32, 32, 0xa74df32c)
+        try check_file("pngsuite/bgan6a16.png", image.PixelFormat.rgba_16, 32, 32, 0x632e0a2a)
+        try check_file("pngsuite/bgbn4a08.png", image.PixelFormat.gray_alpha, 32, 32, 0xb076606c)
+        try check_file("pngsuite/bggn4a16.png", image.PixelFormat.gray_alpha_16, 32, 32, 0x5264d303)
+        try check_file("pngsuite/bgwn6a08.png", image.PixelFormat.rgba, 32, 32, 0xa74df32c)
+        try check_file("pngsuite/bgyn6a16.png", image.PixelFormat.rgba_16, 32, 32, 0x632e0a2a)
+    })
+    -- In the last two files every chunk has a single byte.
+    samples_suite.test("pixels in several chunks", fun() {
+        try check_file("pngsuite/oi1n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x9362f0f0)
+        try check_file("pngsuite/oi1n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/oi2n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x9362f0f0)
+        try check_file("pngsuite/oi2n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/oi4n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x9362f0f0)
+        try check_file("pngsuite/oi4n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/oi9n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x9362f0f0)
+        try check_file("pngsuite/oi9n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+    })
+    samples_suite.test("a palette as a hint", fun() {
+        try check_file("pngsuite/pp0n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/pp0n6a08.png", image.PixelFormat.rgba, 32, 32, 0x0ee05c61)
+        try check_file("pngsuite/ps1n0g08.png", image.PixelFormat.gray, 32, 32, 0x784b4a4e)
+        try check_file("pngsuite/ps1n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+        try check_file("pngsuite/ps2n0g08.png", image.PixelFormat.gray, 32, 32, 0x784b4a4e)
+        try check_file("pngsuite/ps2n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0xc278125a)
+    })
+    samples_suite.test("every level of compression", fun() {
+        try check_file("pngsuite/z00n2c08.png", image.PixelFormat.rgb, 32, 32, 0xf8f7d651)
+        try check_file("pngsuite/z03n2c08.png", image.PixelFormat.rgb, 32, 32, 0xf8f7d651)
+        try check_file("pngsuite/z06n2c08.png", image.PixelFormat.rgb, 32, 32, 0xf8f7d651)
+        try check_file("pngsuite/z09n2c08.png", image.PixelFormat.rgb, 32, 32, 0xf8f7d651)
+    })
+    samples_suite.test("chunks that do not change the pixels", fun() {
+        try check_file("pngsuite/ccwn2c08.png", image.PixelFormat.rgb, 32, 32, 0x61b69e8e)
+        try check_file("pngsuite/ccwn3p08.png", image.PixelFormat.rgb, 32, 32, 0x2e1d8ef1)
+        try check_file("pngsuite/cdfn2c08.png", image.PixelFormat.rgb, 8, 32, 0x99af40a3)
+        try check_file("pngsuite/cdhn2c08.png", image.PixelFormat.rgb, 32, 8, 0x84a4ef40)
+        try check_file("pngsuite/cdsn2c08.png", image.PixelFormat.rgb, 8, 8, 0x82b26daf)
+        try check_file("pngsuite/cdun2c08.png", image.PixelFormat.rgb, 32, 32, 0xee50e3ca)
+        try check_file("pngsuite/ch1n3p04.png", image.PixelFormat.rgb, 32, 32, 0x3a9e038e)
+        try check_file("pngsuite/ch2n3p08.png", image.PixelFormat.rgb, 32, 32, 0xff6e2940)
+        try check_file("pngsuite/cm0n0g04.png", image.PixelFormat.gray, 32, 32, 0x0a65fde8)
+        try check_file("pngsuite/cm7n0g04.png", image.PixelFormat.gray, 32, 32, 0x0a65fde8)
+        try check_file("pngsuite/cm9n0g04.png", image.PixelFormat.gray, 32, 32, 0x0a65fde8)
+        try check_file("pngsuite/cs3n2c16.png", image.PixelFormat.rgb_16, 32, 32, 0x2b8f5329)
+        try check_file("pngsuite/cs3n3p08.png", image.PixelFormat.rgb, 32, 32, 0xc47263e3)
+        try check_file("pngsuite/cs5n2c08.png", image.PixelFormat.rgb, 32, 32, 0x1b16d169)
+        try check_file("pngsuite/cs5n3p08.png", image.PixelFormat.rgb, 32, 32, 0x1b16d169)
+        try check_file("pngsuite/cs8n2c08.png", image.PixelFormat.rgb, 32, 32, 0x7306351c)
+        try check_file("pngsuite/cs8n3p08.png", image.PixelFormat.rgb, 32, 32, 0x7306351c)
+        try check_file("pngsuite/ct0n0g04.png", image.PixelFormat.gray, 32, 32, 0x0a65fde8)
+        try check_file("pngsuite/ct1n0g04.png", image.PixelFormat.gray, 32, 32, 0x0a65fde8)
+        try check_file("pngsuite/cten0g04.png", image.PixelFormat.gray, 32, 32, 0x0fcc7d31)
+        try check_file("pngsuite/ctfn0g04.png", image.PixelFormat.gray, 32, 32, 0xd404c1f8)
+        try check_file("pngsuite/ctgn0g04.png", image.PixelFormat.gray, 32, 32, 0x62d13ac8)
+        try check_file("pngsuite/cthn0g04.png", image.PixelFormat.gray, 32, 32, 0xee9649e2)
+        try check_file("pngsuite/ctjn0g04.png", image.PixelFormat.gray, 32, 32, 0xebbc52d4)
+        try check_file("pngsuite/ctzn0g04.png", image.PixelFormat.gray, 32, 32, 0x0a65fde8)
+        try check_file("pngsuite/exif2c08.png", image.PixelFormat.rgb, 32, 32, 0x1a5022ef)
+    })
+    samples_suite.test("a gamma value does not change the pixels", fun() {
+        try check_file("pngsuite/g03n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x1c3c33ca)
+        try check_file("pngsuite/g03n2c08.png", image.PixelFormat.rgb, 32, 32, 0x3633021f)
+        try check_file("pngsuite/g03n3p04.png", image.PixelFormat.rgb, 32, 32, 0x7e90c30c)
+        try check_file("pngsuite/g04n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x3f452561)
+        try check_file("pngsuite/g04n2c08.png", image.PixelFormat.rgb, 32, 32, 0xae824f12)
+        try check_file("pngsuite/g04n3p04.png", image.PixelFormat.rgb, 32, 32, 0xe00f20f2)
+        try check_file("pngsuite/g05n0g16.png", image.PixelFormat.gray_16, 32, 32, 0xdea78b6a)
+        try check_file("pngsuite/g05n2c08.png", image.PixelFormat.rgb, 32, 32, 0x3c168b7d)
+        try check_file("pngsuite/g05n3p04.png", image.PixelFormat.rgb, 32, 32, 0xd0d3c65b)
+        try check_file("pngsuite/g07n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x1f800abd)
+        try check_file("pngsuite/g07n2c08.png", image.PixelFormat.rgb, 32, 32, 0x6d9b8873)
+        try check_file("pngsuite/g07n3p04.png", image.PixelFormat.rgb, 32, 32, 0x6f2e7b73)
+        try check_file("pngsuite/g10n0g16.png", image.PixelFormat.gray_16, 32, 32, 0xc787de88)
+        try check_file("pngsuite/g10n2c08.png", image.PixelFormat.rgb, 32, 32, 0xfa142827)
+        try check_file("pngsuite/g10n3p04.png", image.PixelFormat.rgb, 32, 32, 0x25aeef89)
+        try check_file("pngsuite/g25n0g16.png", image.PixelFormat.gray_16, 32, 32, 0x55f41280)
+        try check_file("pngsuite/g25n2c08.png", image.PixelFormat.rgb, 32, 32, 0xe5914131)
+        try check_file("pngsuite/g25n3p04.png", image.PixelFormat.rgb, 32, 32, 0x71c1b931)
+    })
+    samples_suite.test("files that programs of today write", fun() {
+        try check_file("own/chrome-2x.png", image.PixelFormat.rgb, 320, 200, 0x22bd3433)
+        try check_file("own/chrome.png", image.PixelFormat.rgb, 160, 100, 0xf5c1cedf)
+        try check_file("own/ffmpeg-animated.png", image.PixelFormat.rgb, 80, 50, 0xf1de381a)
+        try check_file("own/ffmpeg.png", image.PixelFormat.rgb, 80, 50, 0x8b3a19e4)
+        try check_file("own/imagemagick-gray-2.png", image.PixelFormat.gray, 80, 50, 0x74538894)
+        try check_file("own/imagemagick-interlaced-16.png", image.PixelFormat.rgb_16, 80, 50, 0x6e65f7e8)
+        try check_file("own/imagemagick.png", image.PixelFormat.rgb, 80, 50, 0xda006203)
+        try check_file("own/macos.png", image.PixelFormat.rgb, 80, 50, 0x20def4e8)
+        try check_file("own/pillow-palette.png", image.PixelFormat.rgb, 80, 50, 0xaf6cfab9)
+        try check_file("own/pillow.png", image.PixelFormat.rgb, 80, 50, 0xa7206d2c)
+    })
+    samples_suite.test("files from the tests of image-png", fun() {
+        try check_file("image_png/F-exif-chunk-early.png", image.PixelFormat.rgb, 400, 400, 0xf3239ab1)
+        try check_file("image_png/Transparency.png", image.PixelFormat.rgba, 300, 300, 0x8342c20c)
+        try check_file("image_png/acid2.png", image.PixelFormat.rgba, 2, 2, 0x8de8ca3f)
+        try check_file("image_png/broken_iccp.png", image.PixelFormat.rgba, 248, 248, 0x2b39b176)
+        try check_file("image_png/cicp_pq.png", image.PixelFormat.rgb, 8, 8, 0xc51b71a5)
+        try check_file("image_png/g.png", image.PixelFormat.gray, 200, 100, 0x972f5302)
+        try check_file("image_png/ga.png", image.PixelFormat.gray_alpha, 200, 100, 0xe6a94479)
+        try check_file("image_png/indexed.png", image.PixelFormat.rgb, 200, 100, 0x5127aa05)
+        try check_file("image_png/invalid_palette_index.png", image.PixelFormat.rgb, 10, 10, 0xb5348fd2)
+        try check_file("image_png/lorem_ipsum_oxipng.png", image.PixelFormat.rgb, 935, 534, 0x930e8b60)
+        try check_file("image_png/rgb.png", image.PixelFormat.rgb, 200, 100, 0x5127aa05)
+        try check_file("image_png/rgba.png", image.PixelFormat.rgba, 200, 100, 0x91290366)
+        try check_file("image_png/tango-icon-address-book-new-16.png", image.PixelFormat.rgba, 16, 16, 0xcc9b208b)
+        try check_file("image_png/tango-icon-address-book-new-32.png", image.PixelFormat.rgba, 32, 32, 0xcf5f7054)
+        try check_file("image_png/ztxt_example.png", image.PixelFormat.rgb, 300, 200, 0xfcbce9b4)
+    })
+    samples_suite.test("files from the tests of Pillow", fun() {
+        try check_file("pillow/1_trns.png", image.PixelFormat.gray_alpha, 64, 64, 0x4062167b)
+        try check_file("pillow/blend_op_over.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/bw_gradient.png", image.PixelFormat.gray, 256, 10, 0xc3b82b6c)
+        try check_file("pillow/i_trns.png", image.PixelFormat.gray_alpha_16, 64, 64, 0xe8f456f9)
+        try check_file("pillow/icc_profile.png", image.PixelFormat.rgba, 57, 57, 0xaea21c39)
+        try check_file("pillow/l_trns.png", image.PixelFormat.gray_alpha, 64, 64, 0x7b8f0a97)
+        try check_file("pillow/mode_palette.png", image.PixelFormat.rgb, 128, 64, 0x3e51fec2)
+        try check_file("pillow/p_16.png", image.PixelFormat.rgba, 128, 128, 0xa05a1504)
+        try check_file("pillow/p_trns_single.png", image.PixelFormat.rgba, 64, 64, 0x70f3a748)
+        try check_file("pillow/padded_idat.png", image.PixelFormat.gray, 256, 10, 0xc3b82b6c)
+        try check_file("pillow/pillow-logo.png", image.PixelFormat.rgba, 200, 71, 0x911ac95d)
+        try check_file("pillow/png_decompression_dos.png", image.PixelFormat.gray, 1, 1, 0xd202ef8d)
+        try check_file("pillow/rgb_trns.png", image.PixelFormat.rgba, 64, 64, 0x70f3a748)
+        try check_file("pillow/single_frame_default.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/test_text.png", image.PixelFormat.rgb, 300, 100, 0x83bcebd6)
+        try check_file("pillow/tiff_16bit_RGB_target.png", image.PixelFormat.rgb, 100, 40, 0xa17bd97b)
+        try check_file("pillow/uncompressed_la.png", image.PixelFormat.gray_alpha, 128, 128, 0x1636abac)
+        try check_file("pillow/unknown_compression_method.png", image.PixelFormat.rgba, 57, 57, 0xaea21c39)
+        try check_file("pillow/xmp_tags_orientation_exiftool.png", image.PixelFormat.rgba, 10, 10, 0xed7e7898)
+    })
+    samples_suite.test("files from the tests of Go", fun() {
+        try check_file("go/gray-gradient.interlaced.png", image.PixelFormat.gray, 1, 16, 0x8407759b)
+        try check_file("go/gray-gradient.png", image.PixelFormat.gray, 1, 16, 0x8407759b)
+        try check_file("go/invalid-noend.png", image.PixelFormat.gray, 232, 232, 0xdea66a9a)
+        try check_file("go/invalid-palette.png", image.PixelFormat.rgb, 16, 16, 0x1f276434)
+        try check_file("go/invalid-trunc.png", image.PixelFormat.gray, 232, 232, 0xdea66a9a)
+    })
+    samples_suite.test("damaged files are an error", fun() {
+        let @local = Arena()
+        try test.err(load("go/invalid-crc32.png", @local), png.DecodeErr.malformed)
+        try test.err(load("go/invalid-zlib.png", @local), png.DecodeErr.malformed)
+        try test.err(load("image_png/x_consecutive_idat.png", @local), png.DecodeErr.malformed)
+        try test.err(load("image_png/x_ihdr_missing.png", @local), png.DecodeErr.malformed)
+        try test.err(load("image_png/x_interlaced_chck.png", @local), png.DecodeErr.malformed)
+        try test.err(load("image_png/x_unexpected_eof.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pillow/broken.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xc1n0g08.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xc9n2c08.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xcrn0g04.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xcsn0g01.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xd0n2c08.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xd3n2c08.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xd9n2c08.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xdtn0g01.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xhdn0g08.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xlfn0g04.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xs1n0g01.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xs2n0g01.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xs4n0g01.png", @local), png.DecodeErr.malformed)
+        try test.err(load("pngsuite/xs7n0g01.png", @local), png.DecodeErr.malformed)
+    })
+    -- Only checksums, the end of the file or the name of a chunk are damaged in the first five files.
+    -- So their pixels are the ones of the undamaged file.
+    samples_suite.test("damaged files with allow_damage", fun() {
+        try check_damaged_file("go/invalid-crc32.png", 0xdea66a9a)
+        try check_damaged_file("go/invalid-zlib.png", 0xdea66a9a)
+        try check_damaged_file("image_png/x_interlaced_chck.png", 0x784b4a4e)
+        try check_damaged_file("pngsuite/xcsn0g01.png", 0x7238c005)
+        try check_damaged_file("pngsuite/xhdn0g08.png", 0x784b4a4e)
+        -- Only a part of the pixels is left here, and libpng gives nothing.
+        try check_damaged_file("image_png/x_consecutive_idat.png", 0x73b44381)
+    })
+    samples_suite.test("the metadata that Pillow writes", fun() {
+        let @local = Arena()
+        let info = try png.Info.parse(try read_sample("own/pillow.png", @local), @local)
+        let texts = try info.texts(@local)
+        try test.eq(5, texts.len)
+        try test.eq("Title", texts[0].keyword)
+        try test.eq("Größe", texts[0].text)
+        try test.eq("Author", texts[1].keyword)
+        try test.eq("Ελένη", texts[1].text)
+        try test.eq("Description", texts[2].keyword)
+        try test.eq("one sentence, many times. ".repeat(20, @local), texts[2].text)
+        try test.eq("Comment", texts[3].keyword)
+        try test.eq("日本語 ".repeat(20, @local), texts[3].text)
+        try test.eq("XML:com.adobe.xmp", texts[4].keyword)
+        try test.eq("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>", texts[4].text)
+        try test.eq(Option(6), info.orientation())
+        try test.eq(5669, info.density.or_default(png.Density(0, 0)).x)
+        let icc_profile = (try info.icc_profile(@local)).or_default(b"")
+        try test.eq(588, icc_profile.len)
+        try test.eq(U32(0xae4c275f), crc32.crc32(icc_profile))
+    })
+    samples_suite.test("an animation", fun() {
+        let @local = Arena()
+        let animated = try png.Info.parse(try read_sample("own/ffmpeg-animated.png", @local), @local)
+        try test.eq(3, animated.frame_count)
+        let still = try png.Info.parse(try read_sample("own/ffmpeg.png", @local), @local)
+        try test.eq(0, still.frame_count)
+    })
+    -- libpng decodes only the still image.
+    samples_suite.test("the still images of the animations of Pillow", fun() {
+        try check_file("pillow/blend_op_over_near_transparent.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/chunk_no_fdat.png", image.PixelFormat.rgba, 128, 64, 0x7d39f77c)
+        try check_file("pillow/dispose_op_background.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/dispose_op_background_before_region.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/dispose_op_background_region.png", image.PixelFormat.rgba, 128, 64, 0x2474d3e1)
+        try check_file("pillow/dispose_op_none_region.png", image.PixelFormat.rgba, 128, 64, 0x283fe9c5)
+        try check_file("pillow/dispose_op_previous.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/dispose_op_previous_first.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/dispose_op_previous_region.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/mode_16bit.png", image.PixelFormat.rgba_16, 128, 64, 0xbea8e93d)
+        try check_file("pillow/mode_grayscale_alpha.png", image.PixelFormat.gray_alpha, 128, 64, 0x28054e21)
+        try check_file("pillow/mode_palette_alpha.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/sequence_gap.png", image.PixelFormat.rgba, 128, 64, 0x7d39f77c)
+        try check_file("pillow/sequence_reorder.png", image.PixelFormat.rgba, 128, 64, 0x7d39f77c)
+        try check_file("pillow/split_fdat.png", image.PixelFormat.rgba, 128, 64, 0x1430462e)
+        try check_file("pillow/syntax_num_frames_high.png", image.PixelFormat.rgba, 128, 64, 0x7d39f77c)
+    })
+    -- These checksums were made with FFmpeg. Green is 0x7d39f77c, red is 0x1430462e and 0x011ffca6 is
+    -- transparent.
+    samples_suite.test("frames", fun() {
+        try check_frames("own/ffmpeg-animated.png", [U32(0x234b988f), 0x2f8a11a0, 0x3388e38a][..])
+        try check_frames("pillow/blend_op_over.png", [U32(0x7d39f77c), 0x7d39f77c][..])
+        try check_frames("pillow/dispose_op_background.png", [U32(0x1430462e), 0x1430462e, 0x011ffca6][..])
+        try check_frames("pillow/dispose_op_background_before_region.png", [U32(0x1430462e), 0x011ffca6][..])
+        try check_frames("pillow/dispose_op_background_region.png", [U32(0x2474d3e1), 0x2474d3e1, 0xfc3ee06d][..])
+        try check_frames("pillow/dispose_op_none_region.png", [U32(0x283fe9c5), 0x7d39f77c, 0x7d39f77c][..])
+        try check_frames("pillow/dispose_op_previous.png", [U32(0x7d39f77c), 0x1430462e, 0x7d39f77c][..])
+        try check_frames("pillow/dispose_op_previous_first.png", [U32(0x1430462e), 0x011ffca6][..])
+        try check_frames("pillow/dispose_op_previous_region.png", [U32(0x7d39f77c), 0x283fe9c5, 0x7d39f77c][..])
+        try check_frames("pillow/mode_grayscale_alpha.png", [U32(0x920ca1ac), 0xab09ff3a][..])
+        try check_frames("pillow/mode_palette.png", [U32(0x1430462e), 0x7d39f77c][..])
+        try check_frames("pillow/mode_palette_alpha.png", [U32(0x7d39f77c), 0x7d39f77c][..])
+        try check_frames("pillow/single_frame_default.png", [U32(0x7d39f77c)][..])
+        try check_frames("pillow/split_fdat.png", [U32(0x7d39f77c)][..])
+    })
+    -- 127 frames of nearly transparent green cover each other. The pixels are opaque all the time.
+    samples_suite.test("the last one of many frames", fun() {
+        let @local = Arena()
+        let data = try read_sample("pillow/blend_op_over_near_transparent.png", @local)
+        let info = try png.Info.parse(data, @local)
+        try test.eq(128, info.frame_count)
+        let img = try png.decode(data, @local, frame = 127)
+        try test.eq(U32(0x7d39f77c), crc32.crc32(img.pixels))
+    })
+    samples_suite.test("damaged animations", fun() {
+        let @local = Arena()
+        -- The numbers of the chunks are wrong from the second frame on.
+        let gap = try read_sample("pillow/sequence_gap.png", @local)
+        _ = try png.decode(gap, @local, frame = 0)
+        try test.err(png.decode(gap, @local, frame = 1), png.DecodeErr.malformed)
+        let reorder = try read_sample("pillow/sequence_reorder.png", @local)
+        try test.err(png.decode(reorder, @local, frame = 1), png.DecodeErr.malformed)
+        let no_pixels = try read_sample("pillow/chunk_no_fdat.png", @local)
+        try test.err(png.decode(no_pixels, @local, frame = 0), png.DecodeErr.malformed)
+        -- The file says that it has 3 frames, but there are 2.
+        let too_few = try read_sample("pillow/syntax_num_frames_high.png", @local)
+        try test.eq(3, (try png.Info.parse(too_few, @local)).frame_count)
+        try test.err(png.decode(too_few, @local, frame = 2), png.DecodeErr.no_such_frame)
+    })
+    samples_suite.test("texts in Japanese", fun() {
+        let @local = Arena()
+        let info = try png.Info.parse(try read_sample("pngsuite/ctjn0g04.png", @local), @local)
+        let texts = try info.texts(@local)
+        try test.eq(6, texts.len)
+        try test.eq("Copyright", texts[2].keyword)
+        try test.eq("著作権ウィレムヴァンシャイク、カナダ2011", texts[2].text)
+    })
+    _ = samples_suite.run()
+    #end
+}

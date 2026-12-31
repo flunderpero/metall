@@ -1,0 +1,1527 @@
+--- # PNG
+
+    Decode PNG images from ISO/IEC 15948 with `decode()` and write them with `encode()`.
+    `Info.parse()` reads the size, the EXIF data, the color profile and the texts without decoding
+    the pixels.
+
+    PNG is lossless. The pixels that `encode()` writes come back from `decode()` unchanged if you ask
+    for the format of the image. ---
+use std.cmp
+use std.crc32
+use std.exif
+use std.image
+use std.io
+use std.list.List
+use std.map.Map
+use std.zlib
+
+fun pixel_format(channels Int, depth Int) image.PixelFormat {
+    when channels {
+        case 1: if depth == 16 { image.PixelFormat.gray_16 } else { image.PixelFormat.gray }
+        case 2: if depth == 16 { image.PixelFormat.gray_alpha_16 } else { image.PixelFormat.gray_alpha }
+        case 3: if depth == 16 { image.PixelFormat.rgb_16 } else { image.PixelFormat.rgb }
+        else: if depth == 16 { image.PixelFormat.rgba_16 } else { image.PixelFormat.rgba }
+    }
+}
+
+--- How many pixels of an image fit into a meter.
+
+    144 pixels per inch, the density of a screenshot on a Mac, are 5669 pixels per meter. ---
+pub struct Density {
+    pub x Int
+    pub y Int
+}
+
+--- A text with a name for what it is, for example `Title`, `Author`, `Description` or `Software`.
+
+    XMP data has the keyword `XML:com.adobe.xmp`. ---
+pub struct Text {
+    pub keyword Str
+    pub text Str
+}
+
+pub enum DecodeErr Err =
+    --- The data is not a PNG image, it is damaged, or it is cut off. ---
+    | malformed
+    --- The image uses something that PNG does not define, like the images in iOS apps. ---
+    | unsupported
+    --- The image has more than `max_side` pixels in a row or a column, or it would take more memory
+        than the caller allows. ---
+    | too_large
+    --- The file has no animation, or its animation has no frame with this number. ---
+    | no_such_frame
+
+pub enum EncodeErr Err =
+    --- The width or the height is not in the range from 1 to `max_side`. ---
+    | invalid_size
+    --- The data is not an ICC color profile, or it is not for the colors of the image.
+
+        A profile for gray needs an image without colors. A profile for CMYK cannot be used. ---
+    | invalid_icc_profile
+    --- A keyword does not have 1 to 79 characters of Latin-1.
+
+        Spaces at an end or next to each other are not allowed either. ---
+    | invalid_keyword
+    --- A text has a NUL character. ---
+    | invalid_text
+    --- The EXIF data, the color profile or a text is longer than 2147483647 bytes. ---
+    | metadata_too_long
+
+--- An image has at most this many pixels in a row or a column.
+
+    PNG allows 2147483647. libpng has the same limit as here, for reading and for writing. ---
+pub let max_side = 1_000_000
+
+--- `decode()` takes at most about this many bytes of memory unless the caller says something else. ---
+pub let default_max_size = 512 * 1024 * 1024
+
+--- The unpacked texts have at most this many bytes unless the caller says something else.
+
+    The same goes for the unpacked color profile. ---
+pub let default_max_metadata_size = 64 * 1024 * 1024
+
+let signature = b"\x89PNG\r\n\x1A\n"
+
+--- PNG allows no larger number for a size or a length. ---
+let max_u31 = 2147483647
+
+let color_gray = 0
+let color_rgb = 2
+let color_palette = 3
+let color_gray_alpha = 4
+let color_rgba = 6
+
+fun be16(b []U8, at Int) Int {
+    (b[at].to_int() << 8) | b[at + 1].to_int()
+}
+
+fun be32(b []U8, at Int) Int {
+    (be16(b, at) << 16) | be16(b, at + 2)
+}
+
+fun put_be32(v Int, out []mut U8) void {
+    out[0] = (v >> 24).to_u8_wrapping()
+    out[1] = (v >> 16).to_u8_wrapping()
+    out[2] = (v >> 8).to_u8_wrapping()
+    out[3] = v.to_u8_wrapping()
+}
+
+fun div_ceil(a Int, b Int) Int {
+    (a + b - 1) / b
+}
+
+--- What a PNG file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself. It keeps everything that the file has. ---
+    pub format image.PixelFormat
+    --- This is how many frames the file says that its animation has, or 0 without an animation.
+
+        A damaged file can have fewer frames. ---
+    pub frame_count Int
+    --- The EXIF data, which is a TIFF file without pixels. ---
+    pub exif ?[]U8
+    pub density ?Density
+    packed_profile ?[]U8
+    text_chunks []Chunk
+    allow_damage Bool
+}
+
+--- Read everything except the pixels.
+
+    The EXIF data is a slice of `data`.
+
+    Texts and EXIF data can stand behind the pixels, so a file that is cut off is an error. With
+    `allow_damage` you get what is there. Damage in front of the pixels can still be an error, see
+    `decode()`. ---
+pub fun Info.parse(data []U8, @a Arena, allow_damage Bool = false) !Info {
+    let @local = Arena()
+    mut chunks = try Chunks.new(data, allow_damage)
+    mut head = Head.new(allow_damage)
+    let texts = List<Chunk>.new(4, @local)
+    mut exif_data ?[]U8 = None()
+    mut density ?Density = None()
+    mut packed_profile ?[]U8 = None()
+    mut frame_count = 0
+    mut has_pixels = false
+    for {
+        let chunk = try chunks.next() else e {
+            if not allow_damage or not has_pixels {
+                return e
+            }
+            break
+        }
+        when chunk.kind {
+            case b"IEND": break
+            case b"IDAT": has_pixels = true
+            case b"acTL" or b"eXIf" or b"iCCP" or b"pHYs" or b"tEXt" or b"zTXt" or b"iTXt":
+                if not chunk.is_intact() {
+                    if allow_damage {
+                        continue
+                    }
+                    return DecodeErr.malformed
+                }
+                when {
+                case chunk.kind == b"acTL":
+                    if chunk.data.len == 8 and not has_pixels {
+                        frame_count = be32(chunk.data, 0)
+                    }
+                case chunk.kind == b"eXIf":
+                    -- Some programs write the header that EXIF data has in a JPEG file. Pillow skips
+                    -- it too.
+                    if exif_data.is_none() {
+                        exif_data = chunk.data.strip_prefix(b"Exif\0\0").or_default(chunk.data)
+                    }
+                case chunk.kind == b"iCCP":
+                    if packed_profile.is_none() {
+                        packed_profile = chunk.data
+                    }
+                case chunk.kind == b"pHYs":
+                    -- Without the 1 for meters, only the ratio of the two numbers has a meaning.
+                    if chunk.data.len == 9 and chunk.data[8] == 1 {
+                        density = Density(be32(chunk.data, 0), be32(chunk.data, 4))
+                    }
+                else:
+                    texts.push(chunk)
+                }
+            else:
+                -- `decode()` does not look at these chunks behind the first pixels either.
+                if not has_pixels {
+                    try head.read(&chunk)
+                }
+        }
+    }
+    if not has_pixels {
+        return DecodeErr.malformed
+    }
+    try head.check()
+    Info(
+        head.width, head.height, head.format(), frame_count, exif_data, density, packed_profile, texts.to_slice(@a),
+        allow_damage)
+}
+
+--- Return how the image has to be turned for viewing, see `exif.orientation()`.
+
+    `decode()` leaves the pixels as they are. ---
+pub fun Info.orientation(i &Info) ?Int {
+    match i.exif {
+        case None: None()
+        else e: exif.orientation(e)
+    }
+}
+
+--- Return the ICC color profile, or `None` if the file has none.
+
+    The colors of an image without a profile are sRGB. `decode()` does not convert the colors, so an
+    image with another profile looks wrong if it is shown as sRGB.
+
+    Return `DecodeErr.too_large` if the profile has more than `max_size` bytes. ---
+pub fun Info.icc_profile(i &Info, @a Arena, max_size Int = default_max_metadata_size) !?[]U8 {
+    let packed = match i.packed_profile {
+        case None:
+            let none ?[]U8 = None()
+            return none
+        else p: p
+    }
+    -- The name of the profile, a 0, the compression method and the compressed profile.
+    let name_len = try index_of_zero(packed)
+    if name_len + 2 > packed.len or packed[name_len + 1] != 0 {
+        return DecodeErr.malformed
+    }
+    let profile ?[]U8 = try unpack(packed[name_len + 2..], max_size, @a)
+    profile
+}
+
+--- Return the texts in the order of the file.
+
+    Return `DecodeErr.too_large` if the compressed ones have more than `max_size` bytes together after
+    unpacking. ---
+pub fun Info.texts(i &Info, @a Arena, max_size Int = default_max_metadata_size) ![]Text {
+    let @local = Arena()
+    let texts = List<Text>.new(4, @local)
+    mut left = max_size
+    for chunk in i.text_chunks {
+        let text = try chunk.text(&mut left, @a) else e {
+            if i.allow_damage and e == DecodeErr.malformed {
+                continue
+            }
+            return e
+        }
+        texts.push(text)
+    }
+    texts.to_slice(@a)
+}
+
+fun index_of_zero(data []U8) !Int {
+    match data.lfind(b"\0") {
+        case None: DecodeErr.malformed
+        else r: r.start
+    }
+}
+
+--- Decompress a zlib stream of at most `max_size` bytes. ---
+fun unpack(data []U8, max_size Int, @a Arena) ![]U8 {
+    let @local = Arena()
+    mut source = io.SliceReader<U8>.new(data)
+    mut z = zlib.Decompressor<io.SliceReader<U8>>.new(&mut source, @local)
+    let out = List<U8>.new(4096, @local)
+    let buffer = @local.slice.<U8>(16384, 0)
+    for {
+        let part = try z.read(buffer) else { return DecodeErr.malformed }
+        if part.len == 0 {
+            break
+        }
+        if part.len > max_size - out.len {
+            return DecodeErr.too_large
+        }
+        out.push_all(part)
+    }
+    out.to_slice(@a)
+}
+
+fun latin1_to_str(data []U8, @a Arena) Str {
+    let sw = StrWriter.new(data.len + 16, @a)
+    for b in data {
+        sw.write(Rune.from_u32_lossy(b.to_u32()))
+    }
+    sw.as_str()
+}
+
+--- One part of a file. ---
+struct Chunk {
+    --- These are 4 letters. The first one is upper case if a decoder has to know the chunk. ---
+    kind []U8
+    data []U8
+    --- The checksum is made from these bytes, the kind and the data. ---
+    checked []U8
+    checksum U32
+}
+
+fun Chunk.is_intact(c &Chunk) Bool {
+    crc32.crc32(c.checked) == c.checksum
+}
+
+--- Return the text of a `tEXt`, `zTXt` or `iTXt` chunk and take the unpacked bytes from `left`. ---
+fun Chunk.text(c &Chunk, left &mut Int, @a Arena) !Text {
+    let @local = Arena()
+    let keyword_len = try index_of_zero(c.data)
+    let keyword = latin1_to_str(c.data[..keyword_len], @a)
+    mut rest = c.data[keyword_len + 1..]
+    if c.kind == b"tEXt" {
+        return Text(keyword, latin1_to_str(rest, @a))
+    }
+    let is_utf8 = c.kind == b"iTXt"
+    mut is_packed = true
+    if is_utf8 {
+        if rest.len < 1 {
+            return DecodeErr.malformed
+        }
+        is_packed = rest[0] == 1
+        rest = rest[1..]
+    }
+    -- The compression method.
+    if rest.len < 1 or (is_packed and rest[0] != 0) {
+        return DecodeErr.malformed
+    }
+    rest = rest[1..]
+    if is_utf8 {
+        -- The language of the text and the keyword in this language.
+        rest = rest[(try index_of_zero(rest)) + 1..]
+        rest = rest[(try index_of_zero(rest)) + 1..]
+    }
+    if is_packed {
+        rest = try unpack(rest, left.*, @local)
+        left.* -= rest.len
+    }
+    let text = if is_utf8 { Str.from_utf8_lossy(rest, @a) } else { latin1_to_str(rest, @a) }
+    Text(keyword, text)
+}
+
+--- The chunks of a file. ---
+struct Chunks {
+    data []U8
+    pos Int
+    allow_damage Bool
+}
+
+fun Chunks.new(data []U8, allow_damage Bool) !Chunks {
+    if not data.starts_with(signature) {
+        return DecodeErr.malformed
+    }
+    Chunks(data, signature.len, allow_damage)
+}
+
+--- Move behind the next chunk and return it. ---
+fun Chunks.next(c &mut Chunks) !Chunk {
+    let rest = c.data[c.pos..]
+    if rest.len < 8 {
+        return DecodeErr.malformed
+    }
+    let len = be32(rest, 0)
+    if len <= rest.len - 12 {
+        let checksum = be32(rest, 8 + len).to_u32_wrapping()
+        let chunk = Chunk(rest[4..8], rest[8..8 + len], rest[4..8 + len], checksum)
+        -- The next chunk can have a damaged length itself, so a right checksum is enough too. The
+        -- limit is the longest palette. Without a limit, a file could make us read all of it again
+        -- for each chunk.
+        let is_right = not c.allow_damage or is_chunk_start(rest[12 + len..]) or (len <= 768 and chunk.is_intact())
+        if is_right {
+            c.pos += 12 + len
+            return chunk
+        }
+    }
+    if not c.allow_damage {
+        return DecodeErr.malformed
+    }
+    -- The length is wrong, or the file is cut off. So the chunk ends in front of the next `IDAT` or
+    -- `IEND`, or at the end of the file. A chunk without data has 12 bytes, and the kind of the
+    -- next chunk comes 4 bytes later.
+    for at in 16..rest.len - 3 {
+        let kind = rest[at..at + 4]
+        if kind == b"IDAT" or kind == b"IEND" {
+            c.pos += at - 4
+            return Chunk(rest[4..8], rest[8..at - 8], rest[4..at - 8], be32(rest, at - 8).to_u32_wrapping())
+        }
+    }
+    c.pos = c.data.len
+    Chunk(rest[4..8], rest[8..], rest[4..], 0)
+}
+
+--- Return whether a chunk or the end of the file can be here. ---
+fun is_chunk_start(data []U8) Bool {
+    data.len == 0 or (data.len >= 12 and be32(data, 0) <= data.len - 12)
+}
+
+--- What a decoder has to know before the first pixel. ---
+struct Head {
+    allow_damage Bool
+    --- This is 0 until the header was read. ---
+    width Int
+    height Int
+    --- These are the bits of a sample, 1, 2, 4, 8 or 16. ---
+    depth Int
+    color Int
+    interlaced Bool
+    --- These are 3 bytes for each color. ---
+    palette []U8
+    --- This is the `tRNS` chunk.
+
+        It has the alpha of the first colors of the palette, or the one color that is transparent, with
+        2 bytes per channel. ---
+    transparency ?[]U8
+}
+
+fun Head.new(allow_damage Bool) Head {
+    Head(allow_damage, 0, 0, 0, 0, false, [], None())
+}
+
+--- Read a chunk that says how the pixels are stored.
+
+    Skip it if a decoder does not have to know it. ---
+fun Head.read(h &mut Head, chunk &Chunk) !void {
+    let is_known = chunk.kind == b"IHDR" or chunk.kind == b"PLTE" or chunk.kind == b"tRNS"
+    let is_optional = chunk.kind[0] >= 'a'
+    if not is_known and is_optional {
+        return void
+    }
+    if not chunk.is_intact() {
+        if not h.allow_damage {
+            return DecodeErr.malformed
+        }
+        if not is_known {
+            return void
+        }
+    }
+    let data = chunk.data
+    when chunk.kind {
+        case b"IHDR":
+            if h.width != 0 or data.len != 13 {
+                return DecodeErr.malformed
+            }
+            let width = be32(data, 0)
+            let height = be32(data, 4)
+            let depth = data[8].to_int()
+            let color = data[9].to_int()
+            let is_valid = when color {
+                case color_gray: depth == 1 or depth == 2 or depth == 4 or depth == 8 or depth == 16
+                case color_palette: depth == 1 or depth == 2 or depth == 4 or depth == 8
+                case color_rgb or color_gray_alpha or color_rgba: depth == 8 or depth == 16
+                else: false
+            }
+            if not is_valid or width < 1 or width > max_u31 or height < 1 or height > max_u31 {
+                return DecodeErr.malformed
+            }
+            if width > max_side or height > max_side {
+                return DecodeErr.too_large
+            }
+            -- The methods for compression, filters and interlacing. PNG defines only these.
+            if data[10] != 0 or data[11] != 0 or data[12] > 1 {
+                return DecodeErr.unsupported
+            }
+            h.width = width
+            h.height = height
+            h.depth = depth
+            h.color = color
+            h.interlaced = data[12] == 1
+        case b"PLTE":
+            -- In an image without a palette this is only a hint for old screens.
+            if h.color != color_palette {
+                return void
+            }
+            if h.palette.len > 0 or data.len == 0 or data.len % 3 != 0 or data.len > 768 {
+                return DecodeErr.malformed
+            }
+            h.palette = data
+        case b"tRNS":
+            if h.width == 0 {
+                return DecodeErr.malformed
+            }
+            let fits = when h.color {
+                case color_gray: data.len == 2
+                case color_rgb: data.len == 6
+                case color_palette: data.len * 3 <= h.palette.len
+                else: false
+            }
+            when {
+            case fits: h.transparency = data
+            case h.allow_damage:
+            else: return DecodeErr.malformed
+            }
+        else: return DecodeErr.unsupported
+    }
+}
+
+--- Return an error if something is missing that the pixels need. ---
+fun Head.check(h &Head) !void {
+    if h.width == 0 or (h.color == color_palette and h.palette.len == 0) {
+        return DecodeErr.malformed
+    }
+}
+
+--- Return how many samples a pixel has in the file. ---
+fun Head.samples(h &Head) Int {
+    when h.color {
+        case color_rgb: 3
+        case color_gray_alpha: 2
+        case color_rgba: 4
+        else: 1
+    }
+}
+
+--- Return how many bytes it takes to decode the image into `format`.
+
+    This leaves out about 200 KB that every image needs. ---
+fun Head.decode_size(h &Head, format image.PixelFormat) Int {
+    let row_size = 1 + div_ceil(h.width * h.samples() * h.depth, 8)
+    -- `read_pixels()` keeps two rows of the file, and more rows for some images.
+    let alpha_size = if h.transparency.is_some() { h.width * (h.samples() + 1) * div_ceil(h.depth, 8) } else { 0 }
+    let spread_size = if h.interlaced { h.width * format.size } else { 0 }
+    h.width * h.height * format.size + 2 * row_size + alpha_size + spread_size
+}
+
+--- Return the smallest format that keeps everything. ---
+fun Head.format(h &Head) image.PixelFormat {
+    let colors = if h.color == color_palette { 3 } else { h.samples() }
+    let alpha = if h.transparency.is_some() { 1 } else { 0 }
+    pixel_format(colors + alpha, h.depth)
+}
+
+--- The compressed pixels, which are spread over several chunks. ---
+struct PixelData {
+    chunks Chunks
+    --- This is `IDAT`, or `fdAT` for a frame. ---
+    kind []U8
+    rest []U8
+    --- These bytes of the next chunk are left out. ---
+    skip Int
+    ended Bool
+}
+
+--- Implementation of `io.Reader`. ---
+pub fun PixelData.read(p &mut PixelData, buf []mut U8) ![]mut U8 {
+    let allow_damage = p.chunks.allow_damage
+    for p.rest.len == 0 {
+        if p.ended {
+            return buf[0..0]
+        }
+        let chunk = try p.chunks.next() else e {
+            if not allow_damage {
+                return e
+            }
+            p.ended = true
+            continue
+        }
+        let is_intact = chunk.is_intact()
+        -- Nothing can stand between two of these chunks. So a damaged one of another kind has pixels
+        -- and a damaged name.
+        if chunk.kind != p.kind and (is_intact or not allow_damage) {
+            p.ended = true
+            continue
+        }
+        if not is_intact and not allow_damage {
+            return DecodeErr.malformed
+        }
+        -- Each part of a frame starts with a number of 4 bytes.
+        let numbered = if p.kind == b"fdAT" { cmp.min(4, chunk.data.len) } else { 0 }
+        let data = chunk.data[numbered..]
+        let skipped = cmp.min(p.skip, data.len)
+        p.skip -= skipped
+        p.rest = data[skipped..]
+    }
+    let n = buf.set(p.rest)
+    p.rest = p.rest[n..]
+    buf[0..n]
+}
+
+--- A part of the image that is stored as an image of its own.
+
+    It has every `dx`th pixel of every `dy`th row. ---
+struct Pass {
+    x Int
+    y Int
+    dx Int
+    dy Int
+}
+
+--- The passes of an interlaced image. Each one makes the image sharper. ---
+let adam7 = [
+    Pass(0, 0, 8, 8), Pass(4, 0, 8, 8), Pass(0, 4, 4, 8), Pass(2, 0, 4, 4), Pass(0, 2, 2, 4), Pass(1, 0, 2, 2),
+    Pass(0, 1, 1, 2),
+]
+let whole_image = [Pass(0, 0, 1, 1)]
+
+--- Decode an image.
+
+    Without a `format` the result has the one that keeps everything that the file has, see
+    `Info.format`. If you ask for a format without alpha, the alpha is dropped, and transparent pixels
+    get the color that they have in the file. The same goes for colors in a gray format, which become
+    their brightness.
+
+    The colors are not converted to sRGB if the file has a color profile, see `Info.icc_profile()`,
+    and the image is not turned, see `Info.orientation()`.
+
+    An animated file has a still image for programs that do not show animations, and this is what you
+    get. It is usually the first frame. Ask for a `frame` from 0 to `Info.frame_count - 1` to get the
+    picture that is on the screen then. All frames in front of it are decoded for this, and it is
+    `rgba` or `rgba_16` without a `format`.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and of
+    everything that decoding needs on the way, except for about 200 KB that every image needs. A
+    `frame` needs up to 3 times as much as its pixels in `rgba` or `rgba_16`. Return
+    `DecodeErr.too_large` before any of this memory is taken if the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match png.decode(data, @a) {
+            case Err: try png.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts are black, or transparent if the format has alpha. An interlaced image is less
+    sharp instead. Parts behind the damage can be shifted and have wrong colors. Damage in front of
+    the pixels can still be an error, because the size and the colors are there. Damage to a frame
+    in front of the one that you ask for is always an error. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = default_max_size,
+    frame ?Int = None(),
+) !image.Image {
+    let @local = Arena()
+    mut chunks = try Chunks.new(data, allow_damage)
+    mut head = Head.new(allow_damage)
+    for {
+        let start = chunks.pos
+        let chunk = try chunks.next()
+        if chunk.kind == b"IDAT" {
+            chunks.pos = start
+            break
+        }
+        if chunk.kind == b"IEND" {
+            return DecodeErr.malformed
+        }
+        try head.read(&chunk)
+    }
+    try head.check()
+    match frame {
+        case None:
+        else index: return decode_frame(try Chunks.new(data, allow_damage), &head, index, format, max_size, @a)
+    }
+    let format = format.or_default(head.format())
+    if head.decode_size(format) > max_size {
+        return DecodeErr.too_large
+    }
+    let pixels = @a.slice.<U8>(head.width * head.height * format.size, 0)
+    mut img = image.Image(head.width, head.height, format, pixels)
+    -- The first two bytes only say how the pixels are compressed, and there is just one way to do
+    -- it. So damage to them does not matter.
+    let start = if allow_damage { b"\x78\x9C" } else { b"" }
+    mut source = PixelData(chunks, b"IDAT", start, start.len, false)
+    try read_pixels(&mut source, &head, &mut img)
+    img
+}
+
+--- A frame of an animation. ---
+struct Frame {
+    --- These say which part of the image it changes. ---
+    x Int
+    y Int
+    width Int
+    height Int
+    --- This says what happens to this part in front of the next frame.
+
+        It is 0 if the part stays, 1 if it gets transparent, and 2 if it gets what it was before. ---
+    dispose Int
+    --- The frame covers what is there with its alpha, instead of replacing it. ---
+    blend Bool
+}
+
+fun Frame.parse(chunk &Chunk, head &Head) !Frame {
+    let data = chunk.data
+    if not chunk.is_intact() or data.len != 26 {
+        return DecodeErr.malformed
+    }
+    -- The delay is left out.
+    let f = Frame(be32(data, 12), be32(data, 16), be32(data, 4), be32(data, 8), data[24].to_int(), data[25] == 1)
+    let is_inside = f.width > 0 and f.height > 0 and f.x + f.width <= head.width and f.y + f.height <= head.height
+    if not is_inside or f.dispose > 2 or data[25] > 1 {
+        return DecodeErr.malformed
+    }
+    f
+}
+
+--- Decode all frames up to the one with the number `index` and return what is on the screen then. ---
+fun decode_frame(
+    chunks Chunks,
+    head &Head,
+    index Int,
+    format ?image.PixelFormat,
+    max_size Int,
+    @a Arena,
+) !image.Image {
+    let @local = Arena()
+    mut chunks = chunks
+    let canvas_format = if head.depth == 16 { image.PixelFormat.rgba_16 } else { image.PixelFormat.rgba }
+    let size = canvas_format.size
+    let format = format.or_default(canvas_format)
+    if index < 0 {
+        return DecodeErr.no_such_frame
+    }
+    let screen_size = head.width * head.height * size
+    -- The screen, a frame that is as large as the screen, and the result.
+    if screen_size + head.decode_size(canvas_format) + head.width * head.height * format.size > max_size {
+        return DecodeErr.too_large
+    }
+    let screen = @local.slice.<U8>(screen_size, 0)
+    mut animated = false
+    mut next ?Frame = None()
+    mut number = 0
+    mut sequence = 0
+    for {
+        let start = chunks.pos
+        let chunk = try chunks.next()
+        if chunk.kind == b"IEND" {
+            return DecodeErr.no_such_frame
+        }
+        -- An `acTL` behind the pixels does not count, so such a file is no animation.
+        if chunk.kind == b"IDAT" and not animated {
+            return DecodeErr.no_such_frame
+        }
+        animated = animated or chunk.kind == b"acTL"
+        if chunk.kind == b"fcTL" or chunk.kind == b"fdAT" {
+            if chunk.data.len < 4 or be32(chunk.data, 0) != sequence {
+                return DecodeErr.malformed
+            }
+            sequence += 1
+        }
+        if chunk.kind == b"fcTL" {
+            -- The frame in front of this one has no pixels.
+            if next.is_some() {
+                return DecodeErr.malformed
+            }
+            next = try Frame.parse(&chunk, head)
+        }
+        if chunk.kind != b"IDAT" and chunk.kind != b"fdAT" {
+            continue
+        }
+        -- This is a still image that is no frame, or more pixels of the frame that is done.
+        let f = match next {
+            case None: continue
+            else f: f
+        }
+        next = None()
+        if chunk.kind == b"IDAT" and (f.width != head.width or f.height != head.height) {
+            return DecodeErr.malformed
+        }
+
+        let @pass = Arena()
+        -- A few bytes can ask for a frame as large as the image. That is fine once, but not for
+        -- every frame of a long animation. So the ones in front have to be complete.
+        let allow_damage = head.allow_damage and number == index
+        mut frame_head = head.*
+        frame_head.width = f.width
+        frame_head.height = f.height
+        frame_head.allow_damage = allow_damage
+        let pixels = @pass.slice.<U8>(f.width * f.height * size, 0)
+        mut picture = image.Image(f.width, f.height, canvas_format, pixels)
+        let zlib_start = if allow_damage { b"\x78\x9C" } else { b"" }
+        let frame_chunks = Chunks(chunks.data, start, allow_damage)
+        mut source = PixelData(frame_chunks, chunk.kind, zlib_start, zlib_start.len, false)
+        try read_pixels(&mut source, &frame_head, &mut picture)
+
+        let row_len = f.width * size
+        for y in 0..f.height {
+            let at = ((f.y + y) * head.width + f.x) * size
+            let below = screen[at..at + row_len]
+            let row = pixels[y * row_len..(y + 1) * row_len]
+            if number == index {
+                draw_row(row, below, size, f.blend)
+                continue
+            }
+            when f.dispose {
+                case 0: draw_row(row, below, size, f.blend)
+                case 1:
+                    for i in 0..row_len {
+                        below[i] = 0
+                    }
+                -- The next frame starts with what was there before this one.
+                else:
+            }
+        }
+        if number == index {
+            let result = image.Image(head.width, head.height, canvas_format, screen)
+            return result.convert(format, @a)
+        }
+        number += 1
+    }
+}
+
+--- Draw a row of RGBA pixels with `size` bytes each. ---
+fun draw_row(row []U8, out []mut U8, size Int, blend Bool) void {
+    if not blend {
+        _ = out.set(row)
+        return void
+    }
+    let depth = size / 4
+    let max = if depth == 2 { 65535 } else { 255 }
+    let value = fun[depth](pixel []U8, k Int) Int {
+        if depth == 2 { be16(pixel, k * 2) } else { pixel[k].to_int() }
+    }
+    for x in 0..row.len / size {
+        let top = row[x * size..(x + 1) * size]
+        let below = out[x * size..(x + 1) * size]
+        let alpha = value(top, 3)
+        let rest = value(below, 3) * (max - alpha)
+        if alpha == 0 {
+            continue
+        }
+        if rest == 0 {
+            _ = below.set(top)
+            continue
+        }
+        -- This is the new alpha times `max`.
+        let total = alpha * max + rest
+        for k in 0..4 {
+            let mixed = if k == 3 {
+                (total + max / 2) / max
+            } else {
+                (value(top, k) * alpha * max + value(below, k) * rest + total / 2) / total
+            }
+            if depth == 2 {
+                below[k * 2] = (mixed >> 8).to_u8_wrapping()
+                below[k * 2 + 1] = mixed.to_u8_wrapping()
+            } else {
+                below[k] = mixed.to_u8_wrapping()
+            }
+        }
+    }
+}
+
+--- Read the pixels into `img`, or as many as there are if damage is allowed. ---
+fun read_pixels(source &mut PixelData, head &Head, img &mut image.Image) !void {
+    let @local = Arena()
+    mut z = zlib.Decompressor<PixelData>.new(source, @local)
+    let pixel_bits = head.samples() * head.depth
+    -- Filters work on whole bytes. This is the distance to the same byte of the pixel on the left.
+    let step = div_ceil(pixel_bits, 8)
+    let size = img.format.size
+    let row_len = 1 + div_ceil(head.width * pixel_bits, 8)
+    mut row = @local.slice.<U8>(row_len, 0)
+    mut above = @local.slice.<U8>(row_len, 0)
+    mut converter = Converter.new(head, img.format, @local)
+    let spread = @local.slice.<U8>(if head.interlaced { head.width * size } else { 0 }, 0)
+    for pass in if head.interlaced { adam7[..] } else { whole_image[..] } {
+        let width = div_ceil(head.width - pass.x, pass.dx)
+        let height = div_ceil(head.height - pass.y, pass.dy)
+        if width < 1 or height < 1 {
+            continue
+        }
+        let len = 1 + div_ceil(width * pixel_bits, 8)
+        for i in 0..len {
+            above[i] = 0
+        }
+        for y in 0..height {
+            mut n = 0
+            for n < len {
+                let part = try z.read(row[n..len]) else {
+                    if not head.allow_damage {
+                        return DecodeErr.malformed
+                    }
+                    break
+                }
+                if part.len == 0 {
+                    break
+                }
+                n += part.len
+            }
+            if n < len and not head.allow_damage {
+                return DecodeErr.malformed
+            }
+            if n < 2 {
+                return void
+            }
+            if not unfilter(row[0], row[1..n], above[1..n], step) {
+                if not head.allow_damage {
+                    return DecodeErr.malformed
+                }
+                -- Everything from here on is probably shifted. That is still better than nothing, but
+                -- not better than the rows that an interlaced image has already.
+                if head.interlaced {
+                    return void
+                }
+            }
+            let count = if n == len { width } else { (n - 1) * 8 / pixel_bits }
+            let line = pass.y + y * pass.dy
+            let start = (line * head.width + pass.x) * size
+            if pass.dx == 1 {
+                converter.convert(row[1..n], count, img.pixels[start..start + count * size])
+            } else {
+                converter.convert(row[1..n], count, spread[..count * size])
+                -- The pixels that later passes bring are only filled in if they can be missing.
+                let right = if head.allow_damage { pass.dx - pass.x } else { 1 }
+                spread_pixels(spread[..count * size], size, pass.dx * size, right, img.pixels[
+                    start..(line + 1) * head.width * size])
+            }
+            if head.allow_damage {
+                -- The rows below repeat this one until their own pass comes.
+                let from = img.pixels[line * head.width * size..(line + 1) * head.width * size]
+                for below in line + 1..cmp.min(line + pass.dy - pass.y, head.height) {
+                    _ = img.pixels[below * head.width * size + pass.x * size..].set(from[pass.x * size..])
+                }
+            }
+            if n < len {
+                return void
+            }
+            let last = above
+            above = row
+            row = last
+        }
+    }
+    -- The checksum is behind the pixels, and it is only checked if we read up to there. Some files
+    -- have more data than pixels. libpng and stb_image ignore this too.
+    _ = try z.read(row) else {
+        if not head.allow_damage {
+            return DecodeErr.malformed
+        }
+        return void
+    }
+}
+
+--- Copy pixels into a row with `distance` bytes from one to the next one.
+
+    Each pixel stands `repeat` times next to each other. ---
+fun spread_pixels(pixels []U8, size Int, distance Int, repeat Int, out []mut U8) void {
+    for i in 0..pixels.len / size {
+        let pixel = pixels[i * size..(i + 1) * size]
+        for k in 0..repeat {
+            let at = i * distance + k * size
+            if at < out.len {
+                for b, j in pixel {
+                    out[at + j] = b
+                }
+            }
+        }
+    }
+}
+
+--- Undo the filter of a row. `above` is the row above without its filter.
+
+    Return `false` if there is no such filter. ---
+fun unfilter(kind U8, row []mut U8, above []U8, step Int) Bool {
+    when kind {
+        case 0:
+        case 2:
+            let above = above[..row.len]
+            for i in 0..row.len {
+                row[i] = row[i] +% above[i]
+            }
+        case 1 or 3 or 4:
+            -- These loops are much faster if the compiler knows `step`.
+            when step {
+                case 1: unfilter_left.<1>(kind, row, above)
+                case 2: unfilter_left.<2>(kind, row, above)
+                case 3: unfilter_left.<3>(kind, row, above)
+                case 4: unfilter_left.<4>(kind, row, above)
+                case 6: unfilter_left.<6>(kind, row, above)
+                else: unfilter_left.<8>(kind, row, above)
+            }
+        else: return false
+    }
+    true
+}
+
+--- Undo a filter that uses the pixel on the left. ---
+fun unfilter_left<step Int>(kind U8, row []mut U8, above []U8) void {
+    let above = above[..row.len]
+    mut left = [step of 0]
+    mut corner = [step of 0]
+    mut at = 0
+    for at < row.len {
+        -- The last pixel is not complete if the file is cut off.
+        let n = cmp.min(step, row.len - at)
+        let pixel = row[at..at + n]
+        let pixel_above = above[at..at + n]
+        for k in 0..n {
+            let up = pixel_above[k].to_int()
+            let guess = when kind {
+                case 1: left[k]
+                case 3: (left[k] + up) >> 1
+                else: paeth(left[k], up, corner[k])
+            }
+            let value = pixel[k] +% guess.to_u8_wrapping()
+            pixel[k] = value
+            left[k] = value.to_int()
+            corner[k] = up
+        }
+        at += step
+    }
+}
+
+--- Return the one of the three neighbors that is closest to `left + above - corner`. ---
+fun paeth(left Int, above Int, corner Int) Int {
+    let to_left = (above - corner).abs()
+    let to_above = (left - corner).abs()
+    let to_corner = (left + above - 2 * corner).abs()
+    when {
+    case to_left <= to_above and to_left <= to_corner: left
+    case to_above <= to_corner: above
+    else: corner
+    }
+}
+
+--- Turns the samples of a file into pixels of a format. ---
+struct Converter {
+    depth Int
+    from image.PixelFormat
+    to image.PixelFormat
+    --- These are the pixels for all values of a sample.
+
+        It is empty unless a pixel is one sample of at most 8 bits. ---
+    table []U8
+    --- This is the pixel that is transparent, as the file stores it. ---
+    transparent ?[]U8
+    --- This is a row with alpha if there is such a pixel. ---
+    with_alpha []mut U8
+}
+
+fun Converter.new(head &Head, to image.PixelFormat, @a Arena) Converter {
+    let @local = Arena()
+    let from = pixel_format(head.samples(), head.depth)
+    if head.samples() > 1 or head.depth == 16 {
+        let transparent ?[]U8 = match head.transparency {
+            case None: None()
+            else t:
+                -- `tRNS` has 2 bytes for each value. A pixel of 8 bits has only the second one.
+                let pixel = @a.slice.<U8>(from.size, 0)
+                for i in 0..from.size {
+                    pixel[i] = if head.depth == 16 { t[i] } else { t[i * 2 + 1] }
+                }
+                pixel
+        }
+        let alpha_size = if transparent.is_some() { from.size + head.depth / 8 } else { 0 }
+        return Converter(head.depth, from, to, [], transparent, @a.slice.<U8>(head.width * alpha_size, 0))
+    }
+    let count = 1 << head.depth
+    let colors = @local.slice.<U8>(count * 4, 255)
+    let transparency = head.transparency.or_default(b"")
+    for i in 0..count {
+        let color = colors[i * 4..i * 4 + 4]
+        if head.color == color_palette {
+            -- Some files use colors that are not in their palette. They are black, as in libpng and Go.
+            for k in 0..3 {
+                color[k] = if i * 3 < head.palette.len { head.palette[i * 3 + k] } else { 0 }
+            }
+            if i < transparency.len {
+                color[3] = transparency[i]
+            }
+        } else {
+            for k in 0..3 {
+                color[k] = (i * 255 / (count - 1)).to_u8_wrapping()
+            }
+            if transparency.len == 2 and be16(transparency, 0) & (count - 1) == i {
+                color[3] = 0
+            }
+        }
+    }
+    let table = @a.slice.<U8>(count * to.size, 0)
+    image.convert_pixels(colors, image.PixelFormat.rgba, table, to)
+    Converter(head.depth, from, to, table, None(), [])
+}
+
+--- Convert a row of `count` pixels. ---
+fun Converter.convert(c &mut Converter, row []U8, count Int, out []mut U8) void {
+    if c.table.len == 0 {
+        let size = c.from.size
+        match c.transparent {
+            case None: image.convert_pixels(row[..count * size], c.from, out, c.to)
+            else transparent:
+                let format = pixel_format(c.from.channels + 1, c.depth)
+                for x in 0..count {
+                    let pixel = row[x * size..(x + 1) * size]
+                    let target = c.with_alpha[x * format.size..(x + 1) * format.size]
+                    _ = target.set(pixel)
+                    let alpha = if pixel == transparent { U8(0) } else { U8(255) }
+                    for k in size..format.size {
+                        target[k] = alpha
+                    }
+                }
+                image.convert_pixels(c.with_alpha[..count * format.size], format, out, c.to)
+        }
+        return void
+    }
+    let size = c.to.size
+    let mask = (1 << c.depth) - 1
+    for x in 0..count {
+        let bit = x * c.depth
+        let value = (row[bit >> 3].to_int() >> (8 - c.depth - (bit & 7))) & mask
+        let pixel = c.table[value * size..(value + 1) * size]
+        for k in 0..size {
+            out[x * size + k] = pixel[k]
+        }
+    }
+}
+
+--- Write an image to `w`.
+
+    The pixels are stored in a smaller format if that does not change them. An image with few colors
+    gets a palette, and alpha is left out if all pixels are opaque. So `decode()` can pick another
+    format by itself than `image.format`. Ask for `image.format` to get the same pixels back.
+
+    `exif` and `icc_profile` are written as they are, in the form that `Info` returns them. If you
+    turned the pixels upright, do not pass on EXIF data that says how to turn them.
+
+    Nothing is written if the function returns an `EncodeErr`.
+
+    Panics if `image.pixels` does not have the length that its size and format ask for. ---
+pub fun encode<W io.Writer<U8>>(
+    w &mut W,
+    image &image.Image,
+    exif ?[]U8 = None(),
+    icc_profile ?[]U8 = None(),
+    texts ?[]Text = None(),
+    density ?Density = None(),
+) !void {
+    if image.width < 1 or image.width > max_side or image.height < 1 or image.height > max_side {
+        return EncodeErr.invalid_size
+    }
+    if image.pixels.len != image.width * image.height * image.format.size {
+        panic("png.encode: pixels does not match the size and the format of the image")
+    }
+    let @local = Arena()
+    let colors = match icc_profile {
+        case None: ProfileColors.any
+        else p: try ProfileColors.of(p)
+    }
+    let layout = Layout.new(image, colors, @local)
+    if colors == ProfileColors.gray and layout.color != color_gray and layout.color != color_gray_alpha {
+        return EncodeErr.invalid_icc_profile
+    }
+
+    -- Everything in front of the pixels is collected first, because it can still have an error.
+    let front = List<U8>.new(1024, @local)
+    try front.write(signature)
+    mut header = [13 of U8(0)]
+    put_be32(image.width, header[0..4])
+    put_be32(image.height, header[4..8])
+    header[8] = layout.depth.to_u8_wrapping()
+    header[9] = layout.color.to_u8_wrapping()
+    try write_chunk(front, b"IHDR", header[..])
+    match icc_profile {
+        case None:
+        else p: try write_icc_profile(front, p)
+    }
+    match density {
+        case None:
+        else d:
+            mut data = [9 of U8(0)]
+            put_be32(d.x, data[0..4])
+            put_be32(d.y, data[4..8])
+            data[8] = 1
+            try write_chunk(front, b"pHYs", data[..])
+    }
+    match exif {
+        case None:
+        else e: try write_chunk(front, b"eXIf", e)
+    }
+    match texts {
+        case None:
+        else all:
+            for text in all {
+                try write_text(front, text)
+            }
+    }
+    if layout.color == color_palette {
+        try write_chunk(front, b"PLTE", layout.palette)
+        if layout.alphas.len > 0 {
+            try write_chunk(front, b"tRNS", layout.alphas)
+        }
+    }
+    for part in front.segments() {
+        try w.write(part)
+    }
+    try write_pixels(w, image, &layout)
+    try write_chunk(w, b"IEND", b"")
+}
+
+fun write_chunk<W io.Writer<U8>>(w &mut W, kind []U8, data []U8) !void {
+    if data.len > max_u31 {
+        return EncodeErr.metadata_too_long
+    }
+    mut head = [8 of U8(0)]
+    put_be32(data.len, head[0..4])
+    _ = head[4..8].set(kind)
+    mut sum = crc32.CRC32.new()
+    sum.update(kind)
+    sum.update(data)
+    mut checksum = [4 of U8(0)]
+    put_be32(sum.sum().to_int(), checksum[..])
+    try w.write(head[..])
+    try w.write(data)
+    try w.write(checksum[..])
+}
+
+fun write_icc_profile<W io.Writer<U8>>(w &mut W, profile []U8) !void {
+    let @local = Arena()
+    let data = List<U8>.new(4096, @local)
+    -- The name does not matter, and Pillow uses this one too. The last 0 is the compression method.
+    try data.write(b"ICC Profile\0\0")
+    mut z = zlib.Compressor<List<U8>>.new(data, @local)
+    try z.write(profile)
+    try z.close()
+    try write_chunk(w, b"iCCP", data.to_slice(@local))
+}
+
+fun write_text<W io.Writer<U8>>(w &mut W, text Text) !void {
+    let @local = Arena()
+    let data = List<U8>.new(256, @local)
+    mut after_space = true
+    for r in text.keyword.iter() {
+        let code = r.to_u32()
+        let is_latin1 = (code >= 32 and code <= 126) or (code >= 161 and code <= 255)
+        if not is_latin1 or (r == ' ' and after_space) {
+            return EncodeErr.invalid_keyword
+        }
+        data.push(code.to_u8_wrapping())
+        after_space = r == ' '
+    }
+    if data.len < 1 or data.len > 79 or after_space {
+        return EncodeErr.invalid_keyword
+    }
+    if text.text.data.contains(b"\0") {
+        return EncodeErr.invalid_text
+    }
+    -- The end of the keyword, no compression, no language and no translated keyword.
+    try data.write(b"\0\0\0\0\0")
+    try data.write(text.text.data)
+    try write_chunk(w, b"iTXt", data.to_slice(@local))
+}
+
+--- What a color profile says about the images that it is for. ---
+enum ProfileColors U8 =
+    --- There is no profile. ---
+    | any = 1
+    | gray = 2
+    | rgb = 3
+
+fun ProfileColors.of(profile []U8) !ProfileColors {
+    if profile.len < 128 or profile[36..40] != b"acsp" {
+        return EncodeErr.invalid_icc_profile
+    }
+    when profile[16..20] {
+        case b"GRAY": ProfileColors.gray
+        case b"RGB ": ProfileColors.rgb
+        else: EncodeErr.invalid_icc_profile
+    }
+}
+
+--- How the pixels are stored in the file. ---
+struct Layout {
+    color Int
+    depth Int
+    --- This is the sample for each color of the image, if a sample stands for a whole pixel. ---
+    samples ?&Map<U32, Int>
+    --- This is the format of the rows otherwise. ---
+    format image.PixelFormat
+    --- These are 3 bytes for each color. ---
+    palette []U8
+    --- These are the alphas of the first colors of the palette. All others are opaque. ---
+    alphas []U8
+}
+
+--- Return a number that is different for every pixel of 8 bits per value. ---
+fun color_key(pixel []U8) U32 {
+    mut key = U32(0)
+    for b in pixel {
+        key = (key << 8) | b.to_u32()
+    }
+    key
+}
+
+--- Pick the smallest way to store the pixels without a change to them. ---
+fun Layout.new(img &image.Image, profile ProfileColors, @a Arena) Layout {
+    let from = img.format
+    let value_size = from.depth / 8
+    let color_size = if from.channels >= 3 { 3 * value_size } else { value_size }
+    let count = img.width * img.height
+    mut is_opaque = true
+    -- An image without colors is stored as gray, but not if its profile is for RGB.
+    mut is_gray = profile != ProfileColors.rgb
+    -- All colors in the order of the image. A palette has at most 256.
+    let samples = Map<U32, Int>.new(512, @a)
+    mut colors = [256 of [0 of U8(0)][..]]
+    mut color_count = 0
+    mut few_colors = from.depth == 8
+    mut last_key = U32(0)
+    for i in 0..count {
+        let has_alpha = is_opaque and color_size < from.size
+        let has_colors = is_gray and from.channels >= 3
+        if not has_alpha and not has_colors and not few_colors {
+            break
+        }
+        let pixel = img.pixels[i * from.size..(i + 1) * from.size]
+        if has_alpha {
+            for b in pixel[color_size..] {
+                is_opaque = is_opaque and b == 255
+            }
+        }
+        if has_colors {
+            for k in 0..2 * value_size {
+                is_gray = is_gray and pixel[k] == pixel[k + value_size]
+            }
+        }
+        if few_colors {
+            let key = color_key(pixel)
+            if (i == 0 or key != last_key) and samples.get(key).is_none() {
+                if color_count == 256 {
+                    few_colors = false
+                } else {
+                    samples.set(key, color_count)
+                    colors[color_count] = pixel
+                    color_count += 1
+                }
+            }
+            last_key = key
+        }
+    }
+    let format = pixel_format((if is_gray { 1 } else { 3 }) + (if is_opaque { 0 } else { 1 }), from.depth)
+    let color = when format.channels {
+        case 1: color_gray
+        case 2: color_gray_alpha
+        case 3: color_rgb
+        else: color_rgba
+    }
+    let plain = Layout(color, from.depth, None(), format, [], [])
+    if not few_colors {
+        return plain
+    }
+
+    -- The brightness needs fewer bits if all values are among the ones that fewer bits can have.
+    if is_gray and is_opaque {
+        for depth in [1, 2, 4][..] {
+            let factor = 255 / ((1 << depth) - 1)
+            mut fits = true
+            for c in colors[..color_count] {
+                fits = fits and c[0].to_int() % factor == 0
+            }
+            if fits and depth <= bits_for(color_count) {
+                for c in colors[..color_count] {
+                    samples.set(color_key(c), c[0].to_int() / factor)
+                }
+                return Layout(color_gray, depth, samples, format, [], [])
+            }
+        }
+    }
+
+    -- The colors with alpha come first, because the others need no entry in `tRNS`.
+    let palette = @a.slice.<U8>(color_count * 3, 0)
+    let alphas = @a.slice.<U8>(color_count, 255)
+    mut next = 0
+    mut alpha_count = 0
+    for want_opaque in [false, true][..] {
+        for c in colors[..color_count] {
+            let alpha = if color_size < from.size { c[color_size] } else { U8(255) }
+            if (alpha == 255) != want_opaque {
+                continue
+            }
+            for k in 0..3 {
+                palette[next * 3 + k] = if from.channels >= 3 { c[k] } else { c[0] }
+            }
+            alphas[next] = alpha
+            samples.set(color_key(c), next)
+            next += 1
+        }
+        if not want_opaque {
+            alpha_count = next
+        }
+    }
+    -- A chunk has 12 bytes beside its data.
+    let depth = bits_for(color_count)
+    let palette_size = 12 + palette.len + (if alpha_count > 0 { 12 + alpha_count } else { 0 })
+    let packed_size = palette_size + div_ceil(img.width * depth, 8) * img.height
+    if profile == ProfileColors.gray or packed_size >= count * format.size {
+        return plain
+    }
+    Layout(color_palette, depth, samples, format, palette, alphas[..alpha_count])
+}
+
+--- Return how many bits a sample needs if it can have `count` values. ---
+fun bits_for(count Int) Int {
+    when {
+    case count <= 2: 1
+    case count <= 4: 2
+    case count <= 16: 4
+    else: 8
+    }
+}
+
+--- Splits the compressed pixels into chunks. ---
+nocopy struct PixelWriter<W io.Writer<U8>> {
+    w &mut W
+    buffer []mut U8
+    len Int
+}
+
+--- Implementation of `io.Writer`. ---
+pub fun PixelWriter.write(p &mut PixelWriter, data []U8) !void {
+    mut rest = data
+    for rest.len > 0 {
+        if p.len == p.buffer.len {
+            try p.flush()
+        }
+        let n = p.buffer[p.len..].set(rest)
+        p.len += n
+        rest = rest[n..]
+    }
+}
+
+fun PixelWriter.flush(p &mut PixelWriter) !void {
+    try write_chunk(p.w, b"IDAT", p.buffer[..p.len])
+    p.len = 0
+}
+
+fun write_pixels<W io.Writer<U8>>(w &mut W, img &image.Image, layout &Layout) !void {
+    let @local = Arena()
+    let from = img.format
+    let whole_pixels = layout.samples.is_none()
+    let step = if whole_pixels { layout.format.size } else { 1 }
+    let len = if whole_pixels { img.width * step } else { div_ceil(img.width * layout.depth, 8) }
+    -- The zeros in front of a row stand for the pixel on the left of the first one.
+    mut row = @local.slice.<U8>(step + len, 0)
+    mut above = @local.slice.<U8>(step + len, 0)
+    -- This has the row with every filter. The number of the filter is in front.
+    let filtered = @local.slice.<U8>(5 * (1 + len), 0)
+    for kind in 0..5 {
+        filtered[kind * (1 + len)] = kind.to_u8_wrapping()
+    }
+    mut out = PixelWriter<W>(w, @local.slice.<U8>(65536, 0), 0)
+    -- Filters guess a value from its neighbors. This makes no sense for positions in a palette.
+    let use_filters = layout.color != color_palette and layout.depth >= 8
+    mut z = zlib.Compressor<PixelWriter<W>>.new(&mut out, @local, filtered = use_filters)
+    for y in 0..img.height {
+        let pixels = img.pixels[y * img.width * from.size..(y + 1) * img.width * from.size]
+        let current = row[step..]
+        match layout.samples {
+            case None:
+                image.convert_pixels(pixels, from, current, layout.format)
+            else samples: pack_samples(pixels, from.size, samples, layout.depth, current)
+        }
+        mut best = 0
+        if use_filters {
+            mut best_cost = Int.max_value
+            for kind in 0..5 {
+                let target = filtered[kind * (1 + len) + 1..(kind + 1) * (1 + len)]
+                let cost = filter_row(kind, current, row[..len], above[step..], above[..len], target)
+                if cost < best_cost {
+                    best = kind
+                    best_cost = cost
+                }
+            }
+        } else {
+            _ = filtered[1..].set(current)
+        }
+        try z.write(filtered[best * (1 + len)..(best + 1) * (1 + len)])
+        let last = above
+        above = row
+        row = last
+    }
+    try z.close()
+    try out.flush()
+}
+
+--- Write the sample of each pixel into a row, the first one into the highest bits. ---
+fun pack_samples(pixels []U8, size Int, samples &Map<U32, Int>, depth Int, out []mut U8) void {
+    for i in 0..out.len {
+        out[i] = 0
+    }
+    mut last_key = color_key(pixels[..size])
+    mut sample = samples.get(last_key).or_default(0)
+    for x in 0..pixels.len / size {
+        let key = color_key(pixels[x * size..(x + 1) * size])
+        if key != last_key {
+            sample = samples.get(key).or_default(0)
+            last_key = key
+        }
+        let bit = x * depth
+        out[bit >> 3] = out[bit >> 3] | (sample << (8 - depth - (bit & 7))).to_u8_wrapping()
+    }
+}
+
+--- Filter a row and return how well it will compress, where a lower number is better.
+
+    The number is the sum of the filtered bytes, read as signed numbers without their sign. The PNG
+    standard recommends it, and libpng, Go and stb_image_write use it too. ---
+fun filter_row(kind Int, row []U8, left []U8, above []U8, corner []U8, out []mut U8) Int {
+    let len = out.len
+    let row = row[..len]
+    let left = left[..len]
+    let above = above[..len]
+    let corner = corner[..len]
+    when kind {
+        case 0: _ = out.set(row)
+        case 1:
+            for i in 0..len {
+                out[i] = row[i] -% left[i]
+            }
+        case 2:
+            for i in 0..len {
+                out[i] = row[i] -% above[i]
+            }
+        case 3:
+            for i in 0..len {
+                out[i] = row[i] -% ((left[i].to_int() + above[i].to_int()) >> 1).to_u8_wrapping()
+            }
+        else:
+            for i in 0..len {
+                out[i] = row[i] -% paeth(left[i].to_int(), above[i].to_int(), corner[i].to_int()).to_u8_wrapping()
+            }
+    }
+    mut cost = 0
+    for b in out {
+        cost += (if b < 128 { b } else { 0 -% b }).to_int()
+    }
+    cost
+}
