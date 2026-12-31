@@ -73,6 +73,16 @@ pub fun main() void {
             image.PixelFormat.rgba_16)
         try check(b"\x12\x34\x56\x78", image.PixelFormat.gray_alpha_16, b"\x12\x34", gray_16)
     })
+    suite.test("a format for a number of channels and a depth", fun() {
+        try test.ok(image.PixelFormat.new(1, 8) == image.PixelFormat.gray)
+        try test.ok(image.PixelFormat.new(2, 8) == image.PixelFormat.gray_alpha)
+        try test.ok(image.PixelFormat.new(3, 8) == image.PixelFormat.rgb)
+        try test.ok(image.PixelFormat.new(4, 8) == image.PixelFormat.rgba)
+        try test.ok(image.PixelFormat.new(1, 16) == image.PixelFormat.gray_16)
+        try test.ok(image.PixelFormat.new(2, 16) == image.PixelFormat.gray_alpha_16)
+        try test.ok(image.PixelFormat.new(3, 16) == image.PixelFormat.rgb_16)
+        try test.ok(image.PixelFormat.new(4, 16) == image.PixelFormat.rgba_16)
+    })
     suite.test("rows that are too short for the pixels panic", fun() {
         try test.panics(fun() !void {
             mut out = [1 of U8(0)]

@@ -3,6 +3,12 @@
     The pixels of an image in memory. The modules that read, write or draw images share these
     types. ---
 
+--- Decoding an image takes at most about this many bytes of memory unless the caller says something
+    else.
+
+    A few bytes can ask for an image that fills the whole memory. ---
+pub let default_max_size = 512 * 1024 * 1024
+
 --- How the pixels of an `Image` are stored.
 
     `size` is the number of bytes of a pixel, `channels` the number of its values and `depth` the
@@ -26,6 +32,16 @@ pub enum PixelFormat(size Int, channels Int, depth Int) U8 =
     | rgb_16(6, 3, 16) = 7
     --- The same as `rgba` with 16 bits per value. ---
     | rgba_16(8, 4, 16) = 8
+
+--- Return the format with 1 to 4 channels and a depth of 8 or 16 bits. ---
+pub fun PixelFormat.new(channels Int, depth Int) PixelFormat {
+    when channels {
+        case 1: if depth == 16 { PixelFormat.gray_16 } else { PixelFormat.gray }
+        case 2: if depth == 16 { PixelFormat.gray_alpha_16 } else { PixelFormat.gray_alpha }
+        case 3: if depth == 16 { PixelFormat.rgb_16 } else { PixelFormat.rgb }
+        else: if depth == 16 { PixelFormat.rgba_16 } else { PixelFormat.rgba }
+    }
+}
 
 --- An image in memory.
 

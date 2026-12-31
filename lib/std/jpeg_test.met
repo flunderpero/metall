@@ -733,6 +733,53 @@ pub fun main() void {
     })
     _ = damage_suite.run()
 
+    let limit_suite = test.Suite.new("decode with max_size", @local)
+    limit_suite.test("an image that needs more than max_size", fun() {
+        let @local = Arena()
+        let data = load(yuv444, @local)
+        -- The image has 17 by 13 pixels. Its 3 components have 6 blocks of 64 bytes each, the pixels
+        -- take 3 bytes each, and the rows on the way take 15 bytes for each column.
+        try test.err(jpeg.decode(data, @local, max_size = 2069), jpeg.DecodeErr.too_large)
+        let img = try jpeg.decode(data, @local, max_size = 2070)
+        try test.eq(U32(0xdeafe4e0), crc32.crc32(img.pixels))
+        -- Without colors there is one component, and the pixels take 1 byte.
+        let no_colors = load(gray, @local)
+        try test.err(jpeg.decode(no_colors, @local, max_size = 859), jpeg.DecodeErr.too_large)
+        let gray_img = try jpeg.decode(no_colors, @local, max_size = 860)
+        try test.eq(U32(0x2e197d38), crc32.crc32(gray_img.pixels))
+    })
+    limit_suite.test("other formats need more memory", fun() {
+        let @local = Arena()
+        let data = load(yuv444, @local)
+        -- This image is made from one in `rgb`, so both count.
+        let format = image.PixelFormat.rgba_16
+        try test.err(jpeg.decode(data, @local, format, max_size = 3837), jpeg.DecodeErr.too_large)
+        let img = try jpeg.decode(data, @local, format, max_size = 3838)
+        try test.eq(17 * 13 * 8, img.pixels.len)
+    })
+    limit_suite.test("a progressive image needs more memory", fun() {
+        let @local = Arena()
+        let data = load(progressive, @local)
+        -- The coefficients take twice as much memory as the components. The components have 8, 2 and
+        -- 2 blocks.
+        try test.err(jpeg.decode(data, @local, max_size = 3221), jpeg.DecodeErr.too_large)
+        let img = try jpeg.decode(data, @local, max_size = 3222)
+        try test.eq(U32(0xf6436ec7), crc32.crc32(img.pixels))
+    })
+    -- These files have less than 1 KB. Nothing but the limit protects from them with `allow_damage`.
+    limit_suite.test("a small file that asks for a huge image", fun() {
+        let @local = Arena()
+        mut data = load(gray, @local)
+        let frame = find_segment(data, 0xC0)
+        _ = data[frame + 1..].set(b"\xFF\xFF\xFF\xFF")
+        try test.err(jpeg.decode(data, @local, allow_damage = true), jpeg.DecodeErr.too_large)
+        mut scans = load(progressive, @local)
+        let progressive_frame = find_segment(scans, 0xC2)
+        _ = scans[progressive_frame + 1..].set(b"\x2E\xE0\x2E\xE0")
+        try test.err(jpeg.decode(scans, @local, allow_damage = true), jpeg.DecodeErr.too_large)
+    })
+    _ = limit_suite.run()
+
     let encode_suite = test.Suite.new("encode", @local)
     encode_suite.test("every format", fun() {
         for format in [image.PixelFormat.gray, image.PixelFormat.rgb, image.PixelFormat.rgba][..] {

@@ -15,15 +15,6 @@ use std.list.List
 use std.map.Map
 use std.zlib
 
-fun pixel_format(channels Int, depth Int) image.PixelFormat {
-    when channels {
-        case 1: if depth == 16 { image.PixelFormat.gray_16 } else { image.PixelFormat.gray }
-        case 2: if depth == 16 { image.PixelFormat.gray_alpha_16 } else { image.PixelFormat.gray_alpha }
-        case 3: if depth == 16 { image.PixelFormat.rgb_16 } else { image.PixelFormat.rgb }
-        else: if depth == 16 { image.PixelFormat.rgba_16 } else { image.PixelFormat.rgba }
-    }
-}
-
 --- How many pixels of an image fit into a meter.
 
     144 pixels per inch, the density of a screenshot on a Mac, are 5669 pixels per meter. ---
@@ -71,9 +62,6 @@ pub enum EncodeErr Err =
 
     PNG allows 2147483647. libpng has the same limit as here, for reading and for writing. ---
 pub let max_side = 1_000_000
-
---- `decode()` takes at most about this many bytes of memory unless the caller says something else. ---
-pub let default_max_size = 512 * 1024 * 1024
 
 --- The unpacked texts have at most this many bytes unless the caller says something else.
 
@@ -524,7 +512,7 @@ fun Head.decode_size(h &Head, format image.PixelFormat) Int {
 fun Head.format(h &Head) image.PixelFormat {
     let colors = if h.color == color_palette { 3 } else { h.samples() }
     let alpha = if h.transparency.is_some() { 1 } else { 0 }
-    pixel_format(colors + alpha, h.depth)
+    image.PixelFormat.new(colors + alpha, h.depth)
 }
 
 --- The compressed pixels, which are spread over several chunks. ---
@@ -628,7 +616,7 @@ pub fun decode(
     @a Arena,
     format ?image.PixelFormat = None(),
     allow_damage Bool = false,
-    max_size Int = default_max_size,
+    max_size Int = image.default_max_size,
     frame ?Int = None(),
 ) !image.Image {
     let @local = Arena()
@@ -1030,7 +1018,7 @@ struct Converter {
 
 fun Converter.new(head &Head, to image.PixelFormat, @a Arena) Converter {
     let @local = Arena()
-    let from = pixel_format(head.samples(), head.depth)
+    let from = image.PixelFormat.new(head.samples(), head.depth)
     if head.samples() > 1 or head.depth == 16 {
         let transparent ?[]U8 = match head.transparency {
             case None: None()
@@ -1079,7 +1067,7 @@ fun Converter.convert(c &mut Converter, row []U8, count Int, out []mut U8) void 
         match c.transparent {
             case None: image.convert_pixels(row[..count * size], c.from, out, c.to)
             else transparent:
-                let format = pixel_format(c.from.channels + 1, c.depth)
+                let format = image.PixelFormat.new(c.from.channels + 1, c.depth)
                 for x in 0..count {
                     let pixel = row[x * size..(x + 1) * size]
                     let target = c.with_alpha[x * format.size..(x + 1) * format.size]
@@ -1327,7 +1315,7 @@ fun Layout.new(img &image.Image, profile ProfileColors, @a Arena) Layout {
             last_key = key
         }
     }
-    let format = pixel_format((if is_gray { 1 } else { 3 }) + (if is_opaque { 0 } else { 1 }), from.depth)
+    let format = image.PixelFormat.new((if is_gray { 1 } else { 3 }) + (if is_opaque { 0 } else { 1 }), from.depth)
     let color = when format.channels {
         case 1: color_gray
         case 2: color_gray_alpha

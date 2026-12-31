@@ -21,6 +21,8 @@ pub enum DecodeErr Err =
     | malformed
     --- The image uses a feature that is not supported, like 12 bits per channel, or it has more than 500 scans. ---
     | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
 
 pub enum EncodeErr Err =
     --- The width or the height is not in the range from 1 to 65535. ---
@@ -583,6 +585,8 @@ struct Decoder {
     adobe_transform ?Int
     scans Int
     allow_damage Bool
+    format ?image.PixelFormat
+    max_size Int
 }
 
 --- Decode an image.
@@ -593,8 +597,10 @@ struct Decoder {
     are not converted from the profile of the image, see `Info.icc_profile()`,
     and the image is not turned, see `Info.orientation()`.
 
-    The pixels can take more than 1000 times as much memory as the file. If
-    the file comes from a stranger, check the size with `Info.parse()` first.
+    A small file can ask for a huge image. `max_size` is the limit for the
+    memory of the pixels and of everything that decoding needs on the way.
+    Return `DecodeErr.too_large` before any of this memory is taken if the
+    image needs more.
 
     An image that is cut off or damaged is an error. With `allow_damage` you
     get what is left of it. Nothing says how much that is, so try it without
@@ -608,15 +614,13 @@ struct Decoder {
     Missing parts are gray, and in a progressive image they can also be less
     sharp. Parts behind the damage can be shifted and have wrong colors.
     Damage in front of the pixels is still an error, because the size and the
-    tables are there.
-
-    With `allow_damage` even a file of a few bytes can ask for 65535 by 65535
-    pixels, and the memory for them is allocated. ---
+    tables are there. ---
 pub fun decode(
     data []U8,
     @a Arena,
     format ?image.PixelFormat = None(),
     allow_damage Bool = false,
+    max_size Int = image.default_max_size,
 ) !image.Image {
     let @local = Arena()
     let markers = try Markers.new(data)
@@ -627,7 +631,8 @@ pub fun decode(
     -- length of 17 bits, as in libjpeg.
     let no_code = Huffman.new(if allow_damage { 17 } else { -1 })
     let d = @local.new(Decoder(
-        markers, no_frame, false, [4 of no_quant], [4 of no_code], [4 of no_code], 0, false, None(), 0, allow_damage))
+        markers, no_frame, false, [4 of no_quant], [4 of no_code], [4 of no_code], 0, false, None(), 0, allow_damage,
+        format, max_size))
     for {
         -- From the first scan on, damage costs only a part of the image.
         let scanned = d.frame.scanned()
@@ -761,13 +766,25 @@ fun Decoder.allocate_planes(d &mut Decoder, @a Arena) !void {
     -- allocate gigabytes. The scan would fail anyway, unless the image is
     -- allowed to be cut off.
     mut blocks = 0
+    -- These are the bytes of the planes and of the coefficients.
+    mut size = 0
     for i in 0..d.frame.count {
         let c = &d.frame.components[i]
         blocks += div_ceil(c.width, 8) * div_ceil(c.height, 8)
+        size += d.frame.mcus_x * c.h * d.frame.mcus_y * c.v * 64 * (if d.frame.progressive { 3 } else { 1 })
     }
     let bits = if d.frame.progressive { 1 } else { 2 }
     if not d.allow_damage and blocks * bits > (d.markers.data.len - d.markers.pos) * 8 {
         return DecodeErr.malformed
+    }
+    -- `to_image()` makes some formats from an image in `gray` or `rgb`, and it needs 15 bytes for
+    -- each column.
+    let base = if d.frame.count == 1 { image.PixelFormat.gray } else { image.PixelFormat.rgb }
+    let format = d.format.or_default(base)
+    let base_size = if format.channels < 3 { 1 } else { 3 }
+    let pixel_size = format.size + if is_direct(format) { 0 } else { base_size }
+    if size + d.frame.width * (d.frame.height * pixel_size + 15) > d.max_size {
+        return DecodeErr.too_large
     }
     for i in 0..d.frame.count {
         let c = &mut d.frame.components[i]
