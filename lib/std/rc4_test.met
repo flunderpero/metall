@@ -1,0 +1,57 @@
+use std.crypto
+use std.hex
+use std.rc4
+use std.test
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("RC4", @local)
+
+    suite.test("happy path", fun() !void {
+        let @local = Arena()
+        mut key = crypto.Secret<3>.new()
+        try key.write(b"Key")
+        let data = b"Plaintext".copy(@local)
+        mut stream = rc4.RC4.new(&key)
+        stream.xor(data)
+        try test.eq("bbf316e8d940af0ad3", hex.encode_str(data, @local))
+        mut again = rc4.RC4.new(&key)
+        again.xor(data)
+        try test.eq(b"Plaintext", data)
+    })
+
+    -- These are from RFC 6229, section 2. XOR with zeros gives the stream itself.
+    suite.test("a key of 40 bits from the spec", fun() !void {
+        let @local = Arena()
+        mut key = crypto.Secret<5>.new()
+        try key.write(b"\x01\x02\x03\x04\x05")
+        let data = @local.slice.<U8>(32, 0)
+        mut stream = rc4.RC4.new(&key)
+        stream.xor(data)
+        try test.eq("b2396305f03dc027ccc3524a0a1118a86982944f18fc82d589c403a47a0d0919", hex.encode_str(data, @local))
+    })
+    suite.test("a key of 128 bits from the spec, also far into the stream", fun() !void {
+        let @local = Arena()
+        mut key = crypto.Secret<16>.new()
+        try key.write(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C\x0D\x0E\x0F\x10")
+        let data = @local.slice.<U8>(1552, 0)
+        mut stream = rc4.RC4.new(&key)
+        stream.xor(data)
+        try test.eq("9ac7cc9a609d1ef7b2932899cde41b97", hex.encode_str(data[..16], @local))
+        try test.eq("ffa0b514647ec04f6306b892ae661181", hex.encode_str(data[1536..], @local))
+    })
+
+    suite.test("the pieces of the data do not matter", fun() !void {
+        let @local = Arena()
+        mut key = crypto.Secret<3>.new()
+        try key.write(b"Key")
+        let data = b"Plaintext".copy(@local)
+        mut stream = rc4.RC4.new(&key)
+        stream.xor(data[..1])
+        stream.xor(data[1..1])
+        stream.xor(data[1..])
+        try test.eq("bbf316e8d940af0ad3", hex.encode_str(data, @local))
+    })
+
+    _ = suite.run()
+}

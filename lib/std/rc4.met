@@ -1,0 +1,51 @@
+use std.crypto.Secret
+
+--- This is an RC4 stream cipher.
+
+    RC4 is broken. The start of its stream gives away parts of the key, and RFC 7465 forbids it for
+    TLS. It is here for old formats that need it, such as PDF. Use `aesgcm` or `chacha20poly1305`
+    for everything else.
+
+    The table of the cipher is read at secret places, so the running time can give away parts of the
+    key too.
+
+    The stream is the same in both directions: `xor` encrypts plaintext and decrypts ciphertext. A
+    key must never be used for two messages.
+
+    The state is as secret as the key. A short-lived stream should be created and used inside a
+    `mem.wipe_after()` call. ---
+pub nocopy struct RC4 {
+    s [256]U8
+    i Int
+    j Int
+}
+
+--- Return a stream at its start.
+
+    Panic when `key` is not 1 to 256 bytes long. ---
+pub fun RC4.new<max_len Int>(key &Secret<max_len>) RC4 {
+    let key = key.as_bytes()
+    if key.len < 1 or key.len > 256 {
+        panic("rc4: the key must be 1 to 256 bytes")
+    }
+    mut s = [256 of U8(0)]
+    for i in 0..256 {
+        s[i] = i.to_u8_wrapping()
+    }
+    mut j = 0
+    for i in 0..256 {
+        j = (j + s[i].to_int() + key[i % key.len].to_int()) & 255
+        s[..].swap(i, j)
+    }
+    RC4(s, 0, 0)
+}
+
+--- XOR `data` in place with the next bytes of the stream, in any number of calls of any size. ---
+pub fun RC4.xor(c &mut RC4, data []mut U8) void {
+    for &mut b in data {
+        c.i = (c.i + 1) & 255
+        c.j = (c.j + c.s[c.i].to_int()) & 255
+        c.s[..].swap(c.i, c.j)
+        b.* = b.* ^ c.s[(c.s[c.i].to_int() + c.s[c.j].to_int()) & 255]
+    }
+}

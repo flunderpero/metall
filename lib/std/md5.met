@@ -1,0 +1,141 @@
+use std.crypto.Digest
+use std.crypto.Key
+
+--- This is a streaming MD5 hasher (RFC 1321).
+
+    MD5 is broken. Anybody can make two different inputs with the same digest within seconds. It is
+    here for old formats and protocols that need it, such as PDF. Use `sha` or `blake2` for
+    everything else.
+
+    A hasher keeps up to 64 bytes of the message that it was fed. If the input is secret, use this
+    hasher inside `mem.wipe_after()`. ---
+pub nocopy struct MD5 {
+    --- The running state is 4 words that are the digest when written out little-endian. ---
+    h [4]U32
+    --- Input bytes are parked here until a full 64-byte block is together. ---
+    buf [64]U8
+    --- This counts the filled bytes of `buf`. ---
+    buf_len Int
+    --- This counts the input bytes fed in so far. ---
+    total U64
+}
+
+pub fun MD5.new() MD5 {
+    MD5([U32(0x6745_2301), 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476], [64 of U8(0)], 0, 0)
+}
+
+pub fun md5(data []U8) Digest<16> {
+    mut m = MD5.new()
+    m.update(data)
+    m.digest()
+}
+
+--- Return the number of bytes that the hash consumes per block, 64. ---
+pub fun MD5.block_len(m &MD5) Int {
+    64
+}
+
+--- Feed input bytes, in any number of calls of any size. ---
+pub fun MD5.update(m &mut MD5, data []U8) void {
+    m.total = m.total +% data.len.to_u64_wrapping()
+    mut data = data
+    if m.buf_len > 0 {
+        let n = m.buf[m.buf_len..].set(data)
+        m.buf_len += n
+        data = data[n..]
+        if m.buf_len < 64 {
+            return void
+        }
+        m.compress(m.buf[..])
+        m.buf_len = 0
+    }
+    for data.len >= 64 {
+        m.compress(data[0..64])
+        data = data[64..]
+    }
+    _ = m.buf[..].set(data)
+    m.buf_len = data.len
+}
+
+--- Return the digest of all bytes fed so far.
+
+    It is safe to continue with `update()` calls afterwards. ---
+pub fun MD5.digest(m &MD5) Digest<16> {
+    let key = m.digest_as_key()
+    mut data = [16 of U8(0)]
+    _ = data[..].set(key.as_bytes())
+    Digest.new(data)
+}
+
+--- Return the digest of all bytes fed so far as a key.
+
+    This is `digest()` for a digest that is a secret.
+
+    It is safe to continue with `update()` calls afterwards. ---
+pub fun MD5.digest_as_key(m &MD5) Key<16> {
+    mut m = MD5(m.h, m.buf, m.buf_len, m.total)
+    let bits = m.total *% 8
+    mut padding = [72 of U8(0)]
+    padding[0] = 0x80
+    let zeros_end = if m.buf_len < 56 { 56 - m.buf_len } else { 120 - m.buf_len }
+    for i in 0..8 {
+        padding[zeros_end + i] = (bits >> (8 * i).to_u64_wrapping()).to_u8_wrapping()
+    }
+    m.update(padding[..zeros_end + 8])
+    mut out = [16 of U8(0)]
+    for i in 0..16 {
+        out[i] = (m.h[i / 4] >> (8 * (i % 4)).to_u32_wrapping()).to_u8_wrapping()
+    }
+    Key<16>.new(out[..])
+}
+
+--- Entry `i` is the integer part of 2^32 * abs(sin(i + 1)), see RFC 1321. ---
+let k = [
+    U32(0xD76A_A478), 0xE8C7_B756, 0x2420_70DB, 0xC1BD_CEEE, 0xF57C_0FAF, 0x4787_C62A, 0xA830_4613, 0xFD46_9501,
+    0x6980_98D8, 0x8B44_F7AF, 0xFFFF_5BB1, 0x895C_D7BE, 0x6B90_1122, 0xFD98_7193, 0xA679_438E, 0x49B4_0821,
+    0xF61E_2562, 0xC040_B340, 0x265E_5A51, 0xE9B6_C7AA, 0xD62F_105D, 0x0244_1453, 0xD8A1_E681, 0xE7D3_FBC8,
+    0x21E1_CDE6, 0xC337_07D6, 0xF4D5_0D87, 0x455A_14ED, 0xA9E3_E905, 0xFCEF_A3F8, 0x676F_02D9, 0x8D2A_4C8A,
+    0xFFFA_3942, 0x8771_F681, 0x6D9D_6122, 0xFDE5_380C, 0xA4BE_EA44, 0x4BDE_CFA9, 0xF6BB_4B60, 0xBEBF_BC70,
+    0x289B_7EC6, 0xEAA1_27FA, 0xD4EF_3085, 0x0488_1D05, 0xD9D4_D039, 0xE6DB_99E5, 0x1FA2_7CF8, 0xC4AC_5665,
+    0xF429_2244, 0x432A_FF97, 0xAB94_23A7, 0xFC93_A039, 0x655B_59C3, 0x8F0C_CC92, 0xFFEF_F47D, 0x8584_5DD1,
+    0x6FA8_7E4F, 0xFE2C_E6E0, 0xA301_4314, 0x4E08_11A1, 0xF753_7E82, 0xBD3A_F235, 0x2AD7_D2BB, 0xEB86_D391,
+]
+let shifts = [
+    7, 12, 17, 22, 5, 9, 14, 20, 4, 11, 16, 23, 6, 10, 15, 21,
+]
+
+--- Scramble one 64-byte block into the state. ---
+fun MD5.compress(m &mut MD5, block []U8) void {
+    mut a = m.h[0]
+    mut b = m.h[1]
+    mut c = m.h[2]
+    mut d = m.h[3]
+    for i in 0..64 {
+        mut f = U32(0)
+        mut at = i
+        when i / 16 {
+            case 0: f = (b & c) | (~b & d)
+            case 1:
+                f = (d & b) | (~d & c)
+                at = 5 * i + 1
+            case 2:
+                f = b ^ c ^ d
+                at = 3 * i + 5
+            else:
+                f = c ^ (b | ~d)
+                at = 7 * i
+        }
+        at = 4 * (at & 15)
+        let word = block[at].to_u32() | (block[at + 1].to_u32() << 8) | (block[at + 2].to_u32() << 16) |
+            (block[at + 3].to_u32() << 24)
+        let sum = a +% f +% k[i] +% word
+        a = d
+        d = c
+        c = b
+        b = b +% sum.rotl(shifts[4 * (i / 16) + i % 4])
+    }
+    m.h[0] = m.h[0] +% a
+    m.h[1] = m.h[1] +% b
+    m.h[2] = m.h[2] +% c
+    m.h[3] = m.h[3] +% d
+}

@@ -1,0 +1,75 @@
+use std.crypto
+use std.fmt
+use std.hex
+use std.hmac
+use std.md5
+use std.test
+
+fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("MD5", @local)
+
+    suite.test("happy path", fun() !void {
+        let @local = Arena()
+        mut h = md5.MD5.new()
+        h.update(b"message digest")
+        try test.eq("f96b697d7cb7938d525a2f31aaf161d0", fmt.to_str(h.digest(), @local))
+        let key = h.digest_as_key()
+        try test.eq("f96b697d7cb7938d525a2f31aaf161d0", hex.encode_str(key.as_bytes(), @local))
+    })
+
+    -- These are from RFC 1321, appendix A.5.
+    suite.test("known cases from spec", fun() !void {
+        let @local = Arena()
+        try test.eq("d41d8cd98f00b204e9800998ecf8427e", fmt.to_str(md5.md5(b""), @local))
+        try test.eq("0cc175b9c0f1b6a831c399e269772661", fmt.to_str(md5.md5(b"a"), @local))
+        try test.eq("900150983cd24fb0d6963f7d28e17f72", fmt.to_str(md5.md5(b"abc"), @local))
+        let digits = b"12345678901234567890123456789012345678901234567890123456789012345678901234567890"
+        try test.eq("57edf4a22be3c955ac49da2e2107b67a", fmt.to_str(md5.md5(digits), @local))
+    })
+
+    -- The padding needs a block of its own if 56 or more bytes are left. The expected values are
+    -- from Python.
+    suite.test("lengths around the end of a block", fun() !void {
+        let @local = Arena()
+        let data = @local.slice.<U8>(120, 'x')
+        try test.eq("04364420e25c512fd958a70738aa8f72", fmt.to_str(md5.md5(data[..55]), @local))
+        try test.eq("668a72d5ba17f08e62dabcafad6db14b", fmt.to_str(md5.md5(data[..56]), @local))
+        try test.eq("7dc2ca208106a2f703567bdff99d8981", fmt.to_str(md5.md5(data[..63]), @local))
+        try test.eq("c1bb4f81d892b2d57947682aeb252456", fmt.to_str(md5.md5(data[..64]), @local))
+        try test.eq("1bc932052302d074bdec39795fe00cf6", fmt.to_str(md5.md5(data[..65]), @local))
+        try test.eq("ab347a5f68c8a443cfcddc633f12c24f", fmt.to_str(md5.md5(data[..119]), @local))
+        try test.eq("fb98667f98096de92620b64f46e1c5b5", fmt.to_str(md5.md5(data), @local))
+    })
+
+    suite.test("the pieces of the input do not matter", fun() !void {
+        let @local = Arena()
+        let data = @local.slice.<U8>(120, 'x')
+        mut h = md5.MD5.new()
+        h.update(data[..1])
+        h.update(data[1..1])
+        h.update(data[1..64])
+        h.update(data[64..])
+        try test.eq("fb98667f98096de92620b64f46e1c5b5", fmt.to_str(h.digest(), @local))
+    })
+
+    suite.test("the hasher can go on after a digest", fun() !void {
+        let @local = Arena()
+        mut h = md5.MD5.new()
+        h.update(b"a")
+        _ = h.digest()
+        h.update(b"bc")
+        try test.eq("900150983cd24fb0d6963f7d28e17f72", fmt.to_str(h.digest(), @local))
+    })
+
+    -- This is test case 2 of RFC 2202, section 2.
+    suite.test("HMAC-MD5", fun() !void {
+        let @local = Arena()
+        mut jefe = crypto.Secret<4>.new()
+        try jefe.write(b"Jefe")
+        let mac = hmac.hmac(md5.MD5.new, &jefe, b"what do ya want for nothing?")
+        try test.eq("750c783e6ab0b503eaa86e310a5db738", fmt.to_str(mac, @local))
+    })
+
+    _ = suite.run()
+}
