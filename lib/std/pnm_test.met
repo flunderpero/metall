@@ -1,0 +1,341 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+use std.pnm
+use std.test
+
+--- Check the size, the format and the pixels. ---
+fun check(data []U8, width Int, height Int, format image.PixelFormat, want []U8, allow_damage Bool = false) !void {
+    let @local = Arena()
+    let info = try pnm.Info.parse(data)
+    try test.eq(width, info.width)
+    try test.eq(height, info.height)
+    try test.ok(info.format == format)
+    let img = try pnm.decode(data, @local, allow_damage = allow_damage)
+    try test.eq(width, img.width)
+    try test.eq(height, img.height)
+    try test.ok(img.format == format)
+    try test.eq(want, img.pixels)
+}
+
+fun check_gray(data []U8, width Int, height Int, want []U8) !void {
+    try check(data, width, height, image.PixelFormat.gray, want)
+}
+
+--- Check that the header is an error, with and without `allow_damage`. ---
+fun check_bad_header(data []U8, want pnm.DecodeErr = pnm.DecodeErr.malformed) !void {
+    let @local = Arena()
+    try test.err(pnm.Info.parse(data), want)
+    try test.err(pnm.decode(data, @local), want)
+    try test.err(pnm.decode(data, @local, allow_damage = true), want)
+}
+
+--- Check that the pixels are an error, and what `allow_damage` makes of them. ---
+fun check_damaged(data []U8, width Int, height Int, format image.PixelFormat, want []U8) !void {
+    let @local = Arena()
+    try test.err(pnm.decode(data, @local), pnm.DecodeErr.malformed)
+    try check(data, width, height, format, want, allow_damage = true)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/pnm/{path}".build(@a)), @a)
+}
+
+--- Decode a sample and compare the checksum of its pixels. ---
+fun check_file(path Str, width Int, height Int, format image.PixelFormat, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let img = try pnm.decode(data, @local)
+    try test.eq(width, img.width, path)
+    try test.eq(height, img.height, path)
+    try test.ok(img.format == format, path)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+}
+
+--- Damage each byte of a sample, one at a time. The result is an error or an image. ---
+fun check_damaged_bytes(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..data.len {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match pnm.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match pnm.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+    let gray = image.PixelFormat.gray
+    let gray_16 = image.PixelFormat.gray_16
+    let rgb = image.PixelFormat.rgb
+    let rgb_16 = image.PixelFormat.rgb_16
+
+    let kinds_suite = test.Suite.new("kinds", @local)
+    kinds_suite.test("the example of the documentation", fun[rgb]() {
+        let data = m"
+            P3
+            # red green blue, yellow white black
+            3 2
+            255
+            255 0 0    0 255 0      0 0 255
+            255 255 0  255 255 255  0 0 0
+            "
+        let want = b"\xFF\0\0\0\xFF\0\0\0\xFF\xFF\xFF\0\xFF\xFF\xFF\0\0\0"
+        try check(data.as_bytes(), 3, 2, rgb, want)
+    })
+    kinds_suite.test("P1, black and white as text", fun() {
+        try check_gray(b"P1\n3 2\n1 0 1\n0 0 1\n", 3, 2, b"\0\xFF\0\xFF\xFF\0")
+        -- No spaces are needed.
+        try check_gray(b"P1\n3 2\n101001", 3, 2, b"\0\xFF\0\xFF\xFF\0")
+        try check_gray(b"P1\n3 2\n10\n100 1", 3, 2, b"\0\xFF\0\xFF\xFF\0")
+    })
+    kinds_suite.test("P2, gray as text", fun() {
+        try check_gray(b"P2\n3 2\n255\n0 1 2\n127 254 255\n", 3, 2, b"\0\x01\x02\x7F\xFE\xFF")
+    })
+    kinds_suite.test("P2 with 16 bits", fun[gray_16]() {
+        try check(b"P2\n3 1\n65535\n0 258 65535\n", 3, 1, gray_16, b"\0\0\x01\x02\xFF\xFF")
+    })
+    kinds_suite.test("P3 with 16 bits", fun[rgb_16]() {
+        try check(b"P3\n1 1\n65535\n1 258 65535\n", 1, 1, rgb_16, b"\0\x01\x01\x02\xFF\xFF")
+    })
+    kinds_suite.test("P4, black and white in bits", fun() {
+        try check_gray(b"P4\n8 2\n\xA5\x0F", 8, 2, b"\0\xFF\0\xFF\xFF\0\xFF\0\xFF\xFF\xFF\xFF\0\0\0\0")
+    })
+    kinds_suite.test("P4, each row starts with a new byte", fun() {
+        -- The bits behind the end of a row can have any value.
+        try check_gray(b"P4\n3 2\n\xBF\x3F", 3, 2, b"\0\xFF\0\xFF\xFF\0")
+        try check_gray(b"P4\n9 2\n\xFF\0\0\x80", 9, 2,
+            b"\0\0\0\0\0\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\0")
+    })
+    kinds_suite.test("P5, gray in bytes", fun() {
+        try check_gray(b"P5\n3 2\n255\n\0\x01\x02\x7F\xFE\xFF", 3, 2, b"\0\x01\x02\x7F\xFE\xFF")
+    })
+    kinds_suite.test("P5 with 16 bits", fun[gray_16]() {
+        try check(b"P5\n2 1\n65535\n\x01\x02\xFF\xFE", 2, 1, gray_16, b"\x01\x02\xFF\xFE")
+    })
+    kinds_suite.test("P6, colors in bytes", fun[rgb]() {
+        try check(b"P6\n2 1\n255\n\x01\x02\x03\xFD\xFE\xFF", 2, 1, rgb, b"\x01\x02\x03\xFD\xFE\xFF")
+    })
+    kinds_suite.test("P6 with 16 bits", fun[rgb_16]() {
+        try check(b"P6\n1 1\n65535\n\x01\x02\x03\x04\x05\x06", 1, 1, rgb_16, b"\x01\x02\x03\x04\x05\x06")
+    })
+    kinds_suite.test("other kinds are not supported yet", fun() {
+        let unsupported = pnm.DecodeErr.unsupported
+        try check_bad_header(b"P7\nWIDTH 1\nHEIGHT 1\nDEPTH 1\nMAXVAL 255\nENDHDR\nA", unsupported)
+        try check_bad_header(b"PF\n1 1\n-1.0\n\0\0\0\0\0\0\0\0\0\0\0\0", unsupported)
+        try check_bad_header(b"Pf\n1 1\n-1.0\n\0\0\0\0", unsupported)
+    })
+    _ = kinds_suite.run()
+
+    let max_suite = test.Suite.new("the largest value", @local)
+    max_suite.test("values are scaled and rounded", fun[rgb]() {
+        -- 1, 3 and 5 of 10 are 25.5, 76.5 and 127.5.
+        try check_gray(b"P2\n6 1\n10\n0 1 3 5 9 10\n", 6, 1, b"\0\x1A\x4D\x80\xE6\xFF")
+        try check_gray(b"P5\n6 1\n10\n\0\x01\x03\x05\x09\x0A", 6, 1, b"\0\x1A\x4D\x80\xE6\xFF")
+        try check(b"P3\n1 1\n15\n1 8 15\n", 1, 1, rgb, b"\x11\x88\xFF")
+        try check(b"P6\n1 1\n15\n\x01\x08\x0F", 1, 1, rgb, b"\x11\x88\xFF")
+    })
+    max_suite.test("the smallest one", fun() {
+        try check_gray(b"P2\n2 1\n1\n0 1\n", 2, 1, b"\0\xFF")
+        try check_gray(b"P5\n2 1\n1\n\0\x01", 2, 1, b"\0\xFF")
+    })
+    max_suite.test("above 255 a value has 16 bits", fun[gray_16]() {
+        try check(b"P2\n3 1\n256\n0 1 256\n", 3, 1, gray_16, b"\0\0\x01\0\xFF\xFF")
+        try check(b"P5\n3 1\n256\n\0\0\0\x01\x01\0", 3, 1, gray_16, b"\0\0\x01\0\xFF\xFF")
+        try check(b"P5\n2 1\n1023\n\x02\0\x03\xFF", 2, 1, gray_16, b"\x80\x20\xFF\xFF")
+    })
+    max_suite.test("a value above it", fun[gray, gray_16, rgb]() {
+        try check_damaged(b"P2\n3 1\n10\n5 11 0\n", 3, 1, gray, b"\x80\xFF\0")
+        try check_damaged(b"P5\n3 1\n10\n\x05\x0B\0", 3, 1, gray, b"\x80\xFF\0")
+        try check_damaged(b"P6\n1 1\n10\n\x05\xFF\0", 1, 1, rgb, b"\x80\xFF\0")
+        try check_damaged(b"P5\n2 1\n256\n\x01\x01\0\x01", 2, 1, gray_16, b"\xFF\xFF\x01\0")
+    })
+    max_suite.test("one that is not allowed", fun() {
+        try check_bad_header(b"P5\n1 1\n0\nA")
+        try check_bad_header(b"P5\n1 1\n65536\nAB")
+        try check_bad_header(b"P2\n1 1\n-1\n1")
+    })
+    _ = max_suite.run()
+
+    let space_suite = test.Suite.new("white space and comments", @local)
+    space_suite.test("all kinds of white space", fun() {
+        try check_gray(b"P2 2\t1\r\n255\x0B\x0C 1 \r\n\t 2", 2, 1, b"\x01\x02")
+        try check_gray(b"P5 2 1 255 AB", 2, 1, b"AB")
+    })
+    space_suite.test("comments in the header", fun() {
+        try check_gray(b"P5# 9\n#\n # 9 9\n2 # 9\r1#9\n#9\n255\nAB", 2, 1, b"AB")
+        try check_gray(b"P4\n# 9 9\n8#9\n1\n\xFF", 8, 1, b"\0\0\0\0\0\0\0\0")
+    })
+    space_suite.test("comments between the pixels of a text", fun() {
+        try check_gray(b"P2\n2 1\n255\n#7 8\n12 # 7 8\n#\n200 # 7", 2, 1, b"\x0C\xC8")
+        try check_gray(b"P2\n2 1\n255\n12#7 8\n200", 2, 1, b"\x0C\xC8")
+        try check_gray(b"P1\n3 1\n1#00\n0 # 1\n1", 3, 1, b"\0\xFF\0")
+    })
+    space_suite.test("only one white space character stands in front of bytes", fun() {
+        try check_gray(b"P5\n2 1\n255\n\n ", 2, 1, b"\n ")
+        try check_gray(b"P5\n2 1\n255\r\nA", 2, 1, b"\nA")
+        try check_gray(b"P5\n2 1\n255\n#A\n", 2, 1, b"#A")
+        try check_gray(b"P5\n2 1\n255 #A\n", 2, 1, b"#A")
+        -- The end of the comment is the white space here.
+        try check_gray(b"P5\n2 1\n255#A\n#B", 2, 1, b"#B")
+        try check_gray(b"P4\n8 1#A\n\xFF", 8, 1, b"\0\0\0\0\0\0\0\0")
+    })
+    space_suite.test("something else than white space", fun() {
+        try check_bad_header(b"P51 1\n255\nA")
+        try check_bad_header(b"P5,1 1\n255\nA")
+        try check_bad_header(b"P5\n1x1\n255\nA")
+        try check_bad_header(b"P5\n1 1\n255A")
+        try check_bad_header(b"P5\n1 -1\n255\nA")
+    })
+    _ = space_suite.run()
+
+    let header_suite = test.Suite.new("header", @local)
+    header_suite.test("numbers with many digits", fun() {
+        try check_gray(b"P5\n00000000000000000000002 1\n0000000000000000000000255\nAB", 2, 1, b"AB")
+        try check_gray(b"P2\n2 1\n255\n0000000000000000000000001 2", 2, 1, b"\x01\x02")
+        try check_bad_header(b"P5\n1 2147483648\n255\nA")
+        try check_bad_header(b"P5\n18446744073709551617 1\n255\nA")
+        try check_bad_header(b"P5\n1 1\n99999999999999999999999999999999999999\nA")
+    })
+    header_suite.test("a size of 0", fun() {
+        try check_bad_header(b"P5\n0 1\n255\nA")
+        try check_bad_header(b"P5\n1 0\n255\nA")
+    })
+    header_suite.test("other data", fun() {
+        try check_bad_header(b"")
+        try check_bad_header(b"P")
+        try check_bad_header(b"P5")
+        try check_bad_header(b"p5\n1 1\n255\nA")
+        try check_bad_header(b"P0\n1 1\n255\nA")
+        try check_bad_header(b"P8\n1 1\n255\nA")
+    })
+    header_suite.test("a header that is cut off", fun() {
+        try check_bad_header(b"P5\n")
+        try check_bad_header(b"P5\n1")
+        try check_bad_header(b"P5\n1 1")
+        try check_bad_header(b"P5\n1 1\n255")
+        try check_bad_header(b"P5\n1 1\n255#")
+        try check_bad_header(b"P5\n1 1\n#255")
+        try check_bad_header(b"P4\n1 1")
+        try check_bad_header(b"P2\n1 1\n")
+    })
+    _ = header_suite.run()
+
+    let damage_suite = test.Suite.new("damage", @local)
+    damage_suite.test("a text that is cut off", fun[gray, gray_16, rgb]() {
+        try check_damaged(b"P1\n3 1\n01", 3, 1, gray, b"\xFF\0\0")
+        try check_damaged(b"P2\n3 1\n255\n1 2", 3, 1, gray, b"\x01\x02\0")
+        try check_damaged(b"P2\n2 1\n65535\n258 # 7", 2, 1, gray_16, b"\x01\x02\0\0")
+        try check_damaged(b"P3\n2 1\n255\n1 2 3 4", 2, 1, rgb, b"\x01\x02\x03\x04\0\0")
+        try check_damaged(b"P2\n2 1\n255", 2, 1, gray, b"\0\0")
+    })
+    damage_suite.test("bytes that are cut off", fun[gray, gray_16, rgb]() {
+        try check_damaged(b"P4\n9 2\n\0\0\0", 9, 2, gray,
+            b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\0")
+        try check_damaged(b"P5\n2 2\n255\nABC", 2, 2, gray, b"ABC\0")
+        try check_damaged(b"P5\n3 1\n10\n\x05\x0A", 3, 1, gray, b"\x80\xFF\0")
+        try check_damaged(b"P5\n2 1\n256\n\x01\0\x01", 2, 1, gray_16, b"\xFF\xFF\0\0")
+        try check_damaged(b"P6\n2 1\n255\nABCD", 2, 1, rgb, b"ABCD\0\0")
+        try check_damaged(b"P6\n1 1\n255\n", 1, 1, rgb, b"\0\0\0")
+    })
+    damage_suite.test("something else than a number ends the pixels", fun[gray]() {
+        try check_damaged(b"P1\n3 1\n120", 3, 1, gray, b"\0\0\0")
+        try check_damaged(b"P2\n3 1\n255\n1 -2 3", 3, 1, gray, b"\x01\0\0")
+        try check_damaged(b"P2\n3 1\n255\n1x 2 3", 3, 1, gray, b"\x01\0\0")
+        try check_damaged(b"P2\n3 1\n255\n1 99999999999999999999 3", 3, 1, gray, b"\x01\0\0")
+    })
+    damage_suite.test("data behind the image is ignored", fun() {
+        try check_gray(b"P5\n2 1\n255\nABP5\n1 1\n255\nC", 2, 1, b"AB")
+        try check_gray(b"P2\n2 1\n255\n1 2\nP2\n1 1\n255\n3\n", 2, 1, b"\x01\x02")
+        try check_gray(b"P1\n2 1\n10 and more", 2, 1, b"\0\xFF")
+        try check_gray(b"P4\n8 1\n\xFF\0", 8, 1, b"\0\0\0\0\0\0\0\0")
+    })
+    _ = damage_suite.run()
+
+    let options_suite = test.Suite.new("options", @local)
+    options_suite.test("another format", fun[gray]() {
+        let @local = Arena()
+        let rgba = try pnm.decode(b"P6\n1 1\n255\nABC", @local, format = image.PixelFormat.rgba)
+        try test.ok(rgba.format == image.PixelFormat.rgba)
+        try test.eq(b"ABC\xFF", rgba.pixels)
+        let small = try pnm.decode(b"P5\n2 1\n65535\nAABB", @local, format = gray)
+        try test.ok(small.format == gray)
+        try test.eq(b"AB", small.pixels)
+        let bits = try pnm.decode(b"P1\n2 1\n10", @local, format = image.PixelFormat.rgb)
+        try test.eq(b"\0\0\0\xFF\xFF\xFF", bits.pixels)
+    })
+    options_suite.test("max_size", fun() {
+        let @local = Arena()
+        let too_large = pnm.DecodeErr.too_large
+        let data = b"P6\n2 1\n255\nABCDEF"
+        try test.eq(b"ABCDEF", (try pnm.decode(data, @local, max_size = 6)).pixels)
+        try test.err(pnm.decode(data, @local, max_size = 5), too_large)
+        -- Another format needs the pixels in both of them.
+        let rgba = image.PixelFormat.rgba
+        try test.eq(b"ABC\xFFDEF\xFF", (try pnm.decode(data, @local, format = rgba, max_size = 14)).pixels)
+        try test.err(pnm.decode(data, @local, format = rgba, max_size = 13), too_large)
+    })
+    options_suite.test("a small file with a huge size", fun() {
+        let @local = Arena()
+        let too_large = pnm.DecodeErr.too_large
+        let huge = b"P6\n2147483647 2147483647\n65535\n"
+        try test.eq(2147483647, (try pnm.Info.parse(huge)).width)
+        try test.err(pnm.decode(huge, @local, allow_damage = true), too_large)
+        try test.err(pnm.decode(b"P1\n2147483647 2147483647\n", @local, allow_damage = true), too_large)
+    })
+    _ = options_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    -- The checksums were made from the pixels that Netpbm writes.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun[gray, gray_16, rgb, rgb_16]() {
+        try check_file("own/ffmpeg.pbm", 43, 30, gray, 0x790d1317)
+        try check_file("own/ffmpeg-16.pgm", 43, 30, gray_16, 0xe106efb2)
+        try check_file("own/ffmpeg-16.ppm", 43, 30, rgb_16, 0x0dcf94fb)
+        try check_file("own/imagemagick.pbm", 43, 30, gray, 0x5bd2705e)
+        try check_file("own/imagemagick-comment.ppm", 43, 30, rgb, 0xa4c05434)
+        try check_file("own/imagemagick-text.pbm", 43, 30, gray, 0x5bd2705e)
+        try check_file("own/imagemagick-text.pgm", 43, 30, gray, 0x39dfbdb9)
+        try check_file("own/imagemagick-text-16.ppm", 43, 30, rgb_16, 0x1c2bd6bf)
+        try check_file("own/netpbm.pbm", 43, 30, gray, 0xd75318ef)
+        try check_file("own/netpbm-text.pbm", 43, 30, gray, 0xd75318ef)
+    })
+    samples_suite.test("files with another largest value", fun[gray, gray_16, rgb, rgb_16]() {
+        try check_file("own/netpbm-max-31.pgm", 43, 30, gray, 0x4a654a02)
+        try check_file("own/netpbm-max-100.ppm", 43, 30, rgb, 0xb2adea98)
+        try check_file("own/netpbm-text-max-100.ppm", 43, 30, rgb, 0xb2adea98)
+        try check_file("own/netpbm-max-1023.pgm", 43, 30, gray_16, 0xe163f695)
+        try check_file("own/netpbm-max-1023.ppm", 43, 30, rgb_16, 0xd773296f)
+        try check_file("own/netpbm-text-max-1023.ppm", 43, 30, rgb_16, 0xd773296f)
+    })
+    samples_suite.test("files from the tests of Pillow", fun[gray, gray_16]() {
+        try check_file("pillow/16_bit_binary.pgm", 20, 100, gray_16, 0x5e28e8f1)
+        try check_file("pillow/hopper_1bit.pbm", 128, 128, gray, 0xa39c12b2)
+        let @local = Arena()
+        try check_bad_header(try read_sample("pillow/negative_size.ppm", @local))
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("own/netpbm.pbm")
+        try check_damaged_bytes("own/netpbm-text.pbm")
+        try check_damaged_bytes("own/netpbm-max-31.pgm")
+    })
+    _ = samples_suite.run()
+    #end
+}

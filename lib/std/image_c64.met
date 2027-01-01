@@ -1,0 +1,146 @@
+--- # Images of the Commodore 64
+
+    Decode pictures of the paint programs Koala Painter (`.koa` and `.kla`) and Amica Paint
+    (`.ami`). Both use the multicolor mode of the machine, which has 160 by 200 pixels and 16 fixed
+    colors.
+
+    The pixels are twice as wide as high. So the images have 320 by 200 pixels, and each pixel of
+    the file fills two of them.
+
+    The files do not say what the 16 colors look like, because this depends on the screen. The
+    colors here are the ones that Philip "Pepto" Timmermann calculated for PAL in 2001. The emulator
+    VICE and the image viewer RECOIL use them too. ---
+use std.cmp
+use std.image
+
+pub enum DecodeErr Err =
+    --- The data is not a picture of this program, or it is damaged or cut off. ---
+    | malformed
+
+--- The shape of the pixels in the images on a PAL screen. They are a little higher than wide.
+
+    The emulator VICE has the same numbers. Use `Image.with_square_pixels()` to correct the shape. ---
+pub let pixel_aspect = image.PixelAspect(59, 63)
+
+--- These are red, green and blue for each color. ---
+let palette = [
+    [U8(0x00), 0x00, 0x00], -- black
+    [U8(0xFF), 0xFF, 0xFF], -- white
+    [U8(0x68), 0x37, 0x2B], -- red
+    [U8(0x70), 0xA4, 0xB2], -- cyan
+    [U8(0x6F), 0x3D, 0x86], -- purple
+    [U8(0x58), 0x8D, 0x43], -- green
+    [U8(0x35), 0x28, 0x79], -- blue
+    [U8(0xB8), 0xC7, 0x6F], -- yellow
+    [U8(0x6F), 0x4F, 0x25], -- orange
+    [U8(0x43), 0x39, 0x00], -- brown
+    [U8(0x9A), 0x67, 0x59], -- light red
+    [U8(0x44), 0x44, 0x44], -- dark gray
+    [U8(0x6C), 0x6C, 0x6C], -- gray
+    [U8(0x9A), 0xD2, 0x84], -- light green
+    [U8(0x6C), 0x5E, 0xB5], -- light blue
+    [U8(0x95), 0x95, 0x95], -- light gray
+]
+
+--- This is what a picture takes in the memory of the machine.
+
+    First come 8000 bytes with the pixels, then two times 1000 bytes with colors, and then the
+    background color. ---
+let picture_len = 10001
+
+--- Decode a picture of Koala Painter.
+
+    A file has 10003 bytes and starts with the address of the picture in the memory of the machine.
+    The address can be missing, and up to 4 other bytes can follow behind the picture. Smaller files
+    are packed. Their names usually start with `GG` or end with `.gg`.
+
+    The colors are at the end of the file, so nothing useful is left of a picture that is cut off.
+
+    Without a `format` the image is `rgb`. ---
+pub fun decode_koala(data []U8, @a Arena, format ?image.PixelFormat = None()) !image.Image {
+    if data.len == picture_len {
+        return draw(data, format, @a)
+    }
+    -- Run Paint adds 3 bytes, and Create with Garfield adds 4. Larger files are from other
+    -- programs, for example Advanced Art Studio with 10018 bytes. Their colors are in other places.
+    if data.len >= picture_len + 2 and data.len <= picture_len + 6 {
+        return draw(data[2..], format, @a)
+    }
+    if data.len < 2 or data.len > picture_len {
+        return DecodeErr.malformed
+    }
+    let @local = Arena()
+    let picture = @local.slice.<U8>(picture_len, 0)
+    try unpack(data[2..], picture, 0xFE, is_count_first = false)
+    draw(picture, format, @a)
+}
+
+--- Decode a picture of Amica Paint.
+
+    The file can also say which colors take turns while the picture is shown. This is ignored.
+
+    Without a `format` the image is `rgb`. ---
+pub fun decode_amica_paint(data []U8, @a Arena, format ?image.PixelFormat = None()) !image.Image {
+    if data.len < 2 {
+        return DecodeErr.malformed
+    }
+    let @local = Arena()
+    let picture = @local.slice.<U8>(picture_len, 0)
+    try unpack(data[2..], picture, 0xC2, is_count_first = true)
+    draw(picture, format, @a)
+}
+
+--- Unpack `data` until `out` is full.
+
+    A byte that follows itself several times is stored as `escape`, the byte and a count. With
+    `is_count_first` the count comes before the byte. All other bytes stay as they are. ---
+fun unpack(data []U8, out []mut U8, escape U8, is_count_first Bool) !void {
+    mut pos = 0
+    mut len = 0
+    for len < out.len {
+        if pos == data.len {
+            return DecodeErr.malformed
+        }
+        if data[pos] != escape {
+            out[len] = data[pos]
+            pos += 1
+            len += 1
+            continue
+        }
+        if pos + 2 >= data.len {
+            return DecodeErr.malformed
+        }
+        let value = if is_count_first { data[pos + 2] } else { data[pos + 1] }
+        let n = if is_count_first { data[pos + 1] } else { data[pos + 2] }
+        -- This is the end of an Amica Paint file. Programs that pack Koala files mean 256 by it.
+        if n == 0 and is_count_first {
+            return DecodeErr.malformed
+        }
+        let count = if n == 0 { 256 } else { n.to_int() }
+        for i in len..cmp.min(len + count, out.len) {
+            out[i] = value
+        }
+        len += count
+        pos += 3
+    }
+}
+
+--- Draw a picture from the memory of the machine, see `picture_len`. ---
+fun draw(picture []U8, format ?image.PixelFormat, @a Arena) image.Image {
+    let @local = Arena()
+    let img = image.Image(320, 200, image.PixelFormat.rgb, @local.slice.<U8>(320 * 200 * 3, 0))
+    for i in 0..8000 {
+        -- The bytes go down 8 rows and then on to the next cell. A row of the screen has 40 cells.
+        let cell = i / 8
+        let start = 3 * ((cell / 40 * 8 + i % 8) * 320 + cell % 40 * 8)
+        let screen = picture[8000 + cell]
+        -- The machine ignores the upper 4 bits of the first and the last color.
+        let colors = [picture[picture_len - 1] & 15, screen >> 4, screen & 15, picture[9000 + cell] & 15]
+        for k in 0..8 {
+            let bits = (picture[i] >> (6 - k / 2 * 2).to_u8_wrapping()) & 3
+            let color = colors[bits.to_int()]
+            _ = img.pixels[start + 3 * k..].set(palette[color.to_int()][..])
+        }
+    }
+    img.convert(format.or_default(image.PixelFormat.rgb), @a)
+}

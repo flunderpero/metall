@@ -1,0 +1,41 @@
+use std.packbits
+use std.test
+
+fun check(data []U8, size Int, want []U8) !void {
+    let @local = Arena()
+    let out = @local.slice.<U8>(size, 0x2E)
+    let got = packbits.decompress(data, out)
+    try test.eq(want, got)
+}
+
+pub fun main() void {
+    let @local = Arena()
+    let suite = test.Suite.new("decompress", @local)
+    -- This is the example of Apple's Technical Note TN1023.
+    suite.test("literals and runs", fun() {
+        try check(
+            b"\xFE\xAA\x02\x80\0\x2A\xFD\xAA\x03\x80\0\x2A\x22\xF7\xAA", 24,
+            b"\xAA\xAA\xAA\x80\0\x2A\xAA\xAA\xAA\xAA\x80\0\x2A\x22\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA")
+    })
+    suite.test("the shortest and the longest run", fun() {
+        try check(b"\xFFa", 9, b"aa")
+        try check(b"\x81a", 999, [128 of U8(0x61)][..])
+    })
+    suite.test("128 stands for nothing", fun() {
+        try check(b"\x80\x00a\x80\x80\xFFb", 9, b"abb")
+        try check(b"\x80", 9, b"")
+    })
+    suite.test("data that ends too early", fun() {
+        try check(b"", 9, b"")
+        try check(b"\x05abc", 9, b"abc")
+        try check(b"\x00a\xFE", 9, b"a")
+        try check(b"\x00a\x03", 9, b"a")
+    })
+    suite.test("data that does not fit", fun() {
+        try check(b"\x03abcd", 2, b"ab")
+        try check(b"\xF0a", 3, b"aaa")
+        try check(b"\x01ab\xF0c", 4, b"abcc")
+        try check(b"\x00a", 0, b"")
+    })
+    _ = suite.run()
+}

@@ -733,6 +733,58 @@ pub fun main() void {
     })
     _ = damage_suite.run()
 
+    let channels_suite = test.Suite.new("decode_channels", @local)
+    -- The checksums are of the channels that libjpeg-turbo gives without a color space.
+    channels_suite.test("CMYK", fun() {
+        let @local = Arena()
+        let c = try jpeg.decode_channels(load(cmyk, @local), @local)
+        try test.eq(17, c.width)
+        try test.eq(13, c.height)
+        try test.eq(4, c.count)
+        try test.eq(17 * 13 * 4, c.values.len)
+        try test.eq(U32(0x58094da2), crc32.crc32(c.values))
+        try test.eq(0, c.adobe_transform.or_default(-1))
+        let converted = try jpeg.decode_channels(load(ycck, @local), @local)
+        try test.eq(U32(0x58094da2), crc32.crc32(converted.values))
+        try test.eq(2, converted.adobe_transform.or_default(-1))
+    })
+    channels_suite.test("4 components without the marker of Adobe", fun() {
+        let @local = Arena()
+        mut data = load(cmyk, @local)
+        data[find_segment(data, 0xEE)] = 'a'
+        let c = try jpeg.decode_channels(data, @local)
+        try test.eq(U32(0x58094da2), crc32.crc32(c.values))
+        try test.ok(c.adobe_transform.is_none())
+    })
+    channels_suite.test("YCbCr, a progressive image and gray", fun() {
+        let @local = Arena()
+        let color = try jpeg.decode_channels(load(yuv420, @local), @local)
+        try test.eq(3, color.count)
+        try test.eq(U32(0xba2a889), crc32.crc32(color.values))
+        let scans = try jpeg.decode_channels(load(progressive, @local), @local)
+        try test.eq(U32(0xba2a889), crc32.crc32(scans.values))
+        let brightness = try jpeg.decode_channels(load(gray, @local), @local)
+        try test.eq(1, brightness.count)
+        try test.eq(U32(0x2e197d38), crc32.crc32(brightness.values))
+    })
+    channels_suite.test("an image that is cut off", fun() {
+        let @local = Arena()
+        let data = load(cmyk, @local)
+        let cut = data[..data.len - 40]
+        try test.err(jpeg.decode_channels(cut, @local), jpeg.DecodeErr.malformed)
+        let c = try jpeg.decode_channels(cut, @local, allow_damage = true)
+        try test.eq(17 * 13 * 4, c.values.len)
+    })
+    channels_suite.test("max_size", fun() {
+        let @local = Arena()
+        let data = load(cmyk, @local)
+        -- The components have 8, 2, 2 and 8 blocks of 64 bytes. Each pixel takes 4 bytes, and the
+        -- rows on the way take 15 bytes for each column.
+        try test.err(jpeg.decode_channels(data, @local, max_size = 2418), jpeg.DecodeErr.too_large)
+        _ = try jpeg.decode_channels(data, @local, max_size = 2419)
+    })
+    _ = channels_suite.run()
+
     let limit_suite = test.Suite.new("decode with max_size", @local)
     limit_suite.test("an image that needs more than max_size", fun() {
         let @local = Arena()

@@ -586,6 +586,8 @@ struct Decoder {
     scans Int
     allow_damage Bool
     format ?image.PixelFormat
+    --- `format` does not count, and a pixel has a byte for each component. ---
+    is_raw Bool
     max_size Int
 }
 
@@ -623,6 +625,58 @@ pub fun decode(
     max_size Int = image.default_max_size,
 ) !image.Image {
     let @local = Arena()
+    let d = try read_planes(data, format, false, allow_damage, max_size, @local)
+    d.to_image(format, @a)
+}
+
+--- The numbers of an image before they are turned into colors. ---
+pub struct Channels {
+    pub width Int
+    pub height Int
+    --- It is 1, 3 or 4. ---
+    pub count Int
+    --- There are `count` bytes for each pixel. ---
+    pub values []mut U8
+    --- What the marker of Adobe says about the colors, or `None` without it.
+
+        With 1 the first three channels are YCbCr, and with 2 they are the YCbCr of the inverted inks
+        cyan, magenta and yellow. With 0 nothing has been converted. Four channels are inks with this
+        marker, and 255 is no ink. ---
+    pub adobe_transform ?Int
+}
+
+--- Decode an image without a conversion of its colors.
+
+    This is for formats that have JPEG data inside and say on their own what the channels are, like
+    TIFF, and for CMYK. Every channel gets the full size of the image. See `decode()` for the
+    parameters. ---
+pub fun decode_channels(
+    data []U8, @a Arena, allow_damage Bool = false, max_size Int = image.default_max_size,
+) !Channels {
+    let @local = Arena()
+    let d = try read_planes(data, None(), true, allow_damage, max_size, @local)
+    let f = &d.frame
+    let count = f.count
+    let values = @a.slice.<U8>(f.width * f.height * count, 0)
+    -- See `Decoder.to_image()` for the sizes.
+    let buffer = @local.slice.<U8>(f.width + 3, 0)
+    let sums = @local.slice.<I32>(f.width + 2, 0)
+    for y in 0..f.height {
+        let out = values[y * f.width * count..(y + 1) * f.width * count]
+        for i in 0..count {
+            let row = f.components[i].full_row(y, f.max_h, f.max_v, sums, buffer)[0..f.width]
+            for value, x in row {
+                out[x * count + i] = value
+            }
+        }
+    }
+    Channels(f.width, f.height, count, values, d.adobe_transform)
+}
+
+--- Read all scans. The result has the planes of the image. ---
+fun read_planes(
+    data []U8, format ?image.PixelFormat, is_raw Bool, allow_damage Bool, max_size Int, @a Arena,
+) !&mut Decoder {
     let markers = try Markers.new(data)
     let no_component = Component(0, 1, 1, 0, 0, 0, 0, [], false, [64 of I32(0)], [])
     let no_frame = Frame(false, 0, 0, 0, [4 of no_component], 1, 1, 0, 0)
@@ -630,9 +684,9 @@ pub fun decode(
     -- In a damaged image, bits that are no code count as the symbol 0 with a
     -- length of 17 bits, as in libjpeg.
     let no_code = Huffman.new(if allow_damage { 17 } else { -1 })
-    let d = @local.new(Decoder(
+    let d = @a.new(Decoder(
         markers, no_frame, false, [4 of no_quant], [4 of no_code], [4 of no_code], 0, false, None(), 0, allow_damage,
-        format, max_size))
+        format, is_raw, max_size))
     for {
         -- From the first scan on, damage costs only a part of the image.
         let scanned = d.frame.scanned()
@@ -654,7 +708,7 @@ pub fun decode(
             break
         }
         let start = d.markers.pos
-        try d.read_segment(marker, @local) else e {
+        try d.read_segment(marker, @a) else e {
             if not go_on {
                 return e
             }
@@ -670,7 +724,7 @@ pub fun decode(
     if d.frame.progressive {
         d.transform_coefficients()
     }
-    d.to_image(format, @a)
+    d
 }
 
 --- Read what belongs to `marker`, which was just read. ---
@@ -782,7 +836,11 @@ fun Decoder.allocate_planes(d &mut Decoder, @a Arena) !void {
     let base = if d.frame.count == 1 { image.PixelFormat.gray } else { image.PixelFormat.rgb }
     let format = d.format.or_default(base)
     let base_size = if format.channels < 3 { 1 } else { 3 }
-    let pixel_size = format.size + if is_direct(format) { 0 } else { base_size }
+    let pixel_size = when {
+        case d.is_raw: d.frame.count
+        case is_direct(format): format.size
+        else: format.size + base_size
+    }
     if size + d.frame.width * (d.frame.height * pixel_size + 15) > d.max_size {
         return DecodeErr.too_large
     }

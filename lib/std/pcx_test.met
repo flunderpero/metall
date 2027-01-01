@@ -1,0 +1,474 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+#if not os.wasm
+use std.os
+#end
+use std.pcx
+use std.test
+
+let none = b""
+
+--- These are red, green, blue and white, followed by yellow, cyan, magenta and gray. ---
+let colors = b"\xFF\0\0\0\xFF\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\0\0\xFF\xFF\xFF\0\xFF\x80\x80\x80"
+
+--- Return the 128 bytes in front of the pixels. ---
+fun header(
+    bits U8,
+    planes U8,
+    width U8,
+    height U8,
+    bytes_per_line U8,
+    @a Arena,
+    palette []U8 = none,
+    version U8 = 5,
+    packing U8 = 1,
+    palette_info U8 = 1,
+) []U8 {
+    let h = @a.slice.<U8>(128, 0)
+    _ = h.set([U8(10), version, packing, bits, 0, 0, 0, 0, width - 1, 0, height - 1, 0][..])
+    _ = h[16..].set(palette)
+    _ = h[65..].set([planes, bytes_per_line, 0, palette_info][..])
+    h
+}
+
+--- Return a palette of 256 colors with the 12 in front. The color `n` is `n, 0, 255 - n`. ---
+fun large_palette(@a Arena) []U8 {
+    let p = @a.slice.<U8>(769, 12)
+    for i in 0..256 {
+        p[3 * i + 1] = i.to_u8_wrapping()
+        p[3 * i + 2] = 0
+        p[3 * i + 3] = (255 - i).to_u8_wrapping()
+    }
+    p
+}
+
+--- Check the pixels in the format that `decode()` picks, and that `Info` says the same. ---
+fun check(data []U8, width Int, height Int, format image.PixelFormat, want []U8) !void {
+    let @local = Arena()
+    let info = try pcx.Info.parse(data)
+    let img = try pcx.decode(data, @local)
+    try test.eq(width, info.width)
+    try test.eq(height, info.height)
+    try test.ok(info.format == format)
+    try test.eq(width, img.width)
+    try test.eq(height, img.height)
+    try test.ok(img.format == format)
+    try test.eq(want, img.pixels)
+}
+
+--- Check that the data is an error for `Info.parse()` and `decode()`, also with `allow_damage`. ---
+fun check_header_err(data []U8, want pcx.DecodeErr) !void {
+    let @local = Arena()
+    try test.err(pcx.Info.parse(data), want)
+    try test.err(pcx.decode(data, @local), want)
+    try test.err(pcx.decode(data, @local, allow_damage = true), want)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/pcx/{path}".build(@a)), @a)
+}
+
+--- Compare the checksum of the pixels of a sample. ---
+fun check_file(path Str, width Int, height Int, format image.PixelFormat, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try pcx.Info.parse(data)
+    let img = try pcx.decode(data, @local)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    try test.ok(info.format == format, path)
+    try test.ok(img.format == format, path)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+}
+
+--- Damage each byte of a sample, one at a time. The result is an error or an image. ---
+fun check_damaged_bytes(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..data.len {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match pcx.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match pcx.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("decode", @local)
+    suite.test("black and white", fun() {
+        let @local = Arena()
+        let data = header(1, 1, 10, 2, 2, @local).concat([b"\xA5\x40\x0F\xC1\xC0"][..], @local)
+        let want = b"\xFF\0\xFF\0\0\xFF\0\xFF\0\xFF\0\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF"
+        try check(data, 10, 2, image.PixelFormat.gray, want)
+    })
+    suite.test("the palette of a black and white image does not matter", fun() {
+        let @local = Arena()
+        -- This is how PC Paintbrush says that the image is white on black on a CGA screen.
+        let data = header(1, 1, 2, 1, 2, @local, palette = b"\xFF").concat([b"\x40\0"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.gray, b"\0\xFF")
+    })
+    suite.test("4 colors in two planes", fun() {
+        let @local = Arena()
+        let data = header(1, 2, 4, 1, 2, @local, colors).concat([b"\x50\0\x30\0"][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, colors[..12])
+    })
+    suite.test("8 colors in three planes", fun() {
+        let @local = Arena()
+        let data = header(1, 3, 8, 1, 2, @local, colors).concat([b"\x55\0\x33\0\x0F\0"][..], @local)
+        try check(data, 8, 1, image.PixelFormat.rgb, colors)
+    })
+    suite.test("16 colors in four planes", fun() {
+        let @local = Arena()
+        let palette = colors.concat([b"\x01\x02\x03", colors[..21]][..], @local)
+        let data = header(1, 4, 9, 1, 2, @local, palette).concat(
+            [b"\x55\0\x33\0\x0F\0\0\x80"][..], @local)
+        try check(data, 9, 1, image.PixelFormat.rgb, palette[..27])
+    })
+    suite.test("16 colors in one plane", fun() {
+        let @local = Arena()
+        let palette = colors.concat([colors][..], @local)
+        let data = header(4, 1, 3, 2, 2, @local, palette).concat([b"\x01\x2F\x34\x50"][..], @local)
+        let want = b"\xFF\0\0\0\xFF\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\0\0\xFF\xFF"
+        try check(data, 3, 2, image.PixelFormat.rgb, want)
+    })
+    suite.test("256 colors", fun() {
+        let @local = Arena()
+        let data = header(8, 1, 3, 1, 4, @local).concat([b"\0\x02\xC1\xFF\0", large_palette(@local)][..], @local)
+        try check(data, 3, 1, image.PixelFormat.rgb, b"\0\0\xFF\x02\0\xFD\xFF\0\0")
+    })
+    suite.test("red, green and blue in three planes", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 2, 2, 2, @local).concat([b"\x01\x02\x03\x04\x05\x06\xC2\x07\xC4\x08"][..], @local)
+        try check(data, 2, 2, image.PixelFormat.rgb, b"\x01\x03\x05\x02\x04\x06\x07\x08\x08\x07\x08\x08")
+    })
+    suite.test("a fourth plane is the alpha", fun() {
+        let @local = Arena()
+        let data = header(8, 4, 2, 1, 2, @local).concat([b"\x01\x02\x03\x04\x05\x06\x07\0"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.rgba, b"\x01\x03\x05\x07\x02\x04\x06\0")
+    })
+    suite.test("without compression", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 1, 2, 2, @local, packing = 0).concat(
+            [b"\xC1\0\xC2\0\xC3\0\xC4\0\xC5\0\xC6\0"][..], @local)
+        try check(data, 1, 2, image.PixelFormat.rgb, b"\xC1\xC2\xC3\xC4\xC5\xC6")
+    })
+    suite.test("an image that does not start at 0", fun() {
+        let @local = Arena()
+        let data = header(1, 1, 12, 5, 2, @local).copy(@local)
+        _ = data[4..].set(b"\x0A\0\x04\0")
+        try check(data.concat([b"\x40\0"][..], @local), 2, 1, image.PixelFormat.gray, b"\0\xFF")
+    })
+    suite.test("a run goes on in the next row", fun() {
+        let @local = Arena()
+        let data = header(8, 1, 2, 3, 2, @local).concat([b"\x01\xC4\x02\x03", large_palette(@local)][..], @local)
+        let want = b"\x01\0\xFE\x02\0\xFD\x02\0\xFD\x02\0\xFD\x02\0\xFD\x03\0\xFC"
+        try check(data, 2, 3, image.PixelFormat.rgb, want)
+    })
+    suite.test("a run is longer than the rest of the image", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 1, 1, 1, @local).concat([b"\x01\xFF\x02"][..], @local)
+        try check(data, 1, 1, image.PixelFormat.rgb, b"\x01\x02\x02")
+    })
+    suite.test("a run without a length is nothing", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 1, 1, 1, @local).concat([b"\x01\xC0\x09\x02\x03"][..], @local)
+        try check(data, 1, 1, image.PixelFormat.rgb, b"\x01\x02\x03")
+    })
+    suite.test("other data behind the palette", fun() {
+        let @local = Arena()
+        let data = header(8, 1, 2, 1, 2, @local).concat(
+            [b"\x01\x02", large_palette(@local), b"more"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x01\0\xFE\x02\0\xFD")
+    })
+    suite.test("other data in front of the palette", fun() {
+        let @local = Arena()
+        let data = header(8, 1, 2, 1, 2, @local).concat(
+            [b"\x01\x02\0\0", large_palette(@local)][..], @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x01\0\xFE\x02\0\xFD")
+    })
+    suite.test("another format", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 1, 1, 2, @local).concat([b"\x01\0\x02\0\x03\0"][..], @local)
+        let rgba = try pcx.decode(data, @local, format = image.PixelFormat.rgba)
+        try test.ok(rgba.format == image.PixelFormat.rgba)
+        try test.eq(b"\x01\x02\x03\xFF", rgba.pixels)
+        let deep = try pcx.decode(data, @local, format = image.PixelFormat.rgb_16)
+        try test.eq(b"\x01\x01\x02\x02\x03\x03", deep.pixels)
+    })
+    suite.test("max_size", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 10, 2, 10, @local).concat([b"\xFC\x01"][..], @local)
+        -- These are 60 bytes of pixels, one row of the file with 30 bytes and one row of pixels with 30.
+        _ = try pcx.decode(data, @local, max_size = 120)
+        try test.err(pcx.decode(data, @local, max_size = 119), pcx.DecodeErr.too_large)
+        _ = try pcx.decode(data, @local, format = image.PixelFormat.rgba, max_size = 140)
+        try test.err(
+            pcx.decode(data, @local, format = image.PixelFormat.rgba, max_size = 139), pcx.DecodeErr.too_large)
+        let largest = header(8, 4, 1, 1, 255, @local).copy(@local)
+        _ = largest[8..].set(b"\xFF\xFF\xFF\xFF")
+        _ = largest[66..].set(b"\xFF\xFF")
+        try check_header_err(largest, pcx.DecodeErr.malformed)
+        _ = largest[8..].set(b"\xFE\xFF\xFF\xFF")
+        try test.err(pcx.decode(largest, @local), pcx.DecodeErr.too_large)
+    })
+    _ = suite.run()
+
+    let palette_suite = test.Suite.new("palettes without colors", @local)
+    palette_suite.test("version 3 has the colors of an EGA screen", fun() {
+        let @local = Arena()
+        let data = header(1, 4, 16, 1, 2, @local, colors, version = 3).concat(
+            [b"\x55\x55\x33\x33\x0F\x0F\0\xC1\xFF"][..], @local)
+        let want = b"\0\0\0\0\0\xAA\0\xAA\0\0\xAA\xAA\xAA\0\0\xAA\0\xAA\xAA\x55\0\xAA\xAA\xAA".concat([
+            b"\x55\x55\x55\x55\x55\xFF\x55\xFF\x55\x55\xFF\xFF\xFF\x55\x55\xFF\x55\xFF\xFF\xFF\x55\xFF\xFF\xFF",
+        ][..], @local)
+        try check(data, 16, 1, image.PixelFormat.rgb, want)
+    })
+    palette_suite.test("a palette with one color is missing", fun() {
+        let @local = Arena()
+        let palette = b"\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07\x07"
+        let data = header(1, 2, 3, 1, 2, @local, palette).concat([b"\x40\0\x20\0"][..], @local)
+        try check(data, 3, 1, image.PixelFormat.rgb, b"\0\0\0\0\0\xAA\0\xAA\0")
+    })
+    palette_suite.test("version 3 has black and seven bright colors in three planes", fun() {
+        let @local = Arena()
+        let data = header(1, 3, 8, 1, 2, @local, colors, version = 3).concat([b"\x55\0\x33\0\x0F\0"][..], @local)
+        let want = b"\0\0\0\x55\x55\xFF\x55\xFF\x55\x55\xFF\xFF\xFF\x55\x55\xFF\x55\xFF\xFF\xFF\x55\xFF\xFF\xFF"
+        try check(data, 8, 1, image.PixelFormat.rgb, want)
+    })
+    palette_suite.test("the header has the colors of a CGA screen", fun() {
+        let @local = Arena()
+        let palette = b"\0\0\0\0\xFF\xFF\xFF\0\xFF\xFF\xFF\xFF"
+        let data = header(2, 1, 4, 1, 2, @local, palette).concat([b"\x1B\0"][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, palette)
+    })
+    palette_suite.test("cyan, magenta and gray on cyan", fun() {
+        let @local = Arena()
+        let data = header(2, 1, 4, 1, 2, @local, b"\x3E\x3E\x3E\xF0").concat([b"\x1B\0"][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, b"\0\xAA\xAA\0\xAA\xAA\xAA\0\xAA\xAA\xAA\xAA")
+    })
+    palette_suite.test("bright green, red and yellow on blue", fun() {
+        let @local = Arena()
+        let data = header(2, 1, 4, 1, 2, @local, b"\x13\x13\x13\xA4\xFF\x67").concat([b"\x1B\0"][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, b"\0\0\xAA\x55\xFF\x55\xFF\x55\x55\xFF\xFF\x55")
+    })
+    palette_suite.test("other files have the set of colors in single bits", fun() {
+        let @local = Arena()
+        let bright = header(2, 1, 4, 1, 2, @local, b"\0\0\0\x60", palette_info = 0).concat([b"\x1B\0"][..], @local)
+        try check(bright, 4, 1, image.PixelFormat.rgb, b"\0\0\0\x55\xFF\xFF\xFF\x55\xFF\xFF\xFF\xFF")
+        let dark = header(2, 1, 4, 1, 2, @local, b"\0\0\0\0", palette_info = 0).concat([b"\x1B\0"][..], @local)
+        try check(dark, 4, 1, image.PixelFormat.rgb, b"\0\0\0\0\xAA\0\xAA\0\0\xAA\x55\0")
+    })
+    palette_suite.test("four colors are always a set before version 5", fun() {
+        let @local = Arena()
+        let palette = b"\0\0\0\x60\x01\x02\x03\x04\x05\x06\x07\x08"
+        let want = b"\0\0\0\x55\xFF\xFF\xFF\x55\xFF\xFF\xFF\xFF"
+        let pixels = b"\x1B\0"
+        let version_0 = header(2, 1, 4, 1, 2, @local, palette, version = 0, palette_info = 0)
+        try check(version_0.concat([pixels][..], @local), 4, 1, image.PixelFormat.rgb, want)
+        let version_2 = header(2, 1, 4, 1, 2, @local, palette, version = 2, palette_info = 0)
+        try check(version_2.concat([pixels][..], @local), 4, 1, image.PixelFormat.rgb, want)
+        let version_3 = header(2, 1, 4, 1, 2, @local, palette, version = 3, palette_info = 0)
+        try check(version_3.concat([pixels][..], @local), 4, 1, image.PixelFormat.rgb, want)
+        let version_4 = header(2, 1, 4, 1, 2, @local, palette, version = 4, palette_info = 0)
+        try check(version_4.concat([pixels][..], @local), 4, 1, image.PixelFormat.rgb, want)
+        let version_5 = header(2, 1, 4, 1, 2, @local, palette, version = 5, palette_info = 0)
+        try check(version_5.concat([pixels][..], @local), 4, 1, image.PixelFormat.rgb, palette)
+    })
+    palette_suite.test("the last two of four colors are the same, but not black", fun() {
+        let @local = Arena()
+        let palette = b"\0\0\0\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF"
+        let data = header(2, 1, 4, 1, 2, @local, palette).concat([b"\x1B\0"][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, palette)
+    })
+    palette_suite.test("only the last of four colors is black", fun() {
+        let @local = Arena()
+        let palette = b"\x01\x02\x03\xFF\xFF\xFF\xC8\x1E\x28\0\0\0"
+        let data = header(2, 1, 4, 1, 2, @local, palette).concat([b"\x1B\0"][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, palette)
+    })
+    palette_suite.test("a caller can ask for the colors of the header", fun() {
+        let @local = Arena()
+        let data = header(1, 3, 8, 1, 2, @local, colors, version = 3).concat([b"\x55\0\x33\0\x0F\0"][..], @local)
+        let img = try pcx.decode(data, @local, palette = pcx.PaletteSource.header)
+        try test.eq(colors, img.pixels)
+        let four_colors = b"\x01\x01\x01\x02\x02\x02\x03\x03\x03\x03\x03\x03"
+        let cga = header(2, 1, 4, 1, 2, @local, four_colors).concat([b"\x1B\0"][..], @local)
+        let from_header = try pcx.decode(cga, @local, palette = pcx.PaletteSource.header)
+        try test.eq(four_colors, from_header.pixels)
+    })
+    palette_suite.test("a caller can ask for the colors of an EGA screen", fun() {
+        let @local = Arena()
+        let data = header(1, 2, 4, 1, 2, @local, colors).concat([b"\x50\0\x30\0"][..], @local)
+        let img = try pcx.decode(data, @local, palette = pcx.PaletteSource.ega)
+        try test.eq(b"\0\0\0\0\0\xAA\0\xAA\0\0\xAA\xAA", img.pixels)
+        let palette = b"\0\0\0\x60\x01\x02\x03\x04\x05\x06\x07\x08"
+        let cga = header(2, 1, 4, 1, 2, @local, palette, palette_info = 0).concat([b"\x1B\0"][..], @local)
+        let from_set = try pcx.decode(cga, @local, palette = pcx.PaletteSource.ega)
+        try test.eq(b"\0\0\0\x55\xFF\xFF\xFF\x55\xFF\xFF\xFF\xFF", from_set.pixels)
+    })
+    palette_suite.test("a black and white image has colors if the caller asks for the header", fun() {
+        let @local = Arena()
+        let data = header(1, 1, 2, 1, 2, @local, colors, version = 3).concat([b"\x40\0"][..], @local)
+        let img = try pcx.decode(data, @local, palette = pcx.PaletteSource.header)
+        try test.ok(img.format == image.PixelFormat.rgb)
+        try test.eq(b"\xFF\0\0\0\xFF\0", img.pixels)
+        let gray = try pcx.decode(data, @local, format = image.PixelFormat.gray, palette = pcx.PaletteSource.header)
+        try test.ok(gray.format == image.PixelFormat.gray)
+        let ega = try pcx.decode(data, @local, palette = pcx.PaletteSource.ega)
+        try test.ok(ega.format == image.PixelFormat.gray)
+        try test.eq(b"\0\xFF", ega.pixels)
+    })
+    _ = palette_suite.run()
+
+    let err_suite = test.Suite.new("errors", @local)
+    err_suite.test("no PCX file", fun() {
+        let @local = Arena()
+        try check_header_err(b"", pcx.DecodeErr.malformed)
+        try check_header_err(header(8, 3, 1, 1, 2, @local)[..127], pcx.DecodeErr.malformed)
+        let data = header(8, 3, 1, 1, 2, @local).concat([b"\0\0\0\0\0\0"][..], @local)
+        _ = try pcx.decode(data, @local)
+        data[0] = 11
+        try check_header_err(data, pcx.DecodeErr.malformed)
+    })
+    err_suite.test("a header with wrong values", fun() {
+        let @local = Arena()
+        try check_header_err(header(8, 3, 1, 1, 2, @local, version = 6), pcx.DecodeErr.malformed)
+        try check_header_err(header(8, 3, 1, 1, 2, @local, packing = 2), pcx.DecodeErr.malformed)
+        try check_header_err(header(3, 1, 1, 1, 2, @local), pcx.DecodeErr.malformed)
+        try check_header_err(header(8, 0, 1, 1, 2, @local), pcx.DecodeErr.malformed)
+        try check_header_err(header(8, 5, 1, 1, 2, @local), pcx.DecodeErr.malformed)
+        try check_header_err(header(8, 3, 3, 1, 2, @local), pcx.DecodeErr.malformed)
+        try check_header_err(header(1, 4, 17, 1, 2, @local), pcx.DecodeErr.malformed)
+        let data = header(8, 3, 1, 1, 2, @local).copy(@local)
+        data[4] = 1
+        try check_header_err(data, pcx.DecodeErr.malformed)
+        data[4] = 0
+        data[6] = 1
+        try check_header_err(data, pcx.DecodeErr.malformed)
+    })
+    err_suite.test("planes that nobody supports", fun() {
+        let @local = Arena()
+        try check_header_err(header(2, 4, 1, 1, 2, @local), pcx.DecodeErr.unsupported)
+        try check_header_err(header(4, 4, 1, 1, 2, @local), pcx.DecodeErr.unsupported)
+        try check_header_err(header(8, 2, 1, 1, 2, @local), pcx.DecodeErr.unsupported)
+    })
+    err_suite.test("missing pixels are black or transparent", fun() {
+        let @local = Arena()
+        -- The last plane of the second row has only one of its two pixels.
+        let data = header(8, 3, 2, 3, 2, @local).concat([b"\xC6\x01\x02\x03\x04\x05\x06"][..], @local)
+        try test.err(pcx.decode(data, @local), pcx.DecodeErr.malformed)
+        let img = try pcx.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x01\x01\x01\x01\x01\x01\x02\x04\x06\0\0\0\0\0\0\0\0\0", img.pixels)
+        let more = data.concat([b"\x07"][..], @local)
+        let rgba = try pcx.decode(more, @local, format = image.PixelFormat.rgba, allow_damage = true)
+        try test.eq(b"\x01\x01\x01\xFF\x01\x01\x01\xFF\x02\x04\x06\xFF\x03\x05\x07\xFF\0\0\0\0\0\0\0\0", rgba.pixels)
+        let less = try pcx.decode(more[..more.len - 1], @local, image.PixelFormat.rgba, allow_damage = true)
+        try test.eq(b"\x01\x01\x01\xFF\x01\x01\x01\xFF\x02\x04\x06\xFF\0\0\0\0\0\0\0\0\0\0\0\0", less.pixels)
+    })
+    err_suite.test("missing pixels of an image with colors", fun() {
+        let @local = Arena()
+        let data = header(1, 1, 17, 2, 4, @local).concat([b"\xC6\xFF"][..], @local)
+        try test.err(pcx.decode(data, @local), pcx.DecodeErr.malformed)
+        let img = try pcx.decode(data, @local, format = image.PixelFormat.gray_alpha, allow_damage = true)
+        try test.eq(b"\xFF\xFF", img.pixels[2 * 32..2 * 33])
+        try test.eq(b"\0\0", img.pixels[2 * 33..])
+        -- These pixels would have the first color of the palette, which is red.
+        let red = header(1, 3, 2, 2, 2, @local, colors).concat([b"\0\0\0\0\0\0"][..], @local)
+        let half = try pcx.decode(red, @local, allow_damage = true)
+        try test.eq(b"\xFF\0\0\xFF\0\0\0\0\0\0\0\0", half.pixels)
+    })
+    err_suite.test("a cut off without compression", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 1, 2, 1, @local, packing = 0).concat([b"\x01\x02\x03\x04"][..], @local)
+        try test.err(pcx.decode(data, @local), pcx.DecodeErr.malformed)
+        let img = try pcx.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x01\x02\x03\0\0\0", img.pixels)
+    })
+    err_suite.test("a cut off between the length of a run and its byte", fun() {
+        let @local = Arena()
+        let data = header(8, 3, 1, 1, 1, @local).concat([b"\x01\xC2"][..], @local)
+        try test.err(pcx.decode(data, @local), pcx.DecodeErr.malformed)
+        let img = try pcx.decode(data, @local, allow_damage = true)
+        try test.eq(b"\0\0\0", img.pixels)
+    })
+    err_suite.test("the palette is no part of the pixels", fun() {
+        let @local = Arena()
+        let data = header(8, 1, 2, 2, 2, @local).concat([b"\x01\x02\x03", large_palette(@local)][..], @local)
+        try test.err(pcx.decode(data, @local), pcx.DecodeErr.malformed)
+        let img = try pcx.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x01\0\xFE\x02\0\xFD\x03\0\xFC\0\0\0", img.pixels)
+    })
+    err_suite.test("without the palette of 256 colors you get levels of gray", fun() {
+        let @local = Arena()
+        let data = header(8, 1, 2, 1, 2, @local).concat([b"\x01\x80", large_palette(@local)[..768]][..], @local)
+        try test.err(pcx.decode(data, @local), pcx.DecodeErr.malformed)
+        let img = try pcx.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x01\x01\x01\x80\x80\x80", img.pixels)
+    })
+    _ = err_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    -- The checksums were made with FFmpeg, and the one of the file with alpha with ImageMagick.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun() {
+        try check_file("own/ffmpeg-256.pcx", 61, 40, image.PixelFormat.rgb, 0xba60b7b2)
+        try check_file("own/ffmpeg-gray.pcx", 61, 40, image.PixelFormat.rgb, 0xd9eed006)
+        try check_file("own/ffmpeg-mono.pcx", 61, 40, image.PixelFormat.gray, 0xc72abc8c)
+        try check_file("own/ffmpeg-rgb.pcx", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/imagemagick-256.pcx", 61, 40, image.PixelFormat.rgb, 0xba60b7b2)
+        try check_file("own/imagemagick-mono.pcx", 61, 40, image.PixelFormat.gray, 0x0598daef)
+        try check_file("own/imagemagick-rgb-raw.pcx", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/imagemagick-rgb.pcx", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/imagemagick-rgba.pcx", 61, 40, image.PixelFormat.rgba, 0xa0ccd1ac)
+        try check_file("own/netpbm-16-packed.pcx", 61, 40, image.PixelFormat.rgb, 0x98d3ca73)
+        try check_file("own/netpbm-16-planes.pcx", 61, 40, image.PixelFormat.rgb, 0x98d3ca73)
+        try check_file("own/netpbm-2.pcx", 61, 40, image.PixelFormat.gray, 0x52b4efe8)
+        try check_file("own/netpbm-256.pcx", 61, 40, image.PixelFormat.rgb, 0xba60b7b2)
+        try check_file("own/netpbm-4-packed.pcx", 61, 40, image.PixelFormat.rgb, 0x2b992cae)
+        try check_file("own/netpbm-4-planes.pcx", 61, 40, image.PixelFormat.rgb, 0x2b992cae)
+        try check_file("own/netpbm-8-packed.pcx", 61, 40, image.PixelFormat.rgb, 0x765b911c)
+        try check_file("own/netpbm-8-planes.pcx", 61, 40, image.PixelFormat.rgb, 0x765b911c)
+        try check_file("own/netpbm-rgb.pcx", 61, 40, image.PixelFormat.rgb, 0xba60b7b2)
+        try check_file("own/pillow-256.pcx", 61, 40, image.PixelFormat.rgb, 0xba60b7b2)
+        try check_file("own/pillow-gray.pcx", 61, 40, image.PixelFormat.rgb, 0x8c85dc00)
+        try check_file("own/pillow-mono.pcx", 61, 40, image.PixelFormat.gray, 0xbed40fdb)
+        try check_file("own/pillow-rgb.pcx", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+    })
+    samples_suite.test("files from the tests of Pillow", fun() {
+        try check_file("pillow/odd_stride.pcx", 371, 150, image.PixelFormat.rgb, 0x238a419b)
+        try check_file("pillow/p_4_planes.pcx", 1, 1, image.PixelFormat.rgb, 0x41d9edff)
+        try check_file("pillow/pil184.pcx", 447, 144, image.PixelFormat.gray, 0x7890997f)
+    })
+    samples_suite.test("a damaged header", fun() {
+        let @local = Arena()
+        let data = try read_sample("pillow/01r_00.pcx", @local)
+        try check_header_err(data, pcx.DecodeErr.malformed)
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("pillow/p_4_planes.pcx")
+        try check_damaged_bytes("own/ffmpeg-mono.pcx")
+        try check_damaged_bytes("own/netpbm-4-packed.pcx")
+        try check_damaged_bytes("own/netpbm-8-planes.pcx")
+    })
+    _ = samples_suite.run()
+    #end
+}

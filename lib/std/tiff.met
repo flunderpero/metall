@@ -1,0 +1,916 @@
+--- # TIFF
+
+    Decode TIFF images from revision 6.0 of the format with `decode()`. `Info.parse()` reads
+    everything but the pixels.
+
+    A file can have several pages, for example a document that was scanned. Each page has its own
+    size and format. ---
+use std.ccitt
+use std.cmp
+use std.image
+use std.io
+use std.jpeg
+use std.list.List
+use std.lzw
+use std.packbits
+use std.set.Set
+use std.zlib
+
+pub enum DecodeErr Err =
+    --- The data is no TIFF file, or it is damaged or cut off. ---
+    | malformed
+    --- The page is stored in a way that is not supported yet.
+
+        This goes for BigTIFF, the old JPEG compression 6, LZW from before TIFF 5.0, numbers that are
+        signed or have a point, depths other than 1, 2, 4, 8 and 16 bits, and colors like CIELab and
+        LogLuv. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+    --- The file has fewer pages. ---
+    | no_such_page
+
+--- What the first numbers of a pixel mean. `count` is how many there are. ---
+enum Colors(count Int) U8 =
+    --- One number of brightness, 0 is white. ---
+    | white_is_zero(1) = 1
+    --- One number of brightness, 0 is black. ---
+    | black_is_zero(1) = 2
+    | rgb(3) = 3
+    --- The number of a color in the palette. ---
+    | palette(1) = 4
+    --- The amounts of cyan, magenta, yellow and black ink. 0 is no ink. ---
+    | cmyk(4) = 5
+    | ycbcr(3) = 6
+
+enum Compression U8 =
+    | none = 1
+    --- Group 3 of fax machines with runs only. Every row starts at a full byte. ---
+    | fax_runs = 2
+    | fax_group_3 = 3
+    | fax_group_4 = 4
+    | lzw = 5
+    | jpeg = 6
+    | deflate = 7
+    | packbits = 8
+
+fun is_fax(c Compression) Bool {
+    c == Compression.fax_runs or c == Compression.fax_group_3 or c == Compression.fax_group_4
+}
+
+fun div_ceil(a Int, b Int) Int { (a + b - 1) / b }
+
+fun to_number(bytes []U8, is_little Bool) Int {
+    mut n = 0
+    for i in 0..bytes.len {
+        let byte = if is_little { bytes[bytes.len - 1 - i] } else { bytes[i] }
+        n = (n << 8) | byte.to_int()
+    }
+    n
+}
+
+--- The numbers that belong to a tag. It is empty if the tag is missing. ---
+struct Values {
+    bytes []U8
+    --- A number has this many bytes, from 1 to 4. ---
+    size Int
+    is_little Bool
+}
+
+fun Values.len(v &Values) Int { v.bytes.len / v.size }
+
+fun Values.get(v &Values, i Int) Int { to_number(v.bytes[i * v.size..(i + 1) * v.size], v.is_little) }
+
+--- Return the fraction number `i`, which has two numbers of 4 bytes. ---
+fun Values.fraction(v &Values, i Int) Float { v.get(2 * i).to_float() / v.get(2 * i + 1).to_float() }
+
+--- The tags of one page. ---
+struct Directory {
+    data []U8
+    is_little Bool
+    --- These are 12 bytes for each tag. ---
+    entries []U8
+    --- This is where the directory of the next page is, or 0 behind the last one. ---
+    next Int
+}
+
+--- Return the directory at `at`.
+
+    libtiff does not read one with more than 4096 tags either. The number is nearly always wrong
+    then. ---
+fun Directory.new(data []U8, at Int) !Directory {
+    if at + 2 > data.len {
+        return DecodeErr.malformed
+    }
+    let is_little = data[0] == b"I"[0]
+    let count = to_number(data[at..at + 2], is_little)
+    let end = at + 2 + 12 * count
+    if count == 0 or count > 4096 or end > data.len {
+        return DecodeErr.malformed
+    }
+    -- Some files end here. libtiff takes this for the last page too.
+    let next = if end + 4 <= data.len { to_number(data[end..end + 4], is_little) } else { 0 }
+    Directory(data, is_little, data[at + 2..end], next)
+}
+
+--- Return the numbers of a tag.
+
+    They can have 1, 2 or 4 bytes, whatever the standard says for this tag. With `is_fraction` the
+    tag must have fractions, and each one is two numbers. ---
+fun Directory.find(d &Directory, tag Int, is_fraction Bool = false) !Values {
+    mut at = 0
+    for at < d.entries.len {
+        let entry = d.entries[at..at + 12]
+        at += 12
+        if to_number(entry[0..2], d.is_little) != tag {
+            continue
+        }
+        let size = when to_number(entry[2..4], d.is_little) {
+            case 1 or 6 or 7: 1
+            case 3 or 8: 2
+            case 4 or 9 or 13: 4
+            case 5: 8
+            else: 0
+        }
+        if size == 0 or is_fraction != (size == 8) {
+            return DecodeErr.malformed
+        }
+        let len = to_number(entry[4..8], d.is_little) * size
+        let number_size = cmp.min(size, 4)
+        -- Few numbers are in the entry itself. Otherwise it says where they are.
+        if len <= 4 {
+            return Values(entry[8..8 + len], number_size, d.is_little)
+        }
+        let start = to_number(entry[8..12], d.is_little)
+        if start + len > d.data.len {
+            return DecodeErr.malformed
+        }
+        return Values(d.data[start..start + len], number_size, d.is_little)
+    }
+    Values(b"", 1, d.is_little)
+}
+
+--- Return the first number of a tag, or `missing` if there is none. ---
+fun Directory.number(d &Directory, tag Int, missing Int) !Int {
+    let values = try d.find(tag)
+    if values.len() == 0 { missing } else { values.get(0) }
+}
+
+--- Return where the directories of the pages are. The last one can be damaged. ---
+fun find_pages(data []U8, @a Arena) ![]Int {
+    if data.starts_with(b"II\x2B\0") or data.starts_with(b"MM\0\x2B") {
+        return DecodeErr.unsupported
+    }
+    if data.len < 8 or not (data.starts_with(b"II\x2A\0") or data.starts_with(b"MM\0\x2A")) {
+        return DecodeErr.malformed
+    }
+    let @local = Arena()
+    let pages = List<Int>.new(16, @local)
+    let seen = Set<Int>.new(16, @local)
+    mut at = to_number(data[4..8], data[0] == b"I"[0])
+    -- A page that was there before ends the file, as in libtiff and Pillow. A directory has at
+    -- least 14 bytes, so a file with more of them than this is a trick to take memory.
+    for at != 0 and seen.add(at) and pages.len <= data.len / 14 {
+        pages.push(at)
+        let d = try Directory.new(data, at) else { break }
+        at = d.next
+    }
+    if pages.len == 0 {
+        return DecodeErr.malformed
+    }
+    pages.to_slice(@a)
+}
+
+--- How a page is stored. ---
+struct Page {
+    width Int
+    height Int
+    --- The format that has room for everything. ---
+    format image.PixelFormat
+    colors Colors
+    --- A number has this many bits. ---
+    bits Int
+    --- A pixel has this many numbers in the file. ---
+    samples Int
+    --- The number of the pixel that is its alpha, or -1 if there is none. ---
+    alpha_at Int
+    --- The colors are multiplied with alpha. ---
+    is_premultiplied Bool
+    --- These are 3 bytes for each color. ---
+    palette [768]U8
+    --- The first number of a pixel is stored for all pixels, then the second one and so on. ---
+    is_planar Bool
+    is_little Bool
+    compression Compression
+    --- The lowest bit of a byte comes first. ---
+    is_low_first Bool
+    --- A number is the difference to the pixel on its left. ---
+    has_predictor Bool
+    --- The rows of a group 3 fax can be stored as differences to the row above. ---
+    has_fax_differences Bool
+    --- These are the tables that all JPEG files of the page share. ---
+    jpeg_tables []U8
+    --- The JPEG files have YCbCr, but `std.jpeg` makes RGB from it. ---
+    is_jpeg_ycbcr Bool
+    --- The pixels are stored in blocks. They are tiles, or strips as wide as the image. ---
+    is_tiled Bool
+    block_width Int
+    block_height Int
+    offsets Values
+    --- The sizes of the blocks in the file. ---
+    sizes Values
+    --- So many columns and rows of pixels share one color. Only YCbCr has other numbers than 1. ---
+    share_x Int
+    share_y Int
+    --- The parts of red, green and blue in the brightness of YCbCr. ---
+    luma [3]Float
+    --- The numbers in the file for black and white, and for no color and full color. ---
+    range [6]Float
+}
+
+fun Page.parse(d &Directory) !Page {
+    let width = try d.number(256, 0)
+    let height = try d.number(257, 0)
+    let samples = try d.number(277, 1)
+    if width == 0 or height == 0 or samples == 0 {
+        return DecodeErr.malformed
+    }
+    let compression = when try d.number(259, 1) {
+        case 1: Compression.none
+        case 2: Compression.fax_runs
+        case 3: Compression.fax_group_3
+        case 4: Compression.fax_group_4
+        case 5: Compression.lzw
+        case 7: Compression.jpeg
+        case 8 or 32946: Compression.deflate
+        case 32773: Compression.packbits
+        else: return DecodeErr.unsupported
+    }
+    let is_fax = is_fax(compression)
+    -- The standard wants the tag, but some files do not have it. libtiff picks the same colors
+    -- then.
+    let usual = when {
+        case samples >= 3: 2
+        case is_fax: 0
+        else: 1
+    }
+    let colors = when try d.number(262, usual) {
+        case 0: Colors.white_is_zero
+        case 1: Colors.black_is_zero
+        case 2: Colors.rgb
+        case 3: Colors.palette
+        case 5: Colors.cmyk
+        -- Some files have only the brightness. Pillow reads them too.
+        case 6: if samples == 1 { Colors.black_is_zero } else { Colors.ycbcr }
+        else: return DecodeErr.unsupported
+    }
+    if samples < colors.count {
+        return DecodeErr.malformed
+    }
+
+    -- Some files have one depth for all numbers of a pixel, and others have more depths than
+    -- numbers.
+    let depths = try d.find(258)
+    let bits = if depths.len() == 0 { 1 } else { depths.get(0) }
+    for i in 0..cmp.min(depths.len(), samples) {
+        if depths.get(i) != bits {
+            return DecodeErr.unsupported
+        }
+    }
+    -- 1 is a number without a sign, and 4 is a number of an unknown kind. The standard says to read
+    -- the second one like the first one.
+    let kinds = try d.find(339)
+    for i in 0..cmp.min(kinds.len(), samples) {
+        let kind = kinds.get(i)
+        if kind != 1 and kind != 4 {
+            return DecodeErr.unsupported
+        }
+    }
+    let is_valid_depth = when bits {
+        case 1 or 2 or 4: colors != Colors.ycbcr and compression != Compression.jpeg
+        case 8: true
+        case 16: colors != Colors.ycbcr and colors != Colors.palette and compression != Compression.jpeg
+        else: false
+    }
+    -- A tag says which inks there are, and 1 is CMYK.
+    if not is_valid_depth or (colors == Colors.cmyk and (try d.number(332, 1)) != 1) {
+        return DecodeErr.unsupported
+    }
+
+    -- 1 is alpha that the colors are multiplied with, and 2 is alpha that they are not multiplied
+    -- with. Corel Draw writes 999 for the second one. Others are no alpha.
+    let extras = try d.find(338)
+    mut alpha_at = -1
+    mut is_premultiplied = false
+    for i in 0..cmp.min(extras.len(), samples - colors.count) {
+        let kind = extras.get(i)
+        if alpha_at < 0 and (kind == 1 or kind == 2 or kind == 999) {
+            alpha_at = colors.count + i
+            -- The number of a color cannot be multiplied.
+            is_premultiplied = kind == 1 and colors != Colors.palette
+        }
+    }
+    -- The standard wants the tag, but some files do not have it. FFmpeg, ImageMagick and Pillow
+    -- take the fourth number for alpha too.
+    if extras.len() == 0 and colors == Colors.rgb and samples == 4 {
+        alpha_at = 3
+    }
+    let gray_or_rgb = if colors == Colors.white_is_zero or colors == Colors.black_is_zero { 1 } else { 3 }
+    let format = image.PixelFormat.new(
+        if alpha_at < 0 { gray_or_rgb } else { gray_or_rgb + 1 }, if bits == 16 { 16 } else { 8 })
+
+    mut palette = [768 of U8(0)]
+    if colors == Colors.palette {
+        -- All red values come first, then all green ones and then all blue ones.
+        let map = try d.find(320)
+        let count = map.len() / 3
+        if count == 0 {
+            return DecodeErr.malformed
+        }
+        -- They have 16 bits, but some old programs write 8 bits. libtiff finds out like this too.
+        mut max = 0
+        for i in 0..3 * cmp.min(count, 256) {
+            max = cmp.max(max, map.get(i))
+        }
+        let shift = if max < 256 { 0 } else { 8 }
+        for i in 0..cmp.min(count, 256) {
+            for k in 0..3 {
+                palette[3 * i + k] = (map.get(k * count + i) >> shift).to_u8_wrapping()
+            }
+        }
+    }
+
+    -- libtiff knows this tag only for these compressions. Files with others have it by accident.
+    let is_predictable = compression == Compression.lzw or compression == Compression.deflate
+    let predictor = if is_predictable { try d.number(317, 1) } else { 1 }
+    if predictor > 2 or (predictor == 2 and bits < 8) {
+        return DecodeErr.unsupported
+    }
+    let planar = try d.number(284, 1)
+    if planar < 1 or planar > 2 {
+        return DecodeErr.malformed
+    }
+    let is_planar = planar == 2 and samples > 1
+    if is_fax and (bits != 1 or (samples > 1 and not is_planar)) {
+        return DecodeErr.malformed
+    }
+    let fax_options = when {
+        case compression == Compression.fax_group_3: try d.number(292, 0)
+        case compression == Compression.fax_group_4: try d.number(293, 0)
+        else: 0
+    }
+    -- The second bit says that some rows are not compressed.
+    if fax_options & 2 != 0 {
+        return DecodeErr.unsupported
+    }
+
+    mut share = [1, 1]
+    mut luma = [0.299, 0.587, 0.114]
+    mut range = [0.0, 255.0, 128.0, 255.0, 128.0, 255.0]
+    mut jpeg_tables = b""
+    let is_jpeg_ycbcr = colors == Colors.ycbcr and compression == Compression.jpeg and not is_planar
+    if compression == Compression.jpeg {
+        let is_valid_count = samples == 1 or samples == 3 or (samples == 4 and not is_jpeg_ycbcr)
+        if not is_planar and not is_valid_count {
+            return DecodeErr.unsupported
+        }
+        jpeg_tables = (try d.find(347)).bytes
+        -- All tables that the format allows have less than 3 KB together. They are read again for
+        -- every block, so many blocks with large ones would take very long.
+        if jpeg_tables.len > 4096 {
+            return DecodeErr.unsupported
+        }
+    }
+    if colors == Colors.ycbcr and not is_jpeg_ycbcr {
+        let sharing = try d.find(530)
+        share = if sharing.len() < 2 { [2, 2] } else { [sharing.get(0), sharing.get(1)] }
+        for n in share {
+            if n != 1 and n != 2 and n != 4 {
+                return DecodeErr.malformed
+            }
+        }
+        if share[0] * share[1] > 1 and (is_planar or samples > 3 or predictor == 2) {
+            return DecodeErr.unsupported
+        }
+        let own_luma = try d.find(529, is_fraction = true)
+        if own_luma.len() >= 6 {
+            luma = [own_luma.fraction(0), own_luma.fraction(1), own_luma.fraction(2)]
+        }
+        let own_range = try d.find(532, is_fraction = true)
+        if own_range.len() >= 12 {
+            for i in 0..6 {
+                range[i] = own_range.fraction(i)
+            }
+        }
+    }
+
+    let tile_width = try d.number(322, 0)
+    let tile_height = try d.number(323, 0)
+    let is_tiled = tile_width > 0 or tile_height > 0
+    if is_tiled and (tile_width == 0 or tile_height == 0) {
+        return DecodeErr.malformed
+    }
+    let strip_height = try d.number(278, 0)
+    let block_height = when {
+        case is_tiled: tile_height
+        case strip_height == 0: height
+        else: strip_height
+    }
+    -- Some files with tiles have the tags for strips here. libtiff takes both for the same.
+    let tile_offsets = try d.find(324)
+    let offsets = if tile_offsets.len() > 0 { tile_offsets } else { try d.find(273) }
+    let tile_sizes = try d.find(325)
+    let sizes = if tile_sizes.len() > 0 { tile_sizes } else { try d.find(279) }
+    if offsets.len() == 0 {
+        return DecodeErr.malformed
+    }
+    let is_low_first = (try d.number(266, 1)) == 2 and compression != Compression.jpeg
+    let block_width = if is_tiled { tile_width } else { width }
+    let stored_colors = if is_jpeg_ycbcr { Colors.rgb } else { colors }
+    Page(
+        width, height, format, stored_colors, bits, samples, alpha_at, is_premultiplied, palette, is_planar,
+        d.is_little, compression, is_low_first, predictor == 2, fax_options & 1 == 1, jpeg_tables, is_jpeg_ycbcr,
+        is_tiled, block_width, block_height, offsets, sizes, share[0], share[1], luma, range)
+}
+
+--- What a TIFF file says about one of its pages. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself for this page. ---
+    pub format image.PixelFormat
+    --- How many pages the file has. It is the same for each page.
+
+        Some files have a small copy of the image as another page. ---
+    pub page_count Int
+    --- The shape of a pixel, or `None` if the file does not say it.
+
+        A fax can have pixels that are twice as high as wide. ---
+    pub pixel_aspect ?image.PixelAspect
+    turned ?Int
+    profile []U8
+}
+
+--- Read everything but the pixels of the page with the number `page`.
+
+    Return `DecodeErr.no_such_page` if there is none. The first one has the number 0. ---
+pub fun Info.parse(data []U8, page Int = 0) !Info {
+    let @local = Arena()
+    let pages = try find_pages(data, @local)
+    if page < 0 or page >= pages.len {
+        return DecodeErr.no_such_page
+    }
+    let d = try Directory.new(data, pages[page])
+    let p = try Page.parse(&d)
+    -- Many programs write a wrong number instead of the 0 behind the last page.
+    let page_count = match Directory.new(data, pages[pages.len - 1]) {
+        case Err: pages.len - 1
+        else: pages.len
+    }
+    -- Damage in the other tags does not matter for the pixels.
+    let turned = d.number(274, 0).or_default(0)
+    let nothing = Values(b"", 1, false)
+    let across = d.find(282, is_fraction = true).or_default(nothing)
+    let down = d.find(283, is_fraction = true).or_default(nothing)
+    Info(
+        p.width, p.height, p.format, page_count, find_aspect(&across, &down),
+        if turned >= 1 and turned <= 8 { Option(turned) } else { None() }, d.find(34675).or_default(nothing).bytes)
+}
+
+--- Return the shape of a pixel from the numbers of pixels per inch in both directions. ---
+fun find_aspect(across &Values, down &Values) ?image.PixelAspect {
+    if across.len() < 2 or down.len() < 2 {
+        return None()
+    }
+    mut n = [across.get(0), across.get(1), down.get(0), down.get(1)]
+    for i in 0..2 {
+        -- The products below need numbers with less than 32 bits. Old versions of libtiff write
+        -- numbers with 32 bits.
+        if n[2 * i] >> 31 != 0 or n[2 * i + 1] >> 31 != 0 {
+            n[2 * i] = n[2 * i] >> 1
+            n[2 * i + 1] = n[2 * i + 1] >> 1
+        }
+    }
+    -- More pixels per inch make a pixel smaller, so the numbers change sides.
+    let width = n[2] * n[1]
+    let height = n[0] * n[3]
+    if width == 0 or height == 0 {
+        return None()
+    }
+    mut divisor = width
+    mut rest = height
+    for rest != 0 {
+        let next = divisor % rest
+        divisor = rest
+        rest = next
+    }
+    image.PixelAspect(width / divisor, height / divisor)
+}
+
+--- Return how the page has to be turned for viewing, a number from 1 to 8 as EXIF defines it.
+
+    1 means that the pixels are upright already. 3, 6 and 8 mean that they have to be turned
+    clockwise by 180, 90 and 270 degrees. 2, 4, 5 and 7 are mirrored as well. `decode()` leaves the
+    pixels as they are.
+
+    Return `None` if the file has no valid orientation. ---
+pub fun Info.orientation(i &Info) ?Int { i.turned }
+
+--- Return the ICC color profile, or `None` if the file has none. It is a slice of the data.
+
+    The colors of an image without a profile are sRGB. `decode()` does not convert the colors, so an
+    image with another profile looks wrong if it is shown as sRGB. ---
+pub fun Info.icc_profile(i &Info) ?[]U8 { if i.profile.len == 0 { None() } else { i.profile } }
+
+--- Decode one page. The first one has the number 0.
+
+    Without a `format` the pixels have the one of `Info.format`. This is `gray` or `rgb`, with 16 bits
+    if the file has 16 bits per value, and with alpha if the file has it. Colors that are multiplied
+    with alpha are divided by it. The colors are not converted from the profile of the page, see
+    `Info.icc_profile()`, and the page is not turned, see `Info.orientation()`.
+
+    CMYK is converted to RGB with a simple formula. The colors look brighter than on paper.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and
+    of everything that decoding needs on the way, except for the size of the data and about 200 KB.
+    Return `DecodeErr.too_large` if the page needs more.
+
+    A page that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match tiff.decode(data, @a) {
+            case Err: try tiff.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts are black, or transparent in a format with alpha. Damage in front of the pixels is
+    still an error. A damaged row in a page with fax compression is partly white, also without
+    `allow_damage`. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    page Int = 0,
+) !image.Image {
+    let @local = Arena()
+    let pages = try find_pages(data, @local)
+    if page < 0 or page >= pages.len {
+        return DecodeErr.no_such_page
+    }
+    let d = try Directory.new(data, pages[page])
+    let p = try Page.parse(&d)
+
+    -- The pixels are there twice if they have to be converted. The width and the height have 32
+    -- bits, and a product of all sizes could be too large for an `Int`.
+    let format = format.or_default(p.format)
+    let pixel_size = if format == p.format { format.size } else { format.size + p.format.size }
+    if p.width > max_size / (p.height * pixel_size) {
+        return DecodeErr.too_large
+    }
+    let image_size = p.width * p.height * pixel_size
+    let max_rows = if p.is_tiled { p.block_height } else { cmp.min(p.block_height, p.height) }
+    let plane_count = when {
+        case not p.is_planar: 1
+        case p.alpha_at < 0: p.colors.count
+        else: p.colors.count + 1
+    }
+    -- Unpacking a fax needs 32 bytes for each column.
+    let fax_size = if is_fax(p.compression) { 32 * p.block_width } else { 0 }
+    let line_size = p.line_size()
+    let max_lines = div_ceil(max_rows, p.share_y)
+    if line_size > (max_size - image_size - fax_size) / (max_lines * plane_count) {
+        return DecodeErr.too_large
+    }
+    let block_size = line_size * max_lines * plane_count
+    let size_left = max_size - image_size - block_size
+
+    let across = div_ceil(p.width, p.block_width)
+    let count = across * div_ceil(p.height, p.block_height)
+    let last_plane = if p.is_planar { cmp.max(p.colors.count - 1, p.alpha_at) } else { 0 }
+    if p.offsets.len() < (last_plane + 1) * count {
+        return DecodeErr.malformed
+    }
+    let out = @a.slice.<U8>(p.width * p.height * format.size, 0)
+    let pixels = if format == p.format { out } else { @local.slice.<U8>(p.width * p.height * p.format.size, 0) }
+    let block = @local.slice.<U8>(block_size, 0)
+    -- Many blocks can be the same bytes of the file, and unpacking them again and again could take
+    -- very long. Pillow has the same limit: All blocks together can take the size of the file and
+    -- one byte for each byte that they unpack to.
+    mut budget = data.len
+    for i in 0..count {
+        let left = i % across * p.block_width
+        let top = i / across * p.block_height
+        let rows = if p.is_tiled { p.block_height } else { cmp.min(p.block_height, p.height - top) }
+        let size = line_size * div_ceil(rows, p.share_y)
+        -- This many pixels are there in all planes, counted from the top left.
+        mut there = rows * p.block_width
+        for k in 0..plane_count {
+            let plane = if p.is_planar and k == p.colors.count { p.alpha_at } else { k }
+            let index = plane * count + i
+            let start = cmp.min(p.offsets.get(index), data.len)
+            let stored = if index < p.sizes.len() { p.sizes.get(index) } else { 0 }
+            -- The sizes are missing in some files and wrong in others. They are not needed without
+            -- compression. A compressed block knows by itself where it ends.
+            let packed_size = when {
+                case p.compression == Compression.none: size
+                case stored == 0: data.len - start
+                else: stored
+            }
+            if packed_size > data.len - start and not allow_damage {
+                return DecodeErr.malformed
+            }
+            let packed = data[start..cmp.min(start + packed_size, data.len)]
+            budget += size - packed.len
+            if budget < 0 {
+                return DecodeErr.malformed
+            }
+            let out = block[k * size..(k + 1) * size]
+            -- The header of the file is at 0, so this block is missing.
+            let is_missing = start == 0 or packed.len == 0
+            let len = if is_missing { 0 } else { try p.unpack(packed, out, rows, allow_damage, size_left) }
+            if len < size and not allow_damage {
+                return DecodeErr.malformed
+            }
+            if p.has_predictor {
+                p.add_differences(out[0..len])
+            }
+            let step = if p.is_planar { 1 } else { p.samples }
+            let last_line = if p.share_x * p.share_y > 1 { 0 } else { len % line_size * 8 / (p.bits * step) }
+            there = cmp.min(there, len / line_size * p.share_y * p.block_width + cmp.min(last_line, p.block_width))
+        }
+        p.draw(block, size, there, left, top, pixels)
+    }
+    if format != p.format {
+        image.convert_pixels(pixels, p.format, out, format)
+    }
+    image.Image(p.width, p.height, format, out)
+}
+
+--- Return the size of a row in a block.
+
+    If pixels share a color, these are all rows that share one. ---
+fun Page.line_size(p &Page) Int {
+    if p.share_x * p.share_y > 1 {
+        return div_ceil(p.block_width, p.share_x) * (p.share_x * p.share_y + 2)
+    }
+    div_ceil(p.block_width * p.bits * if p.is_planar { 1 } else { p.samples }, 8)
+}
+
+--- Unpack one plane of a block into `out` and return how many bytes of it are there.
+
+    Damage ends the data. `max_size` is the limit for the memory of a JPEG decoder. ---
+fun Page.unpack(p &Page, packed []U8, out []mut U8, rows Int, allow_damage Bool, max_size Int) !Int {
+    let @local = Arena()
+    let packed = if p.is_low_first { reverse_bits(packed, @local) } else { packed }
+    match p.compression {
+        case Compression.none: out.set(packed)
+        case Compression.packbits: packbits.decompress(packed, out).len
+        case Compression.lzw:
+            -- Before TIFF 5.0 the lowest bit came first. Every block starts with the code 256, so
+            -- this is easy to see. libtiff does the same.
+            if packed.len >= 2 and packed[0] == 0 and packed[1] & 1 == 1 {
+                return DecodeErr.unsupported
+            }
+            mut codes = lzw.Decompressor.new(packed, lzw.Format.tiff, 8, @local)
+            read_all(&mut codes, out)
+        case Compression.deflate:
+            mut source = io.SliceReader<U8>.new(packed)
+            mut z = zlib.Decompressor<io.SliceReader<U8>>.new(&mut source, @local)
+            read_all(&mut z, out)
+        case Compression.fax_runs or Compression.fax_group_3 or Compression.fax_group_4:
+            let k = when {
+                case p.compression == Compression.fax_group_4: -1
+                case p.has_fax_differences: 1
+                else: 0
+            }
+            let params = ccitt.Params(
+                k = k, columns = p.block_width, rows = rows, end_of_line = false,
+                byte_align = p.compression == Compression.fax_runs, end_of_block = false, black_is_1 = true)
+            ccitt.decode_rows(packed, params, out) * div_ceil(p.block_width, 8)
+        case Compression.jpeg:
+            -- Together with the tables this is a JPEG file. A tag of the TIFF file says what the colors
+            -- are, and the marker of Adobe says YCbCr for the only ones that `std.jpeg` converts.
+            let file = List<U8>.new(p.jpeg_tables.len + packed.len + 32, @local)
+            file.push_all(b"\xFF\xD8\xFF\xEE\0\x0EAdobe\0\x64\0\0\0\0\x01")
+            _ = copy_segments(p.jpeg_tables, file)
+            file.push_all(copy_segments(packed, file))
+            let bytes = file.to_slice(@local)
+            let info = try jpeg.Info.parse(bytes, @local) else e {
+                return if e == jpeg.DecodeErr.unsupported { DecodeErr.unsupported } else { 0 }
+            }
+            -- The last strip can be as high as the others.
+            let is_gray = info.format == image.PixelFormat.gray
+            if info.width != p.block_width or info.height > p.block_height or (p.is_jpeg_ycbcr and is_gray) {
+                return 0
+            }
+            let read = fun[bytes, p, allow_damage, max_size, @local]() ![]U8 {
+                if p.is_jpeg_ycbcr {
+                    let img = try jpeg.decode(bytes, @local, image.PixelFormat.rgb, allow_damage, max_size)
+                    return img.pixels
+                }
+                let raw = try jpeg.decode_channels(bytes, @local, allow_damage, max_size)
+                if raw.count == (if p.is_planar { 1 } else { p.samples }) { raw.values } else { b"" }
+            }
+            let values = try read() else e {
+                return match e {
+                    case jpeg.DecodeErr.too_large: DecodeErr.too_large
+                    case jpeg.DecodeErr.unsupported: DecodeErr.unsupported
+                    else: 0
+                }
+            }
+            out.set(values)
+    }
+}
+
+--- Copy the parts of a JPEG file that are in front of the pixels, and return the rest.
+
+    The parts of programs are left out, because they can say something about the colors. ---
+fun copy_segments(data []U8, out &mut List<U8>) []U8 {
+    -- The first two bytes are the start of the file.
+    mut at = 2
+    for at + 4 <= data.len and data[at] == 0xFF {
+        let marker = data[at + 1].to_int()
+        let end = at + 2 + ((data[at + 2].to_int() << 8) | data[at + 3].to_int())
+        -- The pixels or the end of the file.
+        if marker == 0xDA or marker == 0xD9 or end > data.len {
+            break
+        }
+        if marker < 0xE0 or marker > 0xEF {
+            out.push_all(data[at..end])
+        }
+        at = end
+    }
+    data[cmp.min(at, data.len)..]
+}
+
+--- Fill `out` and return how many bytes are there. Damage ends the data. ---
+fun read_all<R io.Reader<U8>>(r &mut R, out []mut U8) Int {
+    mut len = 0
+    for len < out.len {
+        let part = try r.read(out[len..]) else { break }
+        if part.len == 0 {
+            break
+        }
+        len += part.len
+    }
+    len
+}
+
+fun reverse_bits(data []U8, @a Arena) []U8 {
+    let out = @a.slice.<U8>(data.len, 0)
+    for byte, i in data {
+        let pairs = ((byte & 0x55) << 1) | ((byte >> 1) & 0x55)
+        let fours = ((pairs & 0x33) << 2) | ((pairs >> 2) & 0x33)
+        out[i] = (fours << 4) | (fours >> 4)
+    }
+    out
+}
+
+--- Turn the differences to the pixel on the left into the numbers themselves. ---
+fun Page.add_differences(p &Page, plane []mut U8) void {
+    let line_size = p.line_size()
+    let step = (if p.is_planar { 1 } else { p.samples }) * p.bits / 8
+    mut start = 0
+    for start < plane.len {
+        let line = plane[start..cmp.min(start + line_size, plane.len)]
+        if p.bits == 8 {
+            for i in step..line.len {
+                line[i] = line[i] +% line[i - step]
+            }
+        } else {
+            -- The low byte of a number is the first or the second one.
+            let low = if p.is_little { 0 } else { 1 }
+            for i in step / 2..line.len / 2 {
+                let sum = p.number_16(line, 2 * i) + p.number_16(line, 2 * i - step)
+                line[2 * i + low] = sum.to_u8_wrapping()
+                line[2 * i + 1 - low] = (sum >> 8).to_u8_wrapping()
+            }
+        }
+        start += line_size
+    }
+}
+
+fun Page.number_16(p &Page, b []U8, at Int) Int {
+    if p.is_little { b[at].to_int() | (b[at + 1].to_int() << 8) } else { (b[at].to_int() << 8) | b[at + 1].to_int() }
+}
+
+--- Draw a block with its top left corner at `left` and `top`.
+
+    `block` has one plane after the other, with `size` bytes for each. Only the first `there` pixels
+    are drawn. ---
+fun Page.draw(p &Page, block []U8, size Int, there Int, left Int, top Int, pixels []mut U8) void {
+    let line_size = p.line_size()
+    let visible = cmp.min(p.block_width, p.width - left)
+    let has_alpha = p.alpha_at >= 0
+    let count = p.colors.count
+    let used = if has_alpha { count + 1 } else { count }
+    let is_shared = p.share_x * p.share_y > 1
+    let max = (1 << p.bits) - 1
+    -- The results have 8 or 16 bits.
+    let out_max = if p.bits == 16 { 65535 } else { 255 }
+    let scale = out_max / max
+    let channels = p.format.channels
+    -- Nothing has to be done for such pixels, but for the order of the bytes.
+    let is_direct = (p.colors == Colors.black_is_zero or p.colors == Colors.rgb) and p.samples == channels and
+        not p.is_planar and not p.is_premultiplied and p.bits >= 8
+    let is_black_and_white = p.bits == 1 and p.samples == 1 and p.colors != Colors.palette
+    let zero = if p.colors == Colors.white_is_zero { U8(255) } else { U8(0) }
+    for y in 0..cmp.min(p.block_height, p.height - top) {
+        let width = cmp.min(visible, there - y * p.block_width)
+        if width <= 0 {
+            break
+        }
+        let start = ((top + y) * p.width + left) * p.format.size
+        let row = pixels[start..start + width * p.format.size]
+        when {
+        case is_direct and p.bits == 16 and p.is_little:
+            let line = block[y * line_size..y * line_size + row.len]
+            for i in 0..row.len / 2 {
+                row[2 * i] = line[2 * i + 1]
+                row[2 * i + 1] = line[2 * i]
+            }
+            continue
+        case is_direct:
+            _ = row.set(block[y * line_size..y * line_size + row.len])
+            continue
+        case is_black_and_white:
+            let line = block[y * line_size..(y + 1) * line_size]
+            for x in 0..width {
+                row[x] = if line[x / 8] & (0x80 >> (x % 8).to_u8_wrapping()) == 0 { zero } else { 255 - zero }
+            }
+            continue
+        else:
+        }
+        for x in 0..width {
+            -- These are the colors and then the alpha.
+            mut v = [5 of 0]
+            for k in 0..used {
+                if is_shared {
+                    -- A group of pixels has the brightness of each one and then the two colors.
+                    let group_len = p.share_x * p.share_y + 2
+                    let group = block[y / p.share_y * line_size + x / p.share_x * group_len..][0..group_len]
+                    let at = if k == 0 { y % p.share_y * p.share_x + x % p.share_x } else { group_len - 3 + k }
+                    v[k] = group[at].to_int()
+                    continue
+                }
+                let place = if k == count { p.alpha_at } else { k }
+                let line = if p.is_planar { block[k * size + y * line_size..] } else { block[y * line_size..] }
+                let i = if p.is_planar { x } else { x * p.samples + place }
+                v[k] = when p.bits {
+                    case 8: line[i].to_int()
+                    case 16: p.number_16(line, 2 * i)
+                    else: (line[i * p.bits / 8].to_int() >> (8 - p.bits - i * p.bits % 8)) & max
+                }
+            }
+            if p.is_premultiplied and v[count] < max {
+                for k in 0..count {
+                    v[k] = if v[count] == 0 { 0 } else { cmp.min((v[k] * max + v[count] / 2) / v[count], max) }
+                }
+            }
+            let index = v[0]
+            for k in 0..used {
+                v[k] *= scale
+            }
+            let rgb [3]Int = match p.colors {
+                case Colors.white_is_zero: [out_max - v[0], 0, 0]
+                case Colors.black_is_zero or Colors.rgb: [v[0], v[1], v[2]]
+                case Colors.palette:
+                    let color = p.palette[3 * index..3 * index + 3]
+                    [color[0].to_int(), color[1].to_int(), color[2].to_int()]
+                case Colors.cmyk:
+                    -- The black ink darkens the other three.
+                    let light = out_max - v[3]
+                    [
+                        ((out_max - v[0]) * light + out_max / 2) / out_max,
+                        ((out_max - v[1]) * light + out_max / 2) / out_max,
+                        ((out_max - v[2]) * light + out_max / 2) / out_max,
+                    ]
+                case Colors.ycbcr: p.to_rgb(v[0], v[1], v[2])
+            }
+            for k in 0..channels {
+                let value = if has_alpha and k == channels - 1 { v[count] } else { rgb[k] }
+                if p.bits == 16 {
+                    row[(x * channels + k) * 2] = (value >> 8).to_u8_wrapping()
+                    row[(x * channels + k) * 2 + 1] = value.to_u8_wrapping()
+                } else {
+                    row[x * channels + k] = value.to_u8_wrapping()
+                }
+            }
+        }
+    }
+}
+
+fun Page.to_rgb(p &Page, y Int, cb Int, cr Int) [3]Int {
+    let r = &p.range
+    let l = &p.luma
+    let bright = (y.to_float() - r[0]) * 255.0 / (r[1] - r[0])
+    let blueness = (cb.to_float() - r[2]) * 127.0 / (r[3] - r[2])
+    let redness = (cr.to_float() - r[4]) * 127.0 / (r[5] - r[4])
+    let red = bright + redness * (2.0 - 2.0 * l[0])
+    let blue = bright + blueness * (2.0 - 2.0 * l[2])
+    let green = (bright - l[0] * red - l[2] * blue) / l[1]
+    let to_byte = fun(f Float) Int { cmp.max(cmp.min(f.round().to_int_clamped(), 255), 0) }
+    [to_byte(red), to_byte(green), to_byte(blue)]
+}

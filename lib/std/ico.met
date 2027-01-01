@@ -1,0 +1,202 @@
+--- # ICO
+
+    Decode the icons and cursors of Windows, which are files with the ending `.ico` or `.cur`.
+
+    Such a file has the same picture in several sizes. `decode()` returns the best one, and
+    `Info.parse()` lists all of them. ---
+use std.bmp
+use std.cmp
+use std.image
+use std.list.List
+use std.png
+
+pub enum DecodeErr Err =
+    --- The data is no ICO or CUR file, or it is damaged or cut off. ---
+    | malformed
+    --- A picture uses something that `std.bmp` or `std.png` cannot decode. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+    --- The file has fewer pictures. ---
+    | no_such_picture
+
+let png_signature = b"\x89PNG\r\n\x1A\n"
+
+--- PNG allows no larger number for a size. ---
+let max_u31 = 2147483647
+
+fun le16(b []U8, at Int) Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
+
+fun le32(b []U8, at Int) Int { le16(b, at) | (le16(b, at + 2) << 16) }
+
+fun be32(b []U8, at Int) Int {
+    (b[at].to_int() << 24) | (b[at + 1].to_int() << 16) | (b[at + 2].to_int() << 8) | b[at + 3].to_int()
+}
+
+--- The pixel of a cursor that points at something, counted from the left upper corner. ---
+pub struct Hotspot {
+    pub x Int
+    pub y Int
+}
+
+--- One of the pictures in a file. ---
+pub struct Picture {
+    pub width Int
+    pub height Int
+    --- How many bits a pixel has in the file. ---
+    pub bits Int
+    --- An icon has none. ---
+    pub hotspot ?Hotspot
+    --- This is a PNG file, or a bitmap without a file header. ---
+    data []U8
+}
+
+--- What an ICO or CUR file says about its pictures. ---
+pub struct Info {
+    --- The size of the picture that `decode()` picks by itself. ---
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks for this picture.
+
+        A PNG file has its own one. Everything else is `rgba`, or `rgba_16` if a color has more than
+        8 bits. ---
+    pub format image.PixelFormat
+    --- The number of this picture in `pictures`. ---
+    pub best Int
+    --- These are in the order of the file, and there is at least one. ---
+    pub pictures []Picture
+}
+
+--- Read everything but the pixels.
+
+    The sizes are the ones of the pictures. The list at the start of the file has sizes too, but they
+    are wrong in some files.
+
+    A picture with a damaged header or in an unsupported form is an error. With `allow_damage` it is
+    left out, and it is only an error if no other picture is left. ---
+pub fun Info.parse(data []U8, @a Arena, allow_damage Bool = false) !Info {
+    let @local = Arena()
+    let pictures = try parse_pictures(data, @a, allow_damage)
+    let best = best_of(pictures)
+    let p = pictures[best]
+    let format = if p.data.starts_with(png_signature) {
+        let info = try png.Info.parse(p.data, @local, allow_damage) else e { return own_err(e) }
+        info.format
+    } else {
+        let info = try bmp.Info.parse_dib(p.data, has_mask = true) else e { return own_err(e) }
+        info.format
+    }
+    Info(p.width, p.height, format, best, pictures)
+}
+
+--- Return the error of this module for one from `std.bmp` or `std.png`. ---
+fun own_err(e Err) DecodeErr {
+    match e {
+        case bmp.DecodeErr.too_large or png.DecodeErr.too_large: DecodeErr.too_large
+        case bmp.DecodeErr.unsupported or png.DecodeErr.unsupported: DecodeErr.unsupported
+        else: DecodeErr.malformed
+    }
+}
+
+fun parse_pictures(data []U8, @a Arena, allow_damage Bool) ![]Picture {
+    let is_cursor = data.starts_with(b"\0\0\x02\0")
+    if data.len < 6 or not (is_cursor or data.starts_with(b"\0\0\x01\0")) {
+        return DecodeErr.malformed
+    }
+    let count = le16(data, 4)
+    if count == 0 or 6 + 16 * count > data.len {
+        return DecodeErr.malformed
+    }
+    let @local = Arena()
+    let pictures = List<Picture>.new(16, @local)
+    for i in 0..count {
+        let entry = data[6 + 16 * i..22 + 16 * i]
+        let picture = try parse_picture(data, entry, is_cursor) else e {
+            let is_last = i == count - 1
+            if allow_damage and (pictures.len > 0 or not is_last) {
+                continue
+            }
+            return e
+        }
+        pictures.push(picture)
+    }
+    pictures.to_slice(@a)
+}
+
+--- Read the header of the picture that `entry` in the list of the file stands for. ---
+fun parse_picture(data []U8, entry []U8, is_cursor Bool) !Picture {
+    let start = le32(entry, 12)
+    if start >= data.len {
+        return DecodeErr.malformed
+    }
+    let own = data[start..cmp.min(start + le32(entry, 8), data.len)]
+    let hotspot ?Hotspot = if is_cursor { Hotspot(le16(entry, 4), le16(entry, 6)) } else { None() }
+    if not own.starts_with(png_signature) {
+        let info = try bmp.Info.parse_dib(own, has_mask = true) else e { return own_err(e) }
+        return Picture(info.width, info.height, info.bits, hotspot, own)
+    }
+    -- Every entry can stand for the same large PNG file, so this reads only its first bytes.
+    if own.len < 26 or own[12..16] != b"IHDR" {
+        return DecodeErr.malformed
+    }
+    let width = be32(own, 16)
+    let height = be32(own, 20)
+    if width == 0 or width > max_u31 or height == 0 or height > max_u31 {
+        return DecodeErr.malformed
+    }
+    let channels = when own[25] {
+        case 2: 3
+        case 4: 2
+        case 6: 4
+        else: 1
+    }
+    Picture(width, height, own[24].to_int() * channels, hotspot, own)
+}
+
+--- Return the number of the largest picture.
+
+    If several are equally large, it is the one with the most bits, and then the first one. ---
+fun best_of(pictures []Picture) Int {
+    mut best = 0
+    for p, i in pictures {
+        let b = pictures[best]
+        let size = p.width * p.height
+        let best_size = b.width * b.height
+        if size > best_size or (size == best_size and p.bits > b.bits) {
+            best = i
+        }
+    }
+    best
+}
+
+--- Decode one picture.
+
+    Without an `index` this is the largest one, and among equally large ones the one with the most
+    bits for each pixel. The `index` is a number in `Info.pictures`. If you set `allow_damage`, set it
+    for `Info.parse()` too, because it can leave out pictures.
+
+    Without a `format` a PNG file has its own one, and everything else has alpha. A transparent pixel
+    keeps the color that it has in the file. See `bmp.decode_dib()` for how the alpha is found, and
+    `bmp.decode()` or `png.decode()` for `format`, `allow_damage` and `max_size`. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    index ?Int = None(),
+) !image.Image {
+    let @local = Arena()
+    let pictures = try parse_pictures(data, @local, allow_damage)
+    let i = index.or_default(best_of(pictures))
+    if i < 0 or i >= pictures.len {
+        return DecodeErr.no_such_picture
+    }
+    let own = pictures[i].data
+    let decoded = if own.starts_with(png_signature) {
+        png.decode(own, @a, format, allow_damage, max_size)
+    } else {
+        bmp.decode_dib(own, @a, format, allow_damage, max_size, has_mask = true)
+    }
+    try decoded else e { return own_err(e) }
+}

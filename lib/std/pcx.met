@@ -1,0 +1,292 @@
+--- # PCX
+
+    Decode PCX images, the format of PC Paintbrush, with `decode()`. `Info.parse()` reads the size
+    without decoding the pixels.
+
+    The header has a resolution, but nobody can rely on it. It holds dots per inch, the size of the
+    screen, the size of the image or nothing. So `Info` does not have it. Keep in mind that an image
+    of 320 by 200 pixels usually filled a whole screen with 4:3. ---
+use std.cmp
+use std.image
+
+pub enum DecodeErr Err =
+    --- The data is no PCX image, or it is damaged or cut off. ---
+    | malformed
+    --- The image has several planes with 2 or 4 bits, or two planes with 8 bits. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+
+--- Where the colors of an image with up to 16 colors come from. ---
+pub enum PaletteSource U8 =
+    --- They are the ones in the header. ---
+    | header = 1
+    --- They are the ones of an EGA screen, and what the header has is ignored.
+
+        An image with 2 bits per pixel has the colors of a CGA screen instead, and one with 1 bit is
+        black and white. ---
+    | ega = 2
+
+fun le16(b []U8, at Int) Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
+
+--- The colors of an EGA screen as red, green and blue. ---
+let ega_colors [16][3]U8 = [
+    [0x00, 0x00, 0x00], [0x00, 0x00, 0xAA], [0x00, 0xAA, 0x00], [0x00, 0xAA, 0xAA],
+    [0xAA, 0x00, 0x00], [0xAA, 0x00, 0xAA], [0xAA, 0x55, 0x00], [0xAA, 0xAA, 0xAA],
+    [0x55, 0x55, 0x55], [0x55, 0x55, 0xFF], [0x55, 0xFF, 0x55], [0x55, 0xFF, 0xFF],
+    [0xFF, 0x55, 0x55], [0xFF, 0x55, 0xFF], [0xFF, 0xFF, 0x55], [0xFF, 0xFF, 0xFF],
+]
+
+let header_size = 128
+
+struct Head {
+    version Int
+    is_packed Bool
+    --- The number of bits of a pixel in each plane. ---
+    bits Int
+    planes Int
+    width Int
+    height Int
+    --- This is for one plane. The end of a row can be unused. ---
+    bytes_per_line Int
+}
+
+fun Head.parse(data []U8) !Head {
+    if data.len < header_size or data[0] != 10 or data[1] > 5 or data[2] > 1 {
+        return DecodeErr.malformed
+    }
+    let left = le16(data, 4)
+    let top = le16(data, 6)
+    let right = le16(data, 8)
+    let bottom = le16(data, 10)
+    let h = Head(
+        data[1].to_int(), data[2] == 1, data[3].to_int(), data[65].to_int(), right - left + 1, bottom - top + 1,
+        le16(data, 66))
+    let is_plausible = (h.bits == 1 or h.bits == 2 or h.bits == 4 or h.bits == 8) and h.planes >= 1 and h.planes <= 4
+    if not is_plausible or h.width < 1 or h.height < 1 or 8 * h.bytes_per_line < h.width * h.bits {
+        return DecodeErr.malformed
+    }
+    if h.planes > 1 and (h.bits == 2 or h.bits == 4 or h.bits * h.planes == 16) {
+        return DecodeErr.unsupported
+    }
+    h
+}
+
+fun Head.format(h &Head) image.PixelFormat {
+    when h.bits * h.planes {
+        case 1: image.PixelFormat.gray
+        case 32: image.PixelFormat.rgba
+        else: image.PixelFormat.rgb
+    }
+}
+
+--- Write the colors of an image with up to 16 colors to `palette`, 3 bytes for each. ---
+fun Head.read_palette(h &Head, data []U8, source ?PaletteSource, palette []mut U8) void {
+    let from_file = data[16..64]
+    let count = 1 << (h.bits * h.planes)
+    mut has_one_color = true
+    for i in 3..3 * count {
+        has_one_color = has_one_color and from_file[i] == from_file[i - 3]
+    }
+    let has_colors = match source {
+        case PaletteSource s: s == PaletteSource.header
+        case None:
+            when {
+                -- Four colors were made for a CGA screen, and old files have the number of a set of
+                -- colors here. Version 5 can have it too, and the last two colors are black then.
+                case h.bits == 2:
+                    h.version == 5 and not has_one_color and from_file[6..12] != b"\0\0\0\0\0\0"
+                -- Version 3 has no palette. Such files have random bytes there.
+                case h.version == 3: false
+                else: not has_one_color
+            }
+    }
+    when {
+    case has_colors: _ = palette.set(from_file[..3 * count])
+    case h.bits == 2:
+        -- A CGA screen could only show one of two sets of colors behind a background color. There are
+        -- two ways to store the set, and only this field tells them apart.
+        let is_old = le16(data, 68) == 0
+        let has_white = if is_old { from_file[3] & 0x40 != 0 } else { from_file[4] <= from_file[5] }
+        let is_bright = if is_old { from_file[3] & 0x20 != 0 } else { cmp.max(from_file[4], from_file[5]) > 200 }
+        let first = (if has_white { 3 } else { 2 }) + (if is_bright { 8 } else { 0 })
+        _ = palette.set(ega_colors[(from_file[0] >> 4).to_int()][..])
+        for i in 0..3 {
+            _ = palette[3 + 3 * i..].set(ega_colors[first + 2 * i][..])
+        }
+    else:
+        -- With 8 colors, all of them but black are the bright ones. The paper of old drawings is white
+        -- only then.
+        let first_bright = if count == 8 { 8 } else { 0 }
+        for i in 0..count {
+            _ = palette[3 * i..].set(ega_colors[if i == 0 { 0 } else { first_bright + i }][..])
+        }
+    }
+}
+
+--- What a PCX file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself.
+
+        It is `gray` for black and white, `rgba` for 4 planes with 8 bits, and `rgb` for all others. ---
+    pub format image.PixelFormat
+}
+
+--- Read everything but the pixels. ---
+pub fun Info.parse(data []U8) !Info {
+    let head = try Head.parse(data)
+    Info(head.width, head.height, head.format())
+}
+
+--- Decode an image.
+
+    Without a `format` the image has the one of `Info.format`.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and of
+    everything that decoding needs on the way. Return `DecodeErr.too_large` before any of this memory
+    is taken if the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match pcx.decode(data, @a) {
+            case Err: try pcx.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    The colors of an image with 3 to 16 colors are in the header, but files of version 3 have random
+    bytes there. They get the colors of an EGA screen. An image with 2 bits per pixel gets the colors
+    of a CGA screen if it is older than version 5, or if the last two colors in the header are black.
+    Use `palette` if this gives wrong colors.
+
+    An image with 1 bit per pixel is black and white, because its colors in the header are often
+    wrong. With `PaletteSource.header` you get them, and the image is `rgb` without a `format`.
+
+    Missing parts are black, or transparent if the format has alpha. The palette of an image with 256
+    colors is at the end of the file. If it is missing, you get levels of gray. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    palette ?PaletteSource = None(),
+) !image.Image {
+    let head = try Head.parse(data)
+    let is_from_header = match palette {
+        case PaletteSource s: s == PaletteSource.header
+        case None: false
+    }
+    let is_black_and_white = head.bits * head.planes == 1 and not is_from_header
+    let native = if head.bits < 8 and not is_black_and_white { image.PixelFormat.rgb } else { head.format() }
+    let format = format.or_default(native)
+    let line_size = head.planes * head.bytes_per_line
+    if head.width * head.height * format.size + line_size + head.width * native.size > max_size {
+        return DecodeErr.too_large
+    }
+
+    -- The palette of 256 colors is the end of the file and has a 12 in front.
+    let has_palette = head.bits == 8 and head.planes == 1
+    let palette_at = data.len - 769
+    let is_at_end = has_palette and palette_at >= header_size and data[palette_at] == 12
+    let body = data[header_size..if is_at_end { palette_at } else { data.len }]
+    mut colors = [768 of U8(255)]
+    when {
+    case is_at_end: _ = colors[..].set(data[palette_at + 1..])
+    case has_palette:
+        -- Other data can follow behind the palette. Then the palette is behind the last row.
+        mut left = line_size * head.height
+        mut end = 0
+        for left > 0 and end < body.len {
+            let is_run = head.is_packed and body[end] >= 0xC0
+            left -= if is_run { (body[end] & 0x3F).to_int() } else { 1 }
+            end += if is_run { 2 } else { 1 }
+        }
+        when {
+        case body.len - end >= 769 and body[end] == 12: _ = colors[..].set(body[end + 1..end + 769])
+        case not allow_damage: return DecodeErr.malformed
+        else:
+            for i in 0..768 {
+                colors[i] = (i / 3).to_u8_wrapping()
+            }
+        }
+    case is_black_and_white: _ = colors[..].set(b"\0\0\0")
+    case head.bits < 8: head.read_palette(data, palette, colors[..])
+    else:
+    }
+
+    let @local = Arena()
+    let pixels = @a.slice.<U8>(head.width * head.height * format.size, 0)
+    let line = @local.slice.<U8>(line_size, 0)
+    let row = @local.slice.<U8>(head.width * native.size, 0)
+    let mask = (1 << head.bits) - 1
+    mut pos = 0
+    -- A run can go on in the next row. The format forbids it, but some programs write it.
+    mut run = 0
+    mut value = U8(0)
+    for y in 0..head.height {
+        mut len = cmp.min(run, line_size)
+        run -= len
+        for i in 0..len {
+            line[i] = value
+        }
+        for len < line_size and pos < body.len {
+            if not head.is_packed or body[pos] < 0xC0 {
+                line[len] = body[pos]
+                len += 1
+                pos += 1
+                continue
+            }
+            if pos + 1 == body.len {
+                break
+            }
+            run = (body[pos] & 0x3F).to_int()
+            value = body[pos + 1]
+            pos += 2
+            let end = cmp.min(len + run, line_size)
+            run -= end - len
+            for i in len..end {
+                line[i] = value
+            }
+            len = end
+        }
+        if len < line_size and not allow_damage {
+            return DecodeErr.malformed
+        }
+        -- A pixel counts if it is there in the last plane.
+        let present = cmp.max(len - (head.planes - 1) * head.bytes_per_line, 0) * 8 / head.bits
+        let count = cmp.min(head.width, present)
+        let start = y * head.width * format.size
+        let target = if format == native { pixels[start..start + head.width * native.size] } else { row }
+        if head.bits == 8 and head.planes > 1 {
+            for k in 0..head.planes {
+                let plane = line[k * head.bytes_per_line..]
+                for x in 0..count {
+                    target[x * native.size + k] = plane[x]
+                }
+            }
+        } else {
+            for x in 0..count {
+                let bit = x * head.bits
+                let shift = 8 - head.bits - (bit & 7)
+                mut color = 0
+                for k in 0..head.planes {
+                    color |= ((line[k * head.bytes_per_line + (bit >> 3)].to_int() >> shift) & mask) << k
+                }
+                if native.size == 1 {
+                    target[x] = colors[3 * color]
+                } else {
+                    target[3 * x] = colors[3 * color]
+                    target[3 * x + 1] = colors[3 * color + 1]
+                    target[3 * x + 2] = colors[3 * color + 2]
+                }
+            }
+        }
+        if format != native {
+            image.convert_pixels(row[..count * native.size], native, pixels[start..], format)
+        }
+    }
+    image.Image(head.width, head.height, format, pixels)
+}

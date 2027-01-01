@@ -1,0 +1,395 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+#if not os.wasm
+use std.os
+#end
+use std.test
+use std.tga
+
+--- Return the 18 bytes at the start of an image without a palette. ---
+fun header(kind U8, bits U8, width U8, height U8, @a Arena, flags U8 = 0x20) []U8 {
+    [U8(0), 0, kind, 0, 0, 0, 0, 0, 0, 0, 0, 0, width, 0, height, 0, bits, flags][..].copy(@a)
+}
+
+--- Return the 18 bytes at the start of an image with a palette. ---
+fun palette_header(kind U8, bits U8, color_count U8, color_bits U8, width U8, @a Arena, first U8 = 0) []U8 {
+    [U8(0), 1, kind, first, 0, color_count, 0, color_bits, 0, 0, 0, 0, width, 0, 1, 0, bits, 0x20][..].copy(@a)
+}
+
+--- Add the end of a file of version 2 to an image. ---
+fun with_extension(data []U8, alpha_type U8, @a Arena, aspect_width U8 = 0, aspect_height U8 = 0) []U8 {
+    let extension = @a.slice.<U8>(495, 0)
+    _ = extension.set(b"\xEF\x01")
+    extension[474] = aspect_width
+    extension[476] = aspect_height
+    extension[494] = alpha_type
+    let at = data.len.to_u8_wrapping()
+    data.concat([extension, [at, 0, 0, 0, 0, 0, 0, 0][..], b"TRUEVISION-XFILE.\0"][..], @a)
+}
+
+--- Check the pixels in the format that `decode()` picks, and that `Info` says the same. ---
+fun check(data []U8, width Int, height Int, format image.PixelFormat, want []U8) !void {
+    let @local = Arena()
+    let info = try tga.Info.parse(data)
+    let img = try tga.decode(data, @local)
+    try test.eq(width, info.width)
+    try test.eq(height, info.height)
+    try test.ok(info.format == format)
+    try test.eq(width, img.width)
+    try test.eq(height, img.height)
+    try test.ok(img.format == format)
+    try test.eq(want, img.pixels)
+}
+
+--- Check that the data is an error for `Info.parse()` and `decode()`, also with `allow_damage`. ---
+fun check_header_err(data []U8, want tga.DecodeErr) !void {
+    let @local = Arena()
+    try test.err(tga.Info.parse(data), want)
+    try test.err(tga.decode(data, @local), want)
+    try test.err(tga.decode(data, @local, allow_damage = true), want)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/tga/{path}".build(@a)), @a)
+}
+
+--- Compare the checksum of the pixels of a sample. ---
+fun check_file(path Str, width Int, height Int, format image.PixelFormat, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try tga.Info.parse(data)
+    let img = try tga.decode(data, @local)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    try test.ok(info.format == format, path)
+    try test.ok(img.format == format, path)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+}
+
+--- Damage each byte of a sample, one at a time. The result is an error or an image. ---
+fun check_damaged_bytes(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..data.len {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match tga.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match tga.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let suite = test.Suite.new("decode", @local)
+    suite.test("gray", fun() {
+        let @local = Arena()
+        let data = header(3, 8, 3, 2, @local).concat([b"\x01\x02\x03\x04\x05\x06"][..], @local)
+        try check(data, 3, 2, image.PixelFormat.gray, b"\x01\x02\x03\x04\x05\x06")
+    })
+    suite.test("gray with alpha", fun() {
+        let @local = Arena()
+        let data = header(3, 16, 2, 1, @local).concat([b"\x01\x02\x03\x04"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.gray_alpha, b"\x01\x02\x03\x04")
+    })
+    suite.test("24 bits", fun() {
+        let @local = Arena()
+        let data = header(2, 24, 2, 1, @local).concat([b"\x01\x02\x03\x04\x05\x06"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x03\x02\x01\x06\x05\x04")
+    })
+    suite.test("32 bits", fun() {
+        let @local = Arena()
+        let data = header(2, 32, 2, 1, @local).concat([b"\x01\x02\x03\x04\x05\x06\x07\0"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.rgba, b"\x03\x02\x01\x04\x07\x06\x05\0")
+    })
+    suite.test("15 and 16 bits", fun() {
+        let @local = Arena()
+        -- These are red, green, blue, and 1, 2 and 16 of 31. The highest bit is not used.
+        let pixels = b"\0\x7C\xE0\x03\x1F\x80\x50\x04"
+        let want = b"\xFF\0\0\0\xFF\0\0\0\xFF\x08\x10\x84"
+        let data = header(2, 16, 4, 1, @local).concat([pixels][..], @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, want)
+        let data_15 = header(2, 15, 4, 1, @local).concat([pixels][..], @local)
+        try check(data_15, 4, 1, image.PixelFormat.rgb, want)
+    })
+    suite.test("a palette with 24 bits", fun() {
+        let @local = Arena()
+        let data = palette_header(1, 8, 2, 24, 3, @local).concat(
+            [b"\x01\x02\x03\x04\x05\x06", b"\x01\0\x01"][..], @local)
+        try check(data, 3, 1, image.PixelFormat.rgb, b"\x06\x05\x04\x03\x02\x01\x06\x05\x04")
+    })
+    suite.test("a palette with 15, 16 and 32 bits", fun() {
+        let @local = Arena()
+        let data_15 = palette_header(1, 8, 2, 15, 2, @local).concat([b"\0\x7C\x1F\0", b"\x01\0"][..], @local)
+        try check(data_15, 2, 1, image.PixelFormat.rgb, b"\0\0\xFF\xFF\0\0")
+        let data_16 = palette_header(1, 8, 2, 16, 2, @local).concat([b"\0\x7C\x1F\0", b"\x01\0"][..], @local)
+        try check(data_16, 2, 1, image.PixelFormat.rgb, b"\0\0\xFF\xFF\0\0")
+        let data_32 = palette_header(1, 8, 2, 32, 2, @local).concat(
+            [b"\x01\x02\x03\x04\x05\x06\x07\x08", b"\x01\0"][..], @local)
+        try check(data_32, 2, 1, image.PixelFormat.rgba, b"\x07\x06\x05\x08\x03\x02\x01\x04")
+    })
+    suite.test("a palette that does not start at 0", fun() {
+        let @local = Arena()
+        let data = palette_header(1, 8, 2, 24, 4, @local, first = 5).concat(
+            [b"\x01\x02\x03\x04\x05\x06", b"\x05\x06\x04\x07"][..], @local)
+        -- The last two colors are not in the palette.
+        try check(data, 4, 1, image.PixelFormat.rgb, b"\x03\x02\x01\x06\x05\x04\0\0\0\0\0\0")
+    })
+    suite.test("numbers of colors with 16 bits", fun() {
+        let @local = Arena()
+        let data = palette_header(1, 16, 2, 24, 2, @local).concat(
+            [b"\x01\x02\x03\x04\x05\x06", b"\x01\0\x01\x01"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x06\x05\x04\0\0\0")
+    })
+    suite.test("a palette that the pixels do not use", fun() {
+        let @local = Arena()
+        let data = header(3, 8, 1, 1, @local).copy(@local)
+        data[1] = 1
+        data[5] = 2
+        data[7] = 16
+        try check(data.concat([b"\x01\x02\x03\x04\x05"][..], @local), 1, 1, image.PixelFormat.gray, b"\x05")
+    })
+    suite.test("a text in front of the pixels", fun() {
+        let @local = Arena()
+        let data = header(3, 8, 1, 1, @local).copy(@local)
+        data[0] = 4
+        try check(data.concat([b"text\x05"][..], @local), 1, 1, image.PixelFormat.gray, b"\x05")
+    })
+    suite.test("all four corners as the start", fun() {
+        let @local = Arena()
+        let pixels = b"\x01\x02\x03\x04"
+        let top_left = header(3, 8, 2, 2, @local, flags = 0x20).concat([pixels][..], @local)
+        try check(top_left, 2, 2, image.PixelFormat.gray, b"\x01\x02\x03\x04")
+        let top_right = header(3, 8, 2, 2, @local, flags = 0x30).concat([pixels][..], @local)
+        try check(top_right, 2, 2, image.PixelFormat.gray, b"\x02\x01\x04\x03")
+        let bottom_left = header(3, 8, 2, 2, @local, flags = 0).concat([pixels][..], @local)
+        try check(bottom_left, 2, 2, image.PixelFormat.gray, b"\x03\x04\x01\x02")
+        let bottom_right = header(3, 8, 2, 2, @local, flags = 0x10).concat([pixels][..], @local)
+        try check(bottom_right, 2, 2, image.PixelFormat.gray, b"\x04\x03\x02\x01")
+    })
+    suite.test("compressed", fun() {
+        let @local = Arena()
+        let gray = header(11, 8, 5, 1, @local).concat([b"\x82\x07\x01\x08\x09"][..], @local)
+        try check(gray, 5, 1, image.PixelFormat.gray, b"\x07\x07\x07\x08\x09")
+        let color = header(10, 24, 3, 1, @local).concat([b"\x81\x01\x02\x03\0\x04\x05\x06"][..], @local)
+        try check(color, 3, 1, image.PixelFormat.rgb, b"\x03\x02\x01\x03\x02\x01\x06\x05\x04")
+        let palette = palette_header(9, 8, 2, 24, 3, @local).concat(
+            [b"\x01\x02\x03\x04\x05\x06", b"\x81\x01\0\0"][..], @local)
+        try check(palette, 3, 1, image.PixelFormat.rgb, b"\x06\x05\x04\x06\x05\x04\x03\x02\x01")
+    })
+    suite.test("a packet goes on in the next row", fun() {
+        let @local = Arena()
+        let run = header(11, 8, 2, 2, @local).concat([b"\0\x01\x82\x02"][..], @local)
+        try check(run, 2, 2, image.PixelFormat.gray, b"\x01\x02\x02\x02")
+        let bytes = header(11, 8, 2, 2, @local).concat([b"\0\x01\x02\x02\x03\x04"][..], @local)
+        try check(bytes, 2, 2, image.PixelFormat.gray, b"\x01\x02\x03\x04")
+    })
+    suite.test("a packet is longer than the rest of the image", fun() {
+        let @local = Arena()
+        let data = header(11, 8, 2, 1, @local).concat([b"\xFF\x01"][..], @local)
+        try check(data, 2, 1, image.PixelFormat.gray, b"\x01\x01")
+    })
+    suite.test("the shape of the pixels", fun() {
+        let @local = Arena()
+        let data = header(3, 8, 1, 1, @local).concat([b"\x01"][..], @local)
+        let without = try tga.Info.parse(data)
+        try test.ok(without.pixel_aspect.is_none())
+        let data_zero = with_extension(data, 0, @local, aspect_width = 5)
+        let zero = try tga.Info.parse(data_zero)
+        try test.ok(zero.pixel_aspect.is_none())
+        let data_wide = with_extension(data, 0, @local, aspect_width = 5, aspect_height = 6)
+        let wide = try tga.Info.parse(data_wide)
+        let aspect = try wide.pixel_aspect.or_err(test.AssertErr.mismatch)
+        try test.eq(5, aspect.width)
+        try test.eq(6, aspect.height)
+    })
+    suite.test("another format", fun() {
+        let @local = Arena()
+        let data = header(2, 24, 1, 1, @local).concat([b"\x01\x02\x03"][..], @local)
+        let rgba = try tga.decode(data, @local, format = image.PixelFormat.rgba)
+        try test.ok(rgba.format == image.PixelFormat.rgba)
+        try test.eq(b"\x03\x02\x01\xFF", rgba.pixels)
+        let deep = try tga.decode(data, @local, format = image.PixelFormat.rgb_16)
+        try test.eq(b"\x03\x03\x02\x02\x01\x01", deep.pixels)
+    })
+    suite.test("max_size", fun() {
+        let @local = Arena()
+        let data = header(10, 24, 10, 2, @local).concat([b"\x93\x01\x02\x03"][..], @local)
+        -- These are 60 bytes of pixels and two rows with 40 bytes.
+        _ = try tga.decode(data, @local, max_size = 140)
+        try test.err(tga.decode(data, @local, max_size = 139), tga.DecodeErr.too_large)
+        _ = try tga.decode(data, @local, format = image.PixelFormat.rgba, max_size = 160)
+        try test.err(
+            tga.decode(data, @local, format = image.PixelFormat.rgba, max_size = 159), tga.DecodeErr.too_large)
+        let largest = header(2, 32, 1, 1, @local).copy(@local)
+        _ = largest[12..].set(b"\xFF\xFF\xFF\xFF")
+        try test.err(tga.decode(largest, @local), tga.DecodeErr.too_large)
+    })
+    _ = suite.run()
+
+    let alpha_suite = test.Suite.new("alpha", @local)
+    alpha_suite.test("an image is invisible if the file says so", fun() {
+        let @local = Arena()
+        let color = header(2, 32, 2, 1, @local).concat([b"\x01\x02\x03\0\x04\x05\x06\0"][..], @local)
+        try check(color, 2, 1, image.PixelFormat.rgba, b"\x03\x02\x01\0\x06\x05\x04\0")
+        let visible = try tga.decode(color, @local, format = image.PixelFormat.rgb)
+        try test.eq(b"\x03\x02\x01\x06\x05\x04", visible.pixels)
+        let gray = header(3, 16, 2, 1, @local).concat([b"\x01\0\x02\0"][..], @local)
+        try check(gray, 2, 1, image.PixelFormat.gray_alpha, b"\x01\0\x02\0")
+    })
+    alpha_suite.test("the end of the file says that there is no alpha", fun() {
+        let @local = Arena()
+        let data = header(2, 32, 1, 1, @local).concat([b"\x01\x02\x03\x04"][..], @local)
+        try check(with_extension(data, 0, @local), 1, 1, image.PixelFormat.rgb, b"\x03\x02\x01")
+        try check(with_extension(data, 1, @local), 1, 1, image.PixelFormat.rgb, b"\x03\x02\x01")
+        try check(with_extension(data, 2, @local), 1, 1, image.PixelFormat.rgb, b"\x03\x02\x01")
+        try check(with_extension(data, 3, @local), 1, 1, image.PixelFormat.rgba, b"\x03\x02\x01\x04")
+    })
+    alpha_suite.test("colors that have been multiplied with their alpha", fun() {
+        let @local = Arena()
+        let data = header(2, 32, 3, 1, @local).concat(
+            [b"\x40\x20\x80\x80\x09\x09\x09\0\x90\x10\x80\x80"][..], @local)
+        -- A color cannot be larger than its alpha. The last pixel breaks this.
+        let want = b"\xFF\x40\x80\x80\x09\x09\x09\0\xFF\x20\xFF\x80"
+        try check(with_extension(data, 4, @local), 3, 1, image.PixelFormat.rgba, want)
+    })
+    _ = alpha_suite.run()
+
+    let err_suite = test.Suite.new("errors", @local)
+    err_suite.test("no TGA file", fun() {
+        let @local = Arena()
+        try check_header_err(b"", tga.DecodeErr.malformed)
+        try check_header_err(header(3, 8, 1, 1, @local)[..17], tga.DecodeErr.malformed)
+        try check_header_err(b"a text that is not an image", tga.DecodeErr.malformed)
+        try check_header_err(b"\x89PNG\r\n\x1A\n\0\0\0\x0DIHDR\0\0\0\x01", tga.DecodeErr.malformed)
+    })
+    err_suite.test("a header with wrong values", fun() {
+        let @local = Arena()
+        -- An image of type 0 has no pixels.
+        try check_header_err(header(0, 8, 1, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(header(4, 8, 1, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(header(3, 8, 0, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(header(3, 8, 1, 0, @local), tga.DecodeErr.malformed)
+        try check_header_err(header(3, 24, 1, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(header(2, 8, 1, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(header(1, 8, 1, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(palette_header(1, 24, 1, 24, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(palette_header(1, 8, 0, 24, 1, @local), tga.DecodeErr.malformed)
+        try check_header_err(palette_header(1, 8, 1, 8, 1, @local), tga.DecodeErr.malformed)
+        let data = header(3, 8, 1, 1, @local).copy(@local)
+        data[1] = 2
+        try check_header_err(data, tga.DecodeErr.malformed)
+    })
+    err_suite.test("a cut off in front of the pixels", fun() {
+        let @local = Arena()
+        let data = palette_header(1, 8, 2, 24, 1, @local).concat([b"\x01\x02\x03\x04\x05"][..], @local)
+        try check_header_err(data, tga.DecodeErr.malformed)
+    })
+    err_suite.test("kinds that hardly anybody supports", fun() {
+        let @local = Arena()
+        try check_header_err(header(3, 1, 8, 1, @local), tga.DecodeErr.unsupported)
+        try check_header_err(header(32, 8, 1, 1, @local), tga.DecodeErr.unsupported)
+        try check_header_err(header(33, 8, 1, 1, @local), tga.DecodeErr.unsupported)
+        try check_header_err(header(3, 8, 1, 1, @local, flags = 0x60), tga.DecodeErr.unsupported)
+        try check_header_err(header(3, 8, 1, 1, @local, flags = 0xA0), tga.DecodeErr.unsupported)
+    })
+    err_suite.test("missing pixels are black or transparent", fun() {
+        let @local = Arena()
+        let data = header(2, 24, 2, 2, @local).concat([b"\x01\x02\x03\x04\x05\x06\x07\x08"][..], @local)
+        try test.err(tga.decode(data, @local), tga.DecodeErr.malformed)
+        let img = try tga.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x03\x02\x01\x06\x05\x04\0\0\0\0\0\0", img.pixels)
+        let rgba = try tga.decode(data, @local, format = image.PixelFormat.rgba, allow_damage = true)
+        try test.eq(b"\x03\x02\x01\xFF\x06\x05\x04\xFF\0\0\0\0\0\0\0\0", rgba.pixels)
+    })
+    err_suite.test("missing rows are at the top if the image starts at the bottom", fun() {
+        let @local = Arena()
+        let data = header(3, 8, 2, 2, @local, flags = 0).concat([b"\x01\x02\x03"][..], @local)
+        let img = try tga.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x03\0\x01\x02", img.pixels)
+    })
+    err_suite.test("a cut off in a packet", fun() {
+        let @local = Arena()
+        let bytes = header(11, 8, 4, 1, @local).concat([b"\x03\x01\x02"][..], @local)
+        try test.err(tga.decode(bytes, @local), tga.DecodeErr.malformed)
+        let some = try tga.decode(bytes, @local, allow_damage = true)
+        try test.eq(b"\x01\x02\0\0", some.pixels)
+        let run = header(11, 8, 4, 1, @local).concat([b"\x81\x01\x81"][..], @local)
+        try test.err(tga.decode(run, @local), tga.DecodeErr.malformed)
+        let half = try tga.decode(run, @local, allow_damage = true)
+        try test.eq(b"\x01\x01\0\0", half.pixels)
+        let empty = try tga.decode(header(11, 8, 2, 1, @local), @local, allow_damage = true)
+        try test.eq(b"\0\0", empty.pixels)
+    })
+    _ = err_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    -- The checksums were made with ImageMagick, and the ones of gray with alpha with Pillow.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun() {
+        try check_file("own/ffmpeg-gray.tga", 61, 40, image.PixelFormat.gray, 0x869b66a3)
+        try check_file("own/ffmpeg-palette.tga", 61, 40, image.PixelFormat.rgb, 0x84b42d7d)
+        try check_file("own/ffmpeg-rgb.tga", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/ffmpeg-rgb15.tga", 61, 40, image.PixelFormat.rgb, 0x42f54d56)
+        try check_file("own/ffmpeg-rgba.tga", 61, 40, image.PixelFormat.rgba, 0x73c87c38)
+        try check_file("own/imagemagick-bottom-left.tga", 61, 40, image.PixelFormat.rgb, 0x1e697b4c)
+        try check_file("own/imagemagick-bottom-right.tga", 61, 40, image.PixelFormat.rgb, 0x007418dd)
+        try check_file("own/imagemagick-palette.tga", 61, 40, image.PixelFormat.rgb, 0x84b42d7d)
+        try check_file("own/imagemagick-rgb-rle.tga", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/imagemagick-rgb.tga", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/imagemagick-rgba.tga", 61, 40, image.PixelFormat.rgba, 0x73c87c38)
+        try check_file("own/imagemagick-top-right.tga", 61, 40, image.PixelFormat.rgb, 0x866f5be7)
+        try check_file("own/netpbm-gray.tga", 61, 40, image.PixelFormat.gray, 0x334a9658)
+        try check_file("own/netpbm-palette.tga", 61, 40, image.PixelFormat.rgb, 0x84b42d7d)
+        try check_file("own/netpbm-rgb.tga", 61, 40, image.PixelFormat.rgb, 0x0f605103)
+        try check_file("own/pillow-gray-alpha-rle.tga", 61, 40, image.PixelFormat.gray_alpha, 0xd1b4fe5c)
+        try check_file("own/pillow-gray-alpha.tga", 61, 40, image.PixelFormat.gray_alpha, 0xd1b4fe5c)
+        try check_file("own/pillow-palette.tga", 61, 40, image.PixelFormat.rgb, 0x84b42d7d)
+    })
+    samples_suite.test("files from the tests of Pillow", fun() {
+        try check_file("pillow/200x32_l_bl_raw.tga", 200, 32, image.PixelFormat.gray, 0xad71bfb0)
+        try check_file("pillow/200x32_l_tl_rle.tga", 200, 32, image.PixelFormat.gray, 0xad71bfb0)
+        try check_file("pillow/200x32_la_bl_rle.tga", 200, 32, image.PixelFormat.gray_alpha, 0x89953010)
+        try check_file("pillow/200x32_la_tl_raw.tga", 200, 32, image.PixelFormat.gray_alpha, 0x89953010)
+        try check_file("pillow/200x32_p_bl_raw_origin.tga", 200, 32, image.PixelFormat.rgb, 0x7d65c927)
+        try check_file("pillow/200x32_p_tl_rle.tga", 200, 32, image.PixelFormat.rgb, 0x7d65c927)
+        try check_file("pillow/200x32_rgb_bl_raw.tga", 200, 32, image.PixelFormat.rgb, 0xc8a967ac)
+        try check_file("pillow/200x32_rgb_tl_rle.tga", 200, 32, image.PixelFormat.rgb, 0xc8a967ac)
+        try check_file("pillow/200x32_rgba_bl_rle.tga", 200, 32, image.PixelFormat.rgba, 0x16d0db55)
+        try check_file("pillow/cross_scan_line.tga", 2, 2, image.PixelFormat.gray, 0xd2433660)
+        try check_file("pillow/la.tga", 64, 64, image.PixelFormat.gray_alpha, 0x7b8f0a97)
+        try check_file("pillow/rgba16.tga", 2, 1, image.PixelFormat.rgb, 0xdc0468c8)
+    })
+    samples_suite.test("a file that is cut off in a packet", fun() {
+        let @local = Arena()
+        let data = try read_sample("pillow/cross_scan_line_truncated.tga", @local)
+        try test.err(tga.decode(data, @local), tga.DecodeErr.malformed)
+        let img = try tga.decode(data, @local, allow_damage = true)
+        try test.eq(64, img.width)
+        try test.eq(64, img.height)
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("pillow/rgba16.tga")
+        try check_damaged_bytes("pillow/cross_scan_line.tga")
+        try check_damaged_bytes("own/netpbm-palette.tga")
+    })
+    _ = samples_suite.run()
+    #end
+}

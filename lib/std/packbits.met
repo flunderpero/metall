@@ -1,0 +1,34 @@
+--- # PackBits
+
+    Unpack the run lengths of the Macintosh, which TIFF and ILBM files use too. ---
+use std.cmp
+
+--- Unpack `data` into `out` and return the part of `out` that was filled.
+
+    This never fails. The result is shorter than `out` if the data ends too early. Everything that
+    does not fit into `out` is ignored. ---
+pub fun decompress(data []U8, out []mut U8) []mut U8 {
+    mut pos = 0
+    mut len = 0
+    for pos < data.len and len < out.len {
+        let n = data[pos].to_int()
+        pos += 1
+        when {
+            case n < 128:
+                let end = cmp.min(pos + n + 1, data.len)
+                let count = cmp.min(end - pos, out.len - len)
+                len += out[len..].set(data[pos..pos + count])
+                pos = end
+            -- TIFF and ILBM both say that 128 stands for nothing. In a PDF file it is the end.
+            case n > 128 and pos < data.len:
+                let end = cmp.min(len + 257 - n, out.len)
+                for i in len..end {
+                    out[i] = data[pos]
+                }
+                len = end
+                pos += 1
+            else:
+        }
+    }
+    out[..len]
+}

@@ -1,0 +1,391 @@
+#if not os.wasm
+use std.crc32
+use std.fs
+#end
+use std.ico
+use std.image
+use std.list.List
+#if not os.wasm
+use std.os
+#end
+use std.test
+
+--- This is a PNG file with a red, a green and a blue pixel. ---
+let png_rgb = b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR\0\0\0\x03\0\0\0\x01\x08\x02\0\0\0\x94\x82\x83\xE3\0\0\0\x0EIDATx\xDAc\xF8\xCF\xC0\xC0\0\xC6\0\x0E\xFB\x02\xFE\x14tXB\0\0\0\0IEND\xAEB`\x82"
+
+--- This is a PNG file with one gray pixel. ---
+let png_gray = b"\x89PNG\r\n\x1A\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9BU\0\0\0\nIDATx\xDAch\0\0\0\x82\0\x81\xDAE\x08;\0\0\0\0IEND\xAEB`\x82"
+
+fun le16_bytes(n Int, @a Arena) []U8 {
+    let out = @a.slice.<U8>(2, 0)
+    out[0] = n.to_u8_wrapping()
+    out[1] = (n >> 8).to_u8_wrapping()
+    out
+}
+
+fun le32_bytes(n Int, @a Arena) []U8 {
+    le16_bytes(n & 0xFFFF, @a).concat([le16_bytes(n >> 16, @a)][..], @a)
+}
+
+--- Return the header of a bitmap in an icon. It has twice the height of the picture. ---
+fun dib(width Int, height Int, bits Int, rest []U8, @a Arena, compression Int = 0) []U8 {
+    let zeros = @a.slice.<U8>(20, 0)
+    let size = [le32_bytes(width, @a), le32_bytes(2 * height, @a), le16_bytes(1, @a), le16_bytes(bits, @a)]
+    let start = le32_bytes(40, @a).concat(size[..], @a)
+    start.concat([le32_bytes(compression, @a), zeros, rest][..], @a)
+}
+
+--- Return a file with these pictures.
+
+    The list has the size 16 x 16 for all of them, which is wrong. `kind` is 1 for an icon and 2 for a
+    cursor. The hotspot of the first picture is 3 and 4, and the next one has 1 more. ---
+fun file(kind Int, pictures [][]U8, @a Arena) []U8 {
+    let list = List<U8>.new(64, @a)
+    let rest = List<U8>.new(64, @a)
+    list.push_all(b"\0\0")
+    list.push_all(le16_bytes(kind, @a))
+    list.push_all(le16_bytes(pictures.len, @a))
+    for picture, i in pictures {
+        list.push_all(b"\x10\x10\0\0")
+        list.push_all(le16_bytes(3 + i, @a))
+        list.push_all(le16_bytes(4 + i, @a))
+        list.push_all(le32_bytes(picture.len, @a))
+        list.push_all(le32_bytes(6 + 16 * pictures.len + rest.len, @a))
+        rest.push_all(picture)
+    }
+    list.to_slice(@a).concat([rest.to_slice(@a)][..], @a)
+}
+
+--- Return a picture with one pixel of 24 bits. ---
+fun one_pixel(blue_green_red []U8, @a Arena) []U8 {
+    dib(1, 1, 24, blue_green_red.concat([b"\0\0\0\0\0"][..], @a), @a)
+}
+
+--- Check the picture that `decode()` picks by itself. ---
+fun check(data []U8, width Int, height Int, best Int, format image.PixelFormat, pixels []U8) !void {
+    let @local = Arena()
+    let info = try ico.Info.parse(data, @local)
+    try test.eq(width, info.width)
+    try test.eq(height, info.height)
+    try test.eq(best, info.best)
+    try test.eq(format.debug_name, info.format.debug_name)
+    let img = try ico.decode(data, @local)
+    try test.eq(width, img.width)
+    try test.eq(height, img.height)
+    try test.eq(format.debug_name, img.format.debug_name)
+    try test.eq(pixels, img.pixels)
+}
+
+--- Check that the file is an error with and without `allow_damage`. ---
+fun check_err(data []U8, want ico.DecodeErr) !void {
+    let @local = Arena()
+    try test.err(ico.Info.parse(data, @local), want)
+    try test.err(ico.Info.parse(data, @local, allow_damage = true), want)
+    try test.err(ico.decode(data, @local), want)
+    try test.err(ico.decode(data, @local, allow_damage = true), want)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/ico/{path}".build(@a)), @a)
+}
+
+--- Return the checksum of the pixels as `rgba`.
+
+    The color of a transparent pixel is left out, because programs do not agree on it. ---
+fun checksum(img &image.Image) U32 {
+    let @local = Arena()
+    let pixels = img.convert(image.PixelFormat.rgba, @local).pixels
+    for i in 0..pixels.len / 4 {
+        if pixels[4 * i + 3] == 0 {
+            _ = pixels[4 * i..].set(b"\0\0\0")
+        }
+    }
+    crc32.crc32(pixels)
+}
+
+--- Check one picture of a file. ---
+fun check_picture(path Str, index Int, width Int, height Int, bits Int, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try ico.Info.parse(data, @local)
+    let picture = info.pictures[index]
+    try test.eq(width, picture.width, path)
+    try test.eq(height, picture.height, path)
+    try test.eq(bits, picture.bits, path)
+    let img = try ico.decode(data, @local, index = index)
+    try test.eq(width, img.width, path)
+    try test.eq(height, img.height, path)
+    try test.eq(want, checksum(&img), path)
+}
+
+--- Check how many pictures a file has, and which one is the best. ---
+fun check_best(path Str, count Int, best Int, format image.PixelFormat) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try ico.Info.parse(data, @local)
+    try test.eq(count, info.pictures.len, path)
+    try test.eq(best, info.best, path)
+    try test.eq(format.debug_name, info.format.debug_name, path)
+    let img = try ico.decode(data, @local)
+    let same = try ico.decode(data, @local, index = best)
+    try test.eq(format.debug_name, img.format.debug_name, path)
+    try test.eq(checksum(&same), checksum(&img), path)
+}
+
+--- Damage each byte of a sample, one at a time. The result is an error or an image. ---
+fun check_damaged_bytes(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..data.len {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match ico.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match ico.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let picture_suite = test.Suite.new("pictures", @local)
+    picture_suite.test("a bitmap", fun() {
+        let @local = Arena()
+        -- Two rows from the bottom, then the mask for them. The upper pixel is transparent.
+        let picture = dib(1, 2, 24, b"\x01\x02\x03\0\x04\x05\x06\0\0\0\0\0\x80\0\0\0", @local)
+        try check(file(1, [picture][..], @local), 1, 2, 0, image.PixelFormat.rgba, b"\x06\x05\x04\0\x03\x02\x01\xFF")
+    })
+    picture_suite.test("a bitmap with alpha", fun() {
+        let @local = Arena()
+        let picture = dib(1, 1, 32, b"\x01\x02\x03\x80\x80\0\0\0", @local)
+        try check(file(1, [picture][..], @local), 1, 1, 0, image.PixelFormat.rgba, b"\x03\x02\x01\x80")
+    })
+    picture_suite.test("PNG", fun() {
+        let @local = Arena()
+        let data = file(1, [png_rgb][..], @local)
+        try check(data, 3, 1, 0, image.PixelFormat.rgb, b"\xFF\0\0\0\xFF\0\0\0\xFF")
+        try test.eq(24, (try ico.Info.parse(data, @local)).pictures[0].bits)
+        let gray = file(1, [png_gray][..], @local)
+        try check(gray, 1, 1, 0, image.PixelFormat.gray, b"\x80")
+        try test.eq(8, (try ico.Info.parse(gray, @local)).pictures[0].bits)
+    })
+    picture_suite.test("another format", fun() {
+        let @local = Arena()
+        let data = file(1, [png_rgb][..], @local)
+        let img = try ico.decode(data, @local, image.PixelFormat.gray)
+        try test.eq(b"\x4C\x96\x1D", img.pixels)
+        let bitmap = file(1, [one_pixel(b"\0\0\xFF", @local)][..], @local)
+        let rgb = try ico.decode(bitmap, @local, image.PixelFormat.rgb)
+        try test.eq(b"\xFF\0\0", rgb.pixels)
+    })
+    picture_suite.test("the sizes in the list do not count", fun() {
+        let @local = Arena()
+        let info = try ico.Info.parse(file(1, [png_rgb, one_pixel(b"abc", @local)][..], @local), @local)
+        try test.eq(3, info.pictures[0].width)
+        try test.eq(1, info.pictures[0].height)
+        try test.eq(1, info.pictures[1].width)
+        try test.eq(1, info.pictures[1].height)
+        try test.ok(info.pictures[0].hotspot.is_none())
+    })
+    picture_suite.test("the hotspots of a cursor", fun() {
+        let @local = Arena()
+        let info = try ico.Info.parse(file(2, [png_rgb, one_pixel(b"abc", @local)][..], @local), @local)
+        let none = ico.Hotspot(-1, -1)
+        let first = info.pictures[0].hotspot.or_default(none)
+        try test.eq(3, first.x)
+        try test.eq(4, first.y)
+        let second = info.pictures[1].hotspot.or_default(none)
+        try test.eq(4, second.x)
+        try test.eq(5, second.y)
+    })
+    _ = picture_suite.run()
+
+    let pick_suite = test.Suite.new("which picture", @local)
+    pick_suite.test("the largest one", fun() {
+        let @local = Arena()
+        let small = dib(1, 1, 32, b"\x01\x02\x03\xFF\0\0\0\0", @local)
+        let large = dib(2, 1, 1, b"\0\0\0\0\xFF\xFF\xFF\0\x40\0\0\0\0\0\0\0", @local)
+        let data = file(1, [small, large, small][..], @local)
+        try check(data, 2, 1, 1, image.PixelFormat.rgba, b"\0\0\0\xFF\xFF\xFF\xFF\xFF")
+    })
+    pick_suite.test("the one with the most bits among equal sizes", fun() {
+        let @local = Arena()
+        let few = dib(1, 1, 1, b"\0\0\0\0\xFF\xFF\xFF\0\0\0\0\0\0\0\0\0", @local)
+        let many = dib(1, 1, 32, b"\x01\x02\x03\xFF\0\0\0\0", @local)
+        let data = file(1, [few, one_pixel(b"abc", @local), many, few][..], @local)
+        try check(data, 1, 1, 2, image.PixelFormat.rgba, b"\x03\x02\x01\xFF")
+    })
+    pick_suite.test("the first one if all is equal", fun() {
+        let @local = Arena()
+        let data = file(1, [one_pixel(b"abc", @local), one_pixel(b"def", @local)][..], @local)
+        try check(data, 1, 1, 0, image.PixelFormat.rgba, b"cba\xFF")
+    })
+    pick_suite.test("index", fun() {
+        let @local = Arena()
+        let data = file(1, [png_rgb, one_pixel(b"abc", @local)][..], @local)
+        let first = try ico.decode(data, @local, index = 0)
+        try test.eq(3, first.width)
+        let second = try ico.decode(data, @local, index = 1)
+        try test.eq(b"cba\xFF", second.pixels)
+        try test.err(ico.decode(data, @local, index = 2), ico.DecodeErr.no_such_picture)
+        try test.err(ico.decode(data, @local, index = -1), ico.DecodeErr.no_such_picture)
+    })
+    _ = pick_suite.run()
+
+    let damage_suite = test.Suite.new("damage and limits", @local)
+    damage_suite.test("no ICO file", fun() {
+        let @local = Arena()
+        try check_err(b"", ico.DecodeErr.malformed)
+        try check_err(b"\0\0\x01\0", ico.DecodeErr.malformed)
+        try check_err(file(3, [png_rgb][..], @local), ico.DecodeErr.malformed)
+        try check_err(png_rgb, ico.DecodeErr.malformed)
+    })
+    damage_suite.test("no pictures", fun() {
+        try check_err(b"\0\0\x01\0\0\0", ico.DecodeErr.malformed)
+    })
+    damage_suite.test("the list is cut off", fun() {
+        let @local = Arena()
+        let data = file(1, [png_rgb, png_rgb][..], @local)
+        try check_err(data[..37], ico.DecodeErr.malformed)
+    })
+    damage_suite.test("a picture that is not in the file", fun() {
+        let @local = Arena()
+        try check_err(file(1, [png_rgb][..], @local)[..22], ico.DecodeErr.malformed)
+    })
+    damage_suite.test("a damaged picture beside a good one", fun() {
+        let @local = Arena()
+        let bad_png = png_rgb[..25]
+        let bad_bitmap = one_pixel(b"abc", @local)[..39]
+        let data = file(1, [bad_png, bad_bitmap, one_pixel(b"abc", @local)][..], @local)
+        try test.err(ico.Info.parse(data, @local), ico.DecodeErr.malformed)
+        try test.err(ico.decode(data, @local), ico.DecodeErr.malformed)
+        try test.eq(1, (try ico.Info.parse(data, @local, allow_damage = true)).pictures.len)
+        let img = try ico.decode(data, @local, allow_damage = true)
+        try test.eq(b"cba\xFF", img.pixels)
+    })
+    damage_suite.test("pixels that are cut off", fun() {
+        let @local = Arena()
+        let picture = dib(1, 2, 24, b"\x01\x02\x03\0\x04\x05\x06\0\0\0\0\0\0\0\0\0", @local)
+        let data = file(1, [picture[..44]][..], @local)
+        try test.err(ico.decode(data, @local), ico.DecodeErr.malformed)
+        let img = try ico.decode(data, @local, allow_damage = true)
+        try test.eq(b"\0\0\0\0\x03\x02\x01\xFF", img.pixels)
+        let png_data = file(1, [png_rgb[..45]][..], @local)
+        try test.err(ico.decode(png_data, @local), ico.DecodeErr.malformed)
+        let missing = try ico.decode(png_data, @local, allow_damage = true)
+        try test.eq(b"\0\0\0\0\0\0\0\0\0", missing.pixels)
+    })
+    damage_suite.test("pixels that are not supported yet", fun() {
+        let @local = Arena()
+        -- This is JPEG. It can be left out if there is another picture.
+        try check_err(file(1, [dib(1, 1, 0, b"abcd", @local, 4)][..], @local), ico.DecodeErr.unsupported)
+        let data = file(1, [one_pixel(b"abc", @local), dib(1, 1, 0, b"abcd", @local, 4)][..], @local)
+        try test.err(ico.decode(data, @local), ico.DecodeErr.unsupported)
+        let img = try ico.decode(data, @local, allow_damage = true)
+        try test.eq(b"cba\xFF", img.pixels)
+    })
+    damage_suite.test("max_size", fun() {
+        let @local = Arena()
+        let bitmap = file(1, [one_pixel(b"abc", @local)][..], @local)
+        _ = try ico.decode(bitmap, @local, max_size = 4)
+        try test.err(ico.decode(bitmap, @local, max_size = 3), ico.DecodeErr.too_large)
+        let data = file(1, [png_rgb][..], @local)
+        try test.err(ico.decode(data, @local, max_size = 8), ico.DecodeErr.too_large)
+    })
+    _ = damage_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun() {
+        try check_picture("own/ffmpeg-bmp.ico", 0, 48, 48, 32, 0xa230965b)
+        try check_picture("own/ffmpeg-png.ico", 0, 48, 48, 32, 0xa230965b)
+        try check_picture("own/imagemagick-colors.ico", 0, 20, 20, 4, 0xcfcb9d45)
+        try check_picture("own/imagemagick.ico", 0, 48, 48, 32, 0x22efad47)
+        try check_picture("own/imagemagick.ico", 1, 32, 32, 32, 0x14c6b355)
+        try check_picture("own/imagemagick.ico", 2, 16, 16, 32, 0x58c315a1)
+        try check_picture("own/macos.ico", 0, 48, 48, 32, 0x22efad47)
+        try check_picture("own/pillow-bmp.ico", 0, 16, 16, 32, 0xed249fa4)
+        try check_picture("own/pillow-bmp.ico", 1, 32, 32, 32, 0x9b12ee66)
+        try check_picture("own/pillow-bmp.ico", 2, 48, 48, 32, 0xa230965b)
+        try check_picture("own/pillow-png.ico", 0, 16, 16, 32, 0xed249fa4)
+        try check_picture("own/pillow-png.ico", 1, 32, 32, 32, 0x9b12ee66)
+        try check_picture("own/pillow-png.ico", 2, 48, 48, 32, 0xa230965b)
+    })
+    samples_suite.test("files from the tests of image-rs", fun() {
+        try check_picture("image_rs/bmp-24bpp-mask.ico", 0, 32, 32, 24, 0x9e8acb67)
+        try check_picture("image_rs/bmp-32bpp-alpha.ico", 0, 32, 32, 32, 0x9e8acb67)
+        try check_picture("image_rs/bmp-32bpp-conflicting-and-mask.ico", 0, 16, 16, 32, 0x55108c94)
+        try check_picture("image_rs/lenient-bpp.ico", 0, 256, 256, 1, 0x86442d38)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 0, 32, 32, 4, 0x8ced5897)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 1, 16, 16, 4, 0x0fc6a716)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 2, 48, 48, 8, 0x9052d6cd)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 3, 32, 32, 8, 0x426a09fa)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 4, 16, 16, 8, 0xa544e526)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 5, 48, 48, 32, 0x369021e9)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 6, 32, 32, 32, 0xe46c35f0)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 7, 24, 24, 32, 0x3f079481)
+        try check_picture("image_rs/multiple_entries_with_different_bit_depth.ico", 8, 16, 16, 32, 0x23751ac9)
+        try check_picture("image_rs/png-32bpp-alpha.ico", 0, 32, 32, 32, 0x9e8acb67)
+        try check_picture("image_rs/png_l8.ico", 0, 32, 32, 8, 0xeb2ed948)
+        try check_picture("image_rs/png_rgb8.ico", 0, 32, 32, 24, 0xf338979f)
+        try check_picture("image_rs/smile.ico", 0, 32, 32, 4, 0x291e3bb0)
+        try check_picture("image_rs/smile.ico", 1, 16, 16, 4, 0x485d79bf)
+        try check_picture("image_rs/truncated_mask_32bpp.ico", 0, 64, 64, 32, 0x2206dc8a)
+        try check_picture("image_rs/two-entry-order-test.ico", 0, 48, 48, 8, 0xb59f783a)
+        try check_picture("image_rs/two-entry-order-test.ico", 1, 48, 48, 8, 0x13398f38)
+    })
+    samples_suite.test("files from the tests of Pillow", fun() {
+        try check_picture("pillow/deerstalker.cur", 0, 32, 32, 32, 0x514c0dc7)
+        try check_picture("pillow/hopper.ico", 0, 16, 16, 8, 0xbbb2f497)
+        try check_picture("pillow/hopper_draw.ico", 0, 16, 16, 32, 0xc867214b)
+        try check_picture("pillow/hopper_mask.ico", 0, 16, 16, 1, 0x8d1b00ce)
+        let @local = Arena()
+        let cursor = try ico.Info.parse(try read_sample("pillow/deerstalker.cur", @local), @local)
+        let spot = cursor.pictures[0].hotspot.or_default(ico.Hotspot(-1, -1))
+        try test.eq(0, spot.x)
+        try test.eq(0, spot.y)
+    })
+    samples_suite.test("the best picture", fun() {
+        try check_best("image_rs/multiple_entries_with_different_bit_depth.ico", 9, 5, image.PixelFormat.rgba)
+        try check_best("image_rs/png_l8.ico", 1, 0, image.PixelFormat.gray)
+        try check_best("image_rs/two-entry-order-test.ico", 2, 0, image.PixelFormat.rgba)
+        try check_best("own/imagemagick.ico", 3, 0, image.PixelFormat.rgba)
+        try check_best("own/pillow-bmp.ico", 3, 2, image.PixelFormat.rgba)
+        try check_best("own/pillow-png.ico", 3, 2, image.PixelFormat.rgba)
+    })
+    samples_suite.test("damaged files", fun() {
+        let @local = Arena()
+        try check_err(try read_sample("pillow/mask_1.cur", @local), ico.DecodeErr.malformed)
+        try check_err(try read_sample("pillow/no_cursors.cur", @local), ico.DecodeErr.malformed)
+        let bomb = try read_sample("pillow/decompression_bomb.ico", @local)
+        try test.err(ico.decode(bomb, @local), ico.DecodeErr.too_large)
+        let smile = try read_sample("image_rs/Bad_smile-incorrect-image-length.ico", @local)
+        try test.err(ico.decode(smile, @local), ico.DecodeErr.malformed)
+        -- The rows of the mask are too short here, so it ends too early. No pixel is transparent.
+        let short_mask = try read_sample("own/pillow-24-bits.ico", @local)
+        try test.err(ico.decode(short_mask, @local), ico.DecodeErr.malformed)
+        let img = try ico.decode(short_mask, @local, allow_damage = true)
+        try test.eq(U32(0x78749548), checksum(&img))
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("pillow/mask_1.cur")
+        try check_damaged_bytes("pillow/hopper_mask.ico")
+        try check_damaged_bytes("own/imagemagick-colors.ico")
+        try check_damaged_bytes("image_rs/png-32bpp-alpha.ico")
+    })
+    _ = samples_suite.run()
+    #end
+}

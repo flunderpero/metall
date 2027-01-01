@@ -1,0 +1,830 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+use std.jpeg
+use std.list.List
+#if not os.wasm
+use std.os
+#end
+use std.test
+use std.tiff
+use std.zlib
+
+--- Return a tag whose numbers fit into 4 bytes. The numbers of `kind` 1, 3 and 4 have 1, 2 and 4
+    bytes. ---
+fun raw(tag Int, kind U8, count U8, value []U8, @a Arena) []U8 {
+    [U8(tag.to_u8_wrapping()), (tag >> 8).to_u8_wrapping(), kind, 0, count, 0, 0, 0][..].concat([value][..], @a)
+}
+
+--- Return a tag with one number of 4 bytes. ---
+fun long(tag Int, value Int, @a Arena) []U8 {
+    let bytes = [
+        value.to_u8_wrapping(), (value >> 8).to_u8_wrapping(), (value >> 16).to_u8_wrapping(),
+        (value >> 24).to_u8_wrapping(),
+    ]
+    raw(tag, 4, 1, bytes[..], @a)
+}
+
+--- Return a file with one page.
+
+    `data` starts at the byte 8 of the file, and the pixels are at its start. Of two tags with the
+    same number the first one counts, so `tags` can replace the usual ones. ---
+fun file(
+    width Int, height Int, bits Int, colors Int, samples Int, data []U8, @a Arena, tags ?[][]U8 = None(),
+) []U8 {
+    let usual = [
+        long(256, width, @a), long(257, height, @a), long(258, bits, @a), long(262, colors, @a), long(273, 8, @a),
+        long(277, samples, @a), long(279, data.len, @a),
+    ]
+    let tags = tags.or_default([])
+    let count = (tags.len + usual.len).to_u8_wrapping()
+    let start = 8 + data.len
+    let header = [U8(0x49), 0x49, 0x2A, 0, start.to_u8_wrapping(), (start >> 8).to_u8_wrapping(), 0, 0][..]
+    let entries = b"".concat(tags, @a).concat(usual[..], @a)
+    header.concat([data, [count, 0][..], entries, b"\0\0\0\0"][..], @a)
+}
+
+--- Check the format and the pixels of a file, and that `Info` says the same. ---
+fun check(want []U8, format image.PixelFormat, data []U8, allow_damage Bool = false) !void {
+    let @local = Arena()
+    let img = try tiff.decode(data, @local, allow_damage = allow_damage)
+    try test.eq(want, img.pixels)
+    try test.ok(format == img.format)
+    let info = try tiff.Info.parse(data)
+    try test.eq(info.width, img.width)
+    try test.eq(info.height, img.height)
+    try test.ok(info.format == img.format)
+}
+
+--- Check that the page cannot be decoded and also not with `allow_damage`. ---
+fun check_err(want Err, data []U8) !void {
+    let @local = Arena()
+    try test.err(tiff.decode(data, @local), want)
+    try test.err(tiff.decode(data, @local, allow_damage = true), want)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/tiff/{path}".build(@a)), @a)
+}
+
+--- Decode a page of a sample and compare the checksum of the pixels. ---
+fun check_file(path Str, page Int, width Int, height Int, format image.PixelFormat, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try tiff.Info.parse(data, page)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    try test.ok(format == info.format, path)
+    let img = try tiff.decode(data, @local, page = page)
+    try test.eq(width, img.width, path)
+    try test.eq(height, img.height, path)
+    try test.ok(format == img.format, path)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+}
+
+fun check_file_err(want Err, path Str) !void {
+    let @local = Arena()
+    try test.err(tiff.decode(try read_sample(path, @local), @local), want, path)
+}
+
+--- Damage each byte of a sample, one at a time. The result is an error or an image. ---
+fun check_damaged_bytes(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..data.len {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match tiff.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match tiff.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+--- This is a file with the high byte first. Its only page has 2 by 1 pixels with 16 bits. ---
+let big_endian_parts = [
+    b"\x4D\x4D\0\x2A\0\0\0\x0C\x12\x34\xAB\xCD",
+    b"\0\x06",
+    b"\x01\0\0\x03\0\0\0\x01\0\x02\0\0",
+    b"\x01\x01\0\x03\0\0\0\x01\0\x01\0\0",
+    b"\x01\x02\0\x03\0\0\0\x01\0\x10\0\0",
+    b"\x01\x06\0\x03\0\0\0\x01\0\x01\0\0",
+    b"\x01\x11\0\x04\0\0\0\x01\0\0\0\x08",
+    b"\x01\x17\0\x04\0\0\0\x01\0\0\0\x04",
+    b"\0\0\0\0",
+]
+
+fun main() void {
+    let @local = Arena()
+    let colors_suite = test.Suite.new("colors", @local)
+    colors_suite.test("gray with 1, 2, 4 and 8 bits", fun() {
+        let @a = Arena()
+        -- Each row starts at a full byte.
+        try check(b"\xFF\0\xFF\0\0\0\0\0\0\xFF", image.PixelFormat.gray, file(5, 2, 1, 1, 1, b"\xA0\x08", @a))
+        try check(b"\0\x55\xAA\xFF\xFF", image.PixelFormat.gray, file(5, 1, 2, 1, 1, b"\x1B\xC0", @a))
+        try check(b"\0\x77\xFF", image.PixelFormat.gray, file(3, 1, 4, 1, 1, b"\x07\xF0", @a))
+        try check(b"\x01\x02\xFE", image.PixelFormat.gray, file(3, 1, 8, 1, 1, b"\x01\x02\xFE", @a))
+    })
+    colors_suite.test("gray where 0 is white", fun() {
+        let @a = Arena()
+        try check(b"\0\xFF\0", image.PixelFormat.gray, file(3, 1, 1, 0, 1, b"\xA0", @a))
+        try check(b"\xFF\x88\0", image.PixelFormat.gray, file(3, 1, 4, 0, 1, b"\x07\xF0", @a))
+        try check(b"\xFE\x01", image.PixelFormat.gray, file(2, 1, 8, 0, 1, b"\x01\xFE", @a))
+        try check(b"\xFF\xFD\0\0", image.PixelFormat.gray_16, file(2, 1, 16, 0, 1, b"\x02\0\xFF\xFF", @a))
+    })
+    colors_suite.test("16 bits with both orders of the bytes", fun() {
+        let @a = Arena()
+        try check(b"\x12\x34\xAB\xCD", image.PixelFormat.gray_16, file(2, 1, 16, 1, 1, b"\x34\x12\xCD\xAB", @a))
+        try check(b"\x12\x34\xAB\xCD", image.PixelFormat.gray_16, b"".concat(big_endian_parts[..], @a))
+        try check(
+            b"\0\x01\0\x02\0\x03", image.PixelFormat.rgb_16, file(1, 1, 16, 2, 3, b"\x01\0\x02\0\x03\0", @a))
+    })
+    colors_suite.test("RGB", fun() {
+        let @a = Arena()
+        let values = b"\x01\x02\x03\x04\x05\x06"
+        try check(values, image.PixelFormat.rgb, file(2, 1, 8, 2, 3, values, @a))
+        try check(b"\xFF\0\xFF\0\xFF\0", image.PixelFormat.rgb, file(2, 1, 1, 2, 3, b"\xA8", @a))
+    })
+    colors_suite.test("a palette with 1, 2, 4 and 8 bits", fun() {
+        let @a = Arena()
+        -- These are 4 values of red, 4 of green and 4 of blue behind a byte of pixels.
+        let map = b"\0\x01\0\x02\0\x03\0\x04\0\x11\0\x12\0\x13\0\x14\0\x21\0\x22\0\x23\0\x24"
+        let colors = raw(320, 3, 12, b"\x0A\0\0\0", @a)
+        let tags = [colors][..]
+        try check(
+            b"\x02\x12\x22\x01\x11\x21", image.PixelFormat.rgb,
+            file(2, 1, 1, 3, 1, b"\x80\0".concat([map][..], @a), @a, tags))
+        try check(
+            b"\x04\x14\x24\x03\x13\x23", image.PixelFormat.rgb,
+            file(2, 1, 2, 3, 1, b"\xE0\0".concat([map][..], @a), @a, tags))
+        try check(
+            b"\x02\x12\x22\x03\x13\x23", image.PixelFormat.rgb,
+            file(2, 1, 4, 3, 1, b"\x12\0".concat([map][..], @a), @a, tags))
+        try check(
+            b"\x03\x13\x23\x01\x11\x21", image.PixelFormat.rgb,
+            file(2, 1, 8, 3, 1, b"\x02\0".concat([map][..], @a), @a, tags))
+        -- A number behind the end of the palette is black.
+        try check(
+            b"\0\0\0\x01\x11\x21", image.PixelFormat.rgb,
+            file(2, 1, 8, 3, 1, b"\x04\0".concat([map][..], @a), @a, tags))
+    })
+    colors_suite.test("a palette with values of 8 bits as old programs write it", fun() {
+        let @a = Arena()
+        let data = b"\x40\0\x01\0\x02\0\x03\0\x04\0\xFF\0\x06\0"
+        try check(
+            b"\x01\x03\xFF\x02\x04\x06", image.PixelFormat.rgb,
+            file(2, 1, 1, 3, 1, data, @a, [raw(320, 3, 6, b"\x0A\0\0\0", @a)][..]))
+    })
+    colors_suite.test("CMYK", fun() {
+        let @a = Arena()
+        -- 0 is no ink, so this is white, cyan, black and a dark red.
+        let inks = b"\0\0\0\0\xFF\0\0\0\0\0\0\xFF\0\xFF\xFF\x80"
+        try check(
+            b"\xFF\xFF\xFF\0\xFF\xFF\0\0\0\x7F\0\0", image.PixelFormat.rgb, file(4, 1, 8, 5, 4, inks, @a))
+        try check(
+            b"\xFF\xFF\0\0\x7F\xFF", image.PixelFormat.rgb_16,
+            file(1, 1, 16, 5, 4, b"\0\0\xFF\xFF\0\x80\0\0", @a))
+    })
+    colors_suite.test("YCbCr", fun() {
+        let @a = Arena()
+        let single = raw(530, 3, 2, b"\x01\0\x01\0", @a)
+        try check(
+            b"\x64\x64\x64\xFE\0\0", image.PixelFormat.rgb,
+            file(2, 1, 8, 6, 3, b"\x64\x80\x80\x4C\x55\xFF", @a, [single][..]))
+        -- Without the tag 2 by 2 pixels share their color. The groups at the right and at the
+        -- bottom are filled up.
+        let data = b"\x0A\x14\x1E\x28\x80\x80\x32\0\x3C\0\x80\x80\x46\x50\0\0\x80\x80\x5A\0\0\0\x80\x80"
+        try check(
+            b"\x0A\x0A\x0A\x14\x14\x14\x32\x32\x32".concat(
+                [
+                    b"\x1E\x1E\x1E\x28\x28\x28\x3C\x3C\x3C",
+                    b"\x46\x46\x46\x50\x50\x50\x5A\x5A\x5A",
+                ][..],
+                @a),
+            image.PixelFormat.rgb, file(3, 3, 8, 6, 3, data, @a))
+    })
+    colors_suite.test("YCbCr with its own numbers for black and white", fun() {
+        let @a = Arena()
+        -- 16 is black and 235 is white. Each fraction is a number divided by 1.
+        let one = b"\x01\0\0\0"
+        let numbers = b"\0\0".concat(
+            [b"\x10\0\0\0", one, b"\xEB\0\0\0", one, b"\x80\0\0\0", one, b"\xF0\0\0\0", one,
+                b"\x80\0\0\0", one, b"\xF0\0\0\0", one][..],
+            @a)
+        let single = raw(530, 3, 2, b"\x01\0\x01\0", @a)
+        let range = raw(532, 5, 6, b"\x0E\0\0\0", @a)
+        try check(
+            b"\0\0\0\xFF\xFF\xFF", image.PixelFormat.rgb,
+            file(2, 1, 8, 6, 3, b"\x10\x80\x80\xEB\x80\x80".concat([numbers][..], @a), @a, [single, range][..]))
+        -- A division by 0 makes wrong colors, but no panic.
+        let zeros = b"\x10\x80\x80".concat([@a.slice.<U8>(60, 0)][..], @a)
+        let luma = raw(529, 5, 3, b"\x0E\0\0\0", @a)
+        _ = try tiff.decode(file(1, 1, 8, 6, 3, zeros, @a, [single, range, luma][..]), @a)
+    })
+    colors_suite.test("YCbCr with only the brightness", fun() {
+        let @a = Arena()
+        try check(b"\x01\x02", image.PixelFormat.gray, file(2, 1, 8, 6, 1, b"\x01\x02", @a))
+    })
+    colors_suite.test("a missing tag for the colors", fun() {
+        let @a = Arena()
+        let missing = raw(262, 3, 0, b"\0\0\0\0", @a)
+        try check(b"\x01", image.PixelFormat.gray, file(1, 1, 8, 0, 1, b"\x01", @a, [missing][..]))
+        try check(b"\x01\x02\x03", image.PixelFormat.rgb, file(1, 1, 8, 0, 3, b"\x01\x02\x03", @a, [missing][..]))
+    })
+    _ = colors_suite.run()
+
+    let alpha_suite = test.Suite.new("alpha", @local)
+    alpha_suite.test("alpha that the colors are not multiplied with", fun() {
+        let @a = Arena()
+        let tags = [long(338, 2, @a)][..]
+        try check(
+            b"\x01\x02\x03\x04", image.PixelFormat.rgba, file(1, 1, 8, 2, 4, b"\x01\x02\x03\x04", @a, tags))
+        try check(b"\x01\x02", image.PixelFormat.gray_alpha, file(1, 1, 8, 1, 2, b"\x01\x02", @a, tags))
+        try check(
+            b"\0\x01\0\x02", image.PixelFormat.gray_alpha_16, file(1, 1, 16, 1, 2, b"\x01\0\x02\0", @a, tags))
+        try check(
+            b"\xFF\xFF\xFF\x09", image.PixelFormat.rgba, file(1, 1, 8, 5, 5, b"\0\0\0\0\x09", @a, tags))
+        try check(b"\xFF\x55", image.PixelFormat.gray_alpha, file(1, 1, 2, 0, 2, b"\x10", @a, tags))
+    })
+    alpha_suite.test("alpha that the colors are multiplied with", fun() {
+        let @a = Arena()
+        let tags = [long(338, 1, @a)][..]
+        -- A color can be larger than its alpha by mistake, and nothing is left of it without alpha.
+        try check(
+            b"\x80\xFF\0\x80\0\0\0\0\xFF\x33\x66\x05", image.PixelFormat.rgba,
+            file(3, 1, 8, 2, 4, b"\x40\x80\0\x80\x09\x09\x09\0\x06\x01\x02\x05", @a, tags))
+        try check(
+            b"\x80\0\x80\0", image.PixelFormat.gray_alpha_16, file(1, 1, 16, 1, 2, b"\0\x40\0\x80", @a, tags))
+    })
+    alpha_suite.test("999 is alpha, as Corel Draw writes it", fun() {
+        let @a = Arena()
+        try check(
+            b"\x01\x02\x03\x04", image.PixelFormat.rgba,
+            file(1, 1, 8, 2, 4, b"\x01\x02\x03\x04", @a, [long(338, 999, @a)][..]))
+    })
+    alpha_suite.test("a fourth number without a tag is alpha", fun() {
+        let @a = Arena()
+        try check(b"\x01\x02\x03\x04", image.PixelFormat.rgba, file(1, 1, 8, 2, 4, b"\x01\x02\x03\x04", @a))
+    })
+    alpha_suite.test("other numbers are ignored", fun() {
+        let @a = Arena()
+        try check(
+            b"\x01\x02\x03", image.PixelFormat.rgb,
+            file(1, 1, 8, 2, 4, b"\x01\x02\x03\x04", @a, [long(338, 0, @a)][..]))
+        try check(b"\x01\x03", image.PixelFormat.gray, file(2, 1, 8, 1, 2, b"\x01\x02\x03\x04", @a))
+        -- The alpha is the second number behind the color.
+        try check(
+            b"\x01\x03", image.PixelFormat.gray_alpha,
+            file(1, 1, 8, 1, 3, b"\x01\x02\x03", @a, [raw(338, 3, 2, b"\0\0\x02\0", @a)][..]))
+    })
+    _ = alpha_suite.run()
+
+    let layout_suite = test.Suite.new("strips, tiles and planes", @local)
+    layout_suite.test("several strips in any order", fun() {
+        let @a = Arena()
+        let tags = [
+            long(278, 2, @a), raw(273, 1, 2, b"\x0A\x08\0\0", @a), raw(279, 1, 2, b"\x04\x02\0\0", @a),
+        ]
+        try check(
+            b"\x03\x04\x05\x06\x01\x02", image.PixelFormat.gray,
+            file(2, 3, 8, 1, 1, b"\x01\x02\x03\x04\x05\x06", @a, tags[..]))
+    })
+    layout_suite.test("strips that are higher than the image", fun() {
+        let @a = Arena()
+        try check(
+            b"\x01\x02", image.PixelFormat.gray, file(1, 2, 8, 1, 1, b"\x01\x02", @a, [long(278, 0xFFFFFFFF, @a)][..]))
+        try check(b"\x01\x02", image.PixelFormat.gray, file(1, 2, 8, 1, 1, b"\x01\x02", @a, [long(278, 0, @a)][..]))
+    })
+    layout_suite.test("tiles that are larger than what is left of the image", fun() {
+        let @a = Arena()
+        let tags = [
+            long(322, 2, @a), long(323, 2, @a), raw(324, 1, 4, b"\x08\x0C\x10\x14", @a),
+            raw(325, 1, 4, b"\x04\x04\x04\x04", @a),
+        ]
+        let data = b"\x01\x02\x04\x05\x03\0\x06\0\x07\x08\0\0\x09\0\0\0"
+        try check(
+            b"\x01\x02\x03\x04\x05\x06\x07\x08\x09", image.PixelFormat.gray, file(3, 3, 8, 1, 1, data, @a, tags[..]))
+        -- Some files have the tags for strips instead.
+        let strip_tags = [
+            long(322, 2, @a), long(323, 2, @a), raw(273, 1, 4, b"\x08\x0C\x10\x14", @a),
+            raw(279, 1, 4, b"\x04\x04\x04\x04", @a),
+        ]
+        try check(
+            b"\x01\x02\x03\x04\x05\x06\x07\x08\x09", image.PixelFormat.gray,
+            file(3, 3, 8, 1, 1, data, @a, strip_tags[..]))
+    })
+    layout_suite.test("each number of a pixel in a plane of its own", fun() {
+        let @a = Arena()
+        let tags = [
+            long(284, 2, @a), raw(273, 1, 3, b"\x08\x0A\x0C\0", @a), raw(279, 1, 3, b"\x02\x02\x02\0", @a),
+        ]
+        try check(
+            b"\x01\x03\x05\x02\x04\x06", image.PixelFormat.rgb,
+            file(2, 1, 8, 2, 3, b"\x01\x02\x03\x04\x05\x06", @a, tags[..]))
+        -- The second plane is not used.
+        let with_alpha = [
+            long(284, 2, @a), raw(338, 3, 2, b"\0\0\x01\0", @a), raw(273, 1, 3, b"\x08\x0A\x0C\0", @a),
+            raw(279, 1, 3, b"\x02\x02\x02\0", @a),
+        ]
+        try check(
+            b"\x80\x80\xFF\x40", image.PixelFormat.gray_alpha,
+            file(2, 1, 8, 1, 3, b"\x40\x80\x07\x07\x80\x40", @a, with_alpha[..]))
+    })
+    layout_suite.test("missing and wrong sizes of the strips", fun() {
+        let @a = Arena()
+        let missing = raw(279, 4, 0, b"\0\0\0\0", @a)
+        try check(b"\x01\x02", image.PixelFormat.gray, file(2, 1, 8, 1, 1, b"\x01\x02", @a, [missing][..]))
+        try check(b"\x01\x02", image.PixelFormat.gray, file(2, 1, 8, 1, 1, b"\x01\x02", @a, [long(279, 0, @a)][..]))
+        try check(b"\x01\x02", image.PixelFormat.gray, file(2, 1, 8, 1, 1, b"\x01\x02", @a, [long(279, 9999, @a)][..]))
+        let packed = [long(259, 32773, @a), missing][..]
+        try check(b"\x05\x05\x05", image.PixelFormat.gray, file(3, 1, 8, 1, 1, b"\xFE\x05", @a, packed))
+    })
+    _ = layout_suite.run()
+
+    let compression_suite = test.Suite.new("compression", @local)
+    compression_suite.test("PackBits", fun() {
+        let @a = Arena()
+        try check(
+            b"\x05\x05\x05\x01\x02\x03", image.PixelFormat.gray,
+            file(3, 2, 8, 1, 1, b"\xFE\x05\x02\x01\x02\x03", @a, [long(259, 32773, @a)][..]))
+    })
+    compression_suite.test("LZW", fun() {
+        let @a = Arena()
+        try check(
+            b"\x01\x02\x03\x04", image.PixelFormat.gray,
+            file(4, 1, 8, 1, 1, b"\x80\0\x40\x40\x30\x24\x04", @a, [long(259, 5, @a)][..]))
+    })
+    compression_suite.test("Deflate with both of its numbers", fun() {
+        let @a = Arena()
+        let buffer = @a.slice.<U8>(64, 0)
+        let packed = try zlib.compress(b"\x01\x02\x03\x04", buffer).or_err(tiff.DecodeErr.malformed)
+        try check(
+            b"\x01\x02\x03\x04", image.PixelFormat.gray, file(4, 1, 8, 1, 1, packed, @a, [long(259, 8, @a)][..]))
+        try check(
+            b"\x01\x02\x03\x04", image.PixelFormat.gray, file(4, 1, 8, 1, 1, packed, @a, [long(259, 32946, @a)][..]))
+    })
+    compression_suite.test("the fax compressions", fun() {
+        let @a = Arena()
+        -- Both rows have 3 white, 2 black and 3 white pixels.
+        let want = b"\xFF\xFF\xFF\0\0\xFF\xFF\xFF\xFF\xFF\xFF\0\0\xFF\xFF\xFF"
+        let gray = image.PixelFormat.gray
+        try check(want, gray, file(8, 2, 1, 0, 1, b"\x8E\0\x8E\0", @a, [long(259, 2, @a)][..]))
+        try check(want, gray, file(8, 2, 1, 0, 1, b"\0\x18\xE0\0\x63\x80", @a, [long(259, 3, @a)][..]))
+        try check(want, gray, file(8, 2, 1, 0, 1, b"\x31\xF8\0\x80\x08", @a, [long(259, 4, @a)][..]))
+        -- The second row is stored as differences here.
+        let both = [long(259, 3, @a), long(292, 1, @a)][..]
+        try check(want, gray, file(8, 2, 1, 0, 1, b"\0\x1C\x70\0\x17\0", @a, both))
+        -- The tag for the colors still counts.
+        try check(
+            b"\0\0\0\xFF\xFF\0\0\0", gray, file(8, 1, 1, 1, 1, b"\x8E\0", @a, [long(259, 2, @a)][..]))
+        -- A row can have more than 65535 pixels. This one is white.
+        try check([65536 of U8(0xFF)][..], gray, file(65536, 1, 1, 0, 1, b"\x80", @a, [long(259, 4, @a)][..]))
+    })
+    compression_suite.test("JPEG with YCbCr and with RGB", fun() {
+        let @a = Arena()
+        let photo = image.Image(16, 8, image.PixelFormat.rgb, @a.slice.<U8>(384, 0))
+        for i in 0..384 {
+            photo.pixels[i] = (100 + i / 8).to_u8_wrapping()
+        }
+        let out = List<U8>.new(1024, @a)
+        try jpeg.encode(out, &photo)
+        let packed = out.to_slice(@a)
+        let want = try jpeg.decode(packed, @a)
+        try check(want.pixels, image.PixelFormat.rgb, file(16, 8, 8, 6, 3, packed, @a, [long(259, 7, @a)][..]))
+        -- The colors are not converted here, and a gray image has 128 for both of them.
+        let gray = image.Image(1, 1, image.PixelFormat.rgb, b"\x64\x64\x64".copy(@a))
+        let gray_out = List<U8>.new(1024, @a)
+        try jpeg.encode(gray_out, &gray)
+        try check(
+            b"\x64\x80\x80", image.PixelFormat.rgb,
+            file(1, 1, 8, 2, 3, gray_out.to_slice(@a), @a, [long(259, 7, @a)][..]))
+    })
+    compression_suite.test("JPEG tables with more than 4096 bytes are not supported", fun() {
+        let @a = Arena()
+        let out = List<U8>.new(1024, @a)
+        try jpeg.encode(out, &image.Image(1, 1, image.PixelFormat.gray, b"\x64".copy(@a)))
+        let packed = out.to_slice(@a)
+        -- These tables are a comment of 4092 bytes between the marks of the start and the end.
+        let tables = b"\xFF\xD8\xFF\xFE\x0F\xFA".concat([[4088 of U8(0)][..], b"\xFF\xD9"][..], @a)
+        let data = packed.concat([tables, b"\0"][..], @a)
+        let at = 8 + packed.len
+        let place = [at.to_u8_wrapping(), (at >> 8).to_u8_wrapping(), 0, 0]
+        let fits = b"\x5B\x01\x07\0\0\x10\0\0".concat([place[..]][..], @a)
+        let fitting_tags = [long(259, 7, @a), long(279, packed.len, @a), fits][..]
+        try check(b"\x64", image.PixelFormat.gray, file(1, 1, 8, 1, 1, data, @a, fitting_tags))
+        let too_long = b"\x5B\x01\x07\0\x01\x10\0\0".concat([place[..]][..], @a)
+        let long_tags = [long(259, 7, @a), long(279, packed.len, @a), too_long][..]
+        try check_err(tiff.DecodeErr.unsupported, file(1, 1, 8, 1, 1, data, @a, long_tags))
+    })
+    compression_suite.test("differences to the pixel on the left", fun() {
+        let @a = Arena()
+        let buffer = @a.slice.<U8>(64, 0)
+        let tags = [long(259, 8, @a), long(317, 2, @a)][..]
+        let gray = try zlib.compress(b"\x01\x01\xFF\x05\x01\x01", buffer).or_err(tiff.DecodeErr.malformed)
+        try check(b"\x01\x02\x01\x05\x06\x07", image.PixelFormat.gray, file(3, 2, 8, 1, 1, gray, @a, tags))
+        let rgb = try zlib.compress(b"\x01\x02\x03\x01\x01\x01", buffer).or_err(tiff.DecodeErr.malformed)
+        try check(b"\x01\x02\x03\x02\x03\x04", image.PixelFormat.rgb, file(2, 1, 8, 2, 3, rgb, @a, tags))
+        let deep = try zlib.compress(b"\xFF\0\x01\0", buffer).or_err(tiff.DecodeErr.malformed)
+        try check(b"\0\xFF\x01\0", image.PixelFormat.gray_16, file(2, 1, 16, 1, 1, deep, @a, tags))
+    })
+    compression_suite.test("the tag for differences counts only for LZW and Deflate", fun() {
+        let @a = Arena()
+        try check(b"\x01\x01", image.PixelFormat.gray, file(2, 1, 8, 1, 1, b"\x01\x01", @a, [long(317, 2, @a)][..]))
+    })
+    compression_suite.test("bytes with the lowest bit first", fun() {
+        let @a = Arena()
+        let low = long(266, 2, @a)
+        try check(b"\xFF\0\0\xFF", image.PixelFormat.gray, file(4, 1, 1, 1, 1, b"\x09", @a, [low][..]))
+        try check(
+            b"\x05\x05\x05", image.PixelFormat.gray,
+            file(3, 1, 8, 1, 1, b"\x7F\xA0", @a, [low, long(259, 32773, @a)][..]))
+    })
+    _ = compression_suite.run()
+
+    let info_suite = test.Suite.new("info", @local)
+    info_suite.test("the shape of a pixel", fun() {
+        let aspect = fun(data []U8) !Str {
+            let @a = Arena()
+            let tags = [raw(282, 5, 1, b"\x0A\0\0\0", @a), raw(283, 5, 1, b"\x12\0\0\0", @a)][..]
+            let info = try tiff.Info.parse(file(1, 1, 8, 1, 1, data, @a, tags))
+            match info.pixel_aspect {
+                case None: "none"
+                case image.PixelAspect p if p.width == 1 and p.height == 1: "1 to 1"
+                case image.PixelAspect p if p.width == 49 and p.height == 102: "49 to 102"
+                else: "another one"
+            }
+        }
+        -- 204 by 98 pixels for each inch is a fax with a low resolution.
+        try test.eq("49 to 102", try aspect(b"\0\0\xCC\0\0\0\x01\0\0\0\x62\0\0\0\x01\0\0\0"))
+        -- 72 is 144 / 2.
+        try test.eq("1 to 1", try aspect(b"\0\0\x48\0\0\0\x01\0\0\0\x90\0\0\0\x02\0\0\0"))
+        try test.eq("1 to 1", try aspect(b"\0\0\xFF\xFF\xFF\xFF\x02\0\0\0\xFF\xFF\xFF\xFF\x02\0\0\0"))
+        try test.eq("none", try aspect(b"\0\0\0\0\0\0\x01\0\0\0\x62\0\0\0\x01\0\0\0"))
+        try test.eq("none", try aspect(b"\0\0\x48\0\0\0\0\0\0\0\x62\0\0\0\x01\0\0\0"))
+        let @a = Arena()
+        try test.ok((try tiff.Info.parse(file(1, 1, 8, 1, 1, b"\0", @a))).pixel_aspect.is_none())
+    })
+    info_suite.test("the orientation", fun() {
+        let @a = Arena()
+        let turned = try tiff.Info.parse(file(1, 1, 8, 1, 1, b"\0", @a, [long(274, 6, @a)][..]))
+        try test.eq(6, turned.orientation().or_default(0))
+        try test.ok((try tiff.Info.parse(file(1, 1, 8, 1, 1, b"\0", @a))).orientation().is_none())
+        let wrong = try tiff.Info.parse(file(1, 1, 8, 1, 1, b"\0", @a, [long(274, 9, @a)][..]))
+        try test.ok(wrong.orientation().is_none())
+    })
+    info_suite.test("the color profile", fun() {
+        let @a = Arena()
+        let data = file(1, 1, 8, 1, 1, b"\0profile", @a, [raw(34675, 7, 7, b"\x09\0\0\0", @a)][..])
+        let info = try tiff.Info.parse(data)
+        try test.eq(b"profile", info.icc_profile().or_default(b""))
+        try test.ok((try tiff.Info.parse(file(1, 1, 8, 1, 1, b"\0", @a))).icc_profile().is_none())
+        -- A damaged profile does not matter for the pixels.
+        let damaged = [raw(34675, 7, 99, b"\xFF\0\0\0", @a)][..]
+        try check(b"\x07", image.PixelFormat.gray, file(1, 1, 8, 1, 1, b"\x07", @a, damaged))
+    })
+    _ = info_suite.run()
+
+    let page_suite = test.Suite.new("pages", @local)
+    page_suite.test("each page has its own size and format", fun() {
+        let @a = Arena()
+        -- The tags of the second page are behind the ones of the first page. The last 4 bytes of a
+        -- file say where the next page is.
+        let first = file(1, 1, 8, 1, 1, b"\x07\x01\x02\x03\x04\x05\x06", @a)
+        let second = file(2, 1, 8, 2, 3, b"", @a, [long(273, 9, @a), raw(274, 3, 1, b"\x03\0\0\0", @a)][..])
+        let data = first[..first.len - 4].concat([[first.len.to_u8_wrapping(), 0, 0, 0][..], second[8..]][..], @a)
+        let info = try tiff.Info.parse(data)
+        try test.eq(2, info.page_count)
+        try test.eq(1, info.width)
+        try test.ok(info.orientation().is_none())
+        try test.eq(b"\x07", (try tiff.decode(data, @a)).pixels)
+        let second_info = try tiff.Info.parse(data, page = 1)
+        try test.eq(2, second_info.page_count)
+        try test.eq(2, second_info.width)
+        try test.ok(image.PixelFormat.rgb == second_info.format)
+        try test.eq(3, second_info.orientation().or_default(0))
+        try test.eq(b"\x01\x02\x03\x04\x05\x06", (try tiff.decode(data, @a, page = 1)).pixels)
+        try test.err(tiff.decode(data, @a, page = 2), tiff.DecodeErr.no_such_page)
+        try test.err(tiff.decode(data, @a, page = -1), tiff.DecodeErr.no_such_page)
+        try test.err(tiff.Info.parse(data, page = 2), tiff.DecodeErr.no_such_page)
+    })
+    page_suite.test("a page that comes again ends the file", fun() {
+        let @a = Arena()
+        let one = file(1, 1, 8, 1, 1, b"\x07", @a)
+        let data = one[..one.len - 4].concat([b"\x09\0\0\0"][..], @a)
+        try test.eq(1, (try tiff.Info.parse(data)).page_count)
+        try test.err(tiff.decode(data, @a, page = 1), tiff.DecodeErr.no_such_page)
+    })
+    page_suite.test("a wrong number behind the last page", fun() {
+        let @a = Arena()
+        let one = file(1, 1, 8, 1, 1, b"\x07", @a)
+        let data = one[..one.len - 4].concat([b"\xFF\xFF\xFF\x7F"][..], @a)
+        try test.eq(1, (try tiff.Info.parse(data)).page_count)
+        try test.eq(b"\x07", (try tiff.decode(data, @a)).pixels)
+        try test.err(tiff.decode(data, @a, page = 1), tiff.DecodeErr.malformed)
+        try test.err(tiff.decode(data, @a, page = 2), tiff.DecodeErr.no_such_page)
+        -- The number is missing completely.
+        try test.eq(b"\x07", (try tiff.decode(one[..one.len - 4], @a)).pixels)
+    })
+    _ = page_suite.run()
+
+    let decode_suite = test.Suite.new("decode", @local)
+    decode_suite.test("another format", fun() {
+        let @a = Arena()
+        let data = file(1, 1, 8, 2, 3, b"\x01\x02\x03", @a)
+        let img = try tiff.decode(data, @a, image.PixelFormat.rgba)
+        try test.ok(image.PixelFormat.rgba == img.format)
+        try test.eq(b"\x01\x02\x03\xFF", img.pixels)
+        let deep = try tiff.decode(file(1, 1, 16, 1, 1, b"\0\x80", @a), @a, image.PixelFormat.gray)
+        try test.eq(b"\x80", deep.pixels)
+    })
+    decode_suite.test("max_size", fun() {
+        let @a = Arena()
+        -- The image and the strip have 12 bytes each.
+        let data = file(2, 2, 8, 2, 3, b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0A\x0B\x0C", @a)
+        _ = try tiff.decode(data, @a, max_size = 24)
+        try test.err(tiff.decode(data, @a, max_size = 23), tiff.DecodeErr.too_large)
+        try test.err(tiff.decode(data, @a, max_size = 11), tiff.DecodeErr.too_large)
+        _ = try tiff.decode(data, @a, max_size = 40, format = image.PixelFormat.rgba)
+        try test.err(tiff.decode(data, @a, max_size = 39, format = image.PixelFormat.rgba), tiff.DecodeErr.too_large)
+        -- The image has 16 bytes, the strip of a fax 2, and each of the 8 columns needs 32 bytes more.
+        let fax = file(8, 2, 1, 0, 1, b"\x8E\0\x8E\0", @a, [long(259, 2, @a)][..])
+        _ = try tiff.decode(fax, @a, max_size = 274)
+        try test.err(tiff.decode(fax, @a, max_size = 273), tiff.DecodeErr.too_large)
+        -- A tile can be much larger than the image.
+        let tile = [long(322, 1 << 20, @a), long(323, 1 << 20, @a)][..]
+        try check_err(tiff.DecodeErr.too_large, file(1, 1, 8, 1, 1, b"\0", @a, tile))
+    })
+    decode_suite.test("sizes whose product does not fit into an Int", fun() {
+        let @a = Arena()
+        let many = long(277, 0xFFFF, @a)
+        try check_err(tiff.DecodeErr.too_large, file(0xFFFFFFFF, 0xFFFFFFFF, 16, 1, 1, b"\0", @a, [many][..]))
+        let tile = [long(322, 0xFFFFFFFF, @a), long(323, 0xFFFFFFFF, @a), many][..]
+        try check_err(tiff.DecodeErr.too_large, file(1, 1, 16, 1, 1, b"\0", @a, tile))
+    })
+    _ = decode_suite.run()
+
+    let damage_suite = test.Suite.new("damage", @local)
+    damage_suite.test("pixels that are cut off", fun() {
+        let @a = Arena()
+        -- The second strip starts at the last byte of the file.
+        let tags = fun(second U8, @a Arena) [][]U8 {
+            [long(278, 1, @a), raw(273, 1, 2, [8, second, 0, 0][..], @a)][..].copy(@a)
+        }
+        let end = file(1, 2, 8, 2, 3, b"\x01\x02\x03", @a, tags(0, @a)).len.to_u8_wrapping()
+        let data = file(1, 2, 8, 2, 3, b"\x01\x02\x03", @a, tags(end, @a)).concat([b"\x04"][..], @a)
+        try test.err(tiff.decode(data, @a), tiff.DecodeErr.malformed)
+        try check(b"\x01\x02\x03\0\0\0", image.PixelFormat.rgb, data, allow_damage = true)
+    })
+    damage_suite.test("compressed pixels that end too early", fun() {
+        let @a = Arena()
+        let pack = long(259, 32773, @a)
+        -- The last pixel is not complete, and missing ones are not white.
+        let rgb = file(3, 1, 8, 2, 3, b"\x04\x01\x02\x03\x04\x05", @a, [pack][..])
+        try test.err(tiff.decode(rgb, @a), tiff.DecodeErr.malformed)
+        try check(b"\x01\x02\x03\0\0\0\0\0\0", image.PixelFormat.rgb, rgb, allow_damage = true)
+        let gray = file(3, 1, 8, 0, 1, b"\0\0", @a, [pack][..])
+        try test.err(tiff.decode(gray, @a), tiff.DecodeErr.malformed)
+        try check(b"\xFF\0\0", image.PixelFormat.gray, gray, allow_damage = true)
+        let alpha = file(2, 1, 8, 2, 4, b"\x03\x01\x02\x03\x04", @a, [pack][..])
+        try check(b"\x01\x02\x03\x04\0\0\0\0", image.PixelFormat.rgba, alpha, allow_damage = true)
+        let lzw = file(4, 1, 8, 1, 1, b"\x80\0\x40\x40", @a, [long(259, 5, @a)][..])
+        try test.err(tiff.decode(lzw, @a), tiff.DecodeErr.malformed)
+        try check(b"\x01\x02\0\0", image.PixelFormat.gray, lzw, allow_damage = true)
+        let deflate = file(4, 1, 8, 1, 1, b"\x78\x9C\x07", @a, [long(259, 8, @a)][..])
+        try test.err(tiff.decode(deflate, @a), tiff.DecodeErr.malformed)
+        try check(b"\0\0\0\0", image.PixelFormat.gray, deflate, allow_damage = true)
+        let photo = file(4, 1, 8, 1, 1, b"\xFF\xD8\xFF", @a, [long(259, 7, @a)][..])
+        try test.err(tiff.decode(photo, @a), tiff.DecodeErr.malformed)
+        try check(b"\0\0\0\0", image.PixelFormat.gray, photo, allow_damage = true)
+    })
+    damage_suite.test("a plane that is missing", fun() {
+        let @a = Arena()
+        let tags = [long(284, 2, @a), raw(273, 1, 3, b"\x08\x09\0\0", @a), raw(279, 1, 3, b"\x01\x01\x01\0", @a)][..]
+        let data = file(1, 1, 8, 2, 3, b"\x01\x02\x03", @a, tags)
+        try test.err(tiff.decode(data, @a), tiff.DecodeErr.malformed)
+        try check(b"\0\0\0", image.PixelFormat.rgb, data, allow_damage = true)
+    })
+    damage_suite.test("a JPEG file with another size than the strip", fun() {
+        let @a = Arena()
+        let out = List<U8>.new(1024, @a)
+        try jpeg.encode(out, &image.Image(2, 2, image.PixelFormat.gray, b"\0\0\0\0".copy(@a)))
+        let packed = out.to_slice(@a)
+        let compression = long(259, 7, @a)
+        try test.err(tiff.decode(file(1, 2, 8, 1, 1, packed, @a, [compression][..]), @a), tiff.DecodeErr.malformed)
+        try test.err(tiff.decode(file(2, 1, 8, 1, 1, packed, @a, [compression][..]), @a), tiff.DecodeErr.malformed)
+        try test.err(tiff.decode(file(2, 3, 8, 1, 1, packed, @a, [compression][..]), @a), tiff.DecodeErr.malformed)
+        -- The last strip can be as high as the others.
+        _ = try tiff.decode(file(2, 1, 8, 1, 1, packed, @a, [compression, long(278, 2, @a)][..]), @a)
+    })
+    damage_suite.test("a fax with missing rows", fun() {
+        let @a = Arena()
+        -- Only the first of two rows is there, for each of the three compressions.
+        let gray = image.PixelFormat.gray
+        let first_row = b"\xFF\xFF\xFF\0\0\xFF\xFF\xFF\0\0\0\0\0\0\0\0"
+        let runs = file(8, 2, 1, 0, 1, b"\x8E\0", @a, [long(259, 2, @a)][..])
+        try test.err(tiff.decode(runs, @a), tiff.DecodeErr.malformed)
+        try check(first_row, gray, runs, allow_damage = true)
+        let group_3 = file(8, 2, 1, 0, 1, b"\0\x18\xE0", @a, [long(259, 3, @a)][..])
+        try test.err(tiff.decode(group_3, @a), tiff.DecodeErr.malformed)
+        try check(first_row, gray, group_3, allow_damage = true)
+        -- Here the code for the end of the image follows.
+        let group_4 = file(8, 2, 1, 0, 1, b"\x31\xC0\x04\0\x40", @a, [long(259, 4, @a)][..])
+        try test.err(tiff.decode(group_4, @a), tiff.DecodeErr.malformed)
+        try check(first_row, gray, group_4, allow_damage = true)
+    })
+    damage_suite.test("many strips with the same data", fun() {
+        let @a = Arena()
+        -- 128 stands for nothing in PackBits, so each strip takes 102 bytes for one pixel.
+        let junk = @a.slice.<U8>(100, 0x80)
+        let places = b"\x08\x08\x08\x08\x08\x08\x08\x08"
+        let sizes = b"\x66\x66\x66\x66\x66\x66\x66\x66"
+        let tags = [
+            long(259, 32773, @a), long(278, 1, @a), raw(273, 1, 8, b"\x6E\0\0\0", @a),
+            raw(279, 1, 8, b"\x76\0\0\0", @a),
+        ]
+        let data = junk.concat([b"\0\x07", places, sizes][..], @a)
+        try check_err(tiff.DecodeErr.malformed, file(1, 8, 8, 1, 1, data, @a, tags[..]))
+    })
+    damage_suite.test("damage in front of the pixels", fun() {
+        let @a = Arena()
+        let good = file(1, 1, 8, 1, 1, b"\0", @a)
+        try check_err(tiff.DecodeErr.malformed, b"")
+        try check_err(tiff.DecodeErr.malformed, b"II\x2A\0")
+        try check_err(tiff.DecodeErr.malformed, b"II\x2A\0\0\0\0\0")
+        try check_err(tiff.DecodeErr.malformed, b"II\x2A\0\x08\0\0\0")
+        try check_err(tiff.DecodeErr.malformed, b"II\x2A\0\x08\0\0\0\0\0\0\0\0\0")
+        try check_err(tiff.DecodeErr.malformed, b"MM".concat([good[2..]][..], @a))
+        try check_err(tiff.DecodeErr.malformed, good[..good.len - 5])
+        try check_err(tiff.DecodeErr.malformed, file(0, 1, 8, 1, 1, b"\0", @a))
+        try check_err(tiff.DecodeErr.malformed, file(1, 0, 8, 1, 1, b"\0", @a))
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 0, b"\0", @a))
+        -- RGB has three numbers.
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 2, 2, b"\0\0", @a))
+        -- The palette is missing.
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 3, 1, b"\0", @a))
+        -- A tag for the width has a text, and another one has more numbers than the file.
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 1, b"\0", @a, [raw(256, 2, 1, b"1\0\0\0", @a)][..]))
+        let too_many = [raw(273, 4, 99, b"\x08\0\0\0", @a)][..]
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 1, b"\0", @a, too_many))
+        -- There are fewer strips than the image needs, and none at all.
+        try check_err(tiff.DecodeErr.malformed, file(1, 2, 8, 1, 1, b"\0\0", @a, [long(278, 1, @a)][..]))
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 1, b"\0", @a, [raw(273, 4, 0, b"\0\0\0\0", @a)][..]))
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 1, b"\0", @a, [long(322, 16, @a)][..]))
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 1, b"\0", @a, [long(284, 3, @a)][..]))
+        -- A fax has one bit for each pixel.
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 1, 1, b"\0", @a, [long(259, 4, @a)][..]))
+        let sharing = raw(530, 3, 2, b"\x03\0\x01\0", @a)
+        try check_err(tiff.DecodeErr.malformed, file(1, 1, 8, 6, 3, b"\0\0\0", @a, [sharing][..]))
+    })
+    damage_suite.test("what is not supported", fun() {
+        let @a = Arena()
+        let unsupported = tiff.DecodeErr.unsupported
+        -- BigTIFF has 43 instead of 42.
+        try check_err(unsupported, b"II\x2B\0\x08\0\0\0\x10\0\0\0\0\0\0\0")
+        try check_err(unsupported, b"MM\0\x2B\0\x08\0\0\0\0\0\0\0\0\0\x10")
+        -- The old JPEG, ZSTD and a compression that does not exist.
+        try check_err(unsupported, file(1, 1, 8, 1, 1, b"\0", @a, [long(259, 6, @a)][..]))
+        try check_err(unsupported, file(1, 1, 8, 1, 1, b"\0", @a, [long(259, 50000, @a)][..]))
+        try check_err(unsupported, file(1, 1, 8, 1, 1, b"\0", @a, [long(259, 12345, @a)][..]))
+        -- CIELab and colors that do not exist.
+        try check_err(unsupported, file(1, 1, 8, 8, 3, b"\0\0\0", @a))
+        try check_err(unsupported, file(1, 1, 8, 12345, 1, b"\0", @a))
+        try check_err(unsupported, file(1, 1, 12, 1, 1, b"\0\0", @a))
+        try check_err(unsupported, file(1, 1, 32, 1, 1, b"\0\0\0\0", @a))
+        try check_err(unsupported, file(1, 1, 16, 3, 1, b"\0\0", @a))
+        -- The depths are 8 and 4.
+        try check_err(unsupported, file(1, 1, 8, 1, 2, b"\0\0", @a, [raw(258, 3, 2, b"\x08\0\x04\0", @a)][..]))
+        -- Numbers with a sign and with a point, and inks that are not CMYK.
+        try check_err(unsupported, file(1, 1, 8, 1, 1, b"\0", @a, [long(339, 2, @a)][..]))
+        try check_err(unsupported, file(1, 1, 16, 1, 1, b"\0\0", @a, [long(339, 3, @a)][..]))
+        try check_err(unsupported, file(1, 1, 8, 5, 4, b"\0\0\0\0", @a, [long(332, 2, @a)][..]))
+        try check_err(unsupported, file(1, 1, 8, 1, 1, b"\0", @a, [long(259, 5, @a), long(317, 3, @a)][..]))
+        try check_err(unsupported, file(1, 1, 4, 1, 1, b"\0", @a, [long(259, 5, @a), long(317, 2, @a)][..]))
+        -- LZW from before TIFF 5.0, which starts with these two bytes.
+        try check_err(unsupported, file(1, 1, 8, 1, 1, b"\0\x01\x02", @a, [long(259, 5, @a)][..]))
+        -- A fourth channel that is neither an ink nor stored as RGB with alpha.
+        try check_err(unsupported, file(1, 1, 8, 6, 4, b"\0", @a, [long(259, 7, @a)][..]))
+        try check_err(unsupported, file(1, 1, 1, 0, 1, b"\0", @a, [long(259, 4, @a), long(293, 2, @a)][..]))
+    })
+    _ = damage_suite.run()
+
+    #if not os.wasm
+    -- The checksums were made with Pillow and ImageMagick, see the README of each folder.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun() {
+        try check_file("own/bits.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/cmyk-jpeg.tif", 0, 61, 43, image.PixelFormat.rgb, 0x1d2c5906)
+        try check_file("own/cmyk-jpeg-planes.tif", 0, 61, 43, image.PixelFormat.rgb, 0x1d2c5906)
+        try check_file("own/cmyk.tif", 0, 61, 43, image.PixelFormat.rgb, 0x629f1236)
+        try check_file("own/fax-group-3-2d.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/fax-group-3-fill.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/fax-group-3.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/fax-group-4-tiles.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/fax-group-4.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/fax-runs.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/gray-2-bits.tif", 0, 61, 43, image.PixelFormat.gray, 0xbca3fa15)
+        try check_file("own/gray-4-bits-inverted.tif", 0, 61, 43, image.PixelFormat.gray, 0x61f15bd8)
+        try check_file("own/gray-4-bits.tif", 0, 61, 43, image.PixelFormat.gray, 0x61f15bd8)
+        try check_file("own/gray-alpha.tif", 0, 61, 43, image.PixelFormat.gray_alpha, 0x9505b17e)
+        try check_file("own/gray.tif", 0, 61, 43, image.PixelFormat.gray, 0x6157916e)
+        try check_file("own/jpeg-planes.tif", 0, 61, 43, image.PixelFormat.rgb, 0x25e2c98c)
+        try check_file("own/jpeg-rgb.tif", 0, 61, 43, image.PixelFormat.rgb, 0x25e2c98c)
+        try check_file("own/jpeg-tiles.tif", 0, 61, 43, image.PixelFormat.rgb, 0x191244a8)
+        try check_file("own/jpeg-ycbcr.tif", 0, 61, 43, image.PixelFormat.rgb, 0xb9c5fc7f)
+        try check_file("own/low-first-lzw.tif", 0, 61, 43, image.PixelFormat.rgb, 0xcc8400cf)
+        try check_file("own/low-first-packbits.tif", 0, 61, 43, image.PixelFormat.rgb, 0xcc8400cf)
+        try check_file("own/pages.tif", 0, 201, 57, image.PixelFormat.gray, 0x8e629601)
+        try check_file("own/pages.tif", 1, 61, 43, image.PixelFormat.gray, 0x61f15bd8)
+        try check_file("own/pages.tif", 2, 61, 43, image.PixelFormat.rgb, 0x09e19ec3)
+        try check_file("own/palette-1-bits.tif", 0, 61, 43, image.PixelFormat.rgb, 0xe27417cf)
+        try check_file("own/palette-4-bits.tif", 0, 61, 43, image.PixelFormat.rgb, 0xf06ba4f5)
+        try check_file("own/palette.tif", 0, 61, 43, image.PixelFormat.rgb, 0xf8c773d7)
+        try check_file("own/planes-deflate.tif", 0, 61, 43, image.PixelFormat.rgb, 0xcc8400cf)
+        try check_file("own/rgb-16-lzw.tif", 0, 61, 43, image.PixelFormat.rgb_16, 0x589427d3)
+        try check_file("own/rgb-16-planes.tif", 0, 61, 43, image.PixelFormat.rgb_16, 0x589427d3)
+        try check_file("own/rgb.tif", 0, 61, 43, image.PixelFormat.rgb, 0xcc8400cf)
+        try check_file("own/rgba-associated.tif", 0, 61, 43, image.PixelFormat.rgba, 0x80a38427)
+        try check_file("own/rgba-jpeg-tiles.tif", 0, 61, 43, image.PixelFormat.rgba, 0x92b22377)
+        try check_file("own/rgba.tif", 0, 61, 43, image.PixelFormat.rgba, 0x4af15a4f)
+        try check_file("own/tiles-lzw.tif", 0, 61, 43, image.PixelFormat.rgb, 0xcc8400cf)
+        try check_file("own/ycbcr-1x1.tif", 0, 61, 43, image.PixelFormat.rgb, 0x6fa7795b)
+        try check_file("own/ycbcr-2x1.tif", 0, 61, 43, image.PixelFormat.rgb, 0x481fdc18)
+        try check_file("own/ycbcr-2x2.tif", 0, 61, 43, image.PixelFormat.rgb, 0xed70ce94)
+        try check_file("own/ycbcr-4x4.tif", 0, 61, 43, image.PixelFormat.rgb, 0xe831949a)
+        try check_file("own/ycbcr-range.tif", 0, 61, 43, image.PixelFormat.rgb, 0x323dd414)
+    })
+    samples_suite.test("files from the tests of Pillow", fun() {
+        try check_file("pillow/16bit.MM.deflate.tif", 0, 64, 64, image.PixelFormat.gray_16, 0x931c4b80)
+        try check_file("pillow/child_ifd_jpeg.tiff", 0, 1, 1, image.PixelFormat.rgb, 0xff41d912)
+        try check_file("pillow/g4-fillorder-test.tif", 0, 218, 84, image.PixelFormat.gray, 0x1d59764d)
+        try check_file("pillow/g4_orientation_5.tif", 0, 88, 590, image.PixelFormat.gray, 0x787ff414)
+        try check_file("pillow/multipage-lastframe.tif", 0, 20, 20, image.PixelFormat.rgb, 0x1031a84a)
+        try check_file("pillow/multipage_multiple_frame_loop.tiff", 0, 10, 10, image.PixelFormat.rgb, 0x7d9ab8db)
+        try check_file("pillow/multipage_multiple_frame_loop.tiff", 1, 10, 10, image.PixelFormat.rgb, 0xaa860f80)
+        try check_file("pillow/multipage_out_of_order.tiff", 0, 10, 10, image.PixelFormat.rgb, 0x7d9ab8db)
+        try check_file("pillow/multipage_out_of_order.tiff", 1, 20, 20, image.PixelFormat.rgb, 0x1031a84a)
+        try check_file("pillow/multipage_out_of_order.tiff", 2, 10, 10, image.PixelFormat.rgb, 0xaa860f80)
+        try check_file("pillow/multipage_single_frame_loop.tiff", 0, 10, 10, image.PixelFormat.rgb, 0x7d9ab8db)
+        try check_file("pillow/overlapping_tag_offsets.tiff", 0, 1, 1, image.PixelFormat.gray, 0xd202ef8d)
+        try check_file("pillow/overlapping_tag_offsets.tiff", 1, 1, 1, image.PixelFormat.gray, 0xff000000)
+        try check_file("pillow/pil136.tiff", 0, 55, 43, image.PixelFormat.rgba, 0x8795e4a3)
+        try check_file("pillow/tiff_strip_planar_la.tif", 0, 2, 1, image.PixelFormat.gray_alpha, 0xd4708e45)
+        try check_file("pillow/tiff_wrong_bits_per_sample_2.tiff", 0, 16, 16, image.PixelFormat.rgb, 0x68f8f86a)
+        try check_file("pillow/uint16_1_4660.tif", 0, 10, 10, image.PixelFormat.gray_16, 0xb8a9aae0)
+        try check_file_err(tiff.DecodeErr.unsupported, "pillow/16bit.s.tif")
+        try check_file_err(tiff.DecodeErr.malformed, "pillow/crash-86214e58da443d2b80820cff9677a38a33dcbbca.tif")
+        try check_file_err(tiff.DecodeErr.malformed, "pillow/crash-f46f5b2f43c370fe65706c11449f567ecc345e74.tif")
+        try check_file_err(tiff.DecodeErr.unsupported, "pillow/hopper_webp.tif")
+        try check_file_err(tiff.DecodeErr.too_large, "pillow/libtiff_segfault.tif")
+        try check_file_err(tiff.DecodeErr.malformed, "pillow/oom-225817ca0f8c663be7ab4b9e717b02c661e66834.tif")
+        try check_file_err(tiff.DecodeErr.unsupported, "pillow/seek_too_large.tif")
+    })
+    samples_suite.test("files from the tests of Go", fun() {
+        try check_file("go/bw-deflate.tiff", 0, 153, 55, image.PixelFormat.gray, 0xa6b73570)
+        try check_file("go/bw-gopher_ccittGroup3.tiff", 0, 153, 55, image.PixelFormat.gray, 0xa6b73570)
+        try check_file("go/bw-gopher_ccittGroup4.tiff", 0, 153, 55, image.PixelFormat.gray, 0xa6b73570)
+        try check_file("go/bw-packbits.tiff", 0, 153, 55, image.PixelFormat.gray, 0xa6b73570)
+        try check_file("go/no_compress.tiff", 0, 16, 15, image.PixelFormat.rgba, 0x16613a64)
+        try check_file("go/no_rps.tiff", 0, 16, 15, image.PixelFormat.rgba, 0x16613a64)
+        try check_file("go/video-001-paletted.tiff", 0, 150, 103, image.PixelFormat.rgb, 0x4b929cac)
+    })
+    samples_suite.test("files from the tests of image-tiff", fun() {
+        try check_file("image_tiff/extra_bits_gray_8b.tiff", 0, 8, 8, image.PixelFormat.gray, 0x758d6336)
+        try check_file("image_tiff/extra_bits_rgb_8b.tiff", 0, 8, 8, image.PixelFormat.rgb, 0x8bff08f2)
+        try check_file("image_tiff/imagemagick_group4.tiff", 0, 640, 200, image.PixelFormat.gray, 0xc363ba3e)
+        try check_file("image_tiff/issue_69_lzw.tiff", 0, 45, 45, image.PixelFormat.gray_16, 0x98df2a6c)
+        try check_file("image_tiff/issue_69_packbits.tiff", 0, 45, 45, image.PixelFormat.gray_16, 0x98df2a6c)
+        try check_file("image_tiff/minisblack-2c-8b-alpha.tiff", 0, 64, 64, image.PixelFormat.gray_alpha, 0x15d792c5)
+        try check_file("image_tiff/miniswhite-1c-1b.tiff", 0, 157, 151, image.PixelFormat.gray, 0xcae225fa)
+        try check_file("image_tiff/palette-1c-1b.tiff", 0, 157, 151, image.PixelFormat.rgb, 0x46705e9f)
+        try check_file("image_tiff/tiled-extra-samples-border-u8.tif", 0, 40, 40, image.PixelFormat.rgb, 0x30d71f0e)
+        try check_file("image_tiff/tiled-gray-i1.tif", 0, 37, 51, image.PixelFormat.gray, 0x1121fc9b)
+        try check_file_err(tiff.DecodeErr.unsupported, "image_tiff/int16_zstd.tif")
+        try check_file_err(tiff.DecodeErr.unsupported, "image_tiff/logluv-3c-16b.tiff")
+        try check_file_err(tiff.DecodeErr.unsupported, "image_tiff/minisblack-1c-7b.tiff")
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("pillow/tiff_strip_planar_la.tif")
+        try check_damaged_bytes("image_tiff/extra_bits_rgb_8b.tiff")
+        try check_damaged_bytes("go/bw-gopher_ccittGroup3.tiff")
+        try check_damaged_bytes("go/bw-gopher_ccittGroup4.tiff")
+        try check_damaged_bytes("go/bw-deflate.tiff")
+        try check_damaged_bytes("own/palette-1-bits.tif")
+        try check_damaged_bytes("pillow/child_ifd_jpeg.tiff")
+    })
+    _ = samples_suite.run()
+    #end
+}

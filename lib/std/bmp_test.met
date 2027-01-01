@@ -1,0 +1,723 @@
+use std.bmp
+#if not os.wasm
+use std.crc32
+use std.fs
+#end
+use std.image
+use std.list.List
+#if not os.wasm
+use std.os
+#end
+use std.test
+
+--- These are red, green, blue and yellow. The fourth byte of each has no meaning. ---
+let palette = b"\0\0\xFF\0\0\xFF\0\0\xFF\0\0\0\0\xFF\xFF\0"
+
+--- Return the numbers with 32 bits each, the lowest byte first. ---
+fun words(numbers []Int, @a Arena) []U8 {
+    let out = @a.slice.<U8>(4 * numbers.len, 0)
+    for n, i in numbers {
+        for k in 0..4 {
+            out[4 * i + k] = (n >> (8 * k)).to_u8_wrapping()
+        }
+    }
+    out
+}
+
+--- Return a bitmap with a header of 40 bytes. `rest` has the masks, the palette and the pixels. ---
+fun dib(width Int, height Int, bits Int, rest []U8, @a Arena, compression Int = 0, colors Int = 0) []U8 {
+    words([40, width, height, 1 | (bits << 16), compression, 0, 0, 0, colors, 0][..], @a).concat([rest][..], @a)
+}
+
+--- Put the file header in front of a bitmap. The pixels start at `pixels_at` in the file. ---
+fun file(dib []U8, @a Arena, pixels_at Int = 0) []U8 {
+    b"BM".concat([words([14 + dib.len, 0, pixels_at][..], @a), dib][..], @a)
+}
+
+fun check(data []U8, width Int, height Int, format image.PixelFormat, pixels []U8) !void {
+    let @local = Arena()
+    let info = try bmp.Info.parse(data)
+    try test.eq(width, info.width)
+    try test.eq(height, info.height)
+    try test.eq(format.debug_name, info.format.debug_name)
+    let img = try bmp.decode(data, @local)
+    try test.eq(width, img.width)
+    try test.eq(height, img.height)
+    try test.eq(format.debug_name, img.format.debug_name)
+    try test.eq(pixels, img.pixels)
+}
+
+--- Return a letter for each pixel and a space between the rows.
+
+    A dot is a transparent pixel, k is black, and the others are the colors of `palette`. ---
+fun letters(img &image.Image, @a Arena) Str {
+    let out = List<U8>.new(64, @a)
+    let rgba = img.convert(image.PixelFormat.rgba, @a).pixels
+    for i in 0..img.width * img.height {
+        if i > 0 and i % img.width == 0 {
+            out.push(b" "[0])
+        }
+        let p = rgba[4 * i..4 * i + 4]
+        out.push_all(when {
+            case p == b"\0\0\0\0": b"."
+            case p == b"\xFF\0\0\xFF": b"r"
+            case p == b"\0\xFF\0\xFF": b"g"
+            case p == b"\0\0\xFF\xFF": b"b"
+            case p == b"\xFF\xFF\0\xFF": b"y"
+            case p == b"\0\0\0\xFF": b"k"
+            else: b"?"
+        })
+    }
+    Str.from_utf8_lossy(out.to_slice(@a), @a)
+}
+
+fun check_letters(data []U8, format image.PixelFormat, want Str, allow_damage Bool = false) !void {
+    let @local = Arena()
+    try test.eq(format.debug_name, (try bmp.Info.parse(data)).format.debug_name)
+    let img = try bmp.decode(data, @local, allow_damage = allow_damage)
+    try test.eq(format.debug_name, img.format.debug_name)
+    try test.eq(want, letters(&img, @local))
+}
+
+--- Check a bitmap without a file header that has a mask. ---
+fun check_masked(data []U8, want []U8, allow_damage Bool = false) !void {
+    let @local = Arena()
+    try test.ok((try bmp.Info.parse_dib(data, has_mask = true)).format == image.PixelFormat.rgba)
+    let img = try bmp.decode_dib(data, @local, allow_damage = allow_damage, has_mask = true)
+    try test.ok(img.format == image.PixelFormat.rgba)
+    try test.eq(want, img.pixels)
+}
+
+--- Check that the header is an error with and without `allow_damage`. ---
+fun check_header_err(data []U8, want bmp.DecodeErr) !void {
+    let @local = Arena()
+    try test.err(bmp.Info.parse(data), want)
+    try test.err(bmp.decode(data, @local), want)
+    try test.err(bmp.decode(data, @local, allow_damage = true), want)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/bmp/{path}".build(@a)), @a)
+}
+
+--- Return the checksum of the pixels as `rgba`.
+
+    The color of a transparent pixel is left out, because programs do not agree on it. ---
+fun checksum(img &image.Image) U32 {
+    let @local = Arena()
+    let pixels = img.convert(image.PixelFormat.rgba, @local).pixels
+    for i in 0..pixels.len / 4 {
+        if pixels[4 * i + 3] == 0 {
+            _ = pixels[4 * i..].set(b"\0\0\0")
+        }
+    }
+    crc32.crc32(pixels)
+}
+
+fun check_file(path Str, width Int, height Int, format image.PixelFormat, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try bmp.Info.parse(data)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    try test.eq(format.debug_name, info.format.debug_name, path)
+    let img = try bmp.decode(data, @local)
+    try test.eq(format.debug_name, img.format.debug_name, path)
+    try test.eq(want, checksum(&img), path)
+}
+
+--- Check that the pixels of a sample are damaged, and what `allow_damage` gives. ---
+fun check_damaged_file(path Str, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    try test.err(bmp.decode(data, @local), bmp.DecodeErr.malformed, path)
+    let img = try bmp.decode(data, @local, allow_damage = true)
+    try test.eq(want, checksum(&img), path)
+}
+
+--- Damage each byte of a sample, one at a time. The result is an error or an image. ---
+fun check_damaged_bytes(path Str) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..data.len {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match bmp.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match bmp.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let palette_suite = test.Suite.new("palette", @local)
+    palette_suite.test("8 bits", fun() {
+        let @local = Arena()
+        -- The rows start at the bottom, and each one is filled up to 4 bytes.
+        let data = file(dib(3, 2, 8, palette.concat([b"\0\x01\x02\0\x03\x02\x01\0"][..], @local), @local, 0, 4), @local)
+        try check(data, 3, 2, image.PixelFormat.rgb, b"\xFF\xFF\0\0\0\xFF\0\xFF\0\xFF\0\0\0\xFF\0\0\0\xFF")
+    })
+    palette_suite.test("4 bits", fun() {
+        let @local = Arena()
+        let data = file(dib(3, 2, 4, palette.concat([b"\x01\x20\0\0\x32\x10\0\0"][..], @local), @local, 0, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "ybg rgb")
+    })
+    palette_suite.test("2 bits", fun() {
+        let @local = Arena()
+        let data = file(dib(5, 1, 2, palette.concat([b"\x1B\x80\0\0"][..], @local), @local), @local)
+        try check_letters(data, image.PixelFormat.rgb, "rgbyb")
+    })
+    palette_suite.test("1 bit", fun() {
+        let @local = Arena()
+        let data = file(dib(9, 1, 1, palette[..8].concat([b"\x35\x80\0\0"][..], @local), @local), @local)
+        try check_letters(data, image.PixelFormat.rgb, "rrggrgrgg")
+    })
+    palette_suite.test("the rows can start at the top", fun() {
+        let @local = Arena()
+        let rest = palette.concat([b"\0\0\0\0\x01\0\0\0\x02\0\0\0"][..], @local)
+        let data = file(dib(1, 3, 8, rest, @local, 0, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "b g r")
+        let down = file(dib(1, -3, 8, rest, @local, 0, 4), @local)
+        try check_letters(down, image.PixelFormat.rgb, "r g b")
+    })
+    palette_suite.test("a color outside of the palette is black", fun() {
+        let @local = Arena()
+        let data = file(dib(4, 1, 8, palette.concat([b"\x01\x04\xFF\x02"][..], @local), @local, 0, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "gkkb")
+    })
+    palette_suite.test("the palette ends where the pixels start", fun() {
+        let @local = Arena()
+        -- The header has no number of colors, so there should be 16. The file has 2.
+        let data = file(dib(3, 1, 4, palette[..8].concat([b"\x01\x20\0\0"][..], @local), @local), @local, 62)
+        try check_letters(data, image.PixelFormat.rgb, "rgk")
+    })
+    palette_suite.test("other bytes behind the palette", fun() {
+        let @local = Arena()
+        let data = file(dib(2, 1, 8, palette.concat([b"abc\0\x01\0\0"][..], @local), @local, 0, 4), @local, 73)
+        try check_letters(data, image.PixelFormat.rgb, "rg")
+    })
+    palette_suite.test("more colors than the pixels can have", fun() {
+        let @local = Arena()
+        -- The file has 4 colors for 1 bit, and the pixels are behind them.
+        let data = file(dib(2, 1, 1, palette.concat([b"\x40\0\0\0"][..], @local), @local, 0, 4), @local, 70)
+        try check_letters(data, image.PixelFormat.rgb, "rg")
+        -- The number of colors is nonsense here.
+        let many = file(dib(2, 1, 1, palette[..8].concat([b"\x40\0\0\0"][..], @local), @local, 0, 1 << 31), @local)
+        try check_letters(many, image.PixelFormat.rgb, "rg")
+    })
+    palette_suite.test("the pixels seem to start in front of the palette", fun() {
+        let @local = Arena()
+        let bitmap = dib(2, 1, 8, palette.concat([b"\0\x01\0\0"][..], @local), @local, 0, 4)
+        try check_letters(file(bitmap, @local, 54), image.PixelFormat.rgb, "rg")
+        try check_letters(file(bitmap, @local, 34), image.PixelFormat.rgb, "rg")
+    })
+    _ = palette_suite.run()
+
+    let color_suite = test.Suite.new("colors", @local)
+    color_suite.test("24 bits", fun() {
+        let @local = Arena()
+        let data = file(dib(1, 2, 24, b"\x01\x02\x03\0\xFD\xFE\xFF\0", @local), @local)
+        try check(data, 1, 2, image.PixelFormat.rgb, b"\xFF\xFE\xFD\x03\x02\x01")
+    })
+    color_suite.test("32 bits", fun() {
+        let @local = Arena()
+        -- The fourth byte has no meaning, also if it looks like alpha.
+        let data = file(dib(2, 1, 32, b"\x01\x02\x03\x80\x04\x05\x06\0", @local), @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x03\x02\x01\x06\x05\x04")
+    })
+    color_suite.test("16 bits", fun() {
+        let @local = Arena()
+        -- Each color has 5 bits. The highest bit has no meaning.
+        let data = file(dib(4, 1, 16, b"\xFF\x7F\0\x80\x61\x0C\x1F\0", @local), @local)
+        try check(data, 4, 1, image.PixelFormat.rgb, b"\xFF\xFF\xFF\0\0\0\x19\x19\x08\0\0\xFF")
+    })
+    color_suite.test("masks behind the header", fun() {
+        let @local = Arena()
+        let masks = words([0xF800, 0x7E0, 0x1F][..], @local)
+        let data = file(dib(2, 1, 16, masks.concat([b"\0\xF8\x20\x04"][..], @local), @local, 3), @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\xFF\0\0\0\x86\0")
+        let swapped = words([0xFF, 0xFF00, 0xFF0000][..], @local)
+        let long = file(dib(1, 1, 32, swapped.concat([b"\x01\x02\x03\x04"][..], @local), @local, 3), @local)
+        try check(long, 1, 1, image.PixelFormat.rgb, b"\x01\x02\x03")
+    })
+    color_suite.test("masks with alpha behind the header", fun() {
+        let @local = Arena()
+        let masks = words([0xFF0000, 0xFF00, 0xFF, 0xFF000000][..], @local)
+        let data = file(dib(2, 1, 32, masks.concat([b"\x01\x02\x03\x04\x05\x06\x07\0"][..], @local), @local, 6), @local)
+        try check(data, 2, 1, image.PixelFormat.rgba, b"\x03\x02\x01\x04\x07\x06\x05\0")
+    })
+    color_suite.test("a color without a mask is 0", fun() {
+        let @local = Arena()
+        let masks = words([0xFF00, 0xFF, 0][..], @local)
+        let data = file(dib(1, 1, 16, masks.concat([b"\x12\x34\0\0"][..], @local), @local, 3), @local)
+        try check(data, 1, 1, image.PixelFormat.rgb, b"\x34\x12\0")
+    })
+    color_suite.test("more than 8 bits for a color", fun() {
+        let @local = Arena()
+        let masks = words([0x3FF00000, 0xFFC00, 0x3FF, 0xC0000000][..], @local)
+        -- Red is 1023, green is 512, blue is 1 and alpha is 2.
+        let pixel = words([(2 << 30) | (1023 << 20) | (512 << 10) | 1][..], @local)
+        let data = file(dib(1, 1, 32, masks.concat([pixel][..], @local), @local, 6), @local)
+        try check(data, 1, 1, image.PixelFormat.rgba_16, b"\xFF\xFF\x80\x20\0\x40\xAA\xAA")
+    })
+    color_suite.test("another format", fun() {
+        let @local = Arena()
+        let data = file(dib(2, 1, 24, b"\0\0\xFF\xFF\xFF\xFF\0\0", @local), @local)
+        let gray = try bmp.decode(data, @local, image.PixelFormat.gray)
+        try test.eq(b"\x4C\xFF", gray.pixels)
+        let rgba = try bmp.decode(data, @local, image.PixelFormat.rgba)
+        try test.eq(b"\xFF\0\0\xFF\xFF\xFF\xFF\xFF", rgba.pixels)
+    })
+    _ = color_suite.run()
+
+    let header_suite = test.Suite.new("header", @local)
+    header_suite.test("the first version", fun() {
+        let @local = Arena()
+        -- The size has 16 bits, and a color of the palette has 3 bytes.
+        let data = file(b"\x0C\0\0\0\x02\0\x01\0\x01\0\x01\0\0\0\xFF\0\xFF\0\x40\0\0\0", @local, 32)
+        try check_letters(data, image.PixelFormat.rgb, "rg")
+        try test.ok((try bmp.Info.parse(data)).pixel_aspect.is_none())
+    })
+    header_suite.test("the short and the long header of OS/2", fun() {
+        let @local = Arena()
+        let short = words([16, 2, 1, 1 | (8 << 16)][..], @local)
+        let colors = palette.concat([b"\0\x01\0\0"][..], @local)
+        try check_letters(file(short.concat([colors][..], @local), @local, 46), image.PixelFormat.rgb, "rg")
+        -- What Windows has as masks is something else here.
+        let long = words([64, 1, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6][..], @local)
+        let pixel = b"\x01\x02\x03\x04"
+        try check(file(long.concat([pixel][..], @local), @local), 1, 1, image.PixelFormat.rgb, b"\x03\x02\x01")
+    })
+    header_suite.test("masks in the header", fun() {
+        let @local = Arena()
+        let pixel = b"\x01\x02\x03\x04"
+        let masks = [0xFF, 0xFF00, 0xFF0000, 0xFF000000]
+        let start = [1, 1, 1 | (32 << 16), 3, 0, 0, 0, 0, 0]
+        let v2 = words([52][..], @local).concat(
+            [words(start[..], @local), words(masks[..3], @local), pixel][..], @local)
+        try check(file(v2, @local), 1, 1, image.PixelFormat.rgb, b"\x01\x02\x03")
+        let v3 = words([56][..], @local).concat([words(start[..], @local), words(masks[..], @local), pixel][..], @local)
+        try check(file(v3, @local), 1, 1, image.PixelFormat.rgba, pixel)
+        let rest = @local.slice.<U8>(68, 0)
+        let v4 = words([108][..], @local).concat(
+            [words(start[..], @local), words(masks[..], @local), rest[..52], pixel][..], @local)
+        try check(file(v4, @local), 1, 1, image.PixelFormat.rgba, pixel)
+        let v5 = words([124][..], @local).concat(
+            [words(start[..], @local), words(masks[..], @local), rest, pixel][..], @local)
+        try check(file(v5, @local), 1, 1, image.PixelFormat.rgba, pixel)
+    })
+    header_suite.test("a mask for alpha in a file that needs no masks", fun() {
+        let @local = Arena()
+        -- The mask is wrong in some files, and the alpha is still in the fourth byte.
+        let head = words([56, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 << 31][..], @local)
+        let data = file(head.concat([b"\x01\x02\x03\x80\x04\x05\x06\0"][..], @local), @local)
+        try check(data, 2, 1, image.PixelFormat.rgba, b"\x03\x02\x01\x80\x06\x05\x04\0")
+    })
+    header_suite.test("an image is opaque if the alpha is 0 everywhere", fun() {
+        let @local = Arena()
+        let head = words([56, 2, 1, 1 | (32 << 16), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF000000][..], @local)
+        let data = file(head.concat([b"\x01\x02\x03\0\x04\x05\x06\0"][..], @local), @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x03\x02\x01\x06\x05\x04")
+        let rgba = try bmp.decode(data, @local, image.PixelFormat.rgba)
+        try test.eq(b"\x03\x02\x01\xFF\x06\x05\x04\xFF", rgba.pixels)
+        let as_stored = try bmp.decode(data, @local, use_alpha = true)
+        try test.ok(as_stored.format == image.PixelFormat.rgba)
+        try test.eq(b"\x03\x02\x01\0\x06\x05\x04\0", as_stored.pixels)
+    })
+    header_suite.test("the fourth byte is alpha if the caller asks for it", fun() {
+        let @local = Arena()
+        let data = file(dib(2, 1, 32, b"\x01\x02\x03\x80\x04\x05\x06\0", @local), @local)
+        try check(data, 2, 1, image.PixelFormat.rgb, b"\x03\x02\x01\x06\x05\x04")
+        let img = try bmp.decode(data, @local, use_alpha = true)
+        try test.ok(img.format == image.PixelFormat.rgba)
+        try test.eq(b"\x03\x02\x01\x80\x06\x05\x04\0", img.pixels)
+        let plain = try bmp.decode_dib(data[14..], @local, use_alpha = true)
+        try test.eq(b"\x03\x02\x01\x80\x06\x05\x04\0", plain.pixels)
+        let masks = words([0xFF, 0xFF00, 0xFF0000][..], @local)
+        let rest = masks.concat([b"\x01\x02\x03\x80"][..], @local)
+        let swapped = try bmp.decode_dib(dib(1, 1, 32, rest, @local, 3), @local, use_alpha = true)
+        try test.eq(b"\x01\x02\x03\x80", swapped.pixels)
+    })
+    header_suite.test("a fourth byte that is no alpha, even if the caller asks for it", fun() {
+        let @local = Arena()
+        let masks = words([0xFF000000, 0xFF0000, 0xFF00][..], @local)
+        let rest = masks.concat([b"\x80\x01\x02\x03"][..], @local)
+        let color = try bmp.decode_dib(dib(1, 1, 32, rest, @local, 3), @local, use_alpha = true)
+        try test.ok(color.format == image.PixelFormat.rgb)
+        try test.eq(b"\x03\x02\x01", color.pixels)
+    })
+    header_suite.test("the shape of a pixel", fun() {
+        let @local = Arena()
+        -- A meter has twice as many pixels from left to right as from top to bottom.
+        let head = words([40, 1, 1, 1 | (24 << 16), 0, 0, 5670, 2835, 0, 0][..], @local)
+        let info = try bmp.Info.parse(file(head.concat([b"abc\0"][..], @local), @local))
+        let aspect = info.pixel_aspect.or_default(image.PixelAspect(0, 0))
+        try test.eq(1, aspect.width)
+        try test.eq(2, aspect.height)
+        try test.eq(24, info.bits)
+        let half = words([40, 1, 1, 1 | (24 << 16), 0, 0, 5670, 0, 0, 0][..], @local)
+        let no_info = try bmp.Info.parse(file(half.concat([b"abc\0"][..], @local), @local))
+        try test.ok(no_info.pixel_aspect.is_none())
+        let negative = words([40, 1, 1, 1 | (24 << 16), 0, 0, -1, 2835, 0, 0][..], @local)
+        let negative_info = try bmp.Info.parse(file(negative.concat([b"abc\0"][..], @local), @local))
+        try test.ok(negative_info.pixel_aspect.is_none())
+    })
+    header_suite.test("no BMP file", fun() {
+        let @local = Arena()
+        try check_header_err(b"", bmp.DecodeErr.malformed)
+        try check_header_err(b"BM", bmp.DecodeErr.malformed)
+        let data = file(dib(1, 1, 24, b"abc\0", @local), @local)
+        try check_header_err(b"MB".concat([data[2..]][..], @local), bmp.DecodeErr.malformed)
+        try check_header_err(data[..17], bmp.DecodeErr.malformed)
+        try check_header_err(data[..53], bmp.DecodeErr.malformed)
+    })
+    header_suite.test("a header with a size that no version has", fun() {
+        let @local = Arena()
+        let rest = @local.slice.<U8>(200, 1)
+        try check_header_err(file(words([0][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([11][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([13][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([15][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([65][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([107][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([109][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([123][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(words([125][..], @local).concat([rest][..], @local), @local), bmp.DecodeErr.malformed)
+        let max = words([0xFFFFFFFF][..], @local).concat([rest][..], @local)
+        try check_header_err(file(max, @local), bmp.DecodeErr.malformed)
+    })
+    header_suite.test("an image without a size", fun() {
+        let @local = Arena()
+        try check_header_err(file(dib(0, 1, 24, b"abc\0", @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 0, 24, b"abc\0", @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(-1, 1, 24, b"abc\0", @local), @local), bmp.DecodeErr.malformed)
+    })
+    header_suite.test("bits that do not fit to the compression", fun() {
+        let @local = Arena()
+        let rest = @local.slice.<U8>(2000, 0)
+        try check_header_err(file(dib(1, 1, 0, rest, @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 3, rest, @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 48, rest, @local), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 4, rest, @local, 1), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 8, rest, @local, 2), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 24, rest, @local, 3), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 8, rest, @local, 6), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 8, rest, @local, 7), @local), bmp.DecodeErr.malformed)
+    })
+    header_suite.test("masks that are wrong or missing", fun() {
+        let @local = Arena()
+        let gap = words([0xFF0000, 0xF0F0, 0xFF][..], @local)
+        let data = file(dib(1, 1, 32, gap.concat([b"abcd"][..], @local), @local, 3), @local)
+        try check_header_err(data, bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 32, gap[..11], @local, 3), @local), bmp.DecodeErr.malformed)
+        try check_header_err(file(dib(1, 1, 32, gap, @local, 6), @local), bmp.DecodeErr.malformed)
+        -- A header of 48 bytes has no place for them.
+        let head = words([48, 1, 1, 1 | (32 << 16), 3, 0, 0, 0, 0, 0, 0, 0][..], @local)
+        try check_header_err(file(head.concat([gap][..], @local), @local), bmp.DecodeErr.malformed)
+    })
+    header_suite.test("a palette that is cut off", fun() {
+        let @local = Arena()
+        try check_header_err(file(dib(1, 1, 8, palette[..15], @local, 0, 4), @local), bmp.DecodeErr.malformed)
+    })
+    header_suite.test("pixels that are not supported yet", fun() {
+        let @local = Arena()
+        let rest = @local.slice.<U8>(2000, 0)
+        -- These are Huffman codes, JPEG or RLE with 24 bits, PNG and CMYK.
+        try check_header_err(file(dib(1, 1, 1, rest, @local, 3), @local), bmp.DecodeErr.unsupported)
+        try check_header_err(file(dib(1, 1, 0, rest, @local, 4), @local), bmp.DecodeErr.unsupported)
+        try check_header_err(file(dib(1, 1, 24, rest, @local, 4), @local), bmp.DecodeErr.unsupported)
+        try check_header_err(file(dib(1, 1, 0, rest, @local, 5), @local), bmp.DecodeErr.unsupported)
+        try check_header_err(file(dib(1, 1, 32, rest, @local, 11), @local), bmp.DecodeErr.unsupported)
+        try check_header_err(file(dib(1, 1, 64, rest, @local), @local), bmp.DecodeErr.unsupported)
+    })
+    _ = header_suite.run()
+
+    let rle_suite = test.Suite.new("RLE", @local)
+    rle_suite.test("8 bits", fun() {
+        let @local = Arena()
+        -- 4 times red. Then green, blue, yellow and a byte that fills up. Then blue.
+        let codes = b"\x04\0\0\0\0\x03\x01\x02\x03\0\x01\x02\0\0\0\x01"
+        let data = file(dib(4, 2, 8, palette.concat([codes][..], @local), @local, 1, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "gbyb rrrr")
+        let down = file(dib(4, -2, 8, palette.concat([codes][..], @local), @local, 1, 4), @local)
+        try check_letters(down, image.PixelFormat.rgb, "rrrr gbyb")
+    })
+    rle_suite.test("4 bits", fun() {
+        let @local = Arena()
+        -- Red and green take turns for 5 pixels. Then 5 different pixels follow.
+        let codes = b"\x05\x01\0\0\0\x05\x32\x10\x20\0\0\x01"
+        let data = file(dib(5, 2, 4, palette.concat([codes][..], @local), @local, 2, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "ybgrb rgrgr")
+        -- 3 pixels need 2 bytes, so nothing fills up here.
+        let short = b"\0\x03\x32\x10\x02\x11\0\x01"
+        let other = file(dib(5, 1, 4, palette.concat([short][..], @local), @local, 2, 4), @local)
+        try check_letters(other, image.PixelFormat.rgb, "ybggg")
+    })
+    rle_suite.test("pixels that are left out are transparent", fun() {
+        let @local = Arena()
+        -- Green, then 1 to the right and 1 up, then blue. The rows end too early, and so does the
+        -- image.
+        let codes = b"\x01\x01\0\x02\x01\x01\x01\x02\0\0\x01\x03\0\x01"
+        let data = file(dib(4, 4, 8, palette.concat([codes][..], @local), @local, 1, 4), @local)
+        try check_letters(data, image.PixelFormat.rgba, ".... y... ..b. g...")
+        let rgb = try bmp.decode(data, @local, image.PixelFormat.rgb)
+        try test.eq("kkkk ykkk kkbk gkkk", letters(&rgb, @local))
+    })
+    rle_suite.test("more pixels than a row has", fun() {
+        let @local = Arena()
+        let codes = b"\x05\x01\x02\x02\0\0\0\x03\x03\x02\x01\0\0\x01"
+        let data = file(dib(2, 2, 8, palette.concat([codes][..], @local), @local, 1, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "yb gg")
+    })
+    rle_suite.test("the end is not marked", fun() {
+        let @local = Arena()
+        let codes = b"\x02\x01\0\0\x02\x02"
+        let data = file(dib(2, 2, 8, palette.concat([codes][..], @local), @local, 1, 4), @local)
+        try check_letters(data, image.PixelFormat.rgb, "bb gg")
+        -- What follows behind the last row does not count.
+        let more = file(dib(2, 2, 8, palette.concat([codes, b"\0\0\x09\x09\x09"][..], @local), @local, 1, 4), @local)
+        try check_letters(more, image.PixelFormat.rgb, "bb gg")
+    })
+    rle_suite.test("codes that are cut off", fun() {
+        let @local = Arena()
+        let codes = b"\x02\x01\0\0\x01\x02\0\x02\0\0\0\x04\0\x01\x02\x03"
+        let bitmap = file(dib(5, 2, 8, palette.concat([codes][..], @local), @local, 1, 4), @local)
+        -- One byte of a run, a jump without its second number, and a pixel that is missing.
+        try test.err(bmp.decode(bitmap[..71], @local), bmp.DecodeErr.malformed)
+        try check_letters(bitmap[..71], image.PixelFormat.rgba, "..... .....", allow_damage = true)
+        try test.err(bmp.decode(bitmap[..79], @local), bmp.DecodeErr.malformed)
+        try check_letters(bitmap[..79], image.PixelFormat.rgba, "b.... gg...", allow_damage = true)
+        try test.err(bmp.decode(bitmap[..85], @local), bmp.DecodeErr.malformed)
+        try check_letters(bitmap[..85], image.PixelFormat.rgba, "b.... gg...", allow_damage = true)
+    })
+    rle_suite.test("a jump out of the image", fun() {
+        let @local = Arena()
+        let right = file(
+            dib(2, 2, 8, palette.concat([b"\x01\x01\0\x02\x02\0\0\x01"][..], @local), @local, 1, 4), @local)
+        try test.err(bmp.decode(right, @local), bmp.DecodeErr.malformed)
+        try check_letters(right, image.PixelFormat.rgba, ".. g.", allow_damage = true)
+        let up = file(dib(2, 2, 8, palette.concat([b"\x01\x01\0\x02\0\x02\0\x01"][..], @local), @local, 1, 4), @local)
+        try test.err(bmp.decode(up, @local), bmp.DecodeErr.malformed)
+    })
+    _ = rle_suite.run()
+
+    let damage_suite = test.Suite.new("damage and limits", @local)
+    damage_suite.test("pixels that are cut off", fun() {
+        let @local = Arena()
+        let data = file(dib(2, 2, 24, b"\0\0\xFF\0\xFF\0\0\0\xFF\0\0\0\0\0\0\0", @local), @local)
+        try check_letters(data, image.PixelFormat.rgb, "bk rg")
+        -- The bytes that fill up the last row can be missing.
+        try check_letters(data[..68], image.PixelFormat.rgb, "bk rg")
+        try test.err(bmp.decode(data[..67], @local), bmp.DecodeErr.malformed)
+        try check_letters(data[..67], image.PixelFormat.rgb, "bk rg", allow_damage = true)
+        try test.err(bmp.decode(data[..58], @local), bmp.DecodeErr.malformed)
+        try check_letters(data[..58], image.PixelFormat.rgb, "kk rk", allow_damage = true)
+        try check_letters(data[..54], image.PixelFormat.rgb, "kk kk", allow_damage = true)
+        let rgba = try bmp.decode(data[..58], @local, image.PixelFormat.rgba, allow_damage = true)
+        try test.eq("kk rk", letters(&rgba, @local))
+    })
+    damage_suite.test("pixels with alpha that are cut off", fun() {
+        let @local = Arena()
+        let masks = words([0xFF0000, 0xFF00, 0xFF, 0xFF000000][..], @local)
+        let pixels = b"\0\0\xFF\xFF\0\xFF\0\xFF\xFF\0\0\xFF\0\0\0\xFF"
+        let data = file(dib(2, 2, 32, masks.concat([pixels][..], @local), @local, 6), @local)
+        try check_letters(data, image.PixelFormat.rgba, "bk rg")
+        try test.err(bmp.decode(data[..77], @local), bmp.DecodeErr.malformed)
+        try check_letters(data[..77], image.PixelFormat.rgba, ".. r.", allow_damage = true)
+    })
+    damage_suite.test("the file ends in front of the pixels", fun() {
+        let @local = Arena()
+        let data = file(dib(2, 1, 24, b"\0\0\xFF\0\xFF\0\0\0", @local), @local, 1000)
+        try test.err(bmp.decode(data, @local), bmp.DecodeErr.malformed)
+        try check_letters(data, image.PixelFormat.rgb, "kk", allow_damage = true)
+    })
+    damage_suite.test("max_size", fun() {
+        let @local = Arena()
+        let data = file(dib(2, 1, 24, b"\0\0\xFF\0\xFF\0\0\0", @local), @local)
+        _ = try bmp.decode(data, @local, max_size = 6)
+        try test.err(bmp.decode(data, @local, max_size = 5), bmp.DecodeErr.too_large)
+        -- Another format needs the pixels twice, here with 3 and with 4 bytes.
+        _ = try bmp.decode(data, @local, image.PixelFormat.rgba, max_size = 14)
+        try test.err(bmp.decode(data, @local, image.PixelFormat.rgba, max_size = 13), bmp.DecodeErr.too_large)
+    })
+    damage_suite.test("the largest sizes", fun() {
+        let @local = Arena()
+        let max = 2147483647
+        let wide = file(dib(max, max, 32, b"", @local), @local)
+        try test.err(bmp.decode(wide, @local, allow_damage = true), bmp.DecodeErr.too_large)
+        let down = file(dib(max, -max - 1, 32, b"", @local), @local)
+        try test.err(bmp.decode(down, @local, allow_damage = true), bmp.DecodeErr.too_large)
+        let info = try bmp.Info.parse(down)
+        try test.eq(max, info.width)
+        try test.eq(max + 1, info.height)
+        let packed = file(dib(max, max, 8, palette.concat([b"\0\x01"][..], @local), @local, 1, 4), @local)
+        try test.err(bmp.decode(packed, @local), bmp.DecodeErr.too_large)
+    })
+    _ = damage_suite.run()
+
+    let dib_suite = test.Suite.new("decode_dib", @local)
+    dib_suite.test("without a mask", fun() {
+        let @local = Arena()
+        let data = dib(2, 1, 8, palette.concat([b"\x01\x02\0\0"][..], @local), @local, 0, 4)
+        let info = try bmp.Info.parse_dib(data)
+        try test.ok(info.format == image.PixelFormat.rgb)
+        try test.eq(1, info.height)
+        let img = try bmp.decode_dib(data, @local)
+        try test.eq("gb", letters(&img, @local))
+        try test.err(bmp.decode_dib(file(data, @local), @local), bmp.DecodeErr.malformed)
+        -- The fourth byte is no alpha here either.
+        let opaque = try bmp.decode_dib(dib(1, 1, 32, b"\0\0\xFF\x80", @local), @local)
+        try test.eq(b"\xFF\0\0", opaque.pixels)
+    })
+    dib_suite.test("a palette and a mask", fun() {
+        let @local = Arena()
+        -- The header has twice the height. The masks of the two rows are 01 and 10.
+        let rest = palette.concat([b"\0\x01\0\0\x02\x03\0\0", b"\x40\0\0\0\x80\0\0\0"][..], @local)
+        let data = dib(2, 4, 8, rest, @local, 0, 4)
+        try test.eq(2, (try bmp.Info.parse_dib(data, has_mask = true)).height)
+        try check_masked(data, b"\0\0\xFF\0\xFF\xFF\0\xFF\xFF\0\0\xFF\0\xFF\0\0")
+        -- The rows of the mask start at the top if the ones of the pixels do.
+        try check_masked(dib(2, -4, 8, rest, @local, 0, 4), b"\xFF\0\0\xFF\0\xFF\0\0\0\0\xFF\0\xFF\xFF\0\xFF")
+    })
+    dib_suite.test("32 bits with alpha", fun() {
+        let @local = Arena()
+        -- Both pixels are set in the mask, but it does not count.
+        let data = dib(2, 2, 32, b"\x01\x02\x03\x80\x04\x05\x06\0\xC0\0\0\0", @local)
+        try check_masked(data, b"\x03\x02\x01\x80\x06\x05\x04\0")
+        -- So it can be cut off too.
+        try check_masked(data[..49], b"\x03\x02\x01\x80\x06\x05\x04\0")
+    })
+    dib_suite.test("32 bits without alpha", fun() {
+        let @local = Arena()
+        let data = dib(2, 2, 32, b"\x01\x02\x03\0\x04\x05\x06\0\x40\0\0\0", @local)
+        try check_masked(data, b"\x03\x02\x01\xFF\x06\x05\x04\0")
+        -- Masks for the colors say that there is no alpha.
+        let masks = words([0xFF0000, 0xFF00, 0xFF][..], @local)
+        let rest = masks.concat([b"\x01\x02\x03\x80\x04\x05\x06\0\x40\0\0\0"][..], @local)
+        try check_masked(dib(2, 2, 32, rest, @local, 3), b"\x03\x02\x01\xFF\x06\x05\x04\0")
+    })
+    dib_suite.test("more than 8 bits for a color", fun() {
+        let @local = Arena()
+        let masks = words([0x3FF00000, 0xFFC00, 0x3FF][..], @local)
+        let rest = masks.concat([b"\xFF\x03\0\0\xFF\x03\0\0\x40\0\0\0"][..], @local)
+        let img = try bmp.decode_dib(dib(2, 2, 32, rest, @local, 3), @local, has_mask = true)
+        try test.ok(img.format == image.PixelFormat.rgba_16)
+        try test.eq(b"\0\0\0\0\xFF\xFF\xFF\xFF\0\0\0\0\xFF\xFF\0\0", img.pixels)
+    })
+    dib_suite.test("a mask that is missing or cut off", fun() {
+        let @local = Arena()
+        let data = dib(1, 4, 24, b"\0\0\xFF\0\xFF\0\0\0\x80\0\0\0\x80\0\0\0", @local)
+        try check_masked(data, b"\0\0\xFF\0\xFF\0\0\0")
+        -- The bytes that fill up the last row do not matter.
+        try check_masked(data[..53], b"\0\0\xFF\0\xFF\0\0\0")
+        try test.err(bmp.decode_dib(data[..52], @local, has_mask = true), bmp.DecodeErr.malformed)
+        try check_masked(data[..52], b"\0\0\xFF\xFF\xFF\0\0\0", allow_damage = true)
+        try check_masked(data[..48], b"\0\0\xFF\xFF\xFF\0\0\xFF")
+        -- Here a pixel is missing too.
+        try check_masked(data[..45], b"\0\0\0\0\xFF\0\0\xFF", allow_damage = true)
+    })
+    dib_suite.test("half of a row is no picture", fun() {
+        let @local = Arena()
+        let data = dib(1, 1, 24, b"\0\0\xFF\0\x80\0\0\0", @local)
+        try test.err(bmp.Info.parse_dib(data, has_mask = true), bmp.DecodeErr.malformed)
+    })
+    dib_suite.test("RLE cannot have a mask", fun() {
+        let @local = Arena()
+        let data = dib(1, 2, 8, palette.concat([b"\x01\x01\0\x01\0\0\0\0"][..], @local), @local, 1, 4)
+        try test.err(bmp.Info.parse_dib(data, has_mask = true), bmp.DecodeErr.malformed)
+    })
+    _ = dib_suite.run()
+
+    -- wasm cannot read the samples.
+    #if not os.wasm
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that programs of today write", fun() {
+        try check_file("own/ffmpeg-444.bmp", 61, 38, image.PixelFormat.rgb, 0x361c0a22)
+        try check_file("own/ffmpeg-555.bmp", 61, 38, image.PixelFormat.rgb, 0x00ed86c2)
+        try check_file("own/ffmpeg-alpha.bmp", 61, 38, image.PixelFormat.rgb, 0x24f87def)
+        try check_file("own/imagemagick-1555.bmp", 61, 38, image.PixelFormat.rgba, 0xdb697518)
+        try check_file("own/imagemagick-4444.bmp", 61, 38, image.PixelFormat.rgba, 0x14cda164)
+        try check_file("own/imagemagick-565.bmp", 61, 38, image.PixelFormat.rgb, 0x9ad0f852)
+        try check_file("own/imagemagick-alpha.bmp", 61, 38, image.PixelFormat.rgba, 0x2b80855e)
+        try check_file("own/imagemagick-os2.bmp", 61, 38, image.PixelFormat.rgb, 0xf603eb81)
+        try check_file("own/imagemagick-rle.bmp", 61, 38, image.PixelFormat.rgb, 0xa1d4d01a)
+        try check_file("own/imagemagick.bmp", 61, 38, image.PixelFormat.rgb, 0x24f87def)
+        try check_file("own/macos-alpha.bmp", 61, 38, image.PixelFormat.rgba, 0x2b80855e)
+        try check_file("own/macos.bmp", 61, 38, image.PixelFormat.rgb, 0x24f87def)
+        try check_file("own/netpbm-os2.bmp", 61, 38, image.PixelFormat.rgb, 0xd30276b8)
+        try check_file("own/netpbm-windows.bmp", 61, 38, image.PixelFormat.rgb, 0xd30276b8)
+        try check_file("own/pillow-alpha.bmp", 61, 38, image.PixelFormat.rgb, 0x24f87def)
+        try check_file("own/pillow-gray.bmp", 61, 38, image.PixelFormat.rgb, 0x547c875f)
+        try check_file("own/pillow-mono.bmp", 61, 38, image.PixelFormat.rgb, 0xeedf202e)
+        try check_file("own/pillow-palette.bmp", 61, 38, image.PixelFormat.rgb, 0xe08818fc)
+        try check_file("own/pillow.bmp", 61, 38, image.PixelFormat.rgb, 0x24f87def)
+    })
+    samples_suite.test("alpha that the file does not mention", fun() {
+        let @local = Arena()
+        let data = try read_sample("own/pillow-alpha.bmp", @local)
+        let img = try bmp.decode(data, @local, use_alpha = true)
+        try test.ok(img.format == image.PixelFormat.rgba)
+        -- These are the pixels of `imagemagick-alpha.bmp`, which has a mask for the alpha.
+        try test.eq(U32(0x2b80855e), checksum(&img))
+    })
+    samples_suite.test("files from BMP Suite", fun() {
+        try check_file("bmpsuite/pal1bg.bmp", 127, 64, image.PixelFormat.rgb, 0x4f8022c6)
+        try check_file("bmpsuite/pal1p1.bmp", 127, 64, image.PixelFormat.rgb, 0x853be9d9)
+        try check_file("bmpsuite/pal2color.bmp", 127, 64, image.PixelFormat.rgb, 0x2cb4e8e3)
+        try check_file("bmpsuite/pal4.bmp", 127, 64, image.PixelFormat.rgb, 0xd9b99f86)
+        try check_file("bmpsuite/pal4rle.bmp", 127, 64, image.PixelFormat.rgb, 0xd9b99f86)
+        try check_file("bmpsuite/pal4rlecut.bmp", 127, 64, image.PixelFormat.rgba, 0x90c813bb)
+        try check_file("bmpsuite/pal4rletrns.bmp", 127, 64, image.PixelFormat.rgba, 0x77b1be1c)
+        try check_file("bmpsuite/pal8badindex.bmp", 127, 64, image.PixelFormat.rgb, 0x0a6027ff)
+        try check_file("bmpsuite/pal8nonsquare.bmp", 127, 32, image.PixelFormat.rgb, 0x66818af4)
+        try check_file("bmpsuite/pal8os2sp.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+        try check_file("bmpsuite/pal8os2v2-16.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+        try check_file("bmpsuite/pal8rle.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+        try check_file("bmpsuite/pal8rletrns.bmp", 127, 64, image.PixelFormat.rgba, 0xa3cbfa1c)
+        try check_file("bmpsuite/pal8topdown.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+        try check_file("bmpsuite/pal8v5.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+        try check_file("bmpsuite/rgb16-231.bmp", 127, 64, image.PixelFormat.rgb, 0x4677124b)
+        try check_file("bmpsuite/rgba32h56.bmp", 127, 64, image.PixelFormat.rgba, 0x08c4c642)
+        try check_file("bmpsuite/rletopdown.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+    })
+    samples_suite.test("damaged files from BMP Suite", fun() {
+        let @local = Arena()
+        try check_header_err(try read_sample("bmpsuite/badheadersize.bmp", @local), bmp.DecodeErr.malformed)
+        try check_header_err(try read_sample("bmpsuite/badwidth.bmp", @local), bmp.DecodeErr.malformed)
+        try check_header_err(try read_sample("bmpsuite/pal1huffmsb.bmp", @local), bmp.DecodeErr.unsupported)
+        try check_header_err(try read_sample("bmpsuite/rgb24jpeg.bmp", @local), bmp.DecodeErr.unsupported)
+        try check_header_err(try read_sample("bmpsuite/rgb24png.bmp", @local), bmp.DecodeErr.unsupported)
+        let jump = try read_sample("bmpsuite/badrle4bis.bmp", @local)
+        try test.err(bmp.decode(jump, @local), bmp.DecodeErr.malformed)
+        _ = try bmp.decode(jump, @local, allow_damage = true)
+        try check_damaged_file("bmpsuite/shortfile.bmp", 0xec17d517)
+    })
+    samples_suite.test("files from the tests of Go and Pillow", fun() {
+        try check_file("go/bmp_4bpp.bmp", 96, 73, image.PixelFormat.rgb, 0xde9614d1)
+        try check_file("go/yellow_rose-small-v5.bmp", 16, 12, image.PixelFormat.rgba, 0x4e5c5a26)
+        try check_file("go/yellow_rose-small.bmp", 16, 12, image.PixelFormat.rgb, 0x5c19a83a)
+        try check_file("pillow/hopper_rle8_grayscale.bmp", 256, 10, image.PixelFormat.rgb, 0x5971c803)
+        try check_file("pillow/mmap_error.bmp", 127, 64, image.PixelFormat.rgb, 0x0dc3db86)
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("own/pillow-mono.bmp")
+        try check_damaged_bytes("go/yellow_rose-small-v5.bmp")
+        try check_damaged_bytes("own/netpbm-os2.bmp")
+        try check_damaged_bytes("own/imagemagick-rle.bmp")
+    })
+    _ = samples_suite.run()
+    #end
+}

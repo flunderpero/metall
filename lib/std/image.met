@@ -21,10 +21,27 @@ pub enum FileFormat U8 =
     | gif = 4
     --- See `std.webp`. ---
     | webp = 5
+    --- See `std.bmp`. ---
+    | bmp = 6
+    --- An icon or a cursor, see `std.ico`. ---
+    | ico = 7
+    --- See `std.tiff`. ---
+    | tiff = 8
+    --- See `std.pcx`. ---
+    | pcx = 9
+    --- See `std.ilbm`. ---
+    | ilbm = 10
+    --- A PBM, PGM or PPM file, see `std.pnm`. ---
+    | pnm = 11
+
+fun le16(b []U8, at Int) Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
 
 --- Tell from the first bytes which kind of image file the data is.
 
-    12 bytes are enough. The rest is not checked, so decoding can still fail:
+    12 bytes are enough. The rest is not checked, so decoding can still fail.
+
+    The files of `std.tga` and `std.image_c64` do not say what they are. The caller has to know it, for
+    example from the name of the file:
 
         let img = match image.detect(data) {
             case None: return AppErr.no_image
@@ -33,6 +50,12 @@ pub enum FileFormat U8 =
             case image.FileFormat.jpeg2000: try jpeg2000.decode(data, @a)
             case image.FileFormat.gif: try gif.decode(data, @a)
             case image.FileFormat.webp: try webp.decode(data, @a)
+            case image.FileFormat.bmp: try bmp.decode(data, @a)
+            case image.FileFormat.ico: try ico.decode(data, @a)
+            case image.FileFormat.tiff: try tiff.decode(data, @a)
+            case image.FileFormat.pcx: try pcx.decode(data, @a)
+            case image.FileFormat.ilbm: try ilbm.decode(data, @a)
+            case image.FileFormat.pnm: try pnm.decode(data, @a)
         }
     ---
 pub fun detect(data []U8) ?FileFormat {
@@ -45,6 +68,20 @@ pub fun detect(data []U8) ?FileFormat {
     case data.starts_with(b"GIF87a") or data.starts_with(b"GIF89a"): FileFormat.gif
     -- The size of the file stands between the two. Other files start with `RIFF` too, for example WAV.
     case data.len >= 12 and data.starts_with(b"RIFF") and data[8..12] == b"WEBP": FileFormat.webp
+    case data.starts_with(b"II\x2A\0") or data.starts_with(b"MM\0\x2A"): FileFormat.tiff
+    case data.len >= 12 and data.starts_with(b"FORM") and
+        (data[8..12] == b"ILBM" or data[8..12] == b"PBM " or data[8..12] == b"ANIM"): FileFormat.ilbm
+    -- The other formats start with very few fixed bytes, so more of the header has to fit. The 4 bytes in
+    -- a BMP file are reserved, and an icon has at least one picture.
+    case data.len >= 10 and data.starts_with(b"BM") and data[6..10] == b"\0\0\0\0": FileFormat.bmp
+    case data.len >= 6 and (data.starts_with(b"\0\0\x01\0") or data.starts_with(b"\0\0\x02\0")) and
+        le16(data, 4) > 0: FileFormat.ico
+    case data.len >= 3 and data[0] == 0x50 and data[1] >= 0x31 and data[1] <= 0x36 and
+        (data[2] == 0x20 or (data[2] >= 0x09 and data[2] <= 0x0D) or data[2] == 0x23): FileFormat.pnm
+    -- These are the version, the compression, the bits of a value and the corners of the image.
+    case data.len >= 12 and data[0] == 0x0A and data[1] <= 5 and data[1] != 1 and data[2] <= 1 and
+        (data[3] == 1 or data[3] == 2 or data[3] == 4 or data[3] == 8) and
+        le16(data, 4) <= le16(data, 8) and le16(data, 6) <= le16(data, 10): FileFormat.pcx
     else: None()
     }
 }
@@ -83,6 +120,39 @@ pub fun PixelFormat.new(channels Int, depth Int) PixelFormat {
     }
 }
 
+--- The shape of a pixel on the screen that the image was made for.
+
+    An image of 320 by 200 pixels filled an old screen, so its pixels are higher than wide. They are
+    5 wide and 6 high. Today it looks too flat, and `Image.with_square_pixels()` corrects that:
+
+        let info = try ilbm.Info.parse(data)
+        let stored = try ilbm.decode(data, @a)
+        let img = match info.pixel_aspect {
+            case None: stored
+            else aspect: try stored.with_square_pixels(aspect, @a)
+        }
+    ---
+pub struct PixelAspect {
+    pub width Int
+    pub height Int
+}
+
+--- Where the pixels of a scaled image come from. ---
+pub enum ScaleFilter U8 =
+    --- Each pixel is a copy of the closest one.
+
+        Every pixel stays sharp and no new colors appear. If the size is not a multiple of the old
+        one, some rows and columns are wider than others. ---
+    | nearest = 1
+    --- Neighbors are mixed, and the closest ones count most. Edges get soft. ---
+    | bilinear = 2
+    --- Like `bilinear`, but edges stay sharper. Other programs call it bicubic. ---
+    | catmull_rom = 3
+
+pub enum ScaleErr Err =
+    --- The scaled image has more than `max_size` bytes. ---
+    | too_large
+
 --- An image in memory.
 
     The rows follow each other from top to bottom without a gap. The pixel in column `x` and row
@@ -99,6 +169,168 @@ pub fun Image.convert(i &Image, format PixelFormat, @a Arena) Image {
     let pixels = @a.slice.<U8>(i.width * i.height * format.size, 0)
     convert_pixels(i.pixels, i.format, pixels, format)
     Image(i.width, i.height, format, pixels)
+}
+
+--- Return a copy of the image with another size.
+
+    If the image gets smaller, all pixels still count, except with `nearest`. Transparent pixels do
+    not change the colors of the others.
+
+    Panics if a side is less than 1. ---
+pub fun Image.scale(
+    i &Image, width Int, height Int, @a Arena, filter ScaleFilter = ScaleFilter.catmull_rom) Image {
+    if width < 1 or height < 1 {
+        panic("image: a side of a scaled image must be at least 1")
+    }
+    let size = i.format.size
+    if filter == ScaleFilter.nearest {
+        let out = @a.slice.<U8>(width * height * size, 0)
+        for y in 0..height {
+            let row = i.pixels[(2 * y + 1) * i.height / (2 * height) * i.width * size..]
+            for x in 0..width {
+                let from = (2 * x + 1) * i.width / (2 * width) * size
+                _ = out[(y * width + x) * size..].set(row[from..from + size])
+            }
+        }
+        return Image(width, height, i.format, out)
+    }
+    if width == i.width and height == i.height {
+        return i.convert(i.format, @a)
+    }
+    if height == i.height {
+        return i.scale_side(width, false, filter, @a)
+    }
+    if width == i.width {
+        return i.scale_side(height, true, filter, @a)
+    }
+    let @local = Arena()
+    i.scale_side(width, false, filter, @local).scale_side(height, true, filter, @a)
+}
+
+--- Return a copy of the image whose pixels are as wide as high.
+
+    `aspect` is the shape of the pixels now. One side gets longer and the other one stays, so no pixel
+    is lost.
+
+    The shape often comes from a file, which can say anything. Return `ScaleErr.too_large` if the
+    result has more than `max_size` bytes. ---
+pub fun Image.with_square_pixels(
+    i &Image,
+    aspect PixelAspect,
+    @a Arena,
+    filter ScaleFilter = ScaleFilter.catmull_rom,
+    max_size Int = default_max_size,
+) !Image {
+    let ratio = aspect.width.to_float() / aspect.height.to_float()
+    let width = (i.width.to_float() * if ratio > 1.0 { ratio } else { 1.0 }).round()
+    let height = (i.height.to_float() / if ratio < 1.0 { ratio } else { 1.0 }).round()
+    if width * height * i.format.size.to_float() > max_size.to_float() {
+        return ScaleErr.too_large
+    }
+    i.scale(width.to_int_clamped(), height.to_int_clamped(), @a, filter)
+}
+
+--- The weights of a pixel are whole numbers, and their sum is 1 shifted by this many bits. ---
+let weight_bits = 28
+
+--- Change the width, or the height if `is_vertical`, to `side` pixels. ---
+fun Image.scale_side(i &Image, side Int, is_vertical Bool, filter ScaleFilter, @a Arena) Image {
+    let @local = Arena()
+    let old_side = if is_vertical { i.height } else { i.width }
+    let width = if is_vertical { i.width } else { side }
+    let height = if is_vertical { side } else { i.height }
+    let ratio = old_side.to_float() / side.to_float()
+    -- Several old pixels fall on a new one if the image gets smaller, so the filter gets wider.
+    let stretch = if ratio > 1.0 { ratio } else { 1.0 }
+    let reach = if filter == ScaleFilter.bilinear { stretch } else { 2.0 * stretch }
+
+    -- For each new pixel, these are the first old one that counts, how many there are, and the weights.
+    let firsts = @local.slice.<Int>(side, 0)
+    let counts = @local.slice.<Int>(side, 0)
+    let max_count = 2 * reach.ceil().to_int_clamped() + 1
+    let weights = @local.slice.<Int>(side * max_count, 0)
+    let parts = @local.slice.<Float>(max_count, 0.0)
+    for n in 0..side {
+        let center = (n.to_float() + 0.5) * ratio
+        let from = (center - reach + 0.5).to_int_clamped()
+        let to = (center + reach + 0.5).to_int_clamped()
+        let first = if from < 0 { 0 } else { from }
+        let count = (if to > old_side { old_side } else { to }) - first
+        mut total = 0.0
+        for k in 0..count {
+            let t = (((first + k).to_float() + 0.5 - center) / stretch).abs()
+            parts[k] = when {
+                case filter == ScaleFilter.bilinear: if t < 1.0 { 1.0 - t } else { 0.0 }
+                case t < 1.0: (1.5 * t - 2.5) * t * t + 1.0
+                case t < 2.0: ((2.5 - 0.5 * t) * t - 4.0) * t + 2.0
+                else: 0.0
+            }
+            total += parts[k]
+        }
+        let own = weights[n * max_count..(n + 1) * max_count]
+        mut rest = 1 << weight_bits
+        mut largest = 0
+        for k in 0..count {
+            own[k] = (parts[k] / total * (1 << weight_bits).to_float()).round().to_int_clamped()
+            rest -= own[k]
+            if own[k] > own[largest] {
+                largest = k
+            }
+        }
+        -- Without this, rounding would change an area that has only one color.
+        own[largest] += rest
+        firsts[n] = first
+        counts[n] = count
+    }
+
+    let format = i.format
+    let size = format.size
+    let step = if is_vertical { i.width * size } else { size }
+    let is_16 = format.depth == 16
+    let max = if is_16 { 65535 } else { 255 }
+    let has_alpha = format.channels % 2 == 0
+    let color_count = if has_alpha { format.channels - 1 } else { format.channels }
+    let value = fun[is_16](pixel []U8, k Int) Int {
+        if is_16 { (pixel[k * 2].to_int() << 8) | pixel[k * 2 + 1].to_int() } else { pixel[k].to_int() }
+    }
+    let out = @a.slice.<U8>(width * height * size, 0)
+    for y in 0..height {
+        for x in 0..width {
+            let n = if is_vertical { y } else { x }
+            let start = if is_vertical { firsts[n] * step + x * size } else { (y * i.width + firsts[n]) * size }
+            let own = weights[n * max_count..n * max_count + counts[n]]
+            mut sums = [4 of 0]
+            -- A color counts as much as it can be seen.
+            mut seen = 0
+            for weight, k in own {
+                let pixel = i.pixels[start + k * step..start + k * step + size]
+                let part = if has_alpha { weight * value(pixel, color_count) } else { weight }
+                seen += part
+                for c in 0..color_count {
+                    sums[c] += part * value(pixel, c)
+                }
+            }
+            let target = out[(y * width + x) * size..(y * width + x + 1) * size]
+            if seen <= 0 {
+                continue
+            }
+            for c in 0..format.channels {
+                let mixed = when {
+                    case c == color_count: (seen + (1 << (weight_bits - 1))) >> weight_bits
+                    case has_alpha: (sums[c] + seen / 2) / seen
+                    else: (sums[c] + (1 << (weight_bits - 1))) >> weight_bits
+                }
+                let v = if mixed < 0 { 0 } else { if mixed > max { max } else { mixed } }
+                if is_16 {
+                    target[c * 2] = (v >> 8).to_u8_wrapping()
+                    target[c * 2 + 1] = v.to_u8_wrapping()
+                } else {
+                    target[c] = v.to_u8_wrapping()
+                }
+            }
+        }
+    }
+    Image(width, height, format, out)
 }
 
 --- Convert pixels from one format to another one.

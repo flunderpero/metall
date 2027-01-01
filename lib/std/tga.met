@@ -1,0 +1,279 @@
+--- # TGA
+
+    Decode TGA images, the format of the Targa graphics cards, with `decode()`. `Info.parse()` reads
+    the size without decoding the pixels.
+
+    A TGA file has no signature at its start. Other data can look like one by accident, so you have to
+    know that it is a TGA file, for example from its name. ---
+use std.cmp
+use std.image
+
+pub enum DecodeErr Err =
+    --- The data is no TGA image, or it is damaged or cut off. ---
+    | malformed
+    --- The image has 1 bit per pixel, its rows are interleaved, or it is compressed with Huffman
+        codes. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+
+fun le16(b []U8, at Int) Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
+
+fun le32(b []U8, at Int) Int { le16(b, at) | (le16(b, at + 2) << 16) }
+
+--- What the pixels are. ---
+enum Kind U8 =
+    --- They are numbers of colors in the palette. ---
+    | palette = 1
+    | color = 2
+    | gray = 3
+
+struct Head {
+    kind Kind
+    --- These are 0 if the pixels are no numbers of colors. ---
+    first_color Int
+    color_count Int
+    color_bits Int
+    palette []U8
+    width Int
+    height Int
+    bits Int
+    is_packed Bool
+    is_bottom_up Bool
+    is_right_to_left Bool
+    has_alpha Bool
+    --- The colors have been multiplied with their alpha. ---
+    is_premultiplied Bool
+    pixel_aspect ?image.PixelAspect
+    --- These are the pixels and all that follows. They can be cut off. ---
+    pixels []U8
+}
+
+fun Head.parse(data []U8) !Head {
+    if data.len < 18 {
+        return DecodeErr.malformed
+    }
+    let kind = when data[2] {
+        case 1 or 9: Kind.palette
+        case 2 or 10: Kind.color
+        case 3 or 11: Kind.gray
+        case 32 or 33: return DecodeErr.unsupported
+        else: return DecodeErr.malformed
+    }
+    let has_palette = data[1] == 1
+    let color_count = le16(data, 5)
+    let color_bits = data[7].to_int()
+    let width = le16(data, 12)
+    let height = le16(data, 14)
+    let bits = data[16].to_int()
+    let is_plausible = match kind {
+        case Kind.palette: has_palette and color_count > 0 and is_color(color_bits) and (bits == 8 or bits == 16)
+        case Kind.color: is_color(bits)
+        case Kind.gray: bits == 1 or bits == 8 or bits == 16
+    }
+    if not is_plausible or data[1] > 1 or width == 0 or height == 0 {
+        return DecodeErr.malformed
+    }
+    let flags = data[17]
+    if bits == 1 or flags & 0xC0 != 0 {
+        return DecodeErr.unsupported
+    }
+    -- An image without numbers can have a palette too, which nobody needs.
+    let palette_at = 18 + data[0].to_int()
+    let pixels_at = palette_at + (if has_palette { color_count * ((color_bits + 7) / 8) } else { 0 })
+    if pixels_at > data.len {
+        return DecodeErr.malformed
+    }
+
+    -- Version 2 of the format can have more information at the end of the file. It has a 3 for
+    -- normal alpha and a 4 if the colors have been multiplied with it. All others say that the
+    -- alpha is junk.
+    mut alpha_type = U8(3)
+    mut pixel_aspect ?image.PixelAspect = None()
+    if data.len >= 44 and data[data.len - 18..] == b"TRUEVISION-XFILE.\0" {
+        let at = le32(data, data.len - 26)
+        if at > 0 and at + 495 <= data.len and le16(data, at) >= 495 {
+            let aspect = image.PixelAspect(le16(data, at + 474), le16(data, at + 476))
+            if aspect.width > 0 and aspect.height > 0 {
+                pixel_aspect = aspect
+            }
+            alpha_type = data[at + 494]
+        }
+    }
+    -- 16 bits of a color are 5 for each of the three values, and the last one has no reliable
+    -- meaning. The header also has the number of bits for alpha, but it is wrong in many files.
+    let has_alpha = (alpha_type == 3 or alpha_type == 4) and match kind {
+        case Kind.palette: color_bits == 32
+        case Kind.color: bits == 32
+        case Kind.gray: bits == 16
+    }
+    Head(
+        kind, le16(data, 3), color_count, color_bits, data[palette_at..pixels_at], width, height, bits, data[2] >= 9,
+        flags & 0x20 == 0, flags & 0x10 != 0, has_alpha, alpha_type == 4, pixel_aspect, data[pixels_at..])
+}
+
+fun is_color(bits Int) Bool { bits == 15 or bits == 16 or bits == 24 or bits == 32 }
+
+fun Head.format(h &Head) image.PixelFormat {
+    match h.kind {
+        case Kind.gray: if h.has_alpha { image.PixelFormat.gray_alpha } else { image.PixelFormat.gray }
+        else: if h.has_alpha { image.PixelFormat.rgba } else { image.PixelFormat.rgb }
+    }
+}
+
+--- Return the red, green, blue and alpha of a color with 15, 16, 24 or 32 bits. ---
+fun read_color(b []U8, bits Int) [4]U8 {
+    if bits > 16 {
+        return [b[2], b[1], b[0], if bits == 32 { b[3] } else { 255 }]
+    }
+    let value = le16(b, 0)
+    let widen = fun(n Int) U8 { (((n & 31) * 255 + 15) / 31).to_u8_wrapping() }
+    [widen(value >> 10), widen(value >> 5), widen(value), 255]
+}
+
+--- What a TGA file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself.
+
+        It is `gray` or `gray_alpha` for an image without colors, and `rgb` or `rgba` for all others. ---
+    pub format image.PixelFormat
+    --- Hardly any file has it. ---
+    pub pixel_aspect ?image.PixelAspect
+}
+
+--- Read everything but the pixels.
+
+    This needs the whole file, because the end can say something about the alpha. ---
+pub fun Info.parse(data []U8) !Info {
+    let head = try Head.parse(data)
+    Info(head.width, head.height, head.format(), head.pixel_aspect)
+}
+
+--- Decode an image.
+
+    Without a `format` the image has the one of `Info.format`.
+
+    Some programs write an alpha of 0 for every pixel, although the image is not transparent. The
+    alpha is returned as it is, so ask for `rgb` to see such an image.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and of
+    everything that decoding needs on the way. Return `DecodeErr.too_large` before any of this memory
+    is taken if the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is left of it.
+    Nothing says how much that is, so try it without `allow_damage` first:
+
+        let image = match tga.decode(data, @a) {
+            case Err: try tga.decode(data, @a, allow_damage = true)
+            else image: image
+        }
+
+    Missing parts are black, or transparent if the format has alpha. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+) !image.Image {
+    let head = try Head.parse(data)
+    let format = format.or_default(head.format())
+    let size = format.size
+    let total = head.width * head.height * size
+    if total + 8 * head.width > max_size {
+        return DecodeErr.too_large
+    }
+    let pixels = @a.slice.<U8>(total, 0)
+    let @local = Arena()
+    let unit = (head.bits + 7) / 8
+    let color_size = (head.color_bits + 7) / 8
+    let line = @local.slice.<U8>(head.width * unit, 0)
+    let row = @local.slice.<U8>(4 * head.width, 0)
+    let data = head.pixels
+    -- Such pixels are in the file as they are in the image, but for the order of the colors.
+    let is_plain = format == head.format() and unit == size and not head.is_right_to_left and
+        not head.is_premultiplied and (head.kind == Kind.color or unit == 1)
+    mut pos = 0
+    -- This is the number of pixels up to the next packet. A packet can go on in the next row. The
+    -- format forbids it since version 2, but older files have it.
+    mut left = if head.is_packed { 0 } else { head.width * head.height }
+    mut is_run = false
+    for y in 0..head.height {
+        mut len = 0
+        for len < line.len {
+            if left == 0 {
+                if pos == data.len {
+                    break
+                }
+                left = 1 + (data[pos] & 0x7F).to_int()
+                is_run = data[pos] >= 0x80
+                pos += 1
+            }
+            let room = cmp.min(left, (line.len - len) / unit)
+            let there = (data.len - pos) / unit
+            let count = if is_run and there > 0 { room } else { cmp.min(room, there) }
+            if count == 0 {
+                break
+            }
+            -- A run has its pixel once.
+            let copied = if is_run { unit } else { count * unit }
+            _ = line[len..].set(data[pos..pos + copied])
+            for i in len + copied..len + count * unit {
+                line[i] = line[i - unit]
+            }
+            len += count * unit
+            left -= count
+            pos += if is_run and left > 0 { 0 } else { copied }
+        }
+        let stored = line[..len]
+        let count = stored.len / unit
+        if count < head.width and not allow_damage {
+            return DecodeErr.malformed
+        }
+        let start = (if head.is_bottom_up { head.height - 1 - y } else { y }) * head.width * size
+        if is_plain {
+            let target = pixels[start..start + count * unit]
+            _ = target.set(stored)
+            for x in 0..(if unit == 1 { 0 } else { count }) {
+                target[x * unit] = stored[x * unit + 2]
+                target[x * unit + 2] = stored[x * unit]
+            }
+            continue
+        }
+        -- Missing pixels are black and transparent.
+        if count < head.width {
+            for i in 0..row.len {
+                row[i] = 0
+            }
+        }
+        for x in 0..count {
+            let pixel = stored[x * unit..(x + 1) * unit]
+            mut color = match head.kind {
+                case Kind.palette:
+                    let number = (if unit == 1 { pixel[0].to_int() } else { le16(pixel, 0) }) - head.first_color
+                    -- A color outside of the palette is black.
+                    if number >= 0 and number < head.color_count {
+                        read_color(head.palette[number * color_size..], head.color_bits)
+                    } else {
+                        [U8(0), 0, 0, 255]
+                    }
+                case Kind.color: read_color(pixel, head.bits)
+                case Kind.gray: [pixel[0], pixel[0], pixel[0], if unit == 2 { pixel[1] } else { 255 }]
+            }
+            when {
+            case not head.has_alpha: color[3] = 255
+            case head.is_premultiplied and color[3] > 0:
+                let alpha = color[3].to_int()
+                for k in 0..3 {
+                    color[k] = ((color[k].to_int() * 255 + alpha / 2) / alpha).to_u8_clamped()
+                }
+            else:
+            }
+            _ = row[4 * (if head.is_right_to_left { head.width - 1 - x } else { x })..].set(color[..])
+        }
+        image.convert_pixels(row, image.PixelFormat.rgba, pixels[start..], format)
+    }
+    image.Image(head.width, head.height, format, pixels)
+}

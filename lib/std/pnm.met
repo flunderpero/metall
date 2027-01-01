@@ -1,0 +1,226 @@
+--- # PNM
+
+    Decode the simple images of Netpbm: PBM has black and white, PGM has gray, and PPM has colors.
+    Each of them exists as text and with binary pixels.
+
+    The text is easy to write by hand or with a few lines of code. It has the kind, the width, the
+    height, the largest value and then red, green and blue for each pixel. A `#` starts a comment:
+
+        P3
+        # red green blue, yellow white black
+        3 2
+        255
+        255 0 0    0 255 0      0 0 255
+        255 255 0  255 255 255  0 0 0 ---
+use std.cmp
+use std.image
+
+pub enum DecodeErr Err =
+    --- The data is no PNM file, or it is damaged or cut off. ---
+    | malformed
+    --- It is a PAM file (`P7`) or a PFM file (`PF` and `Pf`), which are not supported yet. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+
+--- This walks over the numbers of a file. ---
+struct Reader {
+    data []U8
+    pos Int
+}
+
+fun is_space(c U8) Bool {
+    when c {
+        case ' ' or '\t' or '\n' or 0x0B or 0x0C or '\r': true
+        else: false
+    }
+}
+
+fun is_digit(c U8) Bool { c >= '0' and c <= '9' }
+
+--- Skip a comment if there is one here. The end of its line is not a part of it. ---
+fun Reader.skip_comment(r &mut Reader) void {
+    if r.pos < r.data.len and r.data[r.pos] == '#' {
+        for r.pos < r.data.len and r.data[r.pos] != '\n' and r.data[r.pos] != '\r' {
+            r.pos += 1
+        }
+    }
+}
+
+--- Skip white space and comments. ---
+fun Reader.skip_space(r &mut Reader) void {
+    r.skip_comment()
+    for r.pos < r.data.len and is_space(r.data[r.pos]) {
+        r.pos += 1
+        r.skip_comment()
+    }
+}
+
+--- Read a number. Return `None` if there is none, or if it does not fit into 31 bits. ---
+fun Reader.number(r &mut Reader) ?Int {
+    r.skip_space()
+    let start = r.pos
+    mut n = 0
+    for r.pos < r.data.len and is_digit(r.data[r.pos]) {
+        n = n * 10 + (r.data[r.pos] - '0').to_int()
+        if n > 0x7FFFFFFF {
+            return None()
+        }
+        r.pos += 1
+    }
+    if r.pos == start { None() } else { Option(n) }
+}
+
+--- Read a pixel of a bitmap, which is 0 or 1. Between them no space is needed.
+
+    In the file 1 is black, but here it is white, like the largest value of the other images. ---
+fun Reader.bit(r &mut Reader) ?Int {
+    r.skip_space()
+    if r.pos == r.data.len or (r.data[r.pos] != '0' and r.data[r.pos] != '1') {
+        return None()
+    }
+    r.pos += 1
+    ('1' - r.data[r.pos - 1]).to_int()
+}
+
+--- What a PNM file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself.
+
+        It is `gray` for PBM and PGM, and `rgb` for PPM. If the largest value is above 255, it is
+        `gray_16` or `rgb_16`. ---
+    pub format image.PixelFormat
+    --- This is the digit behind the `P`. The kinds from 1 to 3 are text, and those from 4 to 6 are
+        binary. ---
+    kind U8
+    --- A sample with this value has the full brightness. ---
+    max Int
+    --- The pixels start here. ---
+    start Int
+}
+
+--- Read everything but the pixels. ---
+pub fun Info.parse(data []U8) !Info {
+    if data.len < 3 or data[0] != 'P' {
+        return DecodeErr.malformed
+    }
+    let kind = data[1]
+    if kind == '7' or kind == 'F' or kind == 'f' {
+        return DecodeErr.unsupported
+    }
+    if kind < '1' or kind > '6' or (not is_space(data[2]) and data[2] != '#') {
+        return DecodeErr.malformed
+    }
+    let is_bitmap = kind == '1' or kind == '4'
+    mut r = Reader(data, 2)
+    let width = try r.number().or_err(DecodeErr.malformed)
+    let height = try r.number().or_err(DecodeErr.malformed)
+    let max = if is_bitmap { 1 } else { try r.number().or_err(DecodeErr.malformed) }
+    if width == 0 or height == 0 or max == 0 or max > 65535 {
+        return DecodeErr.malformed
+    }
+    if kind >= '4' {
+        -- Exactly one white space character ends the header, because the pixels can look like more
+        -- of it. Only a comment can stand in front of it.
+        r.skip_comment()
+        if r.pos >= data.len or not is_space(data[r.pos]) {
+            return DecodeErr.malformed
+        }
+        r.pos += 1
+    }
+    let channels = if kind == '3' or kind == '6' { 3 } else { 1 }
+    let format = image.PixelFormat.new(channels, if max > 255 { 16 } else { 8 })
+    Info(width, height, format, kind, max, r.pos)
+}
+
+--- Decode an image.
+
+    Without a `format` the image has the one of `Info.format`. Values are scaled so that the largest
+    one of the file becomes 255 or 65535.
+
+    A file can hold several images. Only the first one is decoded, and all other data behind it is
+    ignored.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels. If
+    you ask for another format than the one of the file, both count. Return `DecodeErr.too_large` if
+    the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is there. The
+    missing pixels are black, and a value that is too large counts as the largest one. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+) !image.Image {
+    let info = try Info.parse(data)
+    let wanted = format.or_default(info.format)
+    let size = info.format.size + (if wanted == info.format { 0 } else { wanted.size })
+    -- The product of the width and the height fits, because each has at most 31 bits.
+    if info.width * info.height > max_size / size {
+        return DecodeErr.too_large
+    }
+    let raw = data[info.start..]
+    let row_len = if info.kind == '4' { (info.width + 7) / 8 } else { info.width * info.format.size }
+    if info.kind >= '4' and raw.len < row_len * info.height and not allow_damage {
+        return DecodeErr.malformed
+    }
+
+    let @local = Arena()
+    let out = @a.slice.<U8>(info.width * info.height * wanted.size, 0)
+    let len = info.width * info.height * info.format.size
+    let pixels = if wanted == info.format { out } else { @local.slice.<U8>(len, 0) }
+    let full = if info.format.depth == 16 { 65535 } else { 255 }
+    when {
+    case info.kind == '4':
+        for i in 0..cmp.min(raw.len, row_len * info.height) {
+            let x = i % row_len * 8
+            let row = i / row_len * info.width
+            -- The last byte of a row can have more bits than the row has pixels.
+            for k in 0..cmp.min(8, info.width - x) {
+                -- A bit that is set is black.
+                pixels[row + x + k] = if (raw[i] << k.to_u8_wrapping()) & 0x80 == 0 { 255 } else { 0 }
+            }
+        }
+    case info.kind > '4' and info.max == full:
+        -- The values with 16 bits have the same order of bytes in the file.
+        _ = pixels.set(raw[0..cmp.min(raw.len, len)])
+    else:
+        mut r = Reader(data, info.start)
+        let bytes = info.format.depth / 8
+        for i in 0..len / bytes {
+            let found ?Int = when {
+                case info.kind == '1': r.bit()
+                case info.kind < '4': r.number()
+                case i * bytes + bytes > raw.len: None()
+                case bytes == 2: (raw[2 * i].to_int() << 8) | raw[2 * i + 1].to_int()
+                else: raw[i].to_int()
+            }
+            let value = match found {
+                case None:
+                    if not allow_damage {
+                        return DecodeErr.malformed
+                    }
+                    break
+                case Int n: n
+            }
+            if value > info.max and not allow_damage {
+                return DecodeErr.malformed
+            }
+            let scaled = (cmp.min(value, info.max) * full + info.max / 2) / info.max
+            if bytes == 2 {
+                pixels[2 * i] = (scaled >> 8).to_u8_wrapping()
+                pixels[2 * i + 1] = scaled.to_u8_wrapping()
+            } else {
+                pixels[i] = scaled.to_u8_wrapping()
+            }
+        }
+    }
+    if wanted != info.format {
+        image.convert_pixels(pixels, info.format, out, wanted)
+    }
+    image.Image(info.width, info.height, wanted, out)
+}

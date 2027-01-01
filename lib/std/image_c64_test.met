@@ -1,0 +1,227 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.image
+use std.image_c64
+use std.list.List
+use std.test
+
+--- Return a black picture as the machine has it in its memory.
+
+    The first byte has one pixel of each kind. They are blue from the background, red and cyan from
+    the first block of colors, and yellow from the second one. The other pixels of the last byte are
+    orange, and the last one is light gray. ---
+fun picture(@a Arena) []mut U8 {
+    let p = @a.slice.<U8>(10001, 0)
+    p[0] = 0b00011011
+    p[8000] = 0x23
+    p[9000] = 0xF7
+    p[7999] = 0b01010110
+    p[8999] = 0x8F
+    p[10000] = 0x06
+    p
+}
+
+--- Check that the image is the one of `picture()`. ---
+fun check_picture(img &image.Image) !void {
+    try test.eq(320, img.width)
+    try test.eq(200, img.height)
+    try test.ok(img.format == image.PixelFormat.rgb)
+    let blue = b"\x35\x28\x79\x35\x28\x79"
+    let red = b"\x68\x37\x2B\x68\x37\x2B"
+    let cyan = b"\x70\xA4\xB2\x70\xA4\xB2"
+    let yellow = b"\xB8\xC7\x6F\xB8\xC7\x6F"
+    let orange = b"\x6F\x4F\x25\x6F\x4F\x25"
+    let light_gray = b"\x95\x95\x95\x95\x95\x95"
+    try test.eq(blue, img.pixels[0..6])
+    try test.eq(red, img.pixels[6..12])
+    try test.eq(cyan, img.pixels[12..18])
+    try test.eq(yellow, img.pixels[18..24])
+    try test.eq(blue, img.pixels[24..30])
+    let last = img.pixels[img.pixels.len - 24..]
+    try test.eq(orange, last[0..6])
+    try test.eq(orange, last[6..12])
+    try test.eq(orange, last[12..18])
+    try test.eq(light_gray, last[18..24])
+}
+
+fun check_koala(data []U8) !void {
+    let @local = Arena()
+    let img = try image_c64.decode_koala(data, @local)
+    try check_picture(&img)
+}
+
+fun check_amica_paint(data []U8) !void {
+    let @local = Arena()
+    let img = try image_c64.decode_amica_paint(data, @local)
+    try check_picture(&img)
+}
+
+fun check_malformed_koala(data []U8) !void {
+    let @local = Arena()
+    try test.err(image_c64.decode_koala(data, @local), image_c64.DecodeErr.malformed)
+}
+
+fun check_malformed_amica_paint(data []U8) !void {
+    let @local = Arena()
+    try test.err(image_c64.decode_amica_paint(data, @local), image_c64.DecodeErr.malformed)
+}
+
+--- Return the bytes of `picture()` in front of the background, packed for Koala Painter. ---
+fun packed_koala(@a Arena) []U8 {
+    let out = List<U8>.new(256, @a)
+    out.push_all(b"\0\x60\x1B")
+    -- These are 7998 zeros. A count of 0 is 256.
+    for _ in 0..31 {
+        out.push_all(b"\xFE\0\0")
+    }
+    out.push_all(b"\xFE\0\x3E\x56\x23")
+    -- These are 998 zeros.
+    out.push_all(b"\xFE\0\0\xFE\0\0\xFE\0\0\xFE\0\xE6\x8F\xF7")
+    -- These are 999 zeros.
+    out.push_all(b"\xFE\0\0\xFE\0\0\xFE\0\0\xFE\0\xE7")
+    out.to_slice(@a)
+}
+
+--- Return the bytes of `picture()` in front of the background, packed for Amica Paint. ---
+fun packed_amica_paint(@a Arena) []U8 {
+    let out = List<U8>.new(256, @a)
+    out.push_all(b"\0\x40\x1B")
+    -- These are 7998 zeros.
+    for _ in 0..31 {
+        out.push_all(b"\xC2\xFF\0")
+    }
+    out.push_all(b"\xC2\x5D\0\x56\x23")
+    -- These are 998 zeros.
+    out.push_all(b"\xC2\xFF\0\xC2\xFF\0\xC2\xFF\0\xC2\xE9\0\x8F\xF7")
+    -- These are 999 zeros.
+    out.push_all(b"\xC2\xFF\0\xC2\xFF\0\xC2\xFF\0\xC2\xEA\0")
+    out.to_slice(@a)
+}
+
+#if not os.wasm
+fun read_sample(name Str, @a Arena) ![]U8 {
+    try fs.read_file(fs.Path.from_str(f"test/image_c64/own/{name}".build(@a)), @a)
+}
+#end
+
+pub fun main() void {
+    let @local = Arena()
+
+    let koala_suite = test.Suite.new("decode_koala", @local)
+    koala_suite.test("a file with an address", fun() {
+        let @local = Arena()
+        try check_koala(b"\0\x60".concat([picture(@local)][..], @local))
+        -- Other programs load the picture to another place.
+        try check_koala(b"\0\x44".concat([picture(@local)][..], @local))
+    })
+    koala_suite.test("the shape on the screen", fun() {
+        let @local = Arena()
+        let img = try image_c64.decode_koala(picture(@local), @local)
+        let square = try img.with_square_pixels(image_c64.pixel_aspect, @local)
+        try test.eq(320, square.width)
+        try test.eq(214, square.height)
+    })
+    koala_suite.test("a file without an address", fun() {
+        let @local = Arena()
+        try check_koala(picture(@local))
+    })
+    koala_suite.test("a file with a few more bytes at the end", fun() {
+        let @local = Arena()
+        try check_koala(b"\0\x40".concat([picture(@local), b"\x01"][..], @local))
+        try check_koala(b"\0\x60".concat([picture(@local), b"\x01\x02\x03"][..], @local))
+        try check_koala(b"\0\x80".concat([picture(@local), b"\x01\x02\x03\x04"][..], @local))
+    })
+    koala_suite.test("a file with another length", fun() {
+        let @local = Arena()
+        try check_malformed_koala(b"")
+        try check_malformed_koala(b"\0")
+        try check_malformed_koala(b"\0\x60")
+        try check_malformed_koala(picture(@local)[0..10000])
+        try check_malformed_koala(b"\0".concat([picture(@local)][..], @local))
+        try check_malformed_koala(b"\0\x80".concat([picture(@local), b"\x01\x02\x03\x04\x05"][..], @local))
+        -- This is the length of the files of Advanced Art Studio, which have their colors elsewhere.
+        try check_malformed_koala(@local.slice.<U8>(10018, 0))
+    })
+    koala_suite.test("a packed file", fun() {
+        let @local = Arena()
+        let start = packed_koala(@local)
+        try check_koala(start.concat([b"\x06"][..], @local))
+        -- Other bytes behind the picture are ignored.
+        try check_koala(start.concat([b"\x06\x1A\x1A"][..], @local))
+        -- The last run is longer than the picture.
+        try check_koala(start.concat([b"\xFE\x06\x05"][..], @local))
+    })
+    koala_suite.test("a packed file that is cut off", fun() {
+        let @local = Arena()
+        let start = packed_koala(@local)
+        try check_malformed_koala(start)
+        try check_malformed_koala(start.concat([b"\xFE"][..], @local))
+        try check_malformed_koala(start.concat([b"\xFE\x06"][..], @local))
+    })
+    koala_suite.test("another format", fun() {
+        let @local = Arena()
+        let img = try image_c64.decode_koala(picture(@local), @local, format = image.PixelFormat.rgba)
+        try test.ok(img.format == image.PixelFormat.rgba)
+        try test.eq(320 * 200 * 4, img.pixels.len)
+        try test.eq(b"\x35\x28\x79\xFF\x35\x28\x79\xFF\x68\x37\x2B\xFF", img.pixels[0..12])
+    })
+    _ = koala_suite.run()
+
+    let amica_paint_suite = test.Suite.new("decode_amica_paint", @local)
+    amica_paint_suite.test("a file", fun() {
+        let @local = Arena()
+        let start = packed_amica_paint(@local)
+        try check_amica_paint(start.concat([b"\x06\xC2\0"][..], @local))
+    })
+    amica_paint_suite.test("the table for the moving colors is ignored", fun() {
+        let @local = Arena()
+        let start = packed_amica_paint(@local)
+        try check_amica_paint(start.concat([b"\x06\xFF\xC2\xFF\0\xC2\0"][..], @local))
+        -- The table starts with the background color, so both are in one run.
+        try check_amica_paint(start.concat([b"\xC2\x09\x06\xC2\0"][..], @local))
+    })
+    amica_paint_suite.test("a file without its last bytes", fun() {
+        let @local = Arena()
+        let start = packed_amica_paint(@local)
+        try check_amica_paint(start.concat([b"\x06"][..], @local))
+    })
+    amica_paint_suite.test("a file that ends too early", fun() {
+        let @local = Arena()
+        let start = packed_amica_paint(@local)
+        try check_malformed_amica_paint(b"")
+        try check_malformed_amica_paint(b"\0")
+        try check_malformed_amica_paint(b"\0\x40")
+        try check_malformed_amica_paint(b"\0\x40\xC2\0")
+        try check_malformed_amica_paint(start)
+        try check_malformed_amica_paint(start.concat([b"\xC2"][..], @local))
+        try check_malformed_amica_paint(start.concat([b"\xC2\x01"][..], @local))
+        -- Everything behind the end does not count.
+        try check_malformed_amica_paint(start.concat([b"\xC2\0\x06\x06"][..], @local))
+    })
+    amica_paint_suite.test("another format", fun() {
+        let @local = Arena()
+        let data = packed_amica_paint(@local).concat([b"\x06\xC2\0"][..], @local)
+        let img = try image_c64.decode_amica_paint(data, @local, format = image.PixelFormat.gray)
+        try test.ok(img.format == image.PixelFormat.gray)
+        try test.eq(320 * 200, img.pixels.len)
+        try test.eq(b"\x35\x35\x44\x44\x96\x96\xB8\xB8", img.pixels[0..8])
+    })
+    _ = amica_paint_suite.run()
+
+    -- wasm cannot read the samples. The checksum was made from the output of RECOIL.
+    #if not os.wasm
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("the same picture in all kinds of files", fun() {
+        let @local = Arena()
+        let koala = try image_c64.decode_koala(try read_sample("koala.koa", @local), @local)
+        try test.eq(U32(0x953979d8), crc32.crc32(koala.pixels))
+        let packed = try image_c64.decode_koala(try read_sample("koala-packed.gg", @local), @local)
+        try test.eq(U32(0x953979d8), crc32.crc32(packed.pixels))
+        let amica = try image_c64.decode_amica_paint(try read_sample("amica-paint.ami", @local), @local)
+        try test.eq(U32(0x953979d8), crc32.crc32(amica.pixels))
+    })
+    _ = samples_suite.run()
+    #end
+}

@@ -1,0 +1,710 @@
+use std.crc32
+#if not os.wasm
+use std.fs
+#end
+use std.ilbm
+use std.image
+use std.test
+
+--- These are black, red, green and blue. ---
+let palette = b"\0\0\0\xFF\0\0\0\xFF\0\0\0\xFF"
+
+--- Return a chunk with its length and the byte that fills it up. ---
+fun chunk(id []U8, data []U8, @a Arena) []U8 {
+    let len = [U8(0), 0, (data.len >> 8).to_u8_wrapping(), data.len.to_u8_wrapping()]
+    id.concat([len[..], data, b"\0"[..data.len % 2]][..], @a)
+}
+
+--- Return the chunk that describes the image. ---
+fun header(
+    width U8, height U8, planes U8, @a Arena, masking U8 = 0, compression U8 = 0, flags U8 = 0, transparent U8 = 0,
+) []U8 {
+    let data = [
+        U8(0), width, 0, height, 0, 0, 0, 0, planes, masking, compression, flags, 0, transparent, 10, 11, 1, 64, 0, 200,
+    ]
+    chunk(b"BMHD", data[..], @a)
+}
+
+--- Return a file with these chunks. ---
+fun file(chunks [][]U8, @a Arena, kind []U8 = b"ILBM") []U8 {
+    chunk(b"FORM", kind.concat(chunks, @a), @a)
+}
+
+--- Return a palette with `count` colors. All behind `colors` are black. ---
+fun long_palette(colors []U8, count Int, @a Arena) []U8 {
+    chunk(b"CMAP", colors.concat([@a.slice.<U8>(count * 3 - colors.len, 0)][..], @a), @a)
+}
+
+--- Return a row of at most 16 pixels, with the bits of each plane in 2 bytes. ---
+fun row(pixels []Int, planes Int, @a Arena) []U8 {
+    let out = @a.slice.<U8>(planes * 2, 0)
+    for value, x in pixels {
+        for plane in 0..planes {
+            out[plane * 2 + x / 8] |= (((value >> plane) & 1) << (7 - x % 8)).to_u8_wrapping()
+        }
+    }
+    out
+}
+
+--- Return the content of a PCHG chunk. The flag 1 is for short colors, and 2 is for long ones. ---
+fun changes(
+    data []U8, @a Arena, flags U8 = 1, first_line U8 = 0, lines U8 = 1, compression U8 = 0,
+) []U8 {
+    let front = [U8(0), compression, 0, flags, if first_line > 127 { 255 } else { 0 }, first_line, 0, lines]
+    front[..].concat([b"\0\0\0\0\0\0\0\0\0\0\0\0", data][..], @a)
+}
+
+--- Check the pixels in the format that `decode()` picks by itself. ---
+fun check(data []U8, format image.PixelFormat, want []U8) !void {
+    let @local = Arena()
+    let info = try ilbm.Info.parse(data)
+    let img = try ilbm.decode(data, @local)
+    try test.eq(want, img.pixels)
+    try test.ok(format == img.format)
+    try test.ok(format == info.format)
+    try test.eq(info.width, img.width)
+    try test.eq(info.height, img.height)
+}
+
+--- Check that nothing reads the data without this error. ---
+fun check_err(data []U8, want ilbm.DecodeErr) !void {
+    let @local = Arena()
+    try test.err(ilbm.Info.parse(data), want)
+    try test.err(ilbm.decode(data, @local), want)
+    try test.err(ilbm.decode(data, @local, allow_damage = true), want)
+}
+
+#if not os.wasm
+fun read_sample(path Str, @a Arena) ![]mut U8 {
+    try fs.read_file(fs.Path.from_str(f"test/ilbm/{path}".build(@a)), @a)
+}
+
+--- Compare the checksum of the `rgba` pixels. ---
+fun check_file(path Str, width Int, height Int, format image.PixelFormat, want U32) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    let info = try ilbm.Info.parse(data)
+    try test.eq(width, info.width, path)
+    try test.eq(height, info.height, path)
+    try test.ok(format == info.format, path)
+    let img = try ilbm.decode(data, @local, format = image.PixelFormat.rgba)
+    try test.eq(want, crc32.crc32(img.pixels), path)
+}
+
+--- Damage each of the first `count` bytes of a sample, one at a time.
+
+    The result is an error or an image. ---
+fun check_damaged_bytes(path Str, count Int) !void {
+    let @local = Arena()
+    let data = try read_sample(path, @local)
+    for at in 0..count {
+        let old = data[at]
+        for change in [U8(0x01), 0x10, 0x80, 0xFF] {
+            let @image = Arena()
+            data[at] = old ^ change
+            -- Some of these ask for a larger image, so this needs a limit to be fast.
+            match ilbm.decode(data, @image, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+            match ilbm.decode(data, @image, allow_damage = true, max_size = 100000) {
+                case Err:
+                else img: try test.eq(img.width * img.height * img.format.size, img.pixels.len, path)
+            }
+        }
+        data[at] = old
+    }
+}
+#end
+
+fun main() void {
+    let @local = Arena()
+
+    let layout_suite = test.Suite.new("layout", @local)
+    layout_suite.test("a row of 2 planes", fun() {
+        let @local = Arena()
+        -- The pixels are 0, 1, 2 and 3.
+        let body = chunk(b"BODY", b"\x50\0\x30\0", @local)
+        let data = file([header(4, 1, 2, @local), chunk(b"CMAP", palette, @local), body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\0\0\0\xFF\0\0\0\xFF\0\0\0\xFF")
+    })
+    layout_suite.test("every row of a plane has an even number of bytes", fun() {
+        let @local = Arena()
+        -- Only the first and the last pixel are white, and the bits behind them do not matter.
+        let body = chunk(b"BODY", b"\x80\0\xFF\xFF\0\0\x80\0", @local)
+        let data = file([header(17, 2, 1, @local), body][..], @local)
+        let first = b"\xFF\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xFF"
+        let second = b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\xFF"
+        try check(data, image.PixelFormat.gray, first.concat([second][..], @local))
+    })
+    layout_suite.test("1 to 8 planes without a palette", fun() {
+        let @local = Arena()
+        -- The pixels are the highest value, 1 and 0.
+        let one = file([header(3, 1, 1, @local), chunk(b"BODY", b"\xC0\0", @local)][..], @local)
+        try check(one, image.PixelFormat.gray, b"\xFF\xFF\0")
+        let two = file([header(3, 1, 2, @local), chunk(b"BODY", b"\xC0\0\x80\0", @local)][..], @local)
+        try check(two, image.PixelFormat.gray, b"\xFF\x55\0")
+        let three = file([header(3, 1, 3, @local), chunk(b"BODY", b"\xC0\0\x80\0\x80\0", @local)][..], @local)
+        try check(three, image.PixelFormat.gray, b"\xFF\x24\0")
+        let four = file([header(3, 1, 4, @local), chunk(b"BODY", row([15, 1, 0][..], 4, @local), @local)][..], @local)
+        try check(four, image.PixelFormat.gray, b"\xFF\x11\0")
+        let five = file([header(3, 1, 5, @local), chunk(b"BODY", row([31, 1, 0][..], 5, @local), @local)][..], @local)
+        try check(five, image.PixelFormat.gray, b"\xFF\x08\0")
+        let six = file([header(3, 1, 6, @local), chunk(b"BODY", row([63, 1, 0][..], 6, @local), @local)][..], @local)
+        try check(six, image.PixelFormat.gray, b"\xFF\x04\0")
+        let seven = file([header(3, 1, 7, @local), chunk(b"BODY", row([127, 1, 0][..], 7, @local), @local)][..], @local)
+        try check(seven, image.PixelFormat.gray, b"\xFF\x02\0")
+        let eight = file([header(3, 1, 8, @local), chunk(b"BODY", row([255, 1, 0][..], 8, @local), @local)][..], @local)
+        try check(eight, image.PixelFormat.gray, b"\xFF\x01\0")
+    })
+    layout_suite.test("24 planes are red, green and blue", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", row([0x563412, 0x0000FF][..], 24, @local), @local)
+        let data = file([header(2, 1, 24, @local), body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x12\x34\x56\xFF\0\0")
+        -- A palette is only a hint for screens with fewer colors.
+        let hint = file([header(2, 1, 24, @local), chunk(b"CMAP", palette, @local), body][..], @local)
+        try check(hint, image.PixelFormat.rgb, b"\x12\x34\x56\xFF\0\0")
+    })
+    layout_suite.test("32 planes have alpha", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", row([0x78563412, 0xFF000001][..], 32, @local), @local)
+        let data = file([header(2, 1, 32, @local), body][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\x12\x34\x56\x78\x01\0\0\xFF")
+    })
+    layout_suite.test("a FORM PBM has a byte for each pixel", fun() {
+        let @local = Arena()
+        let colors = chunk(b"CMAP", palette, @local)
+        -- A row with an odd width has one more byte.
+        let body = chunk(b"BODY", b"\x01\x02\x03\x09\x03\0\x01\x09", @local)
+        let data = file([header(3, 2, 8, @local), colors, body][..], @local, b"PBM ")
+        let want = b"\xFF\0\0\0\xFF\0\0\0\xFF\0\0\xFF\0\0\0\xFF\0\0"
+        try check(data, image.PixelFormat.rgb, want)
+        let packed = chunk(b"BODY", b"\x03\x01\x02\x03\x09\x02\x03\0\x01\0\x09", @local)
+        let small = file([header(3, 2, 8, @local, compression = 1), colors, packed][..], @local, b"PBM ")
+        try check(small, image.PixelFormat.rgb, want)
+        let gray = file([header(3, 1, 8, @local), chunk(b"BODY", b"\0\x80\xFF\0", @local)][..], @local, b"PBM ")
+        try check(gray, image.PixelFormat.gray, b"\0\x80\xFF")
+    })
+    layout_suite.test("compressed planes", fun() {
+        let @local = Arena()
+        let front = header(16, 2, 2, @local, compression = 1)
+        let first = b"\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF\0\0\0\0\0\0\0\0"
+        let want = first.concat([b"\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA\xAA"][..], @local)
+        -- The planes are FF 00, FF 00, 00 00 and FF FF. The 0x80 stands for nothing.
+        let body = chunk(b"BODY", b"\x01\xFF\0\x80\x01\xFF\0\xFF\0\xFF\xFF", @local)
+        try check(file([front, body][..], @local), image.PixelFormat.gray, want)
+        -- Some programs go on with a run in the next plane.
+        let across = chunk(b"BODY", b"\x02\xFF\0\xFF\xFE\0\xFF\xFF", @local)
+        try check(file([front, across][..], @local), image.PixelFormat.gray, want)
+    })
+    _ = layout_suite.run()
+
+    let color_suite = test.Suite.new("colors", @local)
+    color_suite.test("HAM with 6 planes", fun() {
+        let @local = Arena()
+        let colors = long_palette(b"\x11\x22\x33\xAA\xBB\xCC", 16, @local)
+        -- The first pixel of a row changes the first color of the palette.
+        let first = row([0x1F, 0x2A, 0x35, 0x01, 0x12][..], 6, @local)
+        let second = row([0x20, 0x00, 0x01, 0x01, 0x30][..], 6, @local)
+        let body = chunk(b"BODY", first.concat([second][..], @local), @local)
+        let want_first = b"\x11\x22\xFF\xAA\x22\xFF\xAA\x55\xFF\xAA\xBB\xCC\xAA\xBB\x22"
+        let want_second = b"\0\x22\x33\x11\x22\x33\xAA\xBB\xCC\xAA\xBB\xCC\xAA\0\xCC"
+        let want = want_first.concat([want_second][..], @local)
+        let mode = chunk(b"CAMG", b"\0\0\x08\0", @local)
+        let data = file([header(5, 2, 6, @local), mode, colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, want)
+        -- Without the mode, the 16 colors show what it is.
+        try check(file([header(5, 2, 6, @local), colors, body][..], @local), image.PixelFormat.rgb, want)
+    })
+    color_suite.test("HAM with 8 planes", fun() {
+        let @local = Arena()
+        let colors = long_palette(b"\x11\x22\x33\xAA\xBB\xCD", 64, @local)
+        let body = chunk(b"BODY", row([0x61, 0xBF, 0xC1, 0x01][..], 8, @local), @local)
+        let want = b"\x11\x22\x86\xFF\x22\x86\xFF\x04\x86\xAA\xBB\xCD"
+        let mode = chunk(b"CAMG", b"\0\0\x08\0", @local)
+        let data = file([header(4, 1, 8, @local), mode, colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, want)
+        try check(file([header(4, 1, 8, @local), colors, body][..], @local), image.PixelFormat.rgb, want)
+    })
+    color_suite.test("HAM with 5 planes changes only blue", fun() {
+        let @local = Arena()
+        let colors = long_palette(b"\x11\x22\x33\xAA\xBB\xCC", 16, @local)
+        let body = chunk(b"BODY", row([0x1F, 0x01, 0x12][..], 5, @local), @local)
+        let mode = chunk(b"CAMG", b"\0\0\x08\0", @local)
+        let data = file([header(3, 1, 5, @local), mode, colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x11\x22\xFF\xAA\xBB\xCC\xAA\xBB\x22")
+    })
+    color_suite.test("HAM without a palette starts with grays", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", row([0x01, 0x2F][..], 6, @local), @local)
+        let mode = chunk(b"CAMG", b"\0\0\x08\0", @local)
+        let data = file([header(2, 1, 6, @local), mode, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x11\x11\x11\xFF\x11\x11")
+    })
+    color_suite.test("half-brite", fun() {
+        let @local = Arena()
+        let front = header(4, 1, 6, @local)
+        let body = chunk(b"BODY", row([0, 1, 32, 33][..], 6, @local), @local)
+        let want = b"\x10\x20\x31\xFF\x80\x40\x08\x10\x18\x7F\x40\x20"
+        let mode = chunk(b"CAMG", b"\0\0\0\x80", @local)
+        let half = long_palette(b"\x10\x20\x31\xFF\x80\x40", 32, @local)
+        try check(file([front, mode, half, body][..], @local), image.PixelFormat.rgb, want)
+        -- Without the mode, the 32 colors show what it is.
+        try check(file([front, half, body][..], @local), image.PixelFormat.rgb, want)
+        -- The upper half of a palette with 64 colors is wrong in some files.
+        let full = long_palette(b"\x10\x20\x31\xFF\x80\x40", 64, @local)
+        try check(file([front, mode, full, body][..], @local), image.PixelFormat.rgb, want)
+    })
+    color_suite.test("6 planes with 64 colors", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", row([0, 1, 32, 33][..], 6, @local), @local)
+        let colors = long_palette(b"\x10\x20\x31\xFF\x80\x40", 64, @local)
+        let data = file([header(4, 1, 6, @local), colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x10\x20\x31\xFF\x80\x40\0\0\0\0\0\0")
+    })
+    color_suite.test("garbage instead of the mode", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", row([33, 1][..], 6, @local), @local)
+        let mode = chunk(b"CAMG", b"\x12\x34\0\0", @local)
+        let colors = long_palette(b"\x10\x20\x31\xFF\x80\x40", 32, @local)
+        let data = file([header(2, 1, 6, @local), mode, colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x7F\x40\x20\xFF\x80\x40")
+        let short = file([header(2, 1, 6, @local), chunk(b"CAMG", b"\x08", @local), colors, body][..], @local)
+        try check(short, image.PixelFormat.rgb, b"\x7F\x40\x20\xFF\x80\x40")
+    })
+    color_suite.test("a FORM PBM has no modes", fun() {
+        let @local = Arena()
+        let mode = chunk(b"CAMG", b"\0\0\x08\x80", @local)
+        let colors = long_palette(b"\x11\x22\x33\xAA\xBB\xCC", 64, @local)
+        let body = chunk(b"BODY", b"\x01\x41", @local)
+        let data = file([header(2, 1, 8, @local), mode, colors, body][..], @local, b"PBM ")
+        try check(data, image.PixelFormat.rgb, b"\xAA\xBB\xCC\0\0\0")
+    })
+    color_suite.test("a palette with only the upper 4 bits", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", b"\x40\0", @local)
+        let old = chunk(b"CMAP", b"\x10\x20\x30\xF0\xF0\xF0", @local)
+        let data = file([header(2, 1, 1, @local), old, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x11\x22\x33\xFF\xFF\xFF")
+        -- The file says that these are the right colors.
+        let exact = file([header(2, 1, 1, @local, flags = 0x80), old, body][..], @local)
+        try check(exact, image.PixelFormat.rgb, b"\x10\x20\x30\xF0\xF0\xF0")
+        -- One lower bit is enough to see that all 8 bits count.
+        let new = chunk(b"CMAP", b"\x10\x20\x30\xF0\xF0\xF1", @local)
+        let bright = file([header(2, 1, 1, @local), new, body][..], @local)
+        try check(bright, image.PixelFormat.rgb, b"\x10\x20\x30\xF0\xF0\xF1")
+        -- The image cannot have the third color, so it does not count.
+        let more = chunk(b"CMAP", b"\x10\x20\x30\xF0\xF0\xF0\x01\x01\x01", @local)
+        let extra = file([header(2, 1, 1, @local), more, body][..], @local)
+        try check(extra, image.PixelFormat.rgb, b"\x11\x22\x33\xFF\xFF\xFF")
+    })
+    color_suite.test("half-brite with only the upper 4 bits", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", row([1, 33][..], 6, @local), @local)
+        let colors = long_palette(b"\0\0\0\xF0\x80\x40", 32, @local)
+        let data = file([header(2, 1, 6, @local), colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\xFF\x88\x44\x7F\x44\x22")
+    })
+    color_suite.test("a palette that is too short", fun() {
+        let @local = Arena()
+        -- The last 2 bytes are no color.
+        let colors = chunk(b"CMAP", b"\x01\x02\x03\x04\x05\x06\x07\x08", @local)
+        let body = chunk(b"BODY", b"\x50\0\x30\0", @local)
+        let data = file([header(4, 1, 2, @local), colors, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x01\x02\x03\x04\x05\x06\0\0\0\0\0\0")
+    })
+    color_suite.test("a palette behind the pixels", fun() {
+        let @local = Arena()
+        let colors = chunk(b"CMAP", palette, @local)
+        let body = chunk(b"BODY", b"\x40\0", @local)
+        let data = file([header(2, 1, 1, @local), body, colors][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\0\0\0\xFF\0\0")
+        let other = chunk(b"CMAP", b"\x01\x02\x03\x04\x05\x06", @local)
+        let both = file([header(2, 1, 1, @local), colors, body, other][..], @local)
+        try check(both, image.PixelFormat.rgb, b"\0\0\0\xFF\0\0")
+    })
+    color_suite.test("a mask", fun() {
+        let @local = Arena()
+        let colors = chunk(b"CMAP", palette, @local)
+        let body = chunk(b"BODY", b"\x50\0\x30\0\x60\0", @local)
+        let data = file([header(4, 1, 2, @local, masking = 1), colors, body][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\0\0\0\0\xFF\0\0\xFF\0\xFF\0\xFF\0\0\xFF\0")
+        -- The colors are still there.
+        let all = try ilbm.decode(data, @local, format = image.PixelFormat.rgb)
+        try test.eq(b"\0\0\0\xFF\0\0\0\xFF\0\0\0\xFF", all.pixels)
+        let gray = file([header(4, 1, 2, @local, masking = 1), body][..], @local)
+        try check(gray, image.PixelFormat.gray_alpha, b"\0\0\x55\xFF\xAA\xFF\xFF\0")
+    })
+    color_suite.test("a mask with 24 and 32 planes", fun() {
+        let @local = Arena()
+        let rgb = chunk(b"BODY", row([0x1563412, 0x0563412][..], 25, @local), @local)
+        let data = file([header(2, 1, 24, @local, masking = 1), rgb][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\x12\x34\x56\xFF\x12\x34\x56\0")
+        let rgba = chunk(b"BODY", row([0x178563412, 0x078563412][..], 33, @local), @local)
+        let both = file([header(2, 1, 32, @local, masking = 1), rgba][..], @local)
+        try check(both, image.PixelFormat.rgba, b"\x12\x34\x56\x78\x12\x34\x56\0")
+    })
+    color_suite.test("a transparent color", fun() {
+        let @local = Arena()
+        let colors = chunk(b"CMAP", palette, @local)
+        let front = header(4, 1, 2, @local, masking = 2, transparent = 1)
+        let data = file([front, colors, chunk(b"BODY", b"\x50\0\x30\0", @local)][..], @local)
+        try check(data, image.PixelFormat.rgba, b"\0\0\0\xFF\xFF\0\0\0\0\xFF\0\xFF\0\0\xFF\xFF")
+        let pbm_front = header(2, 1, 8, @local, masking = 2, transparent = 1)
+        let pbm = file([pbm_front, colors, chunk(b"BODY", b"\x01\x02", @local)][..], @local, b"PBM ")
+        try check(pbm, image.PixelFormat.rgba, b"\xFF\0\0\0\0\xFF\0\xFF")
+        -- In HAM it is the value of the pixel, and not the color on the screen.
+        let ham_front = header(3, 1, 6, @local, masking = 2, transparent = 1)
+        let ham_colors = long_palette(b"\0\0\0\xFF\0\0", 16, @local)
+        let ham_body = chunk(b"BODY", row([0x2F, 0x01, 0x1F][..], 6, @local), @local)
+        try check(
+            file([ham_front, ham_colors, ham_body][..], @local),
+            image.PixelFormat.rgba,
+            b"\xFF\0\0\xFF\xFF\0\0\0\xFF\0\xFF\xFF",
+        )
+        -- There is no palette that could have a transparent color.
+        let rgb_front = header(1, 1, 24, @local, masking = 2, transparent = 1)
+        let rgb = file([rgb_front, chunk(b"BODY", row([1][..], 24, @local), @local)][..], @local)
+        try check(rgb, image.PixelFormat.rgb, b"\x01\0\0")
+    })
+    color_suite.test("another format", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", b"\x50\0\x30\0", @local)
+        let data = file([header(4, 1, 2, @local), chunk(b"CMAP", palette, @local), body][..], @local)
+        let gray = try ilbm.decode(data, @local, format = image.PixelFormat.gray)
+        try test.eq(b"\0\x4C\x96\x1D", gray.pixels)
+        let rgba = try ilbm.decode(data, @local, format = image.PixelFormat.rgba)
+        try test.eq(b"\0\0\0\xFF\xFF\0\0\xFF\0\xFF\0\xFF\0\0\xFF\xFF", rgba.pixels)
+        let wide = try ilbm.decode(data, @local, format = image.PixelFormat.gray_16)
+        try test.eq(8, wide.pixels.len)
+    })
+    _ = color_suite.run()
+
+    let file_suite = test.Suite.new("files", @local)
+    file_suite.test("the shape of a pixel", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", b"\x80\0", @local)
+        let info = try ilbm.Info.parse(file([header(1, 1, 1, @local), body][..], @local))
+        match info.pixel_aspect {
+            case None: return test.ok(false)
+            else aspect:
+                try test.eq(10, aspect.width)
+                try test.eq(11, aspect.height)
+        }
+        let no_width = chunk(b"BMHD", b"\0\x01\0\x01\0\0\0\0\x01\0\0\0\0\0\0\x0B\0\0\0\0", @local)
+        try test.ok((try ilbm.Info.parse(file([no_width, body][..], @local))).pixel_aspect.is_none())
+        let no_height = chunk(b"BMHD", b"\0\x01\0\x01\0\0\0\0\x01\0\0\0\0\0\x0A\0\0\0\0\0", @local)
+        try test.ok((try ilbm.Info.parse(file([no_height, body][..], @local))).pixel_aspect.is_none())
+    })
+    file_suite.test("chunks that do not matter are skipped", fun() {
+        let @local = Arena()
+        let note = chunk(b"ANNO", b"Hello", @local)
+        let body = chunk(b"BODY", b"\x40\0", @local)
+        let second = chunk(b"BODY", b"\x80\0", @local)
+        let empty = chunk(b"BODY", b"", @local)
+        let data = file([note, header(2, 1, 1, @local), note, empty, body, second, note][..], @local)
+        try check(data, image.PixelFormat.gray, b"\0\xFF")
+    })
+    file_suite.test("wrong lengths", fun() {
+        let @local = Arena()
+        let front = header(2, 1, 1, @local)
+        -- The last chunk says that it is longer than the file, but all pixels are there.
+        let long = b"BODY\xFF\xFF\xFF\xFF\x40\0"
+        try check(file([front, long][..], @local), image.PixelFormat.gray, b"\0\xFF")
+        let no_len = b"FORM\0\0\0\0ILBM".concat([front, chunk(b"BODY", b"\x40\0", @local)][..], @local)
+        try check(no_len, image.PixelFormat.gray, b"\0\xFF")
+        -- The end of the description is missing, but nothing needs it.
+        let short = chunk(b"BMHD", b"\0\x02\0\x01\0\0\0\0\x01\0\0\0\0\0\x01\x01", @local)
+        try check(file([short, chunk(b"BODY", b"\x40\0", @local)][..], @local), image.PixelFormat.gray, b"\0\xFF")
+    })
+    file_suite.test("the first picture of an animation", fun() {
+        let @local = Arena()
+        let first = file([header(2, 1, 1, @local), chunk(b"BODY", b"\x40\0", @local)][..], @local)
+        let change = file([chunk(b"ANHD", b"\0\0", @local), chunk(b"DLTA", b"\0\0", @local)][..], @local)
+        try check(file([first, change][..], @local, b"ANIM"), image.PixelFormat.gray, b"\0\xFF")
+        try check_err(file([][..], @local, b"ANIM"), ilbm.DecodeErr.malformed)
+    })
+    file_suite.test("max_size", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", b"\x40\0", @local)
+        -- These are 2 bytes for the pixels, 8 for a row of colors and 16 for a row of joined planes.
+        let data = file([header(2, 1, 1, @local), body][..], @local)
+        _ = try ilbm.decode(data, @local, max_size = 26)
+        try test.err(ilbm.decode(data, @local, max_size = 25), ilbm.DecodeErr.too_large)
+        -- 2 more for the unpacked planes.
+        let packed = chunk(b"BODY", b"\x01\x40\0", @local)
+        let small = file([header(2, 1, 1, @local, compression = 1), packed][..], @local)
+        _ = try ilbm.decode(small, @local, max_size = 28)
+        try test.err(ilbm.decode(small, @local, max_size = 27), ilbm.DecodeErr.too_large)
+        -- This would need 17 GB.
+        let huge = chunk(b"BMHD", b"\xFF\xFF\xFF\xFF\0\0\0\0\x20\0\x01\0\0\0\x01\x01\0\0\0\0", @local)
+        try test.err(ilbm.decode(file([huge, body][..], @local), @local), ilbm.DecodeErr.too_large)
+    })
+    _ = file_suite.run()
+
+    let line_suite = test.Suite.new("a palette for each line", @local)
+    line_suite.test("CTBL and BEAM", fun() {
+        let @local = Arena()
+        let front = header(2, 2, 1, @local)
+        let body = chunk(b"BODY", b"\x40\0\x40\0", @local)
+        let colors = b"\x0F\0\0\xF0\0\x0F\x01\x23"
+        let want = b"\xFF\0\0\0\xFF\0\0\0\xFF\x11\x22\x33"
+        let ctbl = file([front, chunk(b"CTBL", colors, @local), body][..], @local)
+        try check(ctbl, image.PixelFormat.rgb, want)
+        let beam = file([front, chunk(b"BEAM", colors, @local), body][..], @local)
+        try check(beam, image.PixelFormat.rgb, want)
+    })
+    line_suite.test("CTBL with fewer colors than the palette", fun() {
+        let @local = Arena()
+        let ctbl = chunk(b"CTBL", b"\0\x0F\x01\x23", @local)
+        let body = chunk(b"BODY", b"\x40\0\x40\0", @local)
+        let data = file([header(2, 2, 1, @local), chunk(b"CMAP", palette, @local), ctbl, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\0\0\xFF\xFF\0\0\x11\x22\x33\xFF\0\0")
+    })
+    line_suite.test("SHAM", fun() {
+        let @local = Arena()
+        let rest = @local.slice.<U8>(30, 0)
+        let line = row([0, 0x15][..], 6, @local)
+        let body = chunk(b"BODY", line.concat([line][..], @local), @local)
+        let sham = chunk(b"SHAM", b"\0\0\x0F\0".concat([rest, b"\0\xF0", rest][..], @local), @local)
+        -- This is HAM, so the second pixel only changes blue.
+        let data = file([header(2, 2, 6, @local), sham, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\xFF\0\0\xFF\0\x55\0\xFF\0\0\xFF\x55")
+    })
+    line_suite.test("SHAM of a laced picture has a palette for 2 lines", fun() {
+        let @local = Arena()
+        let rest = @local.slice.<U8>(30, 0)
+        let body = chunk(b"BODY", @local.slice.<U8>(3 * 8, 0), @local)
+        let sham = chunk(b"SHAM", b"\0\0\x0F\0".concat([rest, b"\0\xF0", rest][..], @local), @local)
+        let data = file([header(1, 3, 4, @local), sham, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\xFF\0\0\xFF\0\0\0\xFF\0")
+    })
+    line_suite.test("RAST has the lines in any order", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", b"\x80\0\x80\0\x80\0", @local)
+        -- The lowest bit of these colors is in front of the others.
+        let rast = chunk(b"RAST", b"\0\x02\0\0\x08\x18\0\0\0\0\x07\x0F", @local)
+        let data = file([header(1, 3, 1, @local), body, rast][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\xEE\0\xFF\xEE\0\xFF\x11\x22\x11")
+    })
+    line_suite.test("PCHG with short colors", fun() {
+        let @local = Arena()
+        let front = header(2, 3, 5, @local).concat([long_palette(palette, 32, @local)][..], @local)
+        let line = row([1, 17][..], 5, @local)
+        let body = chunk(b"BODY", line.concat([line, line][..], @local), @local)
+        -- The first line changes nothing. The second one changes the colors 1 and 17.
+        let pchg = chunk(b"PCHG", changes(b"\x40\0\0\0\x01\x01\x11\x23\x14\x56", @local, lines = 3), @local)
+        let data = file([front, pchg, body][..], @local)
+        let changed = b"\x11\x22\x33\x44\x55\x66"
+        try check(data, image.PixelFormat.rgb, b"\xFF\0\0\0\0\0".concat([changed, changed][..], @local))
+    })
+    line_suite.test("PCHG with long colors", fun() {
+        let @local = Arena()
+        let front = header(1, 2, 1, @local).concat([chunk(b"CMAP", palette, @local)][..], @local)
+        let body = chunk(b"BODY", b"\x80\0\x80\0", @local)
+        -- Blue comes before green. The color 256 does not exist.
+        let data = b"\x80\0\0\0\0\x02\x01\0\0\x07\x08\x09\0\x01\0\x01\x02\x03"
+        let pchg = chunk(b"PCHG", changes(data, @local, flags = 2, first_line = 1), @local)
+        try check(file([front, pchg, body][..], @local), image.PixelFormat.rgb, b"\xFF\0\0\x01\x03\x02")
+    })
+    line_suite.test("PCHG with changes above the picture", fun() {
+        let @local = Arena()
+        let front = header(1, 1, 1, @local).concat([chunk(b"CMAP", palette, @local)][..], @local)
+        let pchg = chunk(b"PCHG", changes(b"\x80\0\0\0\x01\0\x11\x23", @local, first_line = 0xFF), @local)
+        let data = file([front, pchg, chunk(b"BODY", b"\x80\0", @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x11\x22\x33")
+    })
+    line_suite.test("PCHG with a Huffman tree", fun() {
+        let @local = Arena()
+        let front = header(1, 1, 1, @local).concat([chunk(b"CMAP", palette, @local)][..], @local)
+        let body = chunk(b"BODY", b"\x80\0", @local)
+        -- 0 is the byte 0, 10 is 0x80, 110 is 1 and 111 is 0x10. Unpacked this is 80 00 00 00 01 00 10 01.
+        let tree = b"\x01\x01\0\x10\x01\x80\xFF\xFC\x01\0\xFF\xFC"
+        let bits = b"\x86\x7C\0\0"
+        let packed = b"\0\0\0\x0C\0\0\0\x08".concat([tree, bits][..], @local)
+        let pchg = chunk(b"PCHG", changes(packed, @local, compression = 1), @local)
+        let data = file([front, pchg, body][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\0\0\x11")
+        let cut = chunk(b"PCHG", changes(packed[..packed.len - 3], @local, compression = 1), @local)
+        try test.err(ilbm.decode(file([front, cut, body][..], @local), @local), ilbm.DecodeErr.malformed)
+    })
+    line_suite.test("the dark colors of half-brite change too", fun() {
+        let @local = Arena()
+        let front = header(2, 1, 6, @local).concat([long_palette(palette, 32, @local)][..], @local)
+        let pchg = chunk(b"PCHG", changes(b"\x80\0\0\0\x01\0\x18\x42", @local), @local)
+        let data = file([front, pchg, chunk(b"BODY", row([1, 33][..], 6, @local), @local)][..], @local)
+        try check(data, image.PixelFormat.rgb, b"\x88\x44\x22\x44\x22\x11")
+    })
+    line_suite.test("PCHG counts if there is more than one kind", fun() {
+        let @local = Arena()
+        let front = header(1, 1, 1, @local)
+        let ctbl = chunk(b"CTBL", b"\0\0\x0F\0", @local)
+        let pchg = chunk(b"PCHG", changes(b"\x80\0\0\0\x01\0\x10\xF0", @local), @local)
+        let body = chunk(b"BODY", b"\x80\0", @local)
+        try check(file([front, ctbl, pchg, body][..], @local), image.PixelFormat.rgb, b"\0\xFF\0")
+        try check(file([front, pchg, ctbl, body][..], @local), image.PixelFormat.rgb, b"\0\xFF\0")
+    })
+    line_suite.test("an image without a palette ignores it", fun() {
+        let @local = Arena()
+        let rgb = chunk(b"BODY", row([0x030201][..], 24, @local), @local)
+        let deep = file([header(1, 1, 24, @local), chunk(b"PCHG", b"\0\0", @local), rgb][..], @local)
+        try check(deep, image.PixelFormat.rgb, b"\x01\x02\x03")
+    })
+    _ = line_suite.run()
+
+    let error_suite = test.Suite.new("errors", @local)
+    error_suite.test("an image that is cut off", fun() {
+        let @local = Arena()
+        let colors = chunk(b"CMAP", b"\x01\x02\x03\x04\x05\x06", @local)
+        -- The second plane of the second row is missing.
+        let body = chunk(b"BODY", b"\x40\0\0\0\x40\0", @local)
+        let data = file([header(2, 3, 2, @local), colors, body][..], @local)
+        try test.err(ilbm.decode(data, @local), ilbm.DecodeErr.malformed)
+        try test.eq(3, (try ilbm.Info.parse(data)).height)
+        let rgb = try ilbm.decode(data, @local, allow_damage = true)
+        try test.eq(b"\x01\x02\x03\x04\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0", rgb.pixels)
+        let rgba = try ilbm.decode(data, @local, format = image.PixelFormat.rgba, allow_damage = true)
+        try test.eq(b"\x01\x02\x03\xFF\x04\x05\x06\xFF\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", rgba.pixels)
+
+        let packed = chunk(b"BODY", b"\x01\x40\0\xFF\0\x01\x40", @local)
+        let small = file([header(2, 3, 2, @local, compression = 1), colors, packed][..], @local)
+        try test.err(ilbm.decode(small, @local), ilbm.DecodeErr.malformed)
+        try test.eq(rgb.pixels, (try ilbm.decode(small, @local, allow_damage = true)).pixels)
+    })
+    error_suite.test("damaged headers", fun() {
+        let @local = Arena()
+        let body = chunk(b"BODY", b"\x40\0", @local)
+        try check_err(b"", ilbm.DecodeErr.malformed)
+        try check_err(b"FORM\0\0\0\x04", ilbm.DecodeErr.malformed)
+        try check_err(b"FORM\0\0\0\x04ILBM", ilbm.DecodeErr.malformed)
+        try check_err(b"RIFF\0\0\0\x04ILBM", ilbm.DecodeErr.malformed)
+        try check_err(file([body][..], @local), ilbm.DecodeErr.malformed)
+        try check_err(file([header(2, 1, 1, @local)][..], @local), ilbm.DecodeErr.malformed)
+        try check_err(file([chunk(b"BMHD", b"\0\x02\0\x01", @local), body][..], @local), ilbm.DecodeErr.malformed)
+        try check_err(file([header(0, 1, 1, @local), body][..], @local), ilbm.DecodeErr.malformed)
+        try check_err(file([header(2, 0, 1, @local), body][..], @local), ilbm.DecodeErr.malformed)
+        try check_err(file([header(2, 1, 0, @local), body][..], @local), ilbm.DecodeErr.malformed)
+        try check_err(file([header(2, 1, 1, @local, masking = 4), body][..], @local), ilbm.DecodeErr.malformed)
+        -- This is a sound.
+        try check_err(file([body][..], @local, b"8SVX"), ilbm.DecodeErr.malformed)
+    })
+    error_suite.test("what is not supported", fun() {
+        let @local = Arena()
+        let front = header(2, 1, 8, @local)
+        let body = chunk(b"BODY", b"\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", @local)
+        try check_err(file([front, body][..], @local, b"ACBM"), ilbm.DecodeErr.unsupported)
+        try check_err(file([front, body][..], @local, b"DEEP"), ilbm.DecodeErr.unsupported)
+        try check_err(file([front, body][..], @local, b"RGB8"), ilbm.DecodeErr.unsupported)
+        try check_err(file([front, body][..], @local, b"RGBN"), ilbm.DecodeErr.unsupported)
+        try check_err(file([front, body][..], @local, b"TVPP"), ilbm.DecodeErr.unsupported)
+        try check_err(file([header(2, 1, 8, @local, compression = 2), body][..], @local), ilbm.DecodeErr.unsupported)
+        try check_err(file([header(2, 1, 8, @local, masking = 3), body][..], @local), ilbm.DecodeErr.unsupported)
+        try check_err(file([header(2, 1, 12, @local), body][..], @local), ilbm.DecodeErr.unsupported)
+        try check_err(file([header(2, 1, 4, @local), body][..], @local, b"PBM "), ilbm.DecodeErr.unsupported)
+        let masked = header(2, 1, 8, @local, masking = 1)
+        try check_err(file([masked, body][..], @local, b"PBM "), ilbm.DecodeErr.unsupported)
+    })
+    error_suite.test("a damaged palette for each line", fun() {
+        let @local = Arena()
+        let front = header(1, 2, 1, @local)
+        let body = chunk(b"BODY", b"\x80\0\x80\0", @local)
+        let short_table = chunk(b"CTBL", b"\0\0", @local)
+        try check_err(file([front, short_table, body][..], @local), ilbm.DecodeErr.malformed)
+        let no_palette = chunk(b"SHAM", b"\0\0\x01\x23", @local)
+        try check_err(file([front, no_palette, body][..], @local), ilbm.DecodeErr.malformed)
+        let short_header = chunk(b"PCHG", b"\0\0\0\x01", @local)
+        try check_err(file([front, short_header, body][..], @local), ilbm.DecodeErr.malformed)
+        let odd_tree = chunk(b"PCHG", changes(b"\0\0\0\x01\0\0\0\x08\x01", @local, compression = 1), @local)
+        try check_err(file([front, odd_tree, body][..], @local), ilbm.DecodeErr.malformed)
+    })
+    error_suite.test("unknown kinds of palette changes", fun() {
+        let @local = Arena()
+        let front = header(1, 1, 1, @local)
+        let body = chunk(b"BODY", b"\x80\0", @local)
+        let compressed = chunk(b"PCHG", changes(b"\0\0\0\0", @local, compression = 2), @local)
+        try check_err(file([front, compressed, body][..], @local), ilbm.DecodeErr.unsupported)
+        let no_size = chunk(b"PCHG", changes(b"\0\0\0\0", @local, flags = 4), @local)
+        try check_err(file([front, no_size, body][..], @local), ilbm.DecodeErr.unsupported)
+    })
+    error_suite.test("palette changes that are cut off", fun() {
+        let @local = Arena()
+        let front = header(1, 3, 1, @local).concat([chunk(b"CMAP", palette[..6], @local)][..], @local)
+        let body = chunk(b"BODY", b"\x80\0\x80\0\x80\0", @local)
+        -- The second line says that it has a change, but there is none.
+        let cut = changes(b"\xE0\0\0\0\x01\0\x10\xF0\x01\0", @local, lines = 3)
+        let data = file([front, chunk(b"PCHG", cut, @local), body][..], @local)
+        try test.err(ilbm.decode(data, @local), ilbm.DecodeErr.malformed)
+        let img = try ilbm.decode(data, @local, allow_damage = true)
+        try test.eq(b"\0\xFF\0\0\xFF\0\0\xFF\0", img.pixels)
+        let no_mask = file([front, chunk(b"PCHG", changes(b"\0\0", @local), @local), body][..], @local)
+        try test.err(ilbm.decode(no_mask, @local), ilbm.DecodeErr.malformed)
+        let plain = try ilbm.decode(no_mask, @local, allow_damage = true)
+        try test.eq(b"\xFF\0\0\xFF\0\0\xFF\0\0", plain.pixels)
+    })
+    error_suite.test("a palette with CMYK colors", fun() {
+        let @local = Arena()
+        let front = header(1, 1, 1, @local)
+        let body = chunk(b"BODY", b"\x80\0", @local)
+        let cmyk = chunk(b"CMYK", b"\0\0\0\0\0\0\0\xFF", @local)
+        try check_err(file([front, cmyk, body][..], @local), ilbm.DecodeErr.unsupported)
+        let both = file([front, cmyk, chunk(b"CMAP", palette, @local), body][..], @local)
+        try check(both, image.PixelFormat.rgb, b"\xFF\0\0")
+    })
+    _ = error_suite.run()
+
+    #if not os.wasm
+    -- The checksums were made with FFmpeg.
+    let samples_suite = test.Suite.new("samples", @local)
+    samples_suite.test("files that Netpbm writes", fun() {
+        try check_file("own/1-plane.iff", 75, 53, image.PixelFormat.rgb, 0xabc0c5f7)
+        try check_file("own/4-planes.iff", 75, 53, image.PixelFormat.rgb, 0xe6195c61)
+        try check_file("own/5-planes.iff", 75, 53, image.PixelFormat.rgb, 0x8efd6a84)
+        try check_file("own/8-planes.iff", 75, 53, image.PixelFormat.rgb, 0xaa1e64f4)
+        try check_file("own/24-planes.iff", 75, 53, image.PixelFormat.rgb, 0xc588ac48)
+        try check_file("own/ham6.iff", 75, 53, image.PixelFormat.rgb, 0xd3ac4840)
+        try check_file("own/ham8.iff", 75, 53, image.PixelFormat.rgb, 0x675841ae)
+        try check_file("own/mask.iff", 75, 53, image.PixelFormat.rgba, 0xa41635e2)
+        try check_file("own/mask-uncompressed.iff", 75, 53, image.PixelFormat.rgba, 0xa41635e2)
+        -- FFmpeg cannot read this file, so the checksum is from Netpbm.
+        try check_file("own/mask-24-planes.iff", 75, 53, image.PixelFormat.rgba, 0x8787c5cb)
+    })
+    samples_suite.test("files from the tests of SerenityOS", fun() {
+        try check_file("serenity/brush-transparent-color.iff", 266, 309, image.PixelFormat.rgba, 0x529cefe2)
+        try check_file("serenity/gradient.iff", 320, 200, image.PixelFormat.rgb, 0x6ebef404)
+        try check_file("serenity/serenity.lbm", 640, 480, image.PixelFormat.rgb, 0x1683d2b1)
+        try check_file("serenity/small-24bit.iff", 10, 10, image.PixelFormat.rgb, 0xde3833b2)
+        try check_file("serenity/test-stencil.iff", 320, 200, image.PixelFormat.rgba, 0x02cb0a2f)
+    })
+    samples_suite.test("damaged files", fun() {
+        let @local = Arena()
+        try check_err(try read_sample("serenity/incorrect-cmap-size.iff", @local), ilbm.DecodeErr.malformed)
+        try check_err(try read_sample("serenity/missing-body-chunk.iff", @local), ilbm.DecodeErr.malformed)
+        try check_err(try read_sample("serenity/truncated-bmhd-chunk.iff", @local), ilbm.DecodeErr.malformed)
+        -- It says that it has 65535 x 65535 pixels.
+        let huge = try read_sample("serenity/incorrect-uncompressed-size.iff", @local)
+        try test.err(ilbm.decode(huge, @local), ilbm.DecodeErr.too_large)
+    })
+    samples_suite.test("files with a palette for each line", fun() {
+        -- The checksums are of the pixels that RECOIL decodes.
+        try check_file("own/beam.iff", 75, 53, image.PixelFormat.rgb, 0xd6060258)
+        try check_file("own/ctbl.iff", 75, 53, image.PixelFormat.rgb, 0xd6060258)
+        try check_file("own/pchg-half-brite.iff", 75, 53, image.PixelFormat.rgb, 0x0b5b37cc)
+        try check_file("own/pchg-long.iff", 75, 53, image.PixelFormat.rgb, 0x1c37f1ba)
+        try check_file("own/pchg-packed.iff", 75, 53, image.PixelFormat.rgb, 0x1c37f1ba)
+        try check_file("own/pchg-short.iff", 75, 53, image.PixelFormat.rgb, 0xd6060258)
+        try check_file("own/rast.iff", 320, 200, image.PixelFormat.rgb, 0xd94f84eb)
+        try check_file("own/sham-laced.iff", 75, 52, image.PixelFormat.rgb, 0xd33093a4)
+        try check_file("own/sham.iff", 75, 53, image.PixelFormat.rgb, 0x952d294d)
+    })
+    samples_suite.test("every damaged byte is an error or an image", fun() {
+        try check_damaged_bytes("own/1-plane.iff", 588)
+        try check_damaged_bytes("serenity/small-24bit.iff", 678)
+        -- The palettes are in front of the pixels. These are the headers and a part of the changes.
+        try check_damaged_bytes("own/pchg-packed.iff", 400)
+        try check_damaged_bytes("own/pchg-short.iff", 250)
+        try check_damaged_bytes("own/sham-laced.iff", 120)
+    })
+    _ = samples_suite.run()
+    #end
+}

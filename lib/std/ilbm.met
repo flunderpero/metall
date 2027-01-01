@@ -1,0 +1,519 @@
+--- # ILBM
+
+    Decode the images of the Amiga and of DeluxePaint. The files are named `.iff`, `.ilbm`, `.lbm` or
+    `.ham`, and they are either a FORM ILBM or a FORM PBM.
+
+    Most of them have a palette with up to 256 colors. The modes HAM and half-brite of the Amiga get
+    more colors on the screen than the palette has, and 24 and 32 bits per pixel work without one.
+
+    Some pictures change the palette from line to line, in a chunk named SHAM, CTBL, BEAM, PCHG or
+    RAST. They get all of these colors.
+
+    Pictures for the display boxes DCTV and HAM-E are normal files, and their pixels are a signal
+    for the box. Nothing says so in the file, so they are decoded as they are and show a pattern
+    instead of the picture. ---
+use std.cmp
+use std.image
+use std.packbits
+
+pub enum DecodeErr Err =
+    --- The data is no ILBM file, it has no picture, or it is damaged or cut off. ---
+    | malformed
+    --- The file is valid, but this module cannot decode it.
+
+        These are the kinds ACBM, DEEP, RGB8, RGBN and TVPP, the compression of the Atari ST, CMYK
+        palettes, lasso masks, masks in a FORM PBM, and unusual numbers of bits. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+
+fun be16(b []U8, at Int) Int { (b[at].to_int() << 8) | b[at + 1].to_int() }
+
+fun be32(b []U8, at Int) Int { (be16(b, at) << 16) | be16(b, at + 2) }
+
+--- What an ILBM file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself.
+
+        It is `gray` for an image without a palette. If the file has a mask, a transparent color or
+        alpha, it is `rgba` or `gray_alpha`. ---
+    pub format image.PixelFormat
+    --- It is `None` if the file leaves it out. ---
+    pub pixel_aspect ?image.PixelAspect
+}
+
+--- Read everything but the pixels. ---
+pub fun Info.parse(data []U8) !Info {
+    (try File.parse(data)).info
+}
+
+--- A file whose parts have been found. ---
+struct File {
+    info Info
+    --- A pixel is a whole byte then. Otherwise its bits are spread over the planes. ---
+    is_pbm Bool
+    planes Int
+    has_mask Bool
+    --- The pixels with this value are transparent. It is -1 if there is no such value. ---
+    transparent Int
+    is_packed Bool
+    is_ham Bool
+    is_half_brite Bool
+    --- These are 3 bytes for each color. ---
+    palette []U8
+    --- The author vouches for all 8 bits of the colors in the palette. ---
+    has_exact_palette Bool
+    line_palettes ?LinePalettes
+    changes ?Changes
+    body []U8
+}
+
+--- A palette for each line, from a chunk named CTBL, BEAM, SHAM or RAST. ---
+struct LinePalettes {
+    data []U8
+    --- A palette has this number of bytes, and each color has 2 of them. ---
+    size Int
+    --- This is 2 if a palette is for 2 lines. ---
+    step Int
+    --- Each palette comes after the number of its line, and they can have any order. The colors are
+        those of an Atari. ---
+    is_rast Bool
+}
+
+--- The colors that change from line to line, from a chunk named PCHG. ---
+struct Changes {
+    --- This is the Huffman tree. It is empty if the data is not packed. ---
+    tree []U8
+    data []U8
+    unpacked_size Int
+    --- A color has 4 bits for each of red, green and blue, and not 8. ---
+    is_short Bool
+    --- The line can be negative. The changes up to line 0 are all for the first line then. ---
+    first_line Int
+    line_count Int
+}
+
+fun Changes.parse(chunk []U8) !Changes {
+    if chunk.len < 20 {
+        return DecodeErr.malformed
+    }
+    let compression = be16(chunk, 0)
+    let flags = chunk[3]
+    if compression > 1 or flags & 3 == 0 {
+        return DecodeErr.unsupported
+    }
+    let start = be16(chunk, 4)
+    let first_line = if start >= 0x8000 { start - 0x10000 } else { start }
+    let is_short = flags & 1 != 0
+    if compression == 0 {
+        return Changes(b"", chunk[20..], 0, is_short, first_line, be16(chunk, 6))
+    }
+    let tree_size = if chunk.len < 28 { 0 } else { be32(chunk, 20) }
+    if tree_size < 2 or tree_size % 2 == 1 or tree_size > chunk.len - 28 {
+        return DecodeErr.malformed
+    }
+    let data = chunk[28 + tree_size..]
+    -- Each byte has at least one bit.
+    let unpacked_size = cmp.min(be32(chunk, 24), 8 * data.len)
+    Changes(chunk[28..28 + tree_size], data, unpacked_size, is_short, first_line, be16(chunk, 6))
+}
+
+--- Return the data without its compression. It is shorter if it has been cut off or is damaged. ---
+fun Changes.unpack(c &Changes, @a Arena) []U8 {
+    if c.tree.len == 0 {
+        return c.data
+    }
+    let out = @a.slice.<U8>(c.unpacked_size, 0)
+    mut len = 0
+    -- The tree is a list of words, and its root is the last one. A 0 goes to the word in front. A 1
+    -- jumps back if the word is negative, and otherwise the word has the byte.
+    mut at = c.tree.len - 2
+    for bit in 0..8 * c.data.len {
+        if len == out.len {
+            break
+        }
+        let is_one = c.data[bit / 8].to_int() & (0x80 >> (bit % 8)) != 0
+        if not is_one {
+            at -= 2
+        }
+        if at < 0 {
+            break
+        }
+        let word = be16(c.tree, at)
+        when {
+            case word >= 0x8000: at += if is_one { word - 0x10000 } else { 0 }
+            case is_one or word & 0x100 != 0:
+                out[len] = c.tree[at + 1]
+                len += 1
+                at = c.tree.len - 2
+            else:
+        }
+        if at < 0 {
+            break
+        }
+    }
+    out[..len]
+}
+
+fun File.parse(data []U8) !File {
+    -- An animation starts with a complete picture, and only the changes follow.
+    let is_animation = data.len >= 12 and data.starts_with(b"FORM") and data[8..12] == b"ANIM"
+    let data = if is_animation { data[12..] } else { data }
+    if data.len < 12 or not data.starts_with(b"FORM") {
+        return DecodeErr.malformed
+    }
+    let kind = data[8..12]
+    let is_pbm = kind == b"PBM "
+    when {
+        case is_pbm or kind == b"ILBM":
+        case kind == b"ACBM" or kind == b"DEEP" or kind == b"RGB8" or kind == b"RGBN" or kind == b"TVPP":
+            return DecodeErr.unsupported
+        else: return DecodeErr.malformed
+    }
+
+    -- The length of the FORM is wrong in some files, so nothing depends on it.
+    mut header = b""
+    mut palette = b""
+    mut body = b""
+    mut modes = 0
+    mut line_id = b""
+    mut line_chunk = b""
+    mut has_cmyk = false
+    mut pos = 12
+    for data.len - pos >= 8 {
+        let id = data[pos..pos + 4]
+        let len = be32(data, pos + 4)
+        let end = cmp.min(pos + 8 + len, data.len)
+        let chunk = data[pos + 8..end]
+        when {
+            case id == b"BMHD": header = chunk
+            -- A palette behind the pixels only counts if there was none before.
+            case id == b"CMAP" and (body.len == 0 or palette.len == 0): palette = chunk[..chunk.len / 3 * 3]
+            case id == b"CAMG" and chunk.len >= 4: modes = be32(chunk, 0)
+            case id == b"BODY" and body.len == 0: body = chunk
+            -- PCHG is the newest of them, so it counts if a file has more than one.
+            case id == b"PCHG" or (line_id.len == 0 and
+                (id == b"SHAM" or id == b"CTBL" or id == b"BEAM" or id == b"RAST")):
+                line_id = id
+                line_chunk = chunk
+            case id == b"CMYK": has_cmyk = true
+            else:
+        }
+        -- A chunk with an odd length is filled up with one byte.
+        pos = end + len % 2
+    }
+    if header.len < 16 or body.len == 0 {
+        return DecodeErr.malformed
+    }
+
+    let width = be16(header, 0)
+    let height = be16(header, 2)
+    let planes = header[8].to_int()
+    let masking = header[9]
+    let compression = header[10]
+    if width == 0 or height == 0 or planes == 0 or masking > 3 {
+        return DecodeErr.malformed
+    }
+    let has_palette = planes <= 8
+    let is_known = if is_pbm { planes == 8 and masking != 1 } else { has_palette or planes == 24 or planes == 32 }
+    if not is_known or masking == 3 or compression > 1 or
+        (has_palette and has_cmyk and palette.len == 0) {
+        return DecodeErr.unsupported
+    }
+    let has_changes = has_palette and line_id == b"PCHG"
+    let changes ?Changes = if has_changes { try Changes.parse(line_chunk) } else { None() }
+    let line_palettes ?LinePalettes = when {
+        case not has_palette or has_changes or line_id.len == 0: None()
+        case line_id == b"RAST": LinePalettes(line_chunk, 2 << planes, 1, true)
+        case line_id == b"SHAM":
+            -- The first word is a version. A picture with twice as many lines as palettes is laced.
+            let all = line_chunk[cmp.min(2, line_chunk.len)..]
+            LinePalettes(all, 32, if all.len / 32 <= (height + 1) / 2 { 2 } else { 1 }, false)
+        else: LinePalettes(line_chunk, line_chunk.len / height / 2 * 2, 1, false)
+    }
+    match line_palettes {
+        case LinePalettes p if p.size == 0 or p.data.len < p.size: return DecodeErr.malformed
+        else:
+    }
+
+    -- Some files do not say the mode or have garbage there, and only the size of the palette gives
+    -- it away. This changes nothing in a normal picture, unless a pixel has a color outside of the
+    -- palette.
+    let count = palette.len / 3
+    let is_ham_size = (planes == 6 and (count == 16 or line_id == b"SHAM")) or (planes == 8 and count == 64)
+    let is_ham = not is_pbm and has_palette and (modes & 0x800 != 0 or is_ham_size)
+    let is_half_brite = not is_pbm and not is_ham and planes == 6 and (modes & 0x80 != 0 or count == 32)
+
+    let has_alpha = masking == 1 or (masking == 2 and has_palette) or planes == 32
+    let has_colors = palette.len > 0 or is_ham or not has_palette or line_id.len > 0
+    let format = image.PixelFormat.new((if has_colors { 3 } else { 1 }) + (if has_alpha { 1 } else { 0 }), 8)
+    let aspect ?image.PixelAspect = if header[14] > 0 and header[15] > 0 {
+        image.PixelAspect(header[14].to_int(), header[15].to_int())
+    } else {
+        None()
+    }
+    File(
+        Info(width, height, format, aspect),
+        is_pbm,
+        planes,
+        has_mask = masking == 1,
+        transparent = if masking == 2 and has_palette { be16(header, 12) } else { -1 },
+        is_packed = compression == 1,
+        is_ham = is_ham,
+        is_half_brite = is_half_brite,
+        palette = palette,
+        has_exact_palette = header[11] & 0x80 != 0,
+        line_palettes = line_palettes,
+        changes = changes,
+        body = body,
+    )
+}
+
+--- Decode an image.
+
+    Without a `format` the image has the one of `Info.format`. If the file is an animation, this is
+    its first picture.
+
+    Transparent pixels keep their color. Some pictures have a mask that was only a help for painting,
+    so ask for `rgb` if you want to see all of it.
+
+    Old programs wrote only the upper 4 bits of a color, and the brightest white was 240. Such a
+    palette is recognized and gets its full brightness. Colors that are missing in the palette are
+    black.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels and of
+    everything that decoding needs on the way, except for the size of the data. Return
+    `DecodeErr.too_large` if the image needs more.
+
+    An image that is cut off is an error. With `allow_damage` you get what is left of it. Rows that are
+    not complete are black, or transparent in a format with alpha. Nothing says how many these are,
+    so try it without `allow_damage` first. If the changes of the palette are cut off, the rows behind
+    keep the colors of the last one. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+) !image.Image {
+    let @local = Arena()
+    let f = try File.parse(data)
+    let width = f.info.width
+    let height = f.info.height
+    let format = format.or_default(f.info.format)
+    -- Each row of a plane fills up its last 2 bytes.
+    let plane_size = (width + 15) / 16 * 2
+    let row_size = when {
+        case f.is_pbm: width + width % 2
+        case f.has_mask: plane_size * (f.planes + 1)
+        else: plane_size * f.planes
+    }
+    let unpacked_size = if f.is_packed { row_size * height } else { 0 }
+    let line_size = 4 * width
+    let plane_count = if f.is_pbm { 0 } else { row_size / plane_size }
+    let joined_size = (plane_count + 7) / 8 * plane_size * 8
+    let changes_size = match f.changes {
+        case Changes c: c.unpacked_size
+        case None: 0
+    }
+    let starts_size = match f.line_palettes {
+        case LinePalettes p if p.is_rast: 8 * height
+        else: 0
+    }
+    let extra_size = line_size + joined_size + changes_size + starts_size
+    if width * height * format.size + unpacked_size + extra_size > max_size {
+        return DecodeErr.too_large
+    }
+    let raw []U8 = if f.is_packed {
+        packbits.decompress(f.body, @local.slice.<U8>(unpacked_size, 0))
+    } else {
+        f.body
+    }
+    let rows = cmp.min(raw.len / row_size, height)
+    if rows < height and not allow_damage {
+        return DecodeErr.malformed
+    }
+
+    -- A HAM pixel has 2 bits more than it needs for a color of the palette. They say which of red,
+    -- green and blue it changes in the color of the pixel to its left.
+    let value_bits = when {
+        case f.is_ham: if f.planes > 6 { 6 } else { 4 }
+        case f.is_half_brite: 5
+        else: cmp.min(f.planes, 8)
+    }
+    let count = 1 << value_bits
+    let palette = f.palette[..cmp.min(f.palette.len, 3 * count)]
+    mut used_bits = U8(0)
+    for v in palette {
+        used_bits |= v
+    }
+    let is_4_bits = used_bits & 15 == 0 and not f.has_exact_palette
+    mut colors = [1024 of U8(0)]
+    for i in 0..count {
+        for k in 0..3 {
+            colors[4 * i + k] = when {
+                case palette.len == 0: ((i * 255 + (count - 1) / 2) / (count - 1)).to_u8_wrapping()
+                case 3 * i >= palette.len: 0
+                case is_4_bits: palette[3 * i + k] | (palette[3 * i + k] >> 4)
+                else: palette[3 * i + k]
+            }
+        }
+    }
+
+    -- This says where the palette of a line starts if they can have any order.
+    let starts = @local.slice.<Int>(starts_size / 8, -1)
+    match f.line_palettes {
+        case LinePalettes p if p.is_rast:
+            for i in 0..p.data.len / (p.size + 2) {
+                let at = i * (p.size + 2)
+                let y = be16(p.data, at)
+                if y < height and starts[y] < 0 {
+                    starts[y] = at + 2
+                }
+            }
+        else:
+    }
+    let changes []U8 = match f.changes {
+        case Changes c: c.unpack(@local)
+        case None: b""
+    }
+    mut changes_pos = match f.changes {
+        case Changes c: (c.line_count + 31) / 32 * 4
+        case None: 0
+    }
+    mut change_line = 0
+
+    let pixels = @a.slice.<U8>(width * height * format.size, 0)
+    let line = @local.slice.<U8>(line_size, 255)
+    -- The bits of a pixel are spread over the planes. Here they are together: A number has 8 bits
+    -- of 8 pixels, and each pixel has one number for every 8 planes.
+    let joined = @local.slice.<U64>(joined_size / 8, 0)
+    for y in 0..rows {
+        let row = raw[y * row_size..(y + 1) * row_size]
+        for i in 0..joined.len {
+            joined[i] = 0
+        }
+        for plane in 0..plane_count {
+            let bytes = row[plane * plane_size..(plane + 1) * plane_size]
+            let numbers = joined[plane / 8 * plane_size..]
+            for byte, i in bytes {
+                -- The product has each bit of the byte as the highest bit of a byte of its own. The
+                -- pixel on the left is the lowest one.
+                let apart = (byte.to_u64() *% 0x8040201008040201) & 0x8080808080808080
+                numbers[i] |= apart >> (7 - plane % 8).to_u64_wrapping()
+            }
+        }
+        match f.line_palettes {
+            case LinePalettes p:
+                let at = when {
+                    case p.is_rast: starts[y]
+                    case y % p.step == 0: y / p.step * p.size
+                    else: -1
+                }
+                if at >= 0 and at + p.size <= p.data.len {
+                    for i in 0..cmp.min(p.size / 2, count) {
+                        let color = be16(p.data, at + 2 * i)
+                        for k in 0..3 {
+                            let v = (color >> (8 - 4 * k)) & 15
+                            -- The Atari has the lowest bit in front of the others.
+                            let bits = if p.is_rast { ((v & 7) << 1) | (v >> 3) } else { v }
+                            colors[4 * i + k] = (bits * 17).to_u8_wrapping()
+                        }
+                    }
+                }
+            case None:
+        }
+        match f.changes {
+            case Changes c:
+                for change_line < c.line_count and c.first_line + change_line <= y {
+                    let line = change_line
+                    change_line += 1
+                    let has_mask = changes_pos <= changes.len
+                    if has_mask and changes[line / 8].to_int() & (0x80 >> (line % 8)) == 0 {
+                        continue
+                    }
+                    -- A short color says 16 colors with one number, and the ones above 16 with another.
+                    let size = if c.is_short { 2 } else { 6 }
+                    let left = changes.len - changes_pos - 2
+                    let head = if left >= 0 { be16(changes, changes_pos) } else { 0 }
+                    let low_count = if c.is_short { head >> 8 } else { head }
+                    let change_count = low_count + (if c.is_short { head & 0xFF } else { 0 })
+                    if left < change_count * size {
+                        if not allow_damage {
+                            return DecodeErr.malformed
+                        }
+                        change_line = c.line_count
+                        break
+                    }
+                    for i in 0..change_count {
+                        let change = changes[changes_pos + 2 + i * size..]
+                        let word = be16(change, 0)
+                        let number = when {
+                            case not c.is_short: word
+                            case i < low_count: word >> 12
+                            else: 16 + (word >> 12)
+                        }
+                        if number >= count {
+                            continue
+                        }
+                        let color = if c.is_short {
+                            [change[0] & 15, change[1] >> 4, change[1] & 15]
+                        } else {
+                            -- Blue comes before green, and the byte in front of red is alpha. Nobody
+                            -- says what it means here.
+                            [change[3], change[5], change[4]]
+                        }
+                        for k in 0..3 {
+                            colors[4 * number + k] = if c.is_short { color[k] * 17 } else { color[k] }
+                        }
+                    }
+                    changes_pos += 2 + change_count * size
+                }
+            case None:
+        }
+        for i in 0..(if f.is_half_brite { 32 } else { 0 }) {
+            for k in 0..3 {
+                colors[4 * (32 + i) + k] = colors[4 * i + k] >> 1
+            }
+        }
+        mut held = [colors[0], colors[1], colors[2]]
+        for x in 0..width {
+            mut bits = if f.is_pbm { row[x].to_int() } else { 0 }
+            for k in 0..(plane_count + 7) / 8 {
+                let number = joined[k * plane_size + x / 8] >> (8 * (x % 8)).to_u64_wrapping()
+                bits |= (number & 0xFF).to_int_wrapping() << (8 * k)
+            }
+            -- The mask is the highest plane.
+            let value = bits & ((1 << f.planes) - 1)
+            let pixel = line[4 * x..4 * x + 4]
+            when {
+                case f.planes > 8:
+                    pixel[0] = value.to_u8_wrapping()
+                    pixel[1] = (value >> 8).to_u8_wrapping()
+                    pixel[2] = (value >> 16).to_u8_wrapping()
+                    pixel[3] = if f.planes == 32 { (value >> 24).to_u8_wrapping() } else { 255 }
+                case f.is_ham:
+                    let change = value >> value_bits
+                    if change == 0 {
+                        _ = held[..].set(colors[4 * value..4 * value + 3])
+                    } else {
+                        -- 1 is blue, 2 is red, and 3 is green.
+                        let v = (value & (count - 1)) << (8 - value_bits)
+                        held[(change + 1) % 3] = (v | (v >> value_bits)).to_u8_wrapping()
+                    }
+                    _ = pixel.set(held[..])
+                    pixel[3] = 255
+                else:
+                    _ = pixel.set(colors[4 * value..4 * value + 3])
+                    pixel[3] = 255
+            }
+            if value == f.transparent or (f.has_mask and bits >> f.planes == 0) {
+                pixel[3] = 0
+            }
+        }
+        image.convert_pixels(line, image.PixelFormat.rgba, pixels[y * width * format.size..], format)
+    }
+    image.Image(width, height, format, pixels)
+}

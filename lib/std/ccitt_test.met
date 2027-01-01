@@ -85,6 +85,18 @@ fun main() !void {
         let rows = ccitt.decode(data, p, @local)
         try test.eq(picture, draw(rows, 12, @local))
     })
+    s.test("the number of rows that were found", fun() {
+        let @local = Arena()
+        let data = load("cVx1NDmqdWnRqjo1Tq06NVDhDqaHcVw=", @local)
+        let out = @local.slice.<U8>(16, 0x55)
+        try test.eq(8, ccitt.decode_rows(data, params(0, 8), out))
+        try test.eq(picture, draw(out, 12, @local))
+        -- The rest of the data is missing here, and the rows without data are white.
+        try test.eq(1, ccitt.decode_rows(data[..2], params(0, 8), out))
+        try test.eq(b"\xFF\xFF\xFF\xFF", out[12..])
+        try test.eq(0, ccitt.decode_rows(b"", params(0, 8), out))
+        try test.eq([16 of U8(0xFF)][..], out)
+    })
     s.test("runs that need several codes", fun() {
         let @local = Arena()
         -- The first row has 100 white, 2700 black and 2500 white pixels. In the second one, only
@@ -95,6 +107,27 @@ fun main() !void {
         try test.eq(b"\0\x0F\xFF", rows[11..14])
         try test.eq(b"\xFF\xFF\0", rows[348..351])
         try test.eq(b"\0\x10", rows[663 * 2 - 2..])
+    })
+    s.test("a run without pixels counts for the row below", fun() {
+        let @local = Arena()
+        -- The first row starts with a white and a black run of 0 pixels. The second row skips them,
+        -- and its runs start at the first column. libtiff draws it like this.
+        let data = b"\x26\xA1\xB9\x7A\x24\x7E"
+        let rows = ccitt.decode(data, ccitt.Params(-1, 8, 2, false, false, true, false), @local)
+        try test.eq(m"
+            ..###...
+            .##.....
+            ", draw(rows, 8, @local))
+    })
+    s.test("a row with too many runs without pixels is damaged", fun() {
+        let @local = Arena()
+        -- These are 10 pairs of a white and a black run of 0 pixels, which is too much for 8 columns.
+        let data = load("JqG5NQ3JqG5NQ3JqG5NQ3JqG5NQ3JqG5NQ3A", @local)
+        let rows = ccitt.decode(data, ccitt.Params(-1, 8, 2, false, false, true, false), @local)
+        try test.eq(b"\xFF\xFF", rows)
+        -- These are the same runs for a row of group 3.
+        let runs = load("NQ3NQ3NQ3NQ3NQ3NQ3NQ3NQ3NQ3NQ3A=", @local)
+        try test.eq(b"\xFF\xFF", ccitt.decode(runs, ccitt.Params(0, 8, 2, false, false, true, false), @local))
     })
     s.test("black is 1", fun() {
         let @local = Arena()

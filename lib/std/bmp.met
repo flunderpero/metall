@@ -1,0 +1,569 @@
+--- # BMP
+
+    Decode BMP images, the bitmaps of Windows and OS/2, with `decode()`. `Info.parse()` reads the size
+    without decoding the pixels.
+
+    The colors are not converted to sRGB if the file has a color profile. ---
+use std.cmp
+use std.image
+
+pub enum DecodeErr Err =
+    --- The data is no BMP image, or it is damaged or cut off. ---
+    | malformed
+    --- The pixels are compressed as JPEG, as PNG, with Huffman codes, as RLE with 24 bits or as
+        CMYK, or a pixel has 64 bits. ---
+    | unsupported
+    --- Decoding takes more than `max_size` bytes. ---
+    | too_large
+
+let compression_none = 0
+let compression_rle8 = 1
+let compression_rle4 = 2
+--- The file says which bits of a pixel are red, green and blue. ---
+let compression_masks = 3
+--- The same with alpha. ---
+let compression_alpha_masks = 6
+
+fun le16(b []U8, at Int) Int { b[at].to_int() | (b[at + 1].to_int() << 8) }
+
+fun le32(b []U8, at Int) Int { le16(b, at) | (le16(b, at + 2) << 16) }
+
+--- The bits of a pixel that hold its red, green, blue or alpha. ---
+struct Channel {
+    mask Int
+    shift Int
+    --- The value for the brightest color. ---
+    max Int
+}
+
+fun Channel.new(mask Int) !Channel {
+    if mask == 0 {
+        return Channel(0, 0, 1)
+    }
+    mut shift = 0
+    for (mask >> shift) & 1 == 0 {
+        shift += 1
+    }
+    let max = mask >> shift
+    if max & (max + 1) != 0 {
+        return DecodeErr.malformed
+    }
+    Channel(mask, shift, max)
+}
+
+--- Everything in front of the pixels. ---
+struct Head {
+    width Int
+    height Int
+    is_top_down Bool
+    pixel_aspect ?image.PixelAspect
+    bits Int
+    is_rle Bool
+    --- These are red, green, blue and alpha of an image without a palette. ---
+    channels [4]Channel
+    --- These are blue, green and red for each color. The first version of the format has 3 bytes
+        for this, and all others have 4. ---
+    palette []U8
+    color_size Int
+    --- These are the pixels and all that follows. They can be cut off. ---
+    pixels []U8
+    has_mask Bool
+    --- The caller asked for the alpha, so it counts even if it is 0 everywhere. ---
+    use_alpha Bool
+}
+
+--- Read the header at `start`.
+
+    The pixels are at `pixels_at`, or behind the palette if this is not behind the header.
+    See `decode_dib()` for `has_mask` and `decode()` for `use_alpha`. ---
+fun Head.parse(data []U8, start Int, pixels_at Int, has_mask Bool, use_alpha Bool) !Head {
+    if data.len < start + 4 {
+        return DecodeErr.malformed
+    }
+    let size = le32(data, start)
+    -- OS/2 has headers from 16 to 64 bytes. Windows has 40, 52, 56, 108 and 124.
+    let is_known = size == 12 or (size >= 16 and size <= 64) or size == 108 or size == 124
+    if not is_known or size > data.len - start {
+        return DecodeErr.malformed
+    }
+    let h = data[start..start + size]
+    -- The fields that a short header leaves out are 0.
+    let field = fun[h](at Int) Int { if at + 4 <= h.len { le32(h, at) } else { 0 } }
+    let is_first_version = size == 12
+    let width = if is_first_version { le16(h, 4) } else { field(4).to_i32_wrapping().to_int() }
+    let signed_height = if is_first_version { le16(h, 6) } else { field(8).to_i32_wrapping().to_int() }
+    let height = if has_mask { signed_height.abs() / 2 } else { signed_height.abs() }
+    let bits = if is_first_version { le16(h, 10) } else { le16(h, 14) }
+    let compression = field(16)
+    -- 4 is JPEG in a file of Windows and RLE with 24 bits in one of OS/2. 5 is PNG.
+    let is_packed_image = compression == 4 or compression == 5
+    let is_cmyk = compression >= 11 and compression <= 13
+    let is_huffman = compression == compression_masks and bits == 1
+    if is_packed_image or is_cmyk or is_huffman or bits == 64 {
+        return DecodeErr.unsupported
+    }
+    let is_valid = when compression {
+        case compression_none:
+            bits == 1 or bits == 2 or bits == 4 or bits == 8 or bits == 16 or bits == 24 or bits == 32
+        -- An icon with RLE does not say where its mask starts.
+        case compression_rle8: bits == 8 and not has_mask
+        case compression_rle4: bits == 4 and not has_mask
+        case compression_masks or compression_alpha_masks: bits == 16 or bits == 32
+        else: false
+    }
+    if width <= 0 or height == 0 or not is_valid {
+        return DecodeErr.malformed
+    }
+
+    mut at = start + size
+    -- A header of 64 bytes is from OS/2 and has something else where the masks are.
+    let has_mask_fields = size == 52 or size == 56 or size >= 108
+    let has_alpha_field = size == 56 or size >= 108
+    let alpha_mask = if has_alpha_field { field(52) } else { 0 }
+    mut masks = if bits == 16 { [0x7C00, 0x3E0, 0x1F, 0] } else { [0xFF0000, 0xFF00, 0xFF, 0] }
+    when {
+    case compression == compression_masks or compression == compression_alpha_masks:
+        let count = if compression == compression_alpha_masks { 4 } else { 3 }
+        when {
+        case has_mask_fields: masks = [field(40), field(44), field(48), alpha_mask]
+        case size == 40 and 4 * count <= data.len - at:
+            for i in 0..count {
+                masks[i] = le32(data, at + 4 * i)
+            }
+            at += 4 * count
+        else: return DecodeErr.malformed
+        }
+    -- The layout is fixed here, so the mask only says that there is alpha. Some files have a wrong
+    -- one.
+    -- Without the field for it, the fourth byte is alpha only in an icon, because many other files
+    -- have any value there.
+    case compression == compression_none and bits == 32:
+        if alpha_mask != 0 or (has_mask and not has_alpha_field) {
+            masks[3] = 0xFF000000
+        }
+    else:
+    }
+    let color_bits = masks[0] | masks[1] | masks[2]
+    if use_alpha and bits == 32 and masks[3] == 0 and color_bits & 0xFF000000 == 0 {
+        masks[3] = 0xFF000000
+    }
+    -- Some files say that the pixels start in the header or where the palette is.
+    let has_offset = pixels_at > at
+    mut channels = [4 of Channel(0, 0, 1)]
+    mut palette = b""
+    let color_size = if is_first_version { 3 } else { 4 }
+    if bits > 8 {
+        for mask, i in masks {
+            channels[i] = try Channel.new(mask)
+        }
+    } else {
+        let count = field(32)
+        let max_count = 1 << bits
+        let palette_size = color_size * (if count == 0 { max_count } else { cmp.min(count, max_count) })
+        -- Some files have fewer colors than they say.
+        let end = if has_offset { cmp.min(at + palette_size, pixels_at) } else { at + palette_size }
+        if end > data.len {
+            return DecodeErr.malformed
+        }
+        palette = data[at..end]
+        at = end
+    }
+    let pixels = data[cmp.min(cmp.max(at, pixels_at), data.len)..]
+
+    let per_meter_x = field(24).to_i32_wrapping().to_int()
+    let per_meter_y = field(28).to_i32_wrapping().to_int()
+    let pixel_aspect ?image.PixelAspect = if per_meter_x > 0 and per_meter_y > 0 {
+        mut divisor = per_meter_x
+        mut rest = per_meter_y
+        for rest != 0 {
+            let next = divisor % rest
+            divisor = rest
+            rest = next
+        }
+        -- More pixels in a meter are smaller, so the two are swapped.
+        image.PixelAspect(per_meter_y / divisor, per_meter_x / divisor)
+    } else {
+        None()
+    }
+    let is_rle = compression == compression_rle8 or compression == compression_rle4
+    Head(
+        width, height, signed_height < 0, pixel_aspect, bits, is_rle, channels, palette, color_size, pixels, has_mask,
+        use_alpha)
+}
+
+--- Return the distance between two rows of the file with this many bits for a pixel. ---
+fun Head.stride(h &Head, bits Int) Int {
+    (h.width * bits + 31) / 32 * 4
+}
+
+--- Return whether the pixels have alpha.
+
+    Some programs say that there is alpha and set it to 0 everywhere, but the image is meant to be
+    opaque. ---
+fun Head.has_alpha(h &Head) Bool {
+    let alpha = h.channels[3].mask
+    if alpha == 0 or h.use_alpha {
+        return alpha != 0
+    }
+    let size = h.bits / 8
+    let stride = h.stride(h.bits)
+    for y in 0..cmp.min(h.height, h.pixels.len / stride + 1) {
+        let row = h.pixels[y * stride..cmp.min(y * stride + h.width * size, h.pixels.len)]
+        for x in 0..row.len / size {
+            if pixel_value(row, x * size, size) & alpha != 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+--- Return the format that keeps everything. ---
+fun Head.format(h &Head, has_alpha Bool) image.PixelFormat {
+    mut is_deep = false
+    for channel in h.channels {
+        is_deep = is_deep or channel.max > 255
+    }
+    -- RLE can leave out pixels, which are transparent then.
+    mut has_gaps = false
+    if h.is_rle {
+        mut count = 0
+        mut runs = Runs.new(h)
+        for {
+            let run = try runs.next() else { break }
+            match run {
+                case None: break
+                case Run r: count += r.len
+            }
+        }
+        has_gaps = count < h.width * h.height
+    }
+    let channels = if h.has_mask or has_alpha or has_gaps { 4 } else { 3 }
+    image.PixelFormat.new(channels, if is_deep { 16 } else { 8 })
+}
+
+--- Return the number that `size` bytes hold. ---
+fun pixel_value(b []U8, at Int, size Int) Int {
+    mut value = 0
+    for i in 0..size {
+        value |= b[at + i].to_int() << (8 * i)
+    }
+    value
+}
+
+--- Return which color of the palette the pixel at this bit has. ---
+fun color_index(b []U8, at_bit Int, bits Int) Int {
+    let rest = b[at_bit / 8].to_int() >> (8 - bits - at_bit % 8)
+    rest & ((1 << bits) - 1)
+}
+
+--- Pixels next to each other in an image with RLE. ---
+struct Run {
+    x Int
+    --- The rows are counted in the order of the file. ---
+    y Int
+    len Int
+    --- These are the numbers of the colors. They start over behind the last byte. ---
+    colors []U8
+}
+
+--- This walks over the pixels of an image with RLE. ---
+struct Runs {
+    data []U8
+    pos Int
+    x Int
+    y Int
+    width Int
+    height Int
+    bits Int
+}
+
+fun Runs.new(h &Head) Runs {
+    Runs(h.pixels, 0, 0, 0, h.width, h.height, h.bits)
+}
+
+--- Return the next pixels, or `None` behind the last ones. ---
+fun Runs.next(r &mut Runs) !?Run {
+    let none ?Run = None()
+    for r.y < r.height {
+        if r.data.len - r.pos < 2 {
+            -- The end is not marked in some files, which is fine if all pixels are there.
+            if r.y == r.height - 1 and r.x == r.width {
+                break
+            }
+            return DecodeErr.malformed
+        }
+        let count = r.data[r.pos].to_int()
+        let code = r.data[r.pos + 1].to_int()
+        r.pos += 2
+        when {
+        case count == 0 and code == 0:
+            r.x = 0
+            r.y += 1
+        case count == 0 and code == 1:
+            r.y = r.height
+        case count == 0 and code == 2:
+            if r.data.len - r.pos < 2 {
+                return DecodeErr.malformed
+            }
+            r.x += r.data[r.pos].to_int()
+            r.y += r.data[r.pos + 1].to_int()
+            r.pos += 2
+            if r.x > r.width or r.y >= r.height {
+                return DecodeErr.malformed
+            }
+        else:
+            -- Either one byte is repeated, or `code` different pixels follow.
+            let total = if count > 0 { count } else { code }
+            let size = if count > 0 { 1 } else { (code * r.bits + 7) / 8 }
+            let start = if count > 0 { r.pos - 1 } else { r.pos }
+            if size > r.data.len - start {
+                return DecodeErr.malformed
+            }
+            if count == 0 {
+                r.pos = cmp.min(r.pos + (size + 1) / 2 * 2, r.data.len)
+            }
+            -- Some programs write more pixels than a row has.
+            let len = cmp.min(total, r.width - r.x)
+            let run = Run(r.x, r.y, len, r.data[start..start + size])
+            r.x += len
+            return Option(run)
+        }
+    }
+    none
+}
+
+--- What a BMP file says about its image. ---
+pub struct Info {
+    pub width Int
+    pub height Int
+    --- The format that `decode()` picks by itself.
+
+        It has alpha if the file says which bits of a pixel are alpha, and if they are not 0 everywhere.
+        It also has alpha if a compressed image leaves out pixels. It has 16 bits per value if a color
+        has more than 8. ---
+    pub format image.PixelFormat
+    --- How many bits a pixel has in the file. ---
+    pub bits Int
+    pub pixel_aspect ?image.PixelAspect
+}
+
+fun Info.from_head(h &Head) Info {
+    -- An icon has a format with alpha in any case.
+    let has_alpha = h.has_mask or h.has_alpha()
+    Info(h.width, h.height, h.format(has_alpha), h.bits, h.pixel_aspect)
+}
+
+--- Read the header.
+
+    It does not say whether the alpha is used, so this also looks at the pixels. Damage to them is no
+    error. ---
+pub fun Info.parse(data []U8) !Info {
+    let head = try parse_file(data, false)
+    Info.from_head(&head)
+}
+
+--- Read the header of a bitmap without a file header, see `decode_dib()`. ---
+pub fun Info.parse_dib(data []U8, has_mask Bool = false) !Info {
+    let head = try Head.parse(data, 0, 0, has_mask, false)
+    Info.from_head(&head)
+}
+
+fun parse_file(data []U8, use_alpha Bool) !Head {
+    if not data.starts_with(b"BM") or data.len < 14 {
+        return DecodeErr.malformed
+    }
+    Head.parse(data, 14, le32(data, 10), false, use_alpha)
+}
+
+--- Decode an image.
+
+    Without a `format` the result has the one that keeps everything that the file has, see
+    `Info.format`.
+
+    Many programs leave any value in the bits of a pixel that have no meaning. So an image is opaque
+    unless the file says that these bits are alpha. Pixels that a compressed image leaves out are
+    transparent, or black in a format without alpha. A pixel whose color is not in the palette is black.
+
+    Some files with 32 bits per pixel have alpha in the fourth byte, but do not say so. With
+    `use_alpha` you get it, and the image has a format with alpha if you ask for none. It changes
+    nothing if the byte belongs to a color.
+
+    An image is opaque if its alpha is 0 everywhere, because some programs write that by mistake. With
+    `use_alpha` it stays 0. For an image that is opaque in any case, ask for a `format` without alpha.
+
+    A small file can ask for a huge image. `max_size` is the limit for the memory of the pixels, which
+    are there twice if you ask for another format than the one of the file. Return
+    `DecodeErr.too_large` before any of this memory is taken if the image needs more.
+
+    An image that is cut off or damaged is an error. With `allow_damage` you get what is there, and the
+    missing pixels are black, or transparent in a format with alpha. Damage in front of the pixels is
+    always an error. ---
+pub fun decode(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    use_alpha Bool = false,
+) !image.Image {
+    let head = try parse_file(data, use_alpha)
+    decode_head(&head, @a, format, allow_damage, max_size)
+}
+
+--- Decode a bitmap that starts with its info header, as Windows has it in icons and in programs.
+
+    The file header is missing, so the pixels have to follow the palette without a gap. For all else
+    see `decode()`.
+
+    `has_mask` is for the pictures of icons and cursors. Their header has twice the height, because a
+    mask with 1 bit for each pixel follows the colors. A pixel is transparent if its bit is set, and it
+    keeps its color. Windows inverts the screen below such a pixel if it is not black. If the pixels
+    have 32 bits, they can also have alpha of their own, and the mask does not count then. A picture
+    without any mask is opaque. The format is always one with alpha. ---
+pub fun decode_dib(
+    data []U8,
+    @a Arena,
+    format ?image.PixelFormat = None(),
+    allow_damage Bool = false,
+    max_size Int = image.default_max_size,
+    use_alpha Bool = false,
+    has_mask Bool = false,
+) !image.Image {
+    let head = try Head.parse(data, 0, 0, has_mask, use_alpha)
+    decode_head(&head, @a, format, allow_damage, max_size)
+}
+
+fun decode_head(
+    h &Head, @a Arena, format ?image.PixelFormat, allow_damage Bool, max_size Int,
+) !image.Image {
+    let has_alpha = h.has_alpha()
+    let own = h.format(has_alpha)
+    let format = format.or_default(own)
+    let pixel_size = if format == own { own.size } else { own.size + format.size }
+    let count = h.width * h.height
+    if count > max_size / pixel_size {
+        return DecodeErr.too_large
+    }
+    if format == own {
+        mut img = image.Image(h.width, h.height, own, @a.slice.<U8>(count * own.size, 0))
+        try read_pixels(h, &mut img, has_alpha, allow_damage)
+        return img
+    }
+    let @local = Arena()
+    mut img = image.Image(h.width, h.height, own, @local.slice.<U8>(count * own.size, 0))
+    try read_pixels(h, &mut img, has_alpha, allow_damage)
+    img.convert(format, @a)
+}
+
+--- Read the pixels into `img`, or as many as there are if damage is allowed. ---
+fun read_pixels(h &Head, img &mut image.Image, has_alpha Bool, allow_damage Bool) !void {
+    let size = img.format.size
+    -- A color outside of the palette is black.
+    mut colors = [1024 of U8(0)]
+    for i in 0..256 {
+        if (i + 1) * h.color_size <= h.palette.len {
+            colors[4 * i] = h.palette[i * h.color_size + 2]
+            colors[4 * i + 1] = h.palette[i * h.color_size + 1]
+            colors[4 * i + 2] = h.palette[i * h.color_size]
+        }
+        colors[4 * i + 3] = 255
+    }
+    if h.is_rle {
+        mut runs = Runs.new(h)
+        for {
+            let found = try runs.next() else e {
+                if allow_damage {
+                    break
+                }
+                return e
+            }
+            let run = match found {
+                case None: break
+                else run: run
+            }
+            let y = if h.is_top_down { run.y } else { h.height - 1 - run.y }
+            let start = (y * h.width + run.x) * size
+            for i in 0..run.len {
+                let color = 4 * color_index(run.colors, i * h.bits % (8 * run.colors.len), h.bits)
+                _ = img.pixels[start + i * size..].set(colors[color..color + size])
+            }
+        }
+        return void
+    }
+
+    let stride = h.stride(h.bits)
+    -- The bytes that fill up the last row are missing in some files.
+    let row_len = (h.width * h.bits + 7) / 8
+    let mask_stride = if h.has_mask and not has_alpha { h.stride(1) } else { 0 }
+    let mask = h.pixels[cmp.min(h.height * stride, h.pixels.len)..]
+    let is_mask_cut_off = mask.len > 0 and mask.len < (h.height - 1) * mask_stride + (h.width + 7) / 8
+    if not allow_damage {
+        if h.pixels.len < (h.height - 1) * stride + row_len or (mask_stride > 0 and is_mask_cut_off) {
+            return DecodeErr.malformed
+        }
+    }
+    let is_deep = img.format.depth == 16
+    let full = if is_deep { 65535 } else { 255 }
+    -- Nearly all files without a palette have their pixels like this. The bytes are blue, green,
+    -- red and alpha.
+    let alpha = h.channels[3].mask
+    let is_bgr = h.bits >= 24 and mask_stride == 0 and h.channels[0].mask == 0xFF0000 and
+        h.channels[1].mask == 0xFF00 and h.channels[2].mask == 0xFF and (alpha == 0 or alpha == 0xFF000000)
+    let unit = h.bits / 8
+    for row_number in 0..h.height {
+        let row_start = row_number * stride
+        if row_start >= h.pixels.len {
+            break
+        }
+        let row = h.pixels[row_start..cmp.min(row_start + row_len, h.pixels.len)]
+        let y = if h.is_top_down { row_number } else { h.height - 1 - row_number }
+        let out = img.pixels[y * h.width * size..(y + 1) * h.width * size]
+        if is_bgr {
+            for x in 0..row.len / unit {
+                out[x * size] = row[x * unit + 2]
+                out[x * size + 1] = row[x * unit + 1]
+                out[x * size + 2] = row[x * unit]
+                if size == 4 {
+                    out[x * size + 3] = row[x * unit + 3]
+                }
+            }
+            continue
+        }
+        for x in 0..cmp.min(h.width, row.len * 8 / h.bits) {
+            let target = out[x * size..(x + 1) * size]
+            if h.bits <= 8 {
+                let color = 4 * color_index(row, x * h.bits, h.bits)
+                target[0] = colors[color]
+                target[1] = colors[color + 1]
+                target[2] = colors[color + 2]
+                if size == 4 {
+                    target[3] = 255
+                }
+            } else {
+                let value = pixel_value(row, x * h.bits / 8, h.bits / 8)
+                for k in 0..img.format.channels {
+                    let channel = h.channels[k]
+                    let part = (value & channel.mask) >> channel.shift
+                    let scaled = when {
+                        case k == 3 and not has_alpha: full
+                        case channel.max == full: part
+                        else: (part * full + channel.max / 2) / channel.max
+                    }
+                    if is_deep {
+                        target[2 * k] = (scaled >> 8).to_u8_wrapping()
+                        target[2 * k + 1] = scaled.to_u8_wrapping()
+                    } else {
+                        target[k] = scaled.to_u8_wrapping()
+                    }
+                }
+            }
+            let mask_bit = 8 * row_number * mask_stride + x
+            if mask_stride > 0 and mask_bit / 8 < mask.len and color_index(mask, mask_bit, 1) == 1 {
+                for k in size / 4 * 3..size {
+                    target[k] = 0
+                }
+            }
+        }
+    }
+}
